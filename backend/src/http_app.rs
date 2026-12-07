@@ -19,9 +19,9 @@ use crate::ai::MAX_AI_IMAGE_BYTES;
 use crate::error::ServerError;
 use crate::gateway::{self, BoxBody};
 use crate::routers::{
-    ai_assistant, ai_configs, apis, assets, audit, auth, bank, directories, environments,
-    examples, health, load_plans, load_reports, logs, members, presets, projects, scenarios,
-    settings, sync, tokens, users, RequestContext,
+    ai_actions, ai_assistant, ai_configs, ai_workflows, apis, assets, audit, auth, bank,
+    directories, environments, examples, health, load_plans, load_reports, logs, members, presets,
+    projects, scenarios, settings, sync, tokens, users, RequestContext,
 };
 use crate::state::AppState;
 
@@ -962,6 +962,141 @@ async fn route_request(
         },
         ["api", "ai", "assistant", "stream"] => match *method {
             Method::POST => ai_assistant::stream_assistant_chat(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "actions"] => match *method {
+            Method::GET => ai_actions::list_actions(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "actions", "grant"] => match *method {
+            Method::GET => ai_actions::list_action_grants(ctx).await,
+            Method::POST => ai_actions::grant_action_capability(ctx).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "actions", "preview"] => match *method {
+            Method::POST => ai_actions::preview_action(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "actions", "confirm-token"] => match *method {
+            Method::POST => ai_actions::issue_confirm_token(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "actions", "apply"] => match *method {
+            Method::POST => ai_actions::apply_action(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "actions", action_id, "undo"] => match *method {
+            Method::POST => ai_actions::undo_action(ctx, action_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "plan"] => match *method {
+            Method::POST => ai_workflows::plan_workflow(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "plan", "stream"] => match *method {
+            Method::POST => ai_workflows::plan_workflow_stream(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks"] => match *method {
+            Method::GET => ai_workflows::list_workflow_tasks(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id] => match *method {
+            Method::GET => ai_workflows::get_workflow_task(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "outline", "confirm"] => match *method {
+            Method::POST => ai_workflows::confirm_outline(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "outline", "confirm", "stream"] => {
+            match *method {
+                Method::POST => ai_workflows::confirm_outline_stream(ctx, task_id).await,
+                _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+            }
+        }
+        ["api", "ai", "workflows", "tasks", task_id, "outline", "revise"] => match *method {
+            Method::POST => ai_workflows::revise_outline(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "outline", "revise", "stream"] => {
+            match *method {
+                Method::POST => ai_workflows::revise_outline_stream(ctx, task_id).await,
+                _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+            }
+        }
+        ["api", "ai", "workflows", "tasks", task_id, "plan"] => match *method {
+            Method::PUT => ai_workflows::replace_task_plan(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "PUT", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "clarifications"] => match *method {
+            Method::POST => ai_workflows::answer_clarifications(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "input"] => match *method {
+            Method::PATCH => ai_workflows::patch_step_input(ctx, task_id, step_key).await,
+            _ => return method_not_allowed_response(method, "PATCH", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "body"] => match *method {
+            Method::GET => ai_workflows::get_step_body(ctx, task_id, step_key).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "grant"] => match *method {
+            Method::POST => ai_workflows::grant_workflow_step(ctx, task_id, step_key).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "approve"] => {
+            match *method {
+                Method::POST => ai_workflows::approve_workflow_step(ctx, task_id, step_key).await,
+                _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+            }
+        }
+        ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "reject"] => match *method {
+            Method::POST => ai_workflows::reject_workflow_step(ctx, task_id, step_key).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "retry"] => match *method {
+            Method::POST => ai_workflows::retry_workflow_step(ctx, task_id, step_key).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "run"] => match *method {
+            Method::POST => ai_workflows::run_workflow_step(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "reconcile"] => match *method {
+            Method::POST => ai_workflows::reconcile_workflow_task(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "effects", effect_id, "undo"] => {
+            match *method {
+                Method::POST => {
+                    ai_workflows::undo_workflow_effect(ctx, task_id, effect_id).await
+                }
+                _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+            }
+        }
+        ["api", "ai", "workflows", "tasks", task_id, "replan", "run"] => match *method {
+            Method::POST => ai_workflows::run_replan(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "replan", "confirm"] => match *method {
+            Method::POST => ai_workflows::confirm_replan(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "replan", "reject"] => match *method {
+            Method::POST => ai_workflows::reject_replan(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "pause"] => match *method {
+            Method::POST => ai_workflows::pause_workflow_task(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "resume"] => match *method {
+            Method::POST => ai_workflows::resume_workflow_task(ctx, task_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "workflows", "tasks", task_id, "cancel"] => match *method {
+            Method::POST => ai_workflows::cancel_workflow_task(ctx, task_id).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         _ => Err(ServerError::not_found("路由不存在", "Route not found")),

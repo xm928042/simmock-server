@@ -1,5 +1,7 @@
+pub mod ai_actions;
 pub mod ai_assistant;
 pub mod ai_configs;
+pub mod ai_workflows;
 pub mod apis;
 pub mod assets;
 pub mod audit;
