@@ -12,7 +12,7 @@
 
 **SimMock** 是一个面向开发、测试与多团队协作的**开源可自托管 Web API Mock 平台**。它将 **接口管理、单接口多响应规则路由、可编程动态模板引擎、真实数据源（SQL/HTTP 数据银行）、未命中透传代理与录制、OpenAPI 3 & CLI 契约门禁、全局 AI 助手、调用日志与团队 RBAC 审计** 收进同一个工作台。
 
-后端基于 **FastAPI（异步）+ MySQL 8.0**，前端基于 **Vue 3 + TypeScript + Element Plus**，模板引擎在 **Jinja2 沙箱** 之上扩展 JSON 指令与 93 种语言 Faker，生产环境可打包为**单个同源 Docker 容器**离线/内网部署。
+后端基于 **Rust（`hyper` / `tower` + `sqlx`）+ PostgreSQL 16** 并直嵌 **`simmock-core` 共享内核**，前端基于 **Vue 3 + TypeScript**。全量 HTTP 管理接口采用干净的无版本号路径 `/api/...`，通过规范化 43 张 PostgreSQL 表（`JSONB`/`GIN`/`pg_trgm`/部分唯一索引/月度声明式分区表）支撑团队协作、多协议网关与压测归档。
 
 <p align="center">
   <img src="docs/showcase/assets/zh/hero.gif" alt="SimMock 工作台演示" width="900" />
@@ -187,71 +187,63 @@ curl -H 'X-Mock-Session: s-1001' 'http://localhost:8000/mock/demo/orders/status'
 | **全局 AI 助手** | OpenAI 兼容多供应商、思考开关探测；模板生成/修复、选区编辑、视觉识图、SQL/HTTP 生成、调用日志异常与 P95/P99 排查 | [§23](docs/user-manual.md#23-ai-助手ai-assistant) |
 | **团队协作、RBAC 与审计** | 6 级角色权限、50 版自动快照 + 字段级 Diff/回滚、评论、乐观锁（`If-Match` / `ETag`）、操作审计日志与一键还原 | [§4.7](docs/user-manual.md#47-协作评论版本-diff-与乐观锁collaboration) · [§16](docs/user-manual.md#16-成员与权限members) · [§18](docs/user-manual.md#18-审计日志与变更历史audit) |
 | **试一试与可观测性** | 编辑器内「试一试」智能预填与 4 种正文格式；完整调用日志、命中规则追踪与 Prometheus `/metrics` | [§9](docs/user-manual.md#9-试一试抽屉try-runner) · [§10](docs/user-manual.md#10-调用日志log-rules) |
-| **安全与渲染护栏** | bcrypt、JWT、登录限流、`secret_box` 加密；统一出站 SSRF 拦截 + IP 直连防 DNS 重绑；`repeat`/递归/超时护栏 | [§13](docs/user-manual.md#13-ssrf-与安全safety) |
+| **安全与渲染护栏** | RFC 9106 Argon2id、HKDF+AES-256-GCM AAD 密文、HS256 JWT 会话版本吊销、`smp_` 项目令牌与审计脱敏；出站 SSRF 防护与渲染超时/深度护栏 | [§13](docs/user-manual.md#13-ssrf-与安全safety) |
 | **私有化单容器部署** | `./dev-start.sh` 一键本地开发；生产打成单个同源 Docker 容器（`port 80`），支持 `./pack-for-offline.sh` 离线导出 | [DEPLOY.md](DEPLOY.md) |
 
 ---
 
 ## 快速开始
 
-### 本地开发
+### 本地开发与测试（Rust 后端 + PostgreSQL 16）
 
-> **最快路径**：只要装了 Docker、Python 3.13 和 Node 22.18+，`./dev-start.sh` 会一次性拉起 MySQL、后端（:8000）与前端（:5173）。
+> **PostgreSQL 唯一方言**：`simmock-server` 应用自身持久化与测试仅支持 **PostgreSQL 16+**（强制校验证明连接串为 `postgres://` 或 `postgresql://`）。
+
+1. **启动本地 PostgreSQL 16 测试库**：
 
 ```bash
-./dev-start.sh
-# 前端 http://localhost:5173  后端 http://localhost:8000  登录 admin / admin123
+docker run -d --name simmock-pg-test \
+  -e POSTGRES_USER=simmock \
+  -e POSTGRES_PASSWORD=simmock_test_pass \
+  -e POSTGRES_DB=simmock_test \
+  -p 127.0.0.1:15432:5432 \
+  postgres:16
 ```
 
-| 服务 | 地址 | 说明 |
+2. **运行后端迁移、测试与启动服务**（更多环境变量见 [backend/README.md](backend/README.md)）：
+
+```bash
+cd backend
+export SIMMOCK_DATABASE_URL="postgres://simmock:simmock_test_pass@127.0.0.1:15432/simmock_test"
+export SIMMOCK_JWT_SECRET="replace-with-random-jwt-secret"
+export SIMMOCK_MASTER_KEY="replace-with-random-master-key"
+
+# 编译、PostgreSQL 16 实库测试（DDL 同构 / 密码学 / Auth & RBAC E2E）与 Clippy
+SIMMOCK_TEST_DB_URL="$SIMMOCK_DATABASE_URL" cargo test --locked -- --test-threads=1
+cargo clippy --locked --all-targets -- -D warnings
+
+# 启动纯 Rust 服务端（默认监听 0.0.0.0:8000，自动执行 sqlx::migrate!）
+cargo run --locked
+```
+
+3. **首次空库初始化超级管理员**（无默认硬编码密码，仅空库可并发安全调用一次）：
+
+```bash
+curl -sSf -X POST http://127.0.0.1:8000/api/auth/setup \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"YourStrongPassword!2026"}'
+```
+
+| 组件 | 地址 | 说明 |
 |---|---|---|
-| 前端 | `http://localhost:5173` | Vue 3 + Vite 工作台（Vite 将 `/api` 代理到后端） |
-| 后端 | `http://localhost:8000` | FastAPI，`/docs` 提供自动生成的接口文档 |
-| MySQL | `127.0.0.1:13306` | 容器 `simmock-mysql`，数据库 `simmock` / `mockuser` / `mockpass` |
+| Rust 后端 | `http://127.0.0.1:8000` | `hyper` + `tower` + `sqlx`，无版本前缀 `/api/...`，启动自动应用 `migrations/` |
+| PostgreSQL 16 | `127.0.0.1:15432` | 43 张规范化表（含 `pg_trgm`/`GIN`/部分唯一索引/月度分区表），全量参考 [simmock_schema.sql](simmock_schema.sql) |
+| 前端协作台 | `http://localhost:5173` | Vue 3 + Vite 工作台（随后续迭代增量演进接入新接口） |
 
-### 生产部署（Docker）
-
-生产环境将前端静态资源、后端 API 与 Mock 引擎打包为单个同源容器（仅暴露 `80` 端口），前置需准备 **MySQL 8.0+**：
-
-1. **建库并导入表结构**（[simmock_schema.sql](simmock_schema.sql) 含 `DROP TABLE`，仅用于空库首次初始化，会创建 41 张 `simmock_*` 表与初始管理员 `admin` / `admin123`）：
+4. **就绪检查**：
 
 ```bash
-mysql -h <MySQL-IP> -P 3306 -u <user> -p -e \
-  "CREATE DATABASE IF NOT EXISTS simmock CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-mysql -h <MySQL-IP> -P 3306 -u <user> -p simmock < simmock_schema.sql
+curl -f http://127.0.0.1:8000/api/health/ready
 ```
-
-2. **创建只读数据库连接文件**（避免明文凭据出现在 `docker inspect` 中）：
-
-```bash
-mkdir -p /opt/simmock/secrets
-echo 'mysql+aiomysql://mockuser:your-password@<MySQL-IP>:3306/simmock' > /opt/simmock/secrets/db_url
-chmod 600 /opt/simmock/secrets/db_url
-```
-
-3. **构建镜像并启动单容器**：
-
-```bash
-docker build -t simmock-platform:latest .
-docker run -d \
-  --name simmock-app \
-  --restart unless-stopped \
-  -p 80:80 \
-  -v simmock-data:/app/data \
-  -v /opt/simmock/secrets/db_url:/app/secrets/db_url:ro \
-  -e SIMMOCK_DB_URL_FILE=/app/secrets/db_url \
-  simmock-platform:latest
-```
-
-4. **就绪检查与登录改密**：
-
-```bash
-curl -f http://localhost/api/v1/health/ready
-```
-
-随后访问 `http://<server-ip>`，使用 `admin / admin123` 登录后立即修改密码。
-
-> 离线环境可执行 `./pack-for-offline.sh [amd64|arm64]` 导出镜像包；TLS/HTTPS、加密主密钥及完整运维说明详见 [DEPLOY.md](DEPLOY.md)。
 
 ---
 
@@ -298,11 +290,10 @@ curl -f http://localhost/api/v1/health/ready
 
 | 层 | 技术 |
 |---|---|
-| 后端 | FastAPI (Python 3.13) · SQLAlchemy 2.x（异步） |
-| 数据库 | MySQL 8.0（生产与测试的唯一方言） |
-| 前端 | Vue 3 + TypeScript + Vite + Element Plus |
-| 模板引擎 | Jinja2 沙箱 + 自定义 JSON 指令扩展 + 93 语言 Faker |
-| 容器 | Docker（单容器：前端 dist + 后端 + Mock 引擎 + uvicorn） |
+| 后端服务 | 纯 Rust（`hyper 1` + `tower 0.5` + `sqlx 0.8`），直嵌 `simmock-core` 共享内核 |
+| 数据库 | **PostgreSQL 16**（唯一方言：`pg_trgm` / `JSONB` + `GIN` / 部分唯一索引 / 月度分区表 + `sqlx::migrate!`） |
+| 密码学与鉴权 | RFC 9106 Argon2id · HKDF-SHA256 + AES-256-GCM (`smenc:` + AAD) · HS256 JWT (`token_version`) · `smp_` 项目令牌 |
+| 前端 | Vue 3 + TypeScript + Vite（团队协作台随迭代增量对齐无版本 `/api/...` 接口） |
 
 ---
 
