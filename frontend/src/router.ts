@@ -83,6 +83,21 @@ const router = createRouter({
           component: () => import('@/views/ProjectVarsView.vue'),
         },
         {
+          path: 'environments',
+          name: 'workbench-environments',
+          component: () => import('@/views/ProjectEnvironmentsView.vue'),
+        },
+        {
+          path: 'scenarios',
+          name: 'workbench-scenarios',
+          component: () => import('@/views/ProjectScenariosView.vue'),
+        },
+        {
+          path: 'load-reports',
+          name: 'workbench-load-reports',
+          component: () => import('@/views/LoadReportsView.vue'),
+        },
+        {
           // 资源库：上传一次、多处引用。权限走父路由的 requiresAuth，
           // 写权限由页面 inject('canEditProject') 与后端 require_member_strict 兜
           path: 'assets',

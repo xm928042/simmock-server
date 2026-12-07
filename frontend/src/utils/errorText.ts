@@ -326,10 +326,22 @@ export function hasKeyInCurrentLocale(key: string): boolean {
  * 「文案里带本次数字/配置名」的句子刻意不建目录键，英文由后端随响应发。
  * 判据与 `diagnosticText` 一致：空串 / 纯空白 = 没提供，回落中文。
  */
+function rustApiErrorText(obj: Record<string, unknown> | null): string {
+  const err = obj?.error
+  if (!err || typeof err !== 'object' || Array.isArray(err)) return ''
+  const rec = err as Record<string, unknown>
+  const zh = typeof rec.message_zh === 'string' ? rec.message_zh.trim() : ''
+  const en = typeof rec.message_en === 'string' ? rec.message_en.trim() : ''
+  const isEn = String(i18n.global.locale.value || '').toLowerCase().startsWith('en')
+  return isEn ? en || zh : zh || en
+}
+
 function fallbackMessage(obj: Record<string, unknown> | null): string {
   const en = typeof obj?.message_en === 'string' ? obj.message_en : ''
-  if (i18n.global.locale.value === 'en' && en.trim()) return en
-  return typeof obj?.message === 'string' ? obj.message : ''
+  if (String(i18n.global.locale.value || '').toLowerCase().startsWith('en') && en.trim()) return en
+  const msg = typeof obj?.message === 'string' ? obj.message : ''
+  if (msg) return msg
+  return rustApiErrorText(obj)
 }
 
 /**

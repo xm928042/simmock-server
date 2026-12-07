@@ -52,6 +52,7 @@ import notFound from './en/notFound.ts'
 import varSource from './en/varSource.ts'
 
 import aiAssistant from './en/aiAssistant.ts'
+import teamConsole from './en/teamConsole.ts'
 
 const en: MessageSchema = {
   notFound,
@@ -100,6 +101,7 @@ const en: MessageSchema = {
   preferences,
   tryRequestCard,
   aiAssistant,
+  teamConsole,
 }
 
 export default en

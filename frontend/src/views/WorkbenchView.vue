@@ -283,6 +283,12 @@ const router = useRouter()
 const auth = useAuthStore()
 
 const projectId = computed(() => Number(route.params.id))
+const routeProjectRef = computed(() => String(route.params.id ?? '').trim())
+const effectiveProjectRef = computed(() =>
+  project.value?.code ||
+  (project.value?.id != null ? String(project.value.id) : '') ||
+  (routeProjectRef.value && /^\d+$/.test(routeProjectRef.value) ? '' : routeProjectRef.value),
+)
 const workbenchChildKey = computed(() => {
   if (route.name === 'workbench-api') {
     return `workbench-api:${String(route.params.id ?? '')}`
@@ -301,9 +307,26 @@ const stopBankVarsInvalidated = onBankVarsInvalidated((pid) => {
 onBeforeUnmount(stopBankVarsInvalidated)
 const project = ref<Project | null>(null)
 /** 项目成员 user_id 缓存（判断可编辑用；公开项目访客不在里面） */
-const strictMemberIds = ref<number[]>([])
+const strictMemberIds = ref<string[]>([])
 /** 可写成员 user_id（viewer 只读，不在里面） */
-const writableMemberIds = ref<number[]>([])
+const writableMemberIds = ref<string[]>([])
+/** 具备项目管理员/负责人权限的成员 user_id */
+const adminMemberIds = ref<string[]>([])
+
+function isUserSuperAdmin(user: { is_admin?: boolean; is_super_admin?: boolean } | null | undefined): boolean {
+  return Boolean(user?.is_super_admin || user?.is_admin)
+}
+
+function matchesCurrentProject(proj: Project | null): boolean {
+  if (!proj) return false
+  if (Number.isFinite(projectId.value) && projectId.value > 0 && proj.id === projectId.value) {
+    return true
+  }
+  if (routeProjectRef.value) {
+    return String(proj.id) === routeProjectRef.value || proj.code === routeProjectRef.value
+  }
+  return false
+}
 
 /**
  * 内容可编辑：管理员 / 负责人 / 可写成员。viewer 与公开访客只能查看 + 试一试。
@@ -312,17 +335,25 @@ const writableMemberIds = ref<number[]>([])
 const canEditProject = computed(() => {
   const u = auth.user
   if (!u) return false
-  if (u.is_admin) return true
+  if (isUserSuperAdmin(u)) return true
   if (projectLoadFailed.value) return false
-  if (
-    project.value
-    && project.value.id === projectId.value
-    && project.value.owner_id === u.id
-  ) {
+  if (matchesCurrentProject(project.value) && String(project.value!.owner_id) === String(u.id)) {
     return true
   }
   if (!membersLoaded.value || membersLoadFailed.value) return false
-  return writableMemberIds.value.includes(u.id)
+  return writableMemberIds.value.includes(String(u.id))
+})
+
+const canManageAdmin = computed(() => {
+  const u = auth.user
+  if (!u) return false
+  if (isUserSuperAdmin(u)) return true
+  if (projectLoadFailed.value) return false
+  if (matchesCurrentProject(project.value) && String(project.value!.owner_id) === String(u.id)) {
+    return true
+  }
+  if (!membersLoaded.value || membersLoadFailed.value) return false
+  return adminMemberIds.value.includes(String(u.id))
 })
 /**
  * 我是不是"真实项目成员"（owner ∪ members 含 viewer，与后端 assert_member_only
@@ -337,12 +368,11 @@ const canEditProject = computed(() => {
 const isStrictMember = computed<boolean | undefined>(() => {
   const u = auth.user
   if (!u) return undefined
-  if (u.is_admin) return true
-  // ⚠️ 必须校验 project.id === projectId：切项目窗口期 project.value 还是旧项目，
+  if (isUserSuperAdmin(u)) return true
+  // ⚠️ 必须校验当前项目：切项目窗口期 project.value 还是旧项目，
   // 旧项目的 owner 会被误判成新项目的成员 → 对新项目发成员受限请求 → 403 弹窗
-  if (project.value && project.value.id === projectId.value
-      && project.value.owner_id === u.id) return true
-  if (!projectId.value) return undefined
+  if (matchesCurrentProject(project.value) && String(project.value!.owner_id) === String(u.id)) return true
+  if (!projectId.value && !routeProjectRef.value) return undefined
   // 项目详情失败：无法判定成员身份，按未知处理，避免下游误报“不是项目成员”
   if (projectLoadFailed.value) return undefined
   // 名单未回（挂载竞态窗口）：不可判定
@@ -350,7 +380,7 @@ const isStrictMember = computed<boolean | undefined>(() => {
   // 名单请求失败：不能把真实成员误判成“非成员”（下游会显示
   // “仅项目成员可查看 / 当前账号不是项目成员”）；保持未知，按加载中处理
   if (membersLoadFailed.value) return undefined
-  return strictMemberIds.value.includes(u.id)
+  return strictMemberIds.value.includes(String(u.id))
 })
 const bankVisible = ref(false)
 /** 成员名单是否已回（含失败）：未回时不可判定写权限 */
@@ -483,6 +513,7 @@ async function loadProjectAndMembers() {
   projectLoadFailed.value = false
   strictMemberIds.value = []
   writableMemberIds.value = []
+  adminMemberIds.value = []
   project.value = null
   if (!projectId.value) return
   try {
@@ -494,20 +525,30 @@ async function loadProjectAndMembers() {
     if (projRes.status === 'rejected') {
       strictMemberIds.value = []
       writableMemberIds.value = []
+      adminMemberIds.value = []
       projectLoadFailed.value = true
       return
     }
     project.value = projRes.value
     if (memRes.status === 'fulfilled') {
-      const members = memRes.value.data
-      strictMemberIds.value = members.map((m) => m.user_id)
+      const rawMembers = memRes.value.data as unknown
+      const members = Array.isArray(rawMembers)
+        ? (rawMembers as Array<{ user_id: string | number; role: string }>)
+        : Array.isArray((rawMembers as { items?: unknown[] } | null)?.items)
+          ? (rawMembers as { items: Array<{ user_id: string | number; role: string }> }).items
+          : []
+      strictMemberIds.value = members.map((m) => String(m.user_id))
       writableMemberIds.value = members
         .filter((m) => m.role !== 'viewer')
-        .map((m) => m.user_id)
+        .map((m) => String(m.user_id))
+      adminMemberIds.value = members
+        .filter((m) => m.role === 'admin' || m.role === 'owner')
+        .map((m) => String(m.user_id))
     } else {
       /* 非成员看公开项目也允许失败，可编辑态按访客处理 */
       strictMemberIds.value = []
       writableMemberIds.value = []
+      adminMemberIds.value = []
       membersLoadFailed.value = true
     }
   } finally {
@@ -708,8 +749,11 @@ onBeforeUnmount(stopAssistantApplied)
  * 用 provide 而不是 props，因为中间隔了 router-view，props drilling 麻烦。
  */
 provide('workbenchProject', project)
+provide('workbenchProjectRef', effectiveProjectRef)
 /** 内容可编辑态：详情/树/银行等只读模式共用 */
 provide('canEditProject', canEditProject)
+/** 管理员可编辑态：压测报告删除等 Admin+ 动作共用 */
+provide('canManageAdmin', canManageAdmin)
 /** 真实成员三态（undefined 判定中）：下游据此决定发不发成员受限请求 */
 provide('isStrictMember', isStrictMember)
 /** 只读原因（加载中 / 加载失败 / 普通只读）：步骤面板等下游共用同一措辞 */
@@ -729,6 +773,9 @@ const selectedApiId = computed(() =>
 const FULL_WIDTH_ROUTES = new Set([
   'workbench-logs',
   'workbench-vars',
+  'workbench-environments',
+  'workbench-scenarios',
+  'workbench-load-reports',
   'workbench-assets',
   'workbench-stats',
 ])

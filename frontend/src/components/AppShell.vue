@@ -140,6 +140,39 @@
             </router-link>
           </el-tooltip>
         </template>
+        <template v-if="navProjectRef">
+          <div v-if="!currentProjectId" class="nav-group">{{ t('shell.nav.groupCurrent') }}</div>
+          <el-tooltip v-if="!isProjectGuest" :content="t('shell.nav.environments')" placement="right" :show-after="150" :disabled="!railNarrow">
+            <router-link
+              :to="{ name: 'workbench-environments', params: { id: navProjectRef } }"
+              class="nav-item"
+              :class="{ active: route.name === 'workbench-environments' && !manualVisible }"
+              :aria-label="t('shell.nav.environments')"
+            >
+              <el-icon><Connection /></el-icon><span>{{ t('shell.nav.environments') }}</span>
+            </router-link>
+          </el-tooltip>
+          <el-tooltip v-if="!isProjectGuest" :content="t('shell.nav.scenarios')" placement="right" :show-after="150" :disabled="!railNarrow">
+            <router-link
+              :to="{ name: 'workbench-scenarios', params: { id: navProjectRef } }"
+              class="nav-item"
+              :class="{ active: route.name === 'workbench-scenarios' && !manualVisible }"
+              :aria-label="t('shell.nav.scenarios')"
+            >
+              <el-icon><Collection /></el-icon><span>{{ t('shell.nav.scenarios') }}</span>
+            </router-link>
+          </el-tooltip>
+          <el-tooltip v-if="!isProjectGuest" :content="t('shell.nav.loadReports')" placement="right" :show-after="150" :disabled="!railNarrow">
+            <router-link
+              :to="{ name: 'workbench-load-reports', params: { id: navProjectRef } }"
+              class="nav-item"
+              :class="{ active: route.name === 'workbench-load-reports' && !manualVisible }"
+              :aria-label="t('shell.nav.loadReports')"
+            >
+              <el-icon><DataLine /></el-icon><span>{{ t('shell.nav.loadReports') }}</span>
+            </router-link>
+          </el-tooltip>
+        </template>
         <div class="nav-group">{{ t('shell.nav.groupGlobal') }}</div>
         <el-tooltip :content="t('shell.nav.audit')" placement="right" :show-after="150" :disabled="!railNarrow">
           <router-link to="/audit" class="nav-item" :class="{ active: activeMenu.startsWith('/audit') && !manualVisible }" :aria-label="t('shell.nav.audit')">
@@ -275,7 +308,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { Api, ArrowDown, Assets, Audit, BrandMark, Check, Close, Coin, CopyDocument, Expand, Fold, Grid, Logs, Operation, Reading, Setting, SwitchButton, TrendCharts, User } from '@/components/icons'
+import { Api, ArrowDown, Assets, Audit, BrandMark, Check, Close, Coin, Collection, Connection, CopyDocument, DataLine, Expand, Fold, Grid, Logs, Operation, Reading, Setting, SwitchButton, TrendCharts, User } from '@/components/icons'
 import PasswordChangeForm from '@/components/PasswordChangeForm.vue'
 import { useAvatarUrl } from '@/composables/useAvatarUrl'
 import { useAuthStore } from '@/stores/auth'
@@ -499,6 +532,10 @@ function clearLastProject() {
   }
 }
 const currentProjectId = computed(() => routeProjectId.value ?? rememberedProjectId.value)
+const navProjectRef = computed(() =>
+  String(route.params.id ?? '').trim() ||
+  (currentProjectId.value != null ? String(currentProjectId.value) : ''),
+)
 
 /**
  * 侧栏「工作台」的目标：**带上上次看的接口与响应模板**，而不是固定回空态。
