@@ -336,6 +336,9 @@ async fn execute_http_stub(
                             format!("attachment; filename=\"{safe_name}\""),
                         );
                     }
+                    resp_headers
+                        .entry("x-content-type-options".to_string())
+                        .or_insert_with(|| "nosniff".to_string());
                     scrub_headers_map(&mut resp_headers, &data.secret_values);
                     let bytes = asset.content_bytes.unwrap_or_default();
                     let preview = String::from_utf8_lossy(&bytes).into_owned();

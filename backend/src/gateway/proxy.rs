@@ -360,7 +360,18 @@ async fn record_missed_stub(
     } else {
         recorded_path.trim()
     };
-    let api_name = format!("{norm_method} {norm_path}");
+    if norm_method.chars().count() > 16 || norm_path.chars().count() > 512 {
+        return Err(crate::error::ServerError::validation_failed(
+            "未命中请求的方法或路径超出可录制长度上限",
+            "Missed request method or path exceeds recordable column length limits",
+        ));
+    }
+    let raw_api_name = format!("{norm_method} {norm_path}");
+    let api_name: String = if raw_api_name.chars().count() > 120 {
+        raw_api_name.chars().take(120).collect()
+    } else {
+        raw_api_name
+    };
 
     let mut clean_recorded_headers = serde_json::Map::new();
     for (k, v) in resp_headers {

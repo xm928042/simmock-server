@@ -13,11 +13,11 @@ use uuid::Uuid;
 use crate::audit::{record_audit_log, AuditLogEntry};
 use crate::auth::{authorize_project_access, resolve_project, ProjectRole};
 use crate::bank::{
-    authorize_datasource_execution, bank_variable_aad, datasource_aad, db_type_str,
-    decrypt_bank_secret, encrypt_bank_secret, execute_http_bank_call, map_core_error,
-    parse_capture_rules, scrub_json_with_secret_values, scrub_text_with_secret_values,
-    validate_and_normalize_connection_target, validate_bank_key, validate_db_type,
-    validate_env_scope, validate_http_config, validate_port_opt, DataSourceRow,
+    authorize_datasource_execution, authorize_datasource_execution_conn, bank_variable_aad,
+    datasource_aad, db_type_str, decrypt_bank_secret, encrypt_bank_secret, execute_http_bank_call,
+    map_core_error, parse_capture_rules, scrub_json_with_secret_values,
+    scrub_text_with_secret_values, validate_and_normalize_connection_target, validate_bank_key,
+    validate_db_type, validate_env_scope, validate_http_config, validate_port_opt, DataSourceRow,
     SERVER_MANAGED_SENTINEL,
 };
 use crate::error::ServerError;
@@ -831,6 +831,17 @@ pub async fn delete_datasource(
     let ds_id = parse_uuid_param(raw_ds_id, "数据源 ID", "ds_id")?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    // Acquire `simmock_projects` FOR UPDATE before `simmock_data_sources` FOR UPDATE to match
+    // `delete_project` (`simmock_projects` -> ON DELETE CASCADE `simmock_data_sources`).
+    let project_exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM simmock_projects WHERE id = $1 FOR UPDATE")
+            .bind(project.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if project_exists.is_none() {
+        return Err(ServerError::not_found("项目不存在", "Project not found"));
+    }
+
     let existing = sqlx::query_as::<_, DataSourceRow>(
         r#"
         SELECT
@@ -1062,8 +1073,10 @@ pub async fn add_user_grant(
         .filter(|s| !s.is_empty());
 
     let mut tx = ctx.state.pool.begin().await?;
-    let preset_id =
-        require_preset_datasource_for_user_grants(&mut *tx, project.id, ds_id, true).await?;
+    // Peek `preset_id` unlocked first so we can strictly follow global lock order:
+    // `simmock_datasource_preset_grants` -> `simmock_data_sources` (matching `presets.rs`).
+    let peeked_preset_id =
+        require_preset_datasource_for_user_grants(&mut *tx, project.id, ds_id, false).await?;
 
     let project_grant_exists: Option<Uuid> = sqlx::query_scalar(
         r#"
@@ -1073,7 +1086,7 @@ pub async fn add_user_grant(
         FOR SHARE
         "#,
     )
-    .bind(preset_id)
+    .bind(peeked_preset_id)
     .bind(project.id)
     .fetch_optional(&mut *tx)
     .await?;
@@ -1081,6 +1094,15 @@ pub async fn add_user_grant(
         return Err(ServerError::not_found(
             "该项目未获得此系统预设数据源的授权",
             "Preset grant not found for this project",
+        ));
+    }
+
+    let preset_id =
+        require_preset_datasource_for_user_grants(&mut *tx, project.id, ds_id, true).await?;
+    if preset_id != peeked_preset_id {
+        return Err(ServerError::conflict(
+            "系统预设数据源授权发生并发变更，请重试",
+            "Server datasource preset grant changed concurrently; please retry",
         ));
     }
 
@@ -1577,6 +1599,49 @@ pub async fn patch_bank_variable(
     let body: PatchBankVariableRequest = ctx.parse_json()?;
 
     let mut tx = ctx.state.pool.begin().await?;
+
+    // Peek existing scope references unlocked so parent locks (`simmock_apis` / `simmock_scenarios`)
+    // are acquired BEFORE `simmock_bank_variables FOR UPDATE`, matching `delete_api`/`delete_scenario`.
+    let peek_refs: Option<(String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT scope, api_id, scenario_id FROM simmock_bank_variables WHERE id = $1 AND project_id = $2",
+    )
+    .bind(var_id)
+    .bind(project.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((peek_scope_str, peek_api_id, peek_scenario_id)) = peek_refs else {
+        return Err(ServerError::not_found(
+            "数据银行变量不存在",
+            "Bank variable not found",
+        ));
+    };
+    let pre_scope = match body.scope {
+        Some(ref s) => validate_var_scope(s)?,
+        None => validate_var_scope(&peek_scope_str)?,
+    };
+    let (pre_api_id, pre_scenario_id) = match pre_scope {
+        "global" => (
+            body.api_id.unwrap_or_default(),
+            body.scenario_id.unwrap_or_default(),
+        ),
+        "api" => (
+            match body.api_id {
+                Some(v) => v,
+                None => peek_api_id,
+            },
+            body.scenario_id.unwrap_or_default(),
+        ),
+        "scenario" => (
+            body.api_id.unwrap_or_default(),
+            match body.scenario_id {
+                Some(v) => v,
+                None => peek_scenario_id,
+            },
+        ),
+        _ => unreachable!(),
+    };
+    validate_var_scope_refs(&mut tx, project.id, pre_scope, pre_api_id, pre_scenario_id).await?;
+
     let existing = sqlx::query_as::<_, BankVariableRow>(
         r#"
         SELECT
@@ -1628,7 +1693,12 @@ pub async fn patch_bank_variable(
         ),
         _ => unreachable!(),
     };
-    validate_var_scope_refs(&mut tx, project.id, scope, api_id, scenario_id).await?;
+    if scope != pre_scope || api_id != pre_api_id || scenario_id != pre_scenario_id {
+        return Err(ServerError::conflict(
+            "变量作用域发生并发变更，请重试",
+            "Bank variable scope changed concurrently; please retry",
+        ));
+    }
 
     let source = match body.source {
         Some(s) => {
@@ -2109,8 +2179,7 @@ pub async fn create_bank_operation(
     .await?;
 
     if let Some(ds_id) = validated.datasource_id {
-        ensure_caller_can_bind_datasource(&ctx.state.pool, &mut tx, &principal, &project, ds_id)
-            .await?;
+        ensure_caller_can_bind_datasource(&mut tx, &principal, &project, ds_id).await?;
     }
 
     let insert_res = sqlx::query_as::<_, BankOperationDto>(
@@ -2233,6 +2302,48 @@ pub async fn patch_bank_operation(
     let body: PatchBankOperationRequest = ctx.parse_json()?;
 
     let mut tx = ctx.state.pool.begin().await?;
+
+    // Peek `datasource_id` unlocked so `simmock_data_sources FOR SHARE` is acquired BEFORE
+    // `simmock_bank_operations FOR UPDATE` (matching `delete_datasource` / `revoke_preset_grant`).
+    let peek_op: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT op_type, datasource_id FROM simmock_bank_operations WHERE id = $1 AND project_id = $2",
+    )
+    .bind(op_id)
+    .bind(project.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((peek_op_type, peek_ds_id)) = peek_op else {
+        return Err(ServerError::not_found(
+            "数据银行操作不存在",
+            "Bank operation not found",
+        ));
+    };
+    let pre_op_type = match body.op_type {
+        Some(ref ot) => validate_op_type(ot)?,
+        None => validate_op_type(&peek_op_type)?,
+    };
+    let pre_ds_id = match body.datasource_id {
+        Some(v) => v,
+        None => peek_ds_id,
+    };
+    if matches!(pre_op_type, "db_query" | "redis_cmd") {
+        if let Some(ds_id) = pre_ds_id {
+            let ds_exists: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM simmock_data_sources WHERE id = $1 AND project_id = $2 FOR SHARE",
+            )
+            .bind(ds_id)
+            .bind(project.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if ds_exists.is_none() {
+                return Err(ServerError::not_found(
+                    "指定的数据源不存在或不属于当前项目",
+                    "Referenced `datasource_id` does not exist in this project",
+                ));
+            }
+        }
+    }
+
     let existing = sqlx::query_as::<_, BankOperationDto>(
         r#"
         SELECT
@@ -2266,6 +2377,12 @@ pub async fn patch_bank_operation(
         Some(v) => v,
         None => existing.datasource_id,
     };
+    if op_type != pre_op_type || datasource_id != pre_ds_id {
+        return Err(ServerError::conflict(
+            "操作绑定数据源发生并发变更，请重试",
+            "Bank operation datasource binding changed concurrently; please retry",
+        ));
+    }
     let sql_text = match body.sql_text {
         Some(v) => v,
         None => existing.sql_text,
@@ -2319,8 +2436,7 @@ pub async fn patch_bank_operation(
     .await?;
 
     if let Some(ds_id) = validated.datasource_id {
-        ensure_caller_can_bind_datasource(&ctx.state.pool, &mut tx, &principal, &project, ds_id)
-            .await?;
+        ensure_caller_can_bind_datasource(&mut tx, &principal, &project, ds_id).await?;
     }
 
     let update_res = sqlx::query_as::<_, BankOperationDto>(
@@ -2467,7 +2583,6 @@ pub async fn delete_bank_operation(
 }
 
 async fn ensure_caller_can_bind_datasource(
-    pool: &PgPool,
     tx: &mut sqlx::Transaction<'_, Postgres>,
     principal: &crate::auth::AuthPrincipal,
     project: &crate::auth::ProjectRecord,
@@ -2495,7 +2610,7 @@ async fn ensure_caller_can_bind_datasource(
     })?;
 
     if ds_row.managed_by_server || ds_row.preset_id.is_some() {
-        let _ = authorize_datasource_execution(pool, principal, project, &ds_row).await?;
+        let _ = authorize_datasource_execution_conn(tx, principal, project, &ds_row).await?;
     }
     Ok(())
 }

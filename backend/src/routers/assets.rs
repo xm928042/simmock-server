@@ -467,6 +467,12 @@ pub async fn create_asset(
                     "An asset with this `asset_key` or `name` already exists in the project",
                 ));
             }
+            if crate::routers::is_foreign_key_violation(&err) {
+                return Err(ServerError::not_found(
+                    "目标项目不存在或已被删除",
+                    "Target project does not exist or was deleted",
+                ));
+            }
             return Err(ServerError::from(err));
         }
     };

@@ -89,6 +89,17 @@ fn scrub_optional_body(raw: Option<&str>, secret_values: &[String]) -> Option<St
     })
 }
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    text.chars().take(max_chars).collect()
+}
+
+fn truncate_opt_chars(opt: Option<&str>, max_chars: usize) -> Option<String> {
+    opt.map(|s| truncate_chars(s, max_chars))
+}
+
 /// Ensures the monthly partition exists and persists a scrubbed `simmock_request_logs` row.
 pub async fn persist_gateway_log(
     state: &AppState,
@@ -100,6 +111,17 @@ pub async fn persist_gateway_log(
         tracing::warn!(error = %err, "Failed to ensure monthly simmock_request_logs partition");
         return;
     }
+
+    let protocol_safe = truncate_chars(&entry.protocol, 16);
+    let api_name_safe = truncate_opt_chars(entry.api_name.as_deref(), 200);
+    let example_name_safe = truncate_opt_chars(entry.example_name.as_deref(), 120);
+    let request_method_safe = truncate_opt_chars(entry.request_method.as_deref(), 16);
+    let request_path_safe = entry
+        .request_path
+        .as_deref()
+        .map(|p| truncate_chars(&scrub_text_with_secret_values(p, secret_values), 512));
+    let client_ip_safe = truncate_opt_chars(entry.client_ip.as_deref(), 64);
+    let matched_rule_safe = truncate_opt_chars(entry.matched_rule.as_deref(), 120);
 
     let req_headers_json = headers_map_to_scrubbed_json(&entry.request_headers, secret_values);
     let req_query_json = query_map_to_scrubbed_json(&entry.request_query, secret_values);
@@ -140,11 +162,11 @@ pub async fn persist_gateway_log(
     .bind(entry.project_id)
     .bind(entry.api_id)
     .bind(entry.example_id)
-    .bind(&entry.protocol)
-    .bind(&entry.api_name)
-    .bind(&entry.example_name)
-    .bind(&entry.request_method)
-    .bind(&entry.request_path)
+    .bind(&protocol_safe)
+    .bind(&api_name_safe)
+    .bind(&example_name_safe)
+    .bind(&request_method_safe)
+    .bind(&request_path_safe)
     .bind(&req_headers_json)
     .bind(&req_query_json)
     .bind(&req_body_scrubbed)
@@ -156,8 +178,8 @@ pub async fn persist_gateway_log(
     .bind(entry.latency_ms)
     .bind(entry.delay_ms)
     .bind(entry.total_ms)
-    .bind(&entry.client_ip)
-    .bind(&entry.matched_rule)
+    .bind(&client_ip_safe)
+    .bind(&matched_rule_safe)
     .bind(&steps_scrubbed)
     .bind(now)
     .execute(&state.pool)

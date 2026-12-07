@@ -15,7 +15,7 @@ use simmock_runner::{decode_grpc_frames, encode_grpc_frame, grpc_status_code};
 use simmock_template::{BilingualError, OutboundPolicy};
 use uuid::Uuid;
 
-use crate::bank::{scrub_json_with_secret_values, scrub_text_with_secret_values};
+use crate::bank::{scrub_json_string_values_preserving_keys, scrub_text_with_secret_values};
 use crate::state::AppState;
 
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
@@ -23,8 +23,8 @@ use super::{
     attach_request_id_box, build_template_context, compile_proto_registry,
     compute_delay_ms_capped, elapsed_ms_i32, execute_pre_steps, gateway_error_status,
     grpc_api_normalized_path, merge_api_scoped_vars, merge_headers, non_empty_owned,
-    render_json_value_async, scrub_bilingual_error, scrub_headers_map, BoxBody, GatewayApiEntry,
-    GatewayExampleEntry, GatewayProjectData,
+    render_json_value_async, render_response_headers_async, scrub_bilingual_error,
+    scrub_headers_map, BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData,
 };
 
 const GRPC_MESSAGE_ENCODE_SET: &AsciiSet = &CONTROLS.add(b'%').add(b'\r').add(b'\n');
@@ -299,13 +299,30 @@ pub async fn handle_grpc_request(
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
 
-    let grpc_status = lookup_case_insensitive(&stub.response_headers, "grpc-status")
-        .map_or(0, grpc_status_code);
-    let grpc_message = lookup_case_insensitive(&stub.response_headers, "grpc-message")
-        .map(str::to_owned);
-
-    let mut extra_headers = merge_headers(&data.global_headers, &stub.response_headers);
+    let raw_merged_headers = merge_headers(&data.global_headers, &stub.response_headers);
+    let mut extra_headers = render_response_headers_async(
+        raw_merged_headers,
+        build_grpc_template_ctx(
+            &method,
+            &raw_path,
+            &headers,
+            &decoded_frames,
+            request_body_json.as_ref(),
+            &vars,
+        ),
+        faker_locale.clone(),
+        Arc::clone(&state.outbound_policy),
+    )
+    .await;
     scrub_headers_map(&mut extra_headers, &data.secret_values);
+
+    let grpc_status = lookup_case_insensitive(&extra_headers, "grpc-status")
+        .or_else(|| lookup_case_insensitive(&stub.response_headers, "grpc-status"))
+        .map_or(0, grpc_status_code);
+    let grpc_message = lookup_case_insensitive(&extra_headers, "grpc-message")
+        .or_else(|| lookup_case_insensitive(&stub.response_headers, "grpc-message"))
+        .map(|msg| scrub_text_with_secret_values(msg, &data.secret_values));
+
     extra_headers.retain(|k, _| {
         !k.eq_ignore_ascii_case("grpc-status")
             && !k.eq_ignore_ascii_case("grpc-message")
@@ -361,9 +378,7 @@ pub async fn handle_grpc_request(
         };
 
         for mut val in rendered_values {
-            if !data.secret_values.is_empty() {
-                scrub_json_with_secret_values(&mut val, &data.secret_values);
-            }
+            scrub_json_string_values_preserving_keys(&mut val, &data.secret_values);
             match registry.encode_json_to_protobuf(&output_desc, &val) {
                 Ok(proto_bytes) => {
                     encoded_frames.push(Bytes::from(encode_grpc_frame(&proto_bytes)));
@@ -438,6 +453,35 @@ pub async fn handle_grpc_request(
     );
     attach_request_id_box(&mut resp, &request_id);
     resp
+}
+
+fn build_grpc_template_ctx(
+    method: &str,
+    path: &str,
+    metadata: &BTreeMap<String, String>,
+    decoded_frames: &[Value],
+    request_body_json: Option<&Value>,
+    vars: &BTreeMap<String, Value>,
+) -> Value {
+    let mut ctx = build_template_context(
+        method,
+        path,
+        metadata,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        metadata,
+        request_body_json.cloned(),
+        vars,
+    );
+    if let Value::Object(map) = &mut ctx {
+        if let Some(Value::Object(req_obj)) = map.get_mut("request") {
+            req_obj.insert("messages".to_owned(), Value::Array(decoded_frames.to_vec()));
+        }
+        if let Some(Value::Object(req_obj)) = map.get_mut("req") {
+            req_obj.insert("messages".to_owned(), Value::Array(decoded_frames.to_vec()));
+        }
+    }
+    ctx
 }
 
 #[allow(clippy::too_many_arguments)]

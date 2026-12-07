@@ -371,6 +371,12 @@ pub async fn create_scenario(
                     "A scenario with this `scenario_key` already exists in this project",
                 ));
             }
+            if crate::routers::is_foreign_key_violation(&err) {
+                return Err(ServerError::not_found(
+                    "目标项目不存在或已被删除",
+                    "Target project does not exist or was deleted",
+                ));
+            }
             return Err(ServerError::from(err));
         }
     };

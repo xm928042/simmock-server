@@ -1144,6 +1144,10 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
         asset_hdrs.get(CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()),
         Some("attachment; filename=\"invoice.txt\"")
     );
+    assert_eq!(
+        asset_hdrs.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
     assert_eq!(asset_bytes.as_ref(), b"invoice-content-2026");
 
     // Local sqlite datasource + write bank_op -> 403 on public gateway
@@ -1465,7 +1469,7 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
         &strict_addr.to_string(),
         "/demo.Greeter/SayHello",
         &[("x-simmock-project", project_code)],
-        req_frame,
+        req_frame.clone(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1757,6 +1761,93 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+
+    // T2 Regression: gRPC trailer/body secret scrubbing & long path log/recording truncation
+    let (st, grpc_scrub_ex) = api_call(
+        &strict_state,
+        Method::POST,
+        &format!("/api/projects/{project_code}/apis/{grpc_unary_id}/examples"),
+        Some(&jwt),
+        Some(json!({
+            "name": "grpc-scrub-check",
+            "match_headers": { "x-scrub-test": "1" },
+            "status_code": 200,
+            "response_headers": {
+                "grpc-status": "0",
+                "grpc-message": "ok smp_trailer_leak_987654321"
+            },
+            "response_body": r#"{"message":"resp smp_body_leak_123456789"}"#
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create grpc scrub example: {grpc_scrub_ex}");
+
+    let (st, _, scrub_data, scrub_trailers) = http2_grpc_call(
+        strict_addr,
+        &strict_addr.to_string(),
+        "/demo.Greeter/SayHello",
+        &[("x-simmock-project", project_code), ("x-scrub-test", "1")],
+        req_frame.clone(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let grpc_msg_trailer = scrub_trailers
+        .get("grpc-message")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        !grpc_msg_trailer.contains("smp_trailer_leak_987654321"),
+        "grpc-message trailer must scrub smp_ tokens: {grpc_msg_trailer}"
+    );
+    let scrub_frames = decode_grpc_frames(&scrub_data).expect("decode scrubbed grpc resp");
+    let scrub_decoded = registry
+        .decode_protobuf_to_json(&say_desc.output(), &scrub_frames[0])
+        .expect("decode scrubbed protobuf");
+    let scrub_msg = scrub_decoded["message"].as_str().unwrap_or("");
+    assert!(
+        !scrub_msg.contains("smp_body_leak_123456789") && scrub_msg.contains("[REDACTED]"),
+        "gRPC response body must unconditionally scrub smp_ tokens: {scrub_msg}"
+    );
+
+    // Long >512-char path containing an `smp_` token must scrub and truncate without failing log INSERT
+    let long_seg = "a".repeat(520);
+    let long_path = format!("/mock/gw-demo/v1/smp_path_secret_998877/{long_seg}");
+    let (st, _, _) = http1_call(strict_addr, Method::GET, &long_path, &[], None).await;
+    // Project has `upstream_proxy` enabled pointing at localhost, so `strict_addr` blocks proxy with 502
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    let logged_long_path: String = sqlx::query_scalar(
+        "SELECT request_path FROM simmock_request_logs WHERE project_id = $1::uuid ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&project_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("long path log must be persisted");
+    assert!(logged_long_path.chars().count() <= 512);
+    assert!(
+        !logged_long_path.contains("smp_path_secret_998877"),
+        "logged request_path must scrub smp_ secrets: {logged_long_path}"
+    );
+
+    // Long >120-char missed path under record_misses=true must safely truncate `api_name` to <=120 chars
+    let long_rec_path = format!("/v1/rec-long-{}", "x".repeat(130));
+    let (st, _, _) = http1_call(
+        lb_addr,
+        Method::GET,
+        &format!("/mock/gw-demo{long_rec_path}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rec_api_name: String = sqlx::query_scalar(
+        "SELECT name FROM simmock_apis WHERE project_id = $1::uuid AND path = $2",
+    )
+    .bind(&project_id)
+    .bind(format!("/rec-long-{}", "x".repeat(130)))
+    .fetch_one(&db.pool)
+    .await
+    .expect("long missed route should be recorded with truncated api_name");
+    assert!(rec_api_name.chars().count() <= 120);
 
     strict_handle.abort();
     lb_handle.abort();

@@ -424,6 +424,18 @@ pub async fn authorize_datasource_execution(
     project: &ProjectRecord,
     ds_row: &DataSourceRow,
 ) -> Result<AuthorizedDatasource, ServerError> {
+    let mut conn = pool.acquire().await?;
+    authorize_datasource_execution_conn(&mut conn, principal, project, ds_row).await
+}
+
+/// Same as [`authorize_datasource_execution`] but runs directly on an existing [`sqlx::PgConnection`]
+/// (e.g., inside an open transaction) to avoid nested pool checkout deadlocks.
+pub async fn authorize_datasource_execution_conn(
+    conn: &mut sqlx::PgConnection,
+    principal: &AuthPrincipal,
+    project: &ProjectRecord,
+    ds_row: &DataSourceRow,
+) -> Result<AuthorizedDatasource, ServerError> {
     if !ds_row.is_enabled {
         return Err(ServerError::forbidden(
             "该数据源已被禁用",
@@ -447,7 +459,7 @@ pub async fn authorize_datasource_execution(
             "#,
         )
         .bind(preset_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| {
             ServerError::forbidden(
@@ -465,7 +477,7 @@ pub async fn authorize_datasource_execution(
         )
         .bind(preset_id)
         .bind(project.id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await?;
 
         if grant_enabled != Some(true) || !preset.is_enabled {
@@ -487,7 +499,7 @@ pub async fn authorize_datasource_execution(
                     )
                     .bind(project.id)
                     .bind(user.user_id)
-                    .fetch_optional(pool)
+                    .fetch_optional(&mut *conn)
                     .await?;
 
                     let is_admin_or_owner = role_str
@@ -506,7 +518,7 @@ pub async fn authorize_datasource_execution(
                         .bind(preset_id)
                         .bind(project.id)
                         .bind(user.user_id)
-                        .fetch_optional(pool)
+                        .fetch_optional(&mut *conn)
                         .await?;
 
                         if has_user_grant.is_none() {
@@ -545,7 +557,7 @@ pub async fn authorize_datasource_execution(
                 )
                 .bind(token.token_id)
                 .bind(project.id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?;
 
                 let Some(creator) = creator else {
@@ -573,7 +585,7 @@ pub async fn authorize_datasource_execution(
                     )
                     .bind(project.id)
                     .bind(creator.creator_id)
-                    .fetch_optional(pool)
+                    .fetch_optional(&mut *conn)
                     .await?;
 
                     let creator_is_admin = creator_role
@@ -592,7 +604,7 @@ pub async fn authorize_datasource_execution(
                         .bind(preset_id)
                         .bind(project.id)
                         .bind(creator.creator_id)
-                        .fetch_optional(pool)
+                        .fetch_optional(&mut *conn)
                         .await?;
 
                         if has_user_grant.is_none() {
@@ -858,6 +870,13 @@ fn scrub_json_strings_with_variants(
 /// Recursively scrubs sensitive JSON keys and any decrypted secret values (including URL-encoded forms).
 pub fn scrub_json_with_secret_values(val: &mut Value, secrets: &[String]) {
     *val = crypto::scrub_json_secrets(val);
+    let (exact_short, substring_long) = collect_secret_variants(secrets);
+    scrub_json_strings_with_variants(val, &exact_short, &substring_long);
+}
+
+/// Recursively scrubs secret patterns (`smp_`, `smenc:`, `Bearer`, JWT, URL passwords) and
+/// decrypted `secrets` variants from JSON string values while preserving mock business field names.
+pub fn scrub_json_string_values_preserving_keys(val: &mut Value, secrets: &[String]) {
     let (exact_short, substring_long) = collect_secret_variants(secrets);
     scrub_json_strings_with_variants(val, &exact_short, &substring_long);
 }
