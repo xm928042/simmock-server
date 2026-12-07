@@ -483,20 +483,51 @@ pub async fn list_workflow_tasks(
     let principal = ctx.authenticate().await?;
     let user = require_user_principal(&principal)?;
 
-    let rows = sqlx::query_as::<_, WorkflowTaskRow>(
-        "SELECT id, user_id, conversation_id, project_id, request_text, context_json,
-                goal, summary, plan_json, plan_version, status, cancel_requested,
-                pause_requested, revision, proposed_plan_json, proposed_revision,
-                replan_feedback, replan_error_json, replan_target_key, completed_at,
-                created_at, updated_at
-         FROM simmock_ai_workflow_tasks
-         WHERE user_id = $1
-         ORDER BY updated_at DESC
-         LIMIT 50",
-    )
-    .bind(user.user_id)
-    .fetch_all(&ctx.state.pool)
-    .await?;
+    let filter_project_id: Option<Uuid> = match ctx
+        .query_param("project_ref")
+        .or_else(|| ctx.query_param("project_id"))
+    {
+        Some(ref raw) if !raw.trim().is_empty() => {
+            let proj = resolve_project(&ctx.state.pool, raw.trim()).await?;
+            authorize_project_access(&ctx.state.pool, &principal, &proj, ProjectRole::Viewer)
+                .await?;
+            Some(proj.id)
+        }
+        _ => None,
+    };
+
+    let rows = if let Some(pid) = filter_project_id {
+        sqlx::query_as::<_, WorkflowTaskRow>(
+            "SELECT id, user_id, conversation_id, project_id, request_text, context_json,
+                    goal, summary, plan_json, plan_version, status, cancel_requested,
+                    pause_requested, revision, proposed_plan_json, proposed_revision,
+                    replan_feedback, replan_error_json, replan_target_key, completed_at,
+                    created_at, updated_at
+             FROM simmock_ai_workflow_tasks
+             WHERE user_id = $1 AND project_id = $2
+             ORDER BY updated_at DESC
+             LIMIT 50",
+        )
+        .bind(user.user_id)
+        .bind(pid)
+        .fetch_all(&ctx.state.pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, WorkflowTaskRow>(
+            "SELECT id, user_id, conversation_id, project_id, request_text, context_json,
+                    goal, summary, plan_json, plan_version, status, cancel_requested,
+                    pause_requested, revision, proposed_plan_json, proposed_revision,
+                    replan_feedback, replan_error_json, replan_target_key, completed_at,
+                    created_at, updated_at
+             FROM simmock_ai_workflow_tasks
+             WHERE user_id = $1
+             ORDER BY updated_at DESC
+             LIMIT 50",
+        )
+        .bind(user.user_id)
+        .fetch_all(&ctx.state.pool)
+        .await?
+    };
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {

@@ -22,6 +22,8 @@ export const PAGE_LABEL_KEYS: Readonly<Record<string, string>> = {
   'workbench-assets': 'shell.nav.assets',
   'workbench-logs': 'shell.nav.logs',
   'workbench-stats': 'shell.nav.stats',
+  'ai-workflow': 'shell.nav.aiWorkflow',
+  'workbench-ai-workflow': 'shell.nav.aiWorkflow',
 }
 
 /** 路由名 → i18n 键；未知路由返回 null（调用方据此隐藏页面标签）。 */

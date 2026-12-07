@@ -172,8 +172,23 @@
               <el-icon><DataLine /></el-icon><span>{{ t('shell.nav.loadReports') }}</span>
             </router-link>
           </el-tooltip>
+          <el-tooltip v-if="!isProjectGuest" :content="t('shell.nav.aiWorkflow')" placement="right" :show-after="150" :disabled="!railNarrow">
+            <router-link
+              :to="{ name: 'workbench-ai-workflow', params: { id: navProjectRef } }"
+              class="nav-item"
+              :class="{ active: route.name === 'workbench-ai-workflow' && !manualVisible }"
+              :aria-label="t('shell.nav.aiWorkflow')"
+            >
+              <el-icon><MagicStick /></el-icon><span>{{ t('shell.nav.aiWorkflow') }}</span>
+            </router-link>
+          </el-tooltip>
         </template>
         <div class="nav-group">{{ t('shell.nav.groupGlobal') }}</div>
+        <el-tooltip :content="t('shell.nav.aiWorkflow')" placement="right" :show-after="150" :disabled="!railNarrow">
+          <router-link to="/ai-workflow" class="nav-item" :class="{ active: route.name === 'ai-workflow' && !manualVisible }" :aria-label="t('shell.nav.aiWorkflow')">
+            <el-icon><MagicStick /></el-icon><span>{{ t('shell.nav.aiWorkflow') }}</span>
+          </router-link>
+        </el-tooltip>
         <el-tooltip :content="t('shell.nav.audit')" placement="right" :show-after="150" :disabled="!railNarrow">
           <router-link to="/audit" class="nav-item" :class="{ active: activeMenu.startsWith('/audit') && !manualVisible }" :aria-label="t('shell.nav.audit')">
             <el-icon><Audit /></el-icon><span>{{ t('shell.nav.audit') }}</span>
@@ -308,7 +323,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { Api, ArrowDown, Assets, Audit, BrandMark, Check, Close, Coin, Collection, Connection, CopyDocument, DataLine, Expand, Fold, Grid, Logs, Operation, Reading, Setting, SwitchButton, TrendCharts, User } from '@/components/icons'
+import { Api, ArrowDown, Assets, Audit, BrandMark, Check, Close, Coin, Collection, Connection, CopyDocument, DataLine, Expand, Fold, Grid, Logs, MagicStick, Operation, Reading, Setting, SwitchButton, TrendCharts, User } from '@/components/icons'
 import PasswordChangeForm from '@/components/PasswordChangeForm.vue'
 import { useAvatarUrl } from '@/composables/useAvatarUrl'
 import { useAuthStore } from '@/stores/auth'

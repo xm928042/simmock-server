@@ -13,6 +13,7 @@ export default {
     environments: '双轨环境',
     scenarios: '场景与压测计划',
     loadReports: '压测报告',
+    aiWorkflow: 'AI 工作流',
     assets: '资源库',
     logs: '调用日志',
     stats: '调用统计',

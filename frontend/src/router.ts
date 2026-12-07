@@ -35,6 +35,12 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
+      path: '/ai-workflow',
+      name: 'ai-workflow',
+      component: () => import('@/views/AiWorkflowView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
       // 用户管理：全局视图，仅管理员可访问（路由守卫里按 meta.requiresAdmin 校验）
       path: '/users',
       name: 'users',
@@ -60,6 +66,10 @@ const router = createRouter({
       name: 'project-settings',
       component: () => import('@/views/ProjectSettingsView.vue'),
       meta: { requiresAuth: true },
+    },
+    {
+      path: '/projects/:id/ai-workflow',
+      redirect: (to) => `/projects/${to.params.id}/workbench/ai-workflow`,
     },
     {
       path: '/projects/:id/workbench',
@@ -113,6 +123,11 @@ const router = createRouter({
           path: 'stats',
           name: 'workbench-stats',
           component: () => import('@/views/LogStatsView.vue'),
+        },
+        {
+          path: 'ai-workflow',
+          name: 'workbench-ai-workflow',
+          component: () => import('@/views/AiWorkflowView.vue'),
         },
       ],
     },

@@ -13,6 +13,7 @@ export default {
     environments: 'Environments',
     scenarios: 'Scenarios & Load Plans',
     loadReports: 'Load Reports',
+    aiWorkflow: 'AI Workflow',
     assets: 'Assets',
     logs: 'Call Logs',
     stats: 'Call Stats',

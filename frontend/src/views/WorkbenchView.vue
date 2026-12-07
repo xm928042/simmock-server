@@ -778,6 +778,7 @@ const FULL_WIDTH_ROUTES = new Set([
   'workbench-load-reports',
   'workbench-assets',
   'workbench-stats',
+  'workbench-ai-workflow',
 ])
 const isFullWidthRoute = computed(() => FULL_WIDTH_ROUTES.has(route.name as string))
 /*

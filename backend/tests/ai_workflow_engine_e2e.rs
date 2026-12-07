@@ -704,13 +704,14 @@ async fn confirm_tokens_actions_and_workflow_state_machine_e2e() {
         let (st, _, task_list) = send_req(
             &state,
             Method::GET,
-            "/api/ai/workflows/tasks",
+            "/api/ai/workflows/tasks?project_ref=wf-alpha",
             Some(&dev_jwt),
             &[],
             None,
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(task_list.as_array().unwrap().len(), 1);
         let mut task = task_list[0].clone();
         let task_id = task["id"].as_str().unwrap().to_string();
         assert_eq!(task["status"], "awaiting_outline");

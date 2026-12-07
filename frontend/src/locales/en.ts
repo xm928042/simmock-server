@@ -53,6 +53,7 @@ import varSource from './en/varSource.ts'
 
 import aiAssistant from './en/aiAssistant.ts'
 import teamConsole from './en/teamConsole.ts'
+import aiWorkflow from './en/aiWorkflow.ts'
 
 const en: MessageSchema = {
   notFound,
@@ -102,6 +103,7 @@ const en: MessageSchema = {
   tryRequestCard,
   aiAssistant,
   teamConsole,
+  aiWorkflow,
 }
 
 export default en

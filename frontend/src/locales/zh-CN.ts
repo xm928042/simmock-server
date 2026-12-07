@@ -52,6 +52,7 @@ import varSource from './zh-CN/varSource.ts'
 
 import aiAssistant from './zh-CN/aiAssistant.ts'
 import teamConsole from './zh-CN/teamConsole.ts'
+import aiWorkflow from './zh-CN/aiWorkflow.ts'
 
 const zhCN = {
   notFound,
@@ -101,6 +102,7 @@ const zhCN = {
   tryRequestCard,
   aiAssistant,
   teamConsole,
+  aiWorkflow,
 }
 
 export type MessageSchema = typeof zhCN
