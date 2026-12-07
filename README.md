@@ -22,8 +22,8 @@
 
 - 🎯 **单接口多响应规则切换**：同一接口可配置多个响应模板（Stub），支持 Header / Query / Path / Body 多级条件匹配（等值、正则、存在性；`全部满足 / 任一满足`）、优先级排序与 default 兜底；支持延迟与弱网模拟（800~3000ms），以及图片/二进制资源库响应
 - ⚡ **纯 Rust 可编程模板引擎 + 多语种 Faker（`simmock-core`）**：基于 `minijinja` 沙箱扩展 `$if / $repeat / $set / $switch / $raw` JSON 指令与 30+ 内置函数，支持 `${random_int(1, 100) - 1}` 等原生沙箱表达式、中文真校验位生成与 12 主流语种内嵌 Faker（如 `${faker_zh.name()}`、`${faker.mobile()}`），彻底零 JS/Python 解释器依赖
-- 🧩 **数据银行（MySQL / PG / SQLite / Redis）与前后置步骤**：直接连接外部数据库与 Redis 数据源执行只读/显式授权操作（服务自身存储坚守 PostgreSQL 16 唯一方言），通过 `${vars.interface.*}` / `${vars.global.*}` 与结构化前后置步骤联动动态响应（网关与数据银行将于后续迭代接入）
-- 🔀 **未命中透传代理与双轨三路同步**：支持上游 `base_url` 反向代理与录制，并与 SimMock Desktop 打通 `Local / Server` 双轨环境三路哈希同步（将于后续迭代接入）
+- 🧩 **数据银行（MySQL / PG / SQLite / Redis）与前后置步骤**：直接连接外部数据库与 Redis 数据源执行只读/显式授权操作（服务自身存储坚守 PostgreSQL 16 唯一方言），支持 `super_admin` 系统预设数据源托管（项目只读脱敏占位 `<server-managed>` + 用户级授权）、三域加密变量与 `${vars.*}` 上下文联动；默认通过 `ServerStrictPolicy` 严格防御 SSRF / DNS Rebinding
+- 🔀 **单端口全协议 Mock 网关、透传录制与双轨三路同步**：提供免用户 JWT 的 `/mock/{project_code}/{*sub_path}`（HTTP / GraphQL / SSE / WebSocket）与 HTTP/2 gRPC 多项目路由（原生识别 `x-simmock-project` Metadata 与 `<project_code>.grpc.<domain>` Authority），支持项目精确 CORS 白名单（禁 `*`）、受 `ServerStrictPolicy` 保护的上游 `base_url` 反向代理与自动录制、以及按月分区的脱敏请求日志（SimMock Desktop 双轨三路哈希同步将于后续迭代接入）
 - 📜 **多格式契约导入导出 & `simmock-cli` 门禁**：内置 `simmock-protocol` 原生项目契约、Postman、OpenAPI 3 / Swagger、cURL、HAR、`.proto` 导入导出，配套 `simmock-cli`（`validate` / `mock` / `run` / `load --push-server` / `sync`）接入 CI 门禁
 - 🤖 **全局 AI 模板与工作流引擎**：兼容 OpenAI 的多供应商接入与多步规划、审批确认与副作用追踪工作流（将于后续迭代接入）
 - 🛡️ **团队协作、RBAC 与密码学安全底座**：`super_admin` 平台超管与 4 级项目 RBAC（`viewer < member < admin < owner`）、`smp_` 项目令牌（仅创建返回一次明文）、RFC 9106 `Argon2id`、`HKDF-SHA256 + AES-256-GCM` AAD 密文加密、HS256 JWT 会话版本吊销、防并发建议锁及审计日志脱敏（已在本阶段完成并实测验证）
@@ -180,7 +180,7 @@ curl -H 'X-Mock-Session: s-1001' 'http://localhost:8000/mock/demo/orders/status'
 | **接口 Mock 与多响应路由** | 项目 → 目录 → 接口 → 多响应模板（Stub）；Header / Query / Path / Body 多级条件匹配（等值/正则/存在性、`全部满足/任一满足`）、优先级排序与 default 兜底 | [§4](docs/user-manual.md#4-接口与响应模板api-and-stubs) · [§5](docs/user-manual.md#5-匹配条件match-conditions) |
 | **未命中透传代理与录制** | 配置上游 `base_url` 将未命中 Mock 转发到真实服务（灰度联调）；支持自动「录制未命中」与日志详情一键「录成模板」 | [§4.5](docs/user-manual.md#45-未命中透传与录制fallback-upstream) |
 | **可编程模板引擎 & Faker** | `minijinja` 纯 Rust 沙箱 + `$if / $repeat / $set / $switch / $raw` JSON 指令 + 30+ 内置函数 + 中文真校验位与 12 主流语种内嵌 Faker | [§7](docs/user-manual.md#7-模板语法template-syntax) · [§8](docs/user-manual.md#8-内置函数库functions) |
-| **跨接口联动与前后置步骤** | 结构化三段式步骤与上下文提取；支持 MySQL / PostgreSQL / SQLite / Redis 与 HTTP 步骤（网关迭代接入） | [§7.9b](docs/user-manual.md#79b-上游响应引用upstream-response) |
+| **跨接口联动与前后置步骤** | 结构化三段式步骤与上下文提取；支持 MySQL / PostgreSQL / SQLite / Redis 与 HTTP 步骤（受 `ServerStrictPolicy` 与 `is_write` 词法门禁约束） | [§7.9b](docs/user-manual.md#79b-上游响应引用upstream-response) |
 | **数据银行与变量体系** | 外部数据源只读/受控操作与全局/接口/场景三级唯一作用域变量（`${vars.interface.*}` / `${vars.global.*}`） | [§7.9](docs/user-manual.md#79-变量与数据银行data-bank) |
 | **多协议契约与 `simmock-cli`** | 原生项目 JSON、Postman、OpenAPI 3/Swagger、`.proto` 转换；配套 `simmock-cli` 执行 `validate / sync / load` | [§17](docs/user-manual.md#17-导入与导出port) · [§22](docs/user-manual.md#22-命令行openapi--cicli-openapi) |
 | **延迟模拟与资源库响应** | 固定延迟 / 区间随机 / 弱网模拟；内容寻址资源库内联图片与二进制附件响应 | [§7.12](docs/user-manual.md#712-延迟模拟delay) · [§7.13](docs/user-manual.md#713-资源库与资源响应assets) |
@@ -217,7 +217,7 @@ export SIMMOCK_DATABASE_URL="postgres://simmock:simmock_test_pass@127.0.0.1:1543
 export SIMMOCK_JWT_SECRET="replace-with-random-jwt-secret"
 export SIMMOCK_MASTER_KEY="replace-with-random-master-key"
 
-# 编译、PostgreSQL 16 实库测试（DDL 同构 / 密码学 / Auth & RBAC E2E）与 Clippy
+# 编译、PostgreSQL 16 实库测试（DDL 同构 / 密码学 / Auth & RBAC / 资产与版本 / 数据银行 / 全协议网关 E2E）与 Clippy
 SIMMOCK_TEST_DB_URL="$SIMMOCK_DATABASE_URL" cargo test --locked -- --test-threads=1
 cargo clippy --locked --all-targets -- -D warnings
 

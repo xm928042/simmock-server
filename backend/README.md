@@ -4,9 +4,23 @@
 
 ## 核心架构模块
 
-- **HTTP 运行时与无版本路由（`src/http_app.rs`、`src/routers/`）**：
-  - 基于 `hyper 1` + `hyper-util` + `http` + `http-body-util` + `tower::Service` 实现流式 1 MiB 请求体上限保护、`x-request-id` 注入与全响应一致返回、结构化 JSON 错误信封（`{ "error": { "code", "message_zh", "message_en", "request_id" } }`），严格使用干净无版本路径 `/api/...`（拒绝 `/api/vN/...`）。
-  - 覆盖路由：`GET /api/health`、`GET /api/health/ready`、`POST /api/auth/setup`、`login`、`logout`、`GET /api/auth/me`、`POST /api/auth/change-password`、`GET/POST /api/users`、`PATCH /api/users/{user_id}`、`GET/POST /api/projects`、`GET/PATCH/DELETE /api/projects/{project_ref}`、`GET/POST /api/projects/{project_ref}/members`、`PATCH/DELETE /api/projects/{project_ref}/members/{user_id}`、`GET/POST /api/projects/{project_ref}/tokens`、`DELETE /api/projects/{project_ref}/tokens/{token_id}`、`GET /api/audit-logs`、`GET /api/projects/{project_ref}/audit-logs`、`GET /api/system/settings`、`PUT /api/system/settings/{key}`。
+- **HTTP / HTTP/2 运行时与无版本路由（`src/http_app.rs`、`src/routers/`）**：
+  - 基于 `hyper 1` + `hyper-util`（`serve_connection_with_upgrades`）+ `http` + `http-body-util` + `tower::Service` 实现流式 1 MiB 请求体上限保护、WebSocket 101 升级、SSE 实时分块流、HTTP/2 gRPC 二进制帧与 Trailers、`x-request-id` 注入与结构化双语 JSON 错误信封（`{ "error": { "code", "message_zh", "message_en", "request_id" } }`），严格使用干净无版本路径 `/api/...`（拒绝 `/api/vN/...`）。
+  - 平台与项目治理路由：`GET /api/health`、`GET /api/health/ready`、`POST /api/auth/setup`、`login`、`logout`、`GET /api/auth/me`、`POST /api/auth/change-password`、`GET/POST /api/users`、`PATCH /api/users/{user_id}`、`GET/POST /api/projects`、`GET/PATCH/DELETE /api/projects/{project_ref}`、`GET/POST /api/projects/{project_ref}/members`、`PATCH/DELETE /api/projects/{project_ref}/members/{user_id}`、`GET/POST /api/projects/{project_ref}/tokens`、`DELETE /api/projects/{project_ref}/tokens/{token_id}`、`GET /api/audit-logs`、`GET /api/projects/{project_ref}/audit-logs`、`GET /api/system/settings`、`PUT /api/system/settings/{key}`。
+  - 资产、多协议接口、示例版本与日志路由：
+    - 目录树（`POST`/`PATCH` 含项目级咨询锁防并发环路）：`GET/POST /api/projects/{ref}/directories`、`PATCH/DELETE /api/projects/{ref}/directories/{dir_id}`
+    - 五协议接口（HTTP / GraphQL / SSE / WebSocket / gRPC，支持 `pg_trgm` 检索）：`GET/POST /api/projects/{ref}/apis`、`GET/PATCH/DELETE /api/projects/{ref}/apis/{api_id}`
+    - 示例 Stub（`If-Match`/`ETag` 乐观锁 + 50 版本滚动保留与回滚）：`GET/POST /api/projects/{ref}/apis/{api_id}/examples`、`GET/PATCH/DELETE .../examples/{example_id}`、`GET .../versions`、`POST .../versions/{version_no}/rollback`
+    - 内容寻址资产（SHA-256 去重与 `.proto` 仓储）：`GET/POST /api/projects/{ref}/assets`、`GET/DELETE /api/projects/{ref}/assets/{asset_id}`（支持 `?download=true` 与 `nosniff`）
+    - 分区请求日志：`GET /api/projects/{ref}/logs`、`GET /api/projects/{ref}/logs/{log_id}`、`DELETE /api/projects/{ref}/logs`（`Admin+`）
+    - 三段式场景与压测计划：`GET/POST /api/projects/{ref}/scenarios`、`GET/PATCH/DELETE .../scenarios/{scenario_id}`（含 `detect_main_bank_ops` 警告）、`GET/POST /api/projects/{ref}/load-plans`、`GET/PATCH/DELETE .../load-plans/{plan_id}`（含 `validate_sla_rules`）。
+- **托管数据银行与系统预设（`src/bank.rs`、`src/routers/presets.rs`、`src/routers/bank.rs`）**：
+  - 平台预设数据源（仅 `super_admin`）：`GET/POST /api/datasource-presets`、`GET/PATCH/DELETE /api/datasource-presets/{preset_id}`、`POST .../test`、`GET/POST .../grants`、`DELETE .../grants/{project_ref}`。授权后在项目生成 `managed_by_server = TRUE` 只读脱敏占位（`<server-managed>`），项目内禁止修改/删除。
+  - 项目数据银行：`GET/POST /api/projects/{ref}/datasources`、`GET/PATCH/DELETE .../datasources/{ds_id}`、`POST .../datasources/{ds_id}/test`、`GET/POST .../datasources/{ds_id}/user-grants`（`Admin+`）、`DELETE .../user-grants/{user_id}`、`GET/POST /api/projects/{ref}/bank-variables`、`PATCH/DELETE .../bank-variables/{var_id}`、`GET/POST /api/projects/{ref}/bank-operations`、`GET/PATCH/DELETE .../bank-operations/{op_id}`、`POST .../bank-operations/{op_id}/execute`。
+  - 全量复用 `simmock_runner::BankConnectorManager` 与 `ServerStrictPolicy`：强制 `is_write` 词法防写门禁、参数化 SQL 编译、HKDF+AES-256-GCM AAD 凭据运行时解密、`timeout_ms` 上限、SQLite `:memory:` 沙箱约束，以及对返回结果与报错的密文变体递归脱敏。
+- **单端口全协议 Mock 网关（`src/gateway/`）**：
+  - HTTP / GraphQL / SSE / WebSocket 统一挂载 `/mock/{project_code}/{*sub_path}`（免用户 JWT），HTTP/2 gRPC 原生识别 `x-simmock-project` Metadata 与 `<project_code>.grpc.<domain>` Authority 并基于项目 `.proto` 资产实时编译 `DynamicProtoRegistry`。
+  - 精确 `cors_origins` 白名单（拒绝 `*` 并主动剥离上游/Stub 自带 CORS 头）、受 `ServerStrictPolicy` 保护的上游透传代理与 `record_misses` 自动脱敏录制（限 `<= 1 MiB` 合法 UTF-8）、公开网关严禁 `is_write` 与系统预设 `bank_op`，请求/响应经 Secret Scrubbing 后按月自动创建并写入 `simmock_request_logs` 分区表。
 - **PostgreSQL 16 规范化 Schema（`migrations/0001_initial_schema.sql` & `../simmock_schema.sql`）**：
   - 覆盖全部 6 大数据域共 **43 张表**，启用 `pg_trgm`、`JSONB` + `GIN` 索引、`simmock_bank_variables` 3 条部分唯一索引 + `ON DELETE CASCADE`、`simmock_request_logs` / `simmock_load_reports` 声明式月度时间分区表（含 `_default` 分区）及基于 `pg_try_advisory_lock` 的 `simmock_ensure_monthly_partition(TEXT, DATE)` 函数。
 - **密码学与 RBAC 安全边界（`src/crypto.rs`、`src/auth.rs`、`src/audit.rs`）**：
