@@ -2,7 +2,7 @@
 
 简体中文 | [English](README.en.md)
 
-> **Self-Hosted Dynamic API Mocking Platform** · Programmable Templates (`$if` / `$repeat` / `$set` / `$switch` / `$raw`) · Data Bank (SQL / HTTP) · Upstream Proxy & Recording · OpenAPI 3 / 3.1 & CI CLI · 93-Locale Faker · AI Assistant
+> **Self-Hosted Multi-Protocol API Mock, Sync & Load Studio** · `minijinja` Programmable Templates (`$if` / `$repeat` / `$set` / `$switch` / `$raw`) · Data Bank (SQL / Redis) · Dual-Track Sync & Load Archive · `simmock-cli` & AI Workflow Engine
 
 <p align="center">
   <img src="frontend/public/logo.svg" alt="SimMock" width="140" />
@@ -21,12 +21,12 @@
 **核心亮点：**
 
 - 🎯 **单接口多响应规则切换**：同一接口可配置多个响应模板（Stub），支持 Header / Query / Path / Body 多级条件匹配（等值、正则、存在性；`全部满足 / 任一满足`）、优先级排序与 default 兜底；支持延迟与弱网模拟（800~3000ms），以及图片/二进制资源库响应
-- ⚡ **可编程模板引擎 + 93 种语言 Faker**：Jinja2 沙箱扩展 `$if / $repeat / $set / $switch / $raw` 指令、30+ 内置函数与 Faker 全集（如 `${faker_zh.name()}`、`${faker.mobile()}`）；支持 Python 表达式二次运算（如 `${random_int(1, 100) - 1}`）与同会话跨接口上游响应联动（`${upstream.api[id].body.*}`）
-- 🧩 **数据银行（SQL / HTTP）与前后置步骤**：直接连接 MySQL / PostgreSQL / SQLite / HTTP 上游执行只读查询（自建数据源可显式开启写入），通过 `${vars.interface.*}` / `${vars.global.*}` 与前置/后置步骤让 Mock 响应消费真实环境数据
-- 🔀 **未命中透传代理与流量录制**：配置上游 `base_url` 即成反向代理，实现“先 Mock 一部分、其余透传真实后端”的灰度联调；支持「录制未命中」自动生成默认模板，以及在调用日志中一键「录成模板」
-- 📜 **OpenAPI 3 / 3.1 导入导出 & CI 契约门禁**：工作台支持原生 JSON 与 OpenAPI 3 导入导出（`rename / skip / overwrite` 冲突策略）；内置 `python -m app.cli openapi export / import / lint / diff` 直接接入 CI 门禁
-- 🤖 **全局 AI 模板与排查助手**：兼容 OpenAI 的多供应商接入与思考开关探测；支持会话式生成/修复模板、选区局部改写、视觉识图建模板、数据银行 SQL/HTTP 生成，以及调用日志异常与 P95/P99 延迟排查
-- 🛡️ **团队协作、审计与企业级安全**：6 级 RBAC 角色、50 版自动快照与字段级 Diff/回滚、评论、乐观锁（`ETag`/`If-Match`）、审计日志与还原、Prometheus `/metrics`；统一出站 SSRF 防护（默认拦截私网/保留段 + 已解析 IP 直连防 DNS 重绑）、`secret_box` 密钥加密与渲染超时/深度护栏
+- ⚡ **纯 Rust 可编程模板引擎 + 多语种 Faker（`simmock-core`）**：基于 `minijinja` 沙箱扩展 `$if / $repeat / $set / $switch / $raw` JSON 指令与 30+ 内置函数，支持 `${random_int(1, 100) - 1}` 等原生沙箱表达式、中文真校验位生成与 12 主流语种内嵌 Faker（如 `${faker_zh.name()}`、`${faker.mobile()}`），彻底零 JS/Python 解释器依赖
+- 🧩 **数据银行（MySQL / PG / SQLite / Redis）与前后置步骤**：直接连接外部数据库与 Redis 数据源执行只读/显式授权操作（服务自身存储坚守 PostgreSQL 16 唯一方言），通过 `${vars.interface.*}` / `${vars.global.*}` 与结构化前后置步骤联动动态响应（网关与数据银行将于后续迭代接入）
+- 🔀 **未命中透传代理与双轨三路同步**：支持上游 `base_url` 反向代理与录制，并与 SimMock Desktop 打通 `Local / Server` 双轨环境三路哈希同步（将于后续迭代接入）
+- 📜 **多格式契约导入导出 & `simmock-cli` 门禁**：内置 `simmock-protocol` 原生项目契约、Postman、OpenAPI 3 / Swagger、cURL、HAR、`.proto` 导入导出，配套 `simmock-cli`（`validate` / `mock` / `run` / `load --push-server` / `sync`）接入 CI 门禁
+- 🤖 **全局 AI 模板与工作流引擎**：兼容 OpenAI 的多供应商接入与多步规划、审批确认与副作用追踪工作流（将于后续迭代接入）
+- 🛡️ **团队协作、RBAC 与密码学安全底座**：`super_admin` 平台超管与 4 级项目 RBAC（`viewer < member < admin < owner`）、`smp_` 项目令牌（仅创建返回一次明文）、RFC 9106 `Argon2id`、`HKDF-SHA256 + AES-256-GCM` AAD 密文加密、HS256 JWT 会话版本吊销、防并发建议锁及审计日志脱敏（已在本阶段完成并实测验证）
 
 ---
 
@@ -179,16 +179,16 @@ curl -H 'X-Mock-Session: s-1001' 'http://localhost:8000/mock/demo/orders/status'
 |---|---|---|
 | **接口 Mock 与多响应路由** | 项目 → 目录 → 接口 → 多响应模板（Stub）；Header / Query / Path / Body 多级条件匹配（等值/正则/存在性、`全部满足/任一满足`）、优先级排序与 default 兜底 | [§4](docs/user-manual.md#4-接口与响应模板api-and-stubs) · [§5](docs/user-manual.md#5-匹配条件match-conditions) |
 | **未命中透传代理与录制** | 配置上游 `base_url` 将未命中 Mock 转发到真实服务（灰度联调）；支持自动「录制未命中」与日志详情一键「录成模板」 | [§4.5](docs/user-manual.md#45-未命中透传与录制fallback-upstream) |
-| **可编程模板引擎 & Faker** | Jinja2 沙箱 + `$if / $repeat / $set / $switch / $raw` JSON 指令 + 30+ 内置函数 + 93 种语言 Faker 全集 + Python 表达式运算 | [§7](docs/user-manual.md#7-模板语法template-syntax) · [§8](docs/user-manual.md#8-内置函数库functions) |
-| **跨接口联动与前后置步骤** | 同会话 `${upstream.api[id].*}` 引用前置接口响应；支持前置/后置 SQL 与 HTTP 步骤完成状态副作用 | [§7.9b](docs/user-manual.md#79b-上游响应引用upstream-response) |
-| **数据银行与变量体系** | SQL / HTTP 操作资产（默认只读，自建数据源可显式开写）与接口/全局变量（`${vars.interface.*}` / `${vars.global.*}`） | [§7.9](docs/user-manual.md#79-变量与数据银行data-bank) |
-| **OpenAPI 3 & CLI 契约门禁** | 原生 JSON 与 OpenAPI 3/3.1 双向导入导出（`rename/skip/overwrite`）；`python -m app.cli openapi export / import / lint / diff` 集成 CI | [§17](docs/user-manual.md#17-导入与导出port) · [§22](docs/user-manual.md#22-命令行openapi--cicli-openapi) |
-| **延迟模拟与资源库响应** | 固定延迟 / 区间随机 / 弱网模拟（800~3000ms）；资源库内联图片与二进制附件响应（含日志图片预览） | [§7.12](docs/user-manual.md#712-延迟模拟delay) · [§7.13](docs/user-manual.md#713-资源库与资源响应assets) |
-| **全局 AI 助手** | OpenAI 兼容多供应商、思考开关探测；模板生成/修复、选区编辑、视觉识图、SQL/HTTP 生成、调用日志异常与 P95/P99 排查 | [§23](docs/user-manual.md#23-ai-助手ai-assistant) |
-| **团队协作、RBAC 与审计** | 6 级角色权限、50 版自动快照 + 字段级 Diff/回滚、评论、乐观锁（`If-Match` / `ETag`）、操作审计日志与一键还原 | [§4.7](docs/user-manual.md#47-协作评论版本-diff-与乐观锁collaboration) · [§16](docs/user-manual.md#16-成员与权限members) · [§18](docs/user-manual.md#18-审计日志与变更历史audit) |
-| **试一试与可观测性** | 编辑器内「试一试」智能预填与 4 种正文格式；完整调用日志、命中规则追踪与 Prometheus `/metrics` | [§9](docs/user-manual.md#9-试一试抽屉try-runner) · [§10](docs/user-manual.md#10-调用日志log-rules) |
+| **可编程模板引擎 & Faker** | `minijinja` 纯 Rust 沙箱 + `$if / $repeat / $set / $switch / $raw` JSON 指令 + 30+ 内置函数 + 中文真校验位与 12 主流语种内嵌 Faker | [§7](docs/user-manual.md#7-模板语法template-syntax) · [§8](docs/user-manual.md#8-内置函数库functions) |
+| **跨接口联动与前后置步骤** | 结构化三段式步骤与上下文提取；支持 MySQL / PostgreSQL / SQLite / Redis 与 HTTP 步骤（网关迭代接入） | [§7.9b](docs/user-manual.md#79b-上游响应引用upstream-response) |
+| **数据银行与变量体系** | 外部数据源只读/受控操作与全局/接口/场景三级唯一作用域变量（`${vars.interface.*}` / `${vars.global.*}`） | [§7.9](docs/user-manual.md#79-变量与数据银行data-bank) |
+| **多协议契约与 `simmock-cli`** | 原生项目 JSON、Postman、OpenAPI 3/Swagger、`.proto` 转换；配套 `simmock-cli` 执行 `validate / sync / load` | [§17](docs/user-manual.md#17-导入与导出port) · [§22](docs/user-manual.md#22-命令行openapi--cicli-openapi) |
+| **延迟模拟与资源库响应** | 固定延迟 / 区间随机 / 弱网模拟；内容寻址资源库内联图片与二进制附件响应 | [§7.12](docs/user-manual.md#712-延迟模拟delay) · [§7.13](docs/user-manual.md#713-资源库与资源响应assets) |
+| **全局 AI 工作流引擎** | OpenAI 兼容多供应商、多步规划器（Planner/Reconcile/Replan）、Confirm Token 审批绑定与副作用撤回（后续迭代接入） | [§23](docs/user-manual.md#23-ai-助手ai-assistant) |
+| **团队协作、RBAC 与审计** | `super_admin` 与 4 级项目角色（`viewer < member < admin < owner`）、`smp_` 令牌、43 表持久化底座与操作审计日志脱敏 | [§4.7](docs/user-manual.md#47-协作评论版本-diff-与乐观锁collaboration) · [§16](docs/user-manual.md#16-成员与权限members) · [§18](docs/user-manual.md#18-审计日志与变更历史audit) |
+| **试一试与可观测性** | 分区化请求日志（`PARTITION BY RANGE (created_at)`）、`pg_trgm` 检索与压测报告归档 | [§9](docs/user-manual.md#9-试一试抽屉try-runner) · [§10](docs/user-manual.md#10-调用日志log-rules) |
 | **安全与渲染护栏** | RFC 9106 Argon2id、HKDF+AES-256-GCM AAD 密文、HS256 JWT 会话版本吊销、`smp_` 项目令牌与审计脱敏；出站 SSRF 防护与渲染超时/深度护栏 | [§13](docs/user-manual.md#13-ssrf-与安全safety) |
-| **私有化单容器部署** | `./dev-start.sh` 一键本地开发；生产打成单个同源 Docker 容器（`port 80`），支持 `./pack-for-offline.sh` 离线导出 | [DEPLOY.md](DEPLOY.md) |
+| **PostgreSQL 16 单一真源部署** | 本地 Docker `postgres:16` + Rust 后端 `sqlx::migrate!` 自动建表；独立多架构镜像打包留待发布加固阶段收敛 | [DEPLOY.md](DEPLOY.md) |
 
 ---
 
