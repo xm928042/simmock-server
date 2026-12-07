@@ -1,3 +1,0 @@
-{
- "sql": "SELECT project_id FROM simmock_apis GROUP BY project_id HAVING COUNT(*) > (SELECT AVG(c) FROM (SELECT COUNT(*) AS c FROM simmock_apis GROUP BY project_id) t) ORDER BY project_id ASC;"
-}

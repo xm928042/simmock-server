@@ -1,3 +1,0 @@
-{
- "sql": "SELECT COUNT(DISTINCT path) AS path_kinds FROM simmock_apis;"
-}

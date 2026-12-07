@@ -1,3 +1,0 @@
-{
- "template": "{\"$set\":{\"n\":\"${default(request.json.count, 0)}\"},\"goods\":{\"$switch\":[{\"$if\":\"n > 0\",\"$then\":[\"${repeat(n)}\",{\"$switch\":[{\"$if\":\"default(request.json.category, '') == 'food'\",\"$then\":{\"id\":\"${uuid_short()}\",\"name\":\"${faker_zh.name()}\",\"price\":\"${random_int(1, 999)}\",\"expiry\":\"${now_iso()}\"}},{\"$else\":{\"id\":\"${uuid_short()}\",\"name\":\"${faker_zh.name()}\",\"price\":\"${random_int(1, 999)}\"}}]}]},{\"$else\":[]}]}}"
-}

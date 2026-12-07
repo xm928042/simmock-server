@@ -1,3 +1,0 @@
-{
- "sql": "SELECT project_id AS id, COUNT(*) AS cnt FROM simmock_apis GROUP BY project_id HAVING COUNT(*) > 10;"
-}

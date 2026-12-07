@@ -1,3 +1,0 @@
-{
- "template": "{\"$switch\":[{\"$if\":\"default(request.query.sort, '') == 'price'\",\"$then\":{\"keyword\":\"${default(request.query.keyword, 'all')}\",\"sorted_by\":\"price\"}},{\"$else\":{\"keyword\":\"${default(request.query.keyword, 'all')}\"}}]}"
-}

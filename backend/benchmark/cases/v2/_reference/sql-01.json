@@ -1,3 +1,0 @@
-{
- "sql": "SELECT name FROM simmock_projects WHERE id = 2 LIMIT 1;"
-}

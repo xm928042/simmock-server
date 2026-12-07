@@ -1,3 +1,0 @@
-{
- "template": "{\"$if\": \"vars.global.service_mode == 'maintenance'\", \"$then\": {\"status\": \"down\", \"message\": \"${vars.global.maintenance_msg}\"}, \"$else\": {\"$if\": \"vars.interface.feature_flag == 'on'\", \"$then\": {\"status\": \"up\", \"new_feature\": true}, \"$else\": {\"status\": \"up\"}}}"
-}

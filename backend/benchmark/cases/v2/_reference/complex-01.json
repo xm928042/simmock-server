@@ -1,3 +1,0 @@
-{
- "template": "{\"items\": [\"${repeat(default(request.query.count, 3))}\", {\"$if\": \"default(request.query.channel, '') == 'app'\", \"$then\": {\"seq\": \"${index1}\", \"amount\": \"${random_int(1,999)}\", \"push_id\": \"${uuid_short()}\"}, \"$else\": {\"seq\": \"${index1}\", \"amount\": \"${random_int(1,999)}\"}}]}"
-}

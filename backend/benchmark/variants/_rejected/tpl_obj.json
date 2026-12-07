@@ -1,4 +1,0 @@
-{
-  "template_as_object": true,
-  "_why": "A/B 用：让模型把 template 直接写成 JSON 对象，消掉「JSON-in-JSON-string」转义层。模板面 94% 的失败是格式错，双重编码是结构根源（日志 A30）。"
-}

@@ -1,3 +1,0 @@
-{
- "sql": "SELECT id, path FROM simmock_apis WHERE path LIKE '%user%' LIMIT 5;"
-}

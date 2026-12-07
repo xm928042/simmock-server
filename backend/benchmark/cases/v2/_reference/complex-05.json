@@ -1,3 +1,0 @@
-{
- "template": "{\"$if\": \"default(request.json.status, '') == 'paid'\", \"$then\": {\"$if\": \"default(request.json.invoice, false) == true\", \"$then\": {\"status\": \"paid\", \"pay_time\": \"${now_iso()}\", \"channel\": \"wx\", \"invoice\": {\"url\": \"https://example.com/invoice/123\"}}, \"$else\": {\"status\": \"paid\", \"pay_time\": \"${now_iso()}\", \"channel\": \"wx\"}}, \"$else\": {\"$if\": \"default(request.json.status, '') == 'pending'\", \"$then\": {\"status\": \"pending\", \"pay_time\": null, \"reason\": \"awaiting\"}, \"$else\": {\"status\": \"other\", \"reason\": \"cancelled\"}}}"
-}

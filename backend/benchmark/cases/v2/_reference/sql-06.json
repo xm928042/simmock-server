@@ -1,3 +1,0 @@
-{
- "sql": "SELECT COUNT(*) AS total FROM simmock_projects LIMIT 1;"
-}

@@ -1,3 +1,0 @@
-{
- "template": "{\"users\": [\"${repeat(100)}\", {\"id\": \"${uuid_short()}\", \"name\": \"${faker.name()}\", \"mobile\": \"${faker.mobile()}\", \"balance\": \"${random_float(0, 10000, 2)}\"}]}"
-}

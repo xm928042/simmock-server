@@ -1,3 +1,0 @@
-{
- "template": "{\"labels\": \"${request.json.labels}\", \"owner\": \"${request.json.owner}\"}"
-}

@@ -1,9 +1,0 @@
-{
-  "keyless": [
-    "errors.py::str(e)#1",
-    "errors.py::str(e)#2",
-    "routers/mock.py::message#1",
-    "services/step_runner.py::body#1",
-    "services/step_runner.py::reason#1"
-  ]
-}

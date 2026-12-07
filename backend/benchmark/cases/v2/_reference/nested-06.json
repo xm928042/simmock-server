@@ -1,3 +1,0 @@
-{
- "template": "{\"$set\":{\"discounted\":\"${default(request.json.amount, 0) - 10}\"},\"tier\":{\"$switch\":[{\"$if\":\"discounted > 100\",\"$then\":\"big\"},{\"$else\":\"small\"}]},\"final\":\"${discounted}\"}"
-}

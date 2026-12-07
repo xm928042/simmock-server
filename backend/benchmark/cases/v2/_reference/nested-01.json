@@ -1,3 +1,0 @@
-{
- "template": "{\"currency\":{\"$switch\":[{\"$if\":\"default(request.headers['X-Region'], '') == 'cn'\",\"$then\":\"CNY\"},{\"$else\":\"USD\"}]},\"discount\":{\"$if\":\"default(request.headers['X-Vip'], '') == 'true'\",\"$then\":{\"$switch\":[{\"$if\":\"default(request.headers['X-Region'], '') == 'cn'\",\"$then\":0.8},{\"$else\":0.9}]}}}"
-}

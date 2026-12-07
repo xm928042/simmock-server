@@ -1,3 +1,0 @@
-{
- "template": "{\"tasks\":{\"$switch\":[{\"$if\":\"default(request.json.type, '') == 'daily'\",\"$then\":[\"${repeat(3)}\",{\"name\":\"daily-task\"}]},{\"$if\":\"default(request.json.type, '') == 'weekly'\",\"$then\":[\"${repeat(2)}\",{\"name\":\"weekly-task\"}]},{\"$else\":[]}]}}"
-}

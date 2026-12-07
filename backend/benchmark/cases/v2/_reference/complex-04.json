@@ -1,3 +1,0 @@
-{
- "template": "{\"departments\": [\"${repeat(request.json.departments, as='dept')}\", {\"name\": \"${dept.name}\", \"headcount\": \"${len(dept.members)}\", \"members\": [\"${repeat(dept.members, as='m')}\", {\"name\": \"${m.name}\", \"emp_id\": \"${uuid_short()}\"}]}]}"
-}

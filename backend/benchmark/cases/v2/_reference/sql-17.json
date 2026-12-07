@@ -1,3 +1,0 @@
-{
- "sql": "SELECT id, CONCAT(name, ' (', code, ')') AS label FROM simmock_projects ORDER BY id ASC LIMIT 5;"
-}

@@ -1,3 +1,0 @@
-{
- "sql": "SELECT id, method, CASE WHEN method = 'GET' THEN 'read' ELSE 'write' END AS kind FROM simmock_apis ORDER BY id ASC LIMIT 6;"
-}

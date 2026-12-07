@@ -1,3 +1,0 @@
-{
- "sql": "SELECT a.id, a.path, p.name FROM simmock_apis a JOIN simmock_projects p ON a.project_id = p.id ORDER BY a.id ASC LIMIT 5"
-}

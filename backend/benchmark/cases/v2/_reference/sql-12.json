@@ -1,3 +1,0 @@
-{
- "sql": "SELECT id, path FROM simmock_apis ORDER BY id ASC LIMIT 5 OFFSET 10;"
-}

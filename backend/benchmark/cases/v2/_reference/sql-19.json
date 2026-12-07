@@ -1,3 +1,0 @@
-{
- "sql": "SELECT p.id AS id, p.name AS name, COUNT(a.id) AS cnt FROM simmock_projects p LEFT JOIN simmock_apis a ON a.project_id = p.id GROUP BY p.id, p.name;"
-}

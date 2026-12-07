@@ -1,3 +1,0 @@
-{
- "template": "{\n  \"$if\": \"default(request.headers['X-Vip'], '') == 'true'\",\n  \"$then\": {\"tier\": \"vip\", \"discount\": 0.8},\n  \"$else\": {\"tier\": \"normal\", \"discount\": 1}\n}"
-}

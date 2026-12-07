@@ -1,0 +1,337 @@
+use std::fmt;
+
+use url::Url;
+
+use crate::error::ServerError;
+
+/// Default HTTP listen address when `SIMMOCK_BIND_ADDR` is not configured.
+pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8000";
+
+/// Default JWT lifetime in seconds (24 hours).
+pub const DEFAULT_JWT_TTL_SECS: u64 = 86_400;
+
+/// Default PostgreSQL connection pool size.
+pub const DEFAULT_MAX_DB_CONNECTIONS: u32 = 20;
+
+/// Validated runtime configuration for SimMock Server.
+#[derive(Clone)]
+pub struct ServerConfig {
+    pub database_url: String,
+    pub bind_addr: String,
+    pub jwt_secret: String,
+    pub master_key: String,
+    pub jwt_ttl_secs: u64,
+    pub max_db_connections: u32,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("database_url", &redact_database_url(&self.database_url))
+            .field("bind_addr", &self.bind_addr)
+            .field("jwt_secret", &"[REDACTED]")
+            .field("master_key", &"[REDACTED]")
+            .field("jwt_ttl_secs", &self.jwt_ttl_secs)
+            .field("max_db_connections", &self.max_db_connections)
+            .finish()
+    }
+}
+
+fn redact_database_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            if url.password().is_some() {
+                let _ = url.set_password(Some("***"));
+            }
+            url.to_string()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+/// Validates that `database_url` strictly uses the PostgreSQL dialect (`postgres://` or `postgresql://`).
+pub fn validate_postgres_url(database_url: &str) -> Result<Url, ServerError> {
+    let trimmed = database_url.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::invalid_database_dialect("empty"));
+    }
+
+    let raw_scheme = trimmed
+        .split(':')
+        .next()
+        .unwrap_or("unknown")
+        .trim()
+        .to_ascii_lowercase();
+
+    if raw_scheme != "postgres" && raw_scheme != "postgresql" {
+        return Err(ServerError::invalid_database_dialect(&raw_scheme));
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        ServerError::config_invalid(
+            "PostgreSQL 数据库连接串格式无效",
+            "Invalid PostgreSQL database connection URL format",
+        )
+    })?;
+
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "postgres" && scheme != "postgresql" {
+        return Err(ServerError::invalid_database_dialect(&scheme));
+    }
+
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        return Err(ServerError::config_invalid(
+            "PostgreSQL 数据库连接串缺少主机地址",
+            "PostgreSQL connection URL is missing host",
+        ));
+    }
+
+    Ok(parsed)
+}
+
+impl ServerConfig {
+    /// Constructs and validates a [`ServerConfig`] from explicit parameters.
+    pub fn new(
+        database_url: impl Into<String>,
+        bind_addr: impl Into<String>,
+        jwt_secret: impl Into<String>,
+        master_key: impl Into<String>,
+        jwt_ttl_secs: u64,
+        max_db_connections: u32,
+    ) -> Result<Self, ServerError> {
+        let database_url = database_url.into().trim().to_string();
+        validate_postgres_url(&database_url)?;
+
+        let bind_addr = bind_addr.into().trim().to_string();
+        if bind_addr.is_empty() {
+            return Err(ServerError::config_invalid(
+                "服务监听地址 bind_addr 不能为空",
+                "Server bind_addr must not be empty",
+            ));
+        }
+
+        let jwt_secret = jwt_secret.into();
+        if jwt_secret.trim().is_empty() {
+            return Err(ServerError::config_invalid(
+                "JWT 签名密钥 jwt_secret 不能为空",
+                "JWT signing secret jwt_secret must not be empty",
+            ));
+        }
+
+        let master_key = master_key.into();
+        if master_key.trim().is_empty() {
+            return Err(ServerError::config_invalid(
+                "主加密密钥 master_key 不能为空",
+                "Master encryption key master_key must not be empty",
+            ));
+        }
+
+        if jwt_ttl_secs == 0 {
+            return Err(ServerError::config_invalid(
+                "JWT 有效期 jwt_ttl_secs 必须大于 0",
+                "JWT TTL jwt_ttl_secs must be greater than 0",
+            ));
+        }
+
+        if max_db_connections == 0 {
+            return Err(ServerError::config_invalid(
+                "数据库连接池大小 max_db_connections 必须大于 0",
+                "Database max_db_connections must be greater than 0",
+            ));
+        }
+
+        Ok(Self {
+            database_url,
+            bind_addr,
+            jwt_secret,
+            master_key,
+            jwt_ttl_secs,
+            max_db_connections,
+        })
+    }
+
+    /// Loads configuration from process environment variables.
+    pub fn from_env() -> Result<Self, ServerError> {
+        let database_url = std::env::var("DATABASE_URL")
+            .or_else(|_| std::env::var("SIMMOCK_DATABASE_URL"))
+            .map_err(|_| {
+                ServerError::config_invalid(
+                    "缺少环境变量 DATABASE_URL（仅支持 PostgreSQL）",
+                    "Missing DATABASE_URL environment variable (PostgreSQL only)",
+                )
+            })?;
+
+        let bind_addr = std::env::var("SIMMOCK_BIND_ADDR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BIND_ADDR.to_string());
+
+        let jwt_secret = std::env::var("SIMMOCK_JWT_SECRET").map_err(|_| {
+            ServerError::config_invalid(
+                "缺少环境变量 SIMMOCK_JWT_SECRET",
+                "Missing SIMMOCK_JWT_SECRET environment variable",
+            )
+        })?;
+
+        let master_key = std::env::var("SIMMOCK_MASTER_KEY").map_err(|_| {
+            ServerError::config_invalid(
+                "缺少环境变量 SIMMOCK_MASTER_KEY",
+                "Missing SIMMOCK_MASTER_KEY environment variable",
+            )
+        })?;
+
+        let jwt_ttl_secs = match std::env::var("SIMMOCK_JWT_TTL_SECS") {
+            Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|_| {
+                ServerError::config_invalid(
+                    "SIMMOCK_JWT_TTL_SECS 必须为正整数",
+                    "SIMMOCK_JWT_TTL_SECS must be a positive integer",
+                )
+            })?,
+            _ => DEFAULT_JWT_TTL_SECS,
+        };
+
+        let max_db_connections = match std::env::var("SIMMOCK_MAX_DB_CONNECTIONS") {
+            Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<u32>().map_err(|_| {
+                ServerError::config_invalid(
+                    "SIMMOCK_MAX_DB_CONNECTIONS 必须为正整数",
+                    "SIMMOCK_MAX_DB_CONNECTIONS must be a positive integer",
+                )
+            })?,
+            _ => DEFAULT_MAX_DB_CONNECTIONS,
+        };
+
+        Self::new(
+            database_url,
+            bind_addr,
+            jwt_secret,
+            master_key,
+            jwt_ttl_secs,
+            max_db_connections,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_postgres_and_postgresql_urls() {
+        let u1 = validate_postgres_url("postgres://simmock:secret@127.0.0.1:5432/simmock")
+            .expect("postgres:// should be valid");
+        assert_eq!(u1.scheme(), "postgres");
+
+        let u2 = validate_postgres_url("postgresql://simmock:secret@localhost:5432/simmock")
+            .expect("postgresql:// should be valid");
+        assert_eq!(u2.scheme(), "postgresql");
+    }
+
+    #[test]
+    fn rejects_non_postgres_dialects() {
+        let cases = [
+            "sqlite:///tmp/test.db",
+            "sqlite::memory:",
+            "mysql://root:root@127.0.0.1:3306/simmock",
+            "mysql+aiomysql://root:root@127.0.0.1:3306/simmock",
+            "",
+            "   ",
+            "http://localhost:5432/simmock",
+        ];
+
+        for raw in cases {
+            let err = validate_postgres_url(raw).expect_err("non-postgres URL must fail");
+            assert_eq!(
+                err.code, "server.invalid_database_dialect",
+                "failed on {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_config_debug_redacts_secrets() {
+        let cfg = ServerConfig::new(
+            "postgres://simmock:super_secret_pw@127.0.0.1:5432/simmock",
+            "127.0.0.1:8000",
+            "jwt-secret-value",
+            "master-key-value",
+            3600,
+            10,
+        )
+        .expect("valid config");
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super_secret_pw"));
+        assert!(!dbg.contains("jwt-secret-value"));
+        assert!(!dbg.contains("master-key-value"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn server_config_rejects_invalid_fields() {
+        assert_eq!(
+            ServerConfig::new(
+                "sqlite:///tmp/a.db",
+                "127.0.0.1:8000",
+                "jwt",
+                "mk",
+                60,
+                5
+            )
+            .unwrap_err()
+            .code,
+            "server.invalid_database_dialect"
+        );
+        assert_eq!(
+            ServerConfig::new(
+                "postgres://u:p@127.0.0.1:5432/db",
+                "",
+                "jwt",
+                "mk",
+                60,
+                5
+            )
+            .unwrap_err()
+            .code,
+            "server.config_invalid"
+        );
+        assert_eq!(
+            ServerConfig::new(
+                "postgres://u:p@127.0.0.1:5432/db",
+                "127.0.0.1:8000",
+                "",
+                "mk",
+                60,
+                5
+            )
+            .unwrap_err()
+            .code,
+            "server.config_invalid"
+        );
+        assert_eq!(
+            ServerConfig::new(
+                "postgres://u:p@127.0.0.1:5432/db",
+                "127.0.0.1:8000",
+                "jwt",
+                "",
+                60,
+                5
+            )
+            .unwrap_err()
+            .code,
+            "server.config_invalid"
+        );
+        assert_eq!(
+            ServerConfig::new(
+                "postgres://u:p@127.0.0.1:5432/db",
+                "127.0.0.1:8000",
+                "jwt",
+                "mk",
+                0,
+                5
+            )
+            .unwrap_err()
+            .code,
+            "server.config_invalid"
+        );
+    }
+}

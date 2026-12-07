@@ -1,3 +1,0 @@
-{
- "template": "{\"order_id\": \"${path_params.orderId}\", \"query_time\": \"${now_ms()}\", \"verify_code\": \"${md5(path_params.orderId)}\"}"
-}

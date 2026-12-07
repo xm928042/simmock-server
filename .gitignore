@@ -27,9 +27,7 @@ frontend/dist/
 frontend/src/**/*.vue.js
 
 # 本地环境文件 + 任何本地库文件；不入库
-# （2026-10-13 起应用自身存储只支持 MySQL，backend/ 下不再生成 SQLite 测试库；
-#   这条 *.db 忽略保留作防误提交——数据银行的 SQLite 数据源可以是任意路径，
-#   包括有人图省事把库文件放在这里。）
+# （应用自身存储只支持 PostgreSQL，保留 *.db 忽略规则以防误提交测试库文件。）
 backend/*.db
 .env
 .env.*.local
@@ -70,3 +68,7 @@ backend/.local/
 
 # 展示素材中间产物（webm/抽帧，不入库）
 scripts/showcase/.work/
+
+# Rust 后端构建产物与 SQLx 离线缓存（不入库）
+backend/target/
+backend/.sqlx/

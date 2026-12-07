@@ -1,3 +1,0 @@
-{
- "sql": "SELECT MAX(c) AS max_cnt, MIN(c) AS min_cnt, AVG(c) AS avg_cnt FROM (SELECT COUNT(*) AS c FROM simmock_apis GROUP BY project_id) t;"
-}

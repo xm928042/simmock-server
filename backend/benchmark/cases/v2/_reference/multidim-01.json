@@ -1,3 +1,0 @@
-{
- "template": "{\"username\": \"${request.json.username}\", \"email\": \"${request.json.email}\", \"welcome\": \"welcome, ${request.json.username}! mail to ${request.json.email}\"}"
-}

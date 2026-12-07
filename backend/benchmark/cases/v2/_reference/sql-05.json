@@ -1,3 +1,0 @@
-{
- "sql": "SELECT id, name FROM simmock_projects ORDER BY id DESC LIMIT 5;"
-}

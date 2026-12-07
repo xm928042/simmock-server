@@ -1,3 +1,0 @@
-{
- "sql": "SELECT id, method FROM simmock_apis WHERE method IN ('GET','POST') ORDER BY id ASC LIMIT 8;"
-}

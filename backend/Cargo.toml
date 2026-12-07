@@ -1,0 +1,47 @@
+[package]
+name = "simmock-server"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[dependencies]
+simmock-faker = { git = "https://github.com/xm928042/simmock-core.git", rev = "5c5f40e76239f9c724d425bcb2c7837937b89258" }
+simmock-template = { git = "https://github.com/xm928042/simmock-core.git", rev = "5c5f40e76239f9c724d425bcb2c7837937b89258" }
+simmock-matcher = { git = "https://github.com/xm928042/simmock-core.git", rev = "5c5f40e76239f9c724d425bcb2c7837937b89258" }
+simmock-protocol = { git = "https://github.com/xm928042/simmock-core.git", rev = "5c5f40e76239f9c724d425bcb2c7837937b89258" }
+simmock-runner = { git = "https://github.com/xm928042/simmock-core.git", rev = "5c5f40e76239f9c724d425bcb2c7837937b89258" }
+
+aes-gcm = "0.10"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2"] }
+percent-encoding = "2"
+rand = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-webpki", "chrono", "json", "uuid", "macros", "migrate"] }
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"

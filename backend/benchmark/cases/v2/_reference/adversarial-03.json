@@ -1,3 +1,0 @@
-{
- "template": "{\"gifts\": [\"${repeat(6)}\", {\"name\": \"redpack\", \"amount\": 8}]}"
-}

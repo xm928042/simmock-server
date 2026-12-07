@@ -1,4 +1,0 @@
-{
- "id": "adversarial-07",
- "template": "{\"data\": \"${request.json}\"}"
-}

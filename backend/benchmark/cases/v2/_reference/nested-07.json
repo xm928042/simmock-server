@@ -1,3 +1,0 @@
-{
- "template": "{\"$if\": \"default(request.json.role, '') == 'admin'\", \"$then\": {\"profile\": {\"name\": \"${faker.name()}\", \"email\": \"${faker.email()}\"}, \"badge\": \"admin\"}, \"$else\": {\"profile\": {\"name\": \"${faker.name()}\", \"email\": \"${faker.email()}\"}}}"
-}

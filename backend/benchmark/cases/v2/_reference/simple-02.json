@@ -1,3 +1,0 @@
-{
- "template": "{\"order_no\": \"${request.json.orderNo}\"}"
-}

@@ -1,3 +1,0 @@
-{
- "template": "{\"page\": \"${default(request.query.page, 1)}\", \"size\": \"${default(request.json.size, 10)}\", \"items\": [\"${repeat(default(request.json.size, 10))}\", {\"no\": \"${index1}\"}]}"
-}

@@ -1,3 +1,0 @@
-{
- "template": "{\"$switch\":[{\"$if\":\"default(request.headers['X-Token'], '') == ''\",\"$then\":{\"allow\":false,\"reason\":\"unauthorized\"}},{\"$if\":\"default(request.headers['X-Token'], '') != '' and default(request.query.action, '') == 'delete' and default(request.json.force, false) == true\",\"$then\":{\"allow\":true,\"reason\":\"forced\"}},{\"$if\":\"default(request.headers['X-Token'], '') != '' and default(request.query.action, '') == 'delete' and default(request.json.force, false) != true\",\"$then\":{\"allow\":false,\"reason\":\"need_force\"}},{\"$else\":{\"allow\":false,\"reason\":\"unsupported_action\"}}]}"
-}

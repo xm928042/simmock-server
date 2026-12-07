@@ -1,3 +1,0 @@
-{
- "template": "{\"$switch\": [{\"$if\": \"default(request.json.score, 0) >= 90\", \"$then\": {\"level\": \"A\"}}, {\"$if\": \"default(request.json.score, 0) >= 60\", \"$then\": {\"level\": \"B\"}}, {\"$else\": {\"level\": \"C\"}}]}"
-}

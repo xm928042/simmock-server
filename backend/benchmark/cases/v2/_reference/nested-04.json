@@ -1,3 +1,0 @@
-{
- "template": "{\"perks\":{\"$switch\":[{\"$if\":\"default(request.json.level, '') == 'gold'\",\"$then\":{\"free_shipping\":true,\"app_only\":{\"$if\":\"default(request.json.channel, '') == 'app'\",\"$then\":true},\"auto_discount\":{\"$if\":\"default(request.json.auto_renew, false) == true\",\"$then\":true}}},{\"$else\":{}}]}}"
-}

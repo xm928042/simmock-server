@@ -1,3 +1,0 @@
-{
- "template": "{\"records\": [\"${repeat(100)}\", {\"id\": \"${uuid_short()}\", \"name\": \"${faker.name()}\", \"phone\": \"${faker.phone()}\", \"email\": \"${faker.email()}\", \"address\": \"${faker.address()}\", \"idcard\": \"${faker.id_card_cn()}\", \"company\": \"${faker.company()}\", \"remark\": \"${faker.sentence()}\"}]}"
-}
