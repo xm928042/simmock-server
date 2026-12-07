@@ -45,7 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 async move { handle_incoming_request(st, Some(peer_addr), req).await }
                             });
                             if let Err(err) = Builder::new(TokioExecutor::new())
-                                .serve_connection(io, svc)
+                                .serve_connection_with_upgrades(io, svc)
                                 .await
                             {
                                 tracing::debug!(error = %err, "HTTP connection closed");

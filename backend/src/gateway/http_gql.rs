@@ -1,0 +1,1011 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use bytes::Bytes;
+use serde_json::{json, Value};
+use simmock_matcher::{
+    evaluate_rule, match_graphql, GraphQlRequest, GraphQlStubRule, MatchMode, MatchOperator,
+    MatchRequest, StubCandidate,
+};
+use simmock_protocol::ProtocolKind;
+use simmock_template::BilingualError;
+use sqlx::FromRow;
+use uuid::Uuid;
+
+use crate::bank::scrub_text_with_secret_values;
+use crate::state::AppState;
+
+use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
+use super::proxy::{extract_upstream_proxy_config, handle_upstream_proxy};
+use super::{
+    bilingual_error_json, build_full_response, build_template_context, compute_delay_ms_capped,
+    elapsed_ms_i32, execute_pre_steps, extract_string_operator_and_value, gateway_error_status,
+    json_content_type_headers, looks_like_graphql_payload, match_protocol_table,
+    merge_api_scoped_vars, merge_headers, non_empty_owned, render_response_headers_async,
+    render_stub_body_async, scrub_bilingual_error, scrub_headers_map, select_stub_example, BoxBody,
+    GatewayApiEntry, GatewayExampleEntry, GatewayProjectData,
+};
+
+#[derive(Debug, FromRow)]
+struct GatewayStaticAssetRow {
+    mime_type: String,
+    filename: String,
+    content_bytes: Option<Vec<u8>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_http_or_graphql_request(
+    state: AppState,
+    data: Arc<GatewayProjectData>,
+    method: String,
+    sub_path: String,
+    raw_query: Option<String>,
+    stripped_path: Option<String>,
+    headers: BTreeMap<String, String>,
+    query: BTreeMap<String, String>,
+    body_bytes: Bytes,
+    client_ip: Option<String>,
+    started_at: Instant,
+) -> http::Response<BoxBody> {
+    let request_text = String::from_utf8_lossy(&body_bytes).into_owned();
+    let body_json: Option<Value> = serde_json::from_slice(&body_bytes).ok();
+
+    let gql_match = match_protocol_table(&data.graphql_table, &method, stripped_path.as_deref());
+    let http_match = match_protocol_table(&data.http_table, &method, stripped_path.as_deref());
+
+    let prefer_graphql = match (&gql_match, &http_match) {
+        (Some(_), None) => true,
+        (Some(_), Some(_)) => looks_like_graphql_payload(&method, body_json.as_ref()),
+        _ => false,
+    };
+
+    if prefer_graphql {
+        if let Some((effective_path, route_match)) = gql_match {
+            return handle_graphql(
+                state,
+                data,
+                method,
+                sub_path,
+                effective_path,
+                headers,
+                query,
+                request_text,
+                body_json,
+                route_match.api_index,
+                route_match.path_params,
+                client_ip,
+                started_at,
+            )
+            .await;
+        }
+    }
+
+    if let Some((effective_path, route_match)) = http_match {
+        let api_entry = &data.apis[route_match.api_index];
+        let mut vars = merge_api_scoped_vars(&data, api_entry.id);
+        let match_req = MatchRequest {
+            method: method.clone(),
+            path: effective_path.clone(),
+            headers: headers.clone(),
+            query: query.clone(),
+            path_params: route_match.path_params.clone(),
+            body: body_json.clone(),
+            vars: vars.clone(),
+            ..MatchRequest::default()
+        };
+
+        if let Some(ex_entry) = select_stub_example(api_entry, &match_req) {
+            return execute_http_stub(
+                state,
+                &data,
+                api_entry,
+                ex_entry,
+                method,
+                sub_path,
+                effective_path,
+                headers,
+                query,
+                route_match.path_params,
+                request_text,
+                body_json,
+                &mut vars,
+                client_ip,
+                started_at,
+            )
+            .await;
+        }
+    }
+
+    // Check upstream passthrough proxy on miss.
+    if let Some(proxy_cfg) = extract_upstream_proxy_config(&data.project) {
+        if proxy_cfg.enabled {
+            return handle_upstream_proxy(
+                state,
+                data,
+                proxy_cfg,
+                method,
+                sub_path,
+                raw_query,
+                stripped_path,
+                headers,
+                query,
+                body_bytes,
+                request_text,
+                client_ip,
+                started_at,
+            )
+            .await;
+        }
+    }
+
+    // 404 Miss
+    let miss_err = BilingualError::new(
+        "mock.not_found",
+        format!("未匹配到对应的 Mock 路由或示例桩：`{method} {sub_path}`"),
+        format!("No matching mock route or stub example found for `{method} {sub_path}`"),
+    );
+    let miss_body = bilingual_error_json(&miss_err);
+    let miss_headers = json_content_type_headers();
+
+    persist_gateway_log(
+        &state,
+        GatewayLogEntry {
+            project_id: Some(data.project.id),
+            api_id: None,
+            example_id: None,
+            protocol: "http".to_string(),
+            api_name: None,
+            example_name: None,
+            request_method: Some(method),
+            request_path: Some(sub_path),
+            request_headers: headers,
+            request_query: query,
+            request_body: Some(request_text),
+            response_status: Some(404),
+            response_headers: miss_headers.clone(),
+            response_body: Some(miss_body.clone()),
+            response_body_raw: None,
+            match_diagnostics: Some(diagnostics_json("miss", None)),
+            latency_ms: Some(elapsed_ms_i32(started_at)),
+            delay_ms: Some(0),
+            total_ms: Some(elapsed_ms_i32(started_at)),
+            client_ip,
+            matched_rule: Some("miss".to_string()),
+            steps_detail: None,
+        },
+        &data.secret_values,
+    )
+    .await;
+
+    build_full_response(404, &miss_headers, Bytes::from(miss_body))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_http_stub(
+    state: AppState,
+    data: &GatewayProjectData,
+    api_entry: &GatewayApiEntry,
+    ex_entry: &GatewayExampleEntry,
+    method: String,
+    sub_path: String,
+    effective_path: String,
+    headers: BTreeMap<String, String>,
+    query: BTreeMap<String, String>,
+    path_params: BTreeMap<String, String>,
+    request_text: String,
+    body_json: Option<Value>,
+    vars: &mut BTreeMap<String, Value>,
+    client_ip: Option<String>,
+    started_at: Instant,
+) -> http::Response<BoxBody> {
+    let stub = &ex_entry.stub;
+    let faker_locale = non_empty_owned(&data.project.faker_locale);
+
+    let pre_ctx = build_template_context(
+        &method,
+        &effective_path,
+        &headers,
+        &query,
+        &path_params,
+        &headers,
+        body_json.clone(),
+        vars,
+    );
+
+    let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
+        match execute_pre_steps(
+            &state,
+            data.project.id,
+            &api_entry.spec.pre_steps,
+            &stub.pre_steps,
+            vars,
+            &pre_ctx,
+            faker_locale.as_deref(),
+        )
+        .await
+        {
+            Ok(trace) => Some(Value::Array(trace)),
+            Err(err) => {
+                let safe_err = scrub_bilingual_error(err, &data.secret_values);
+                let status_code = gateway_error_status(&safe_err);
+                let err_body = scrub_text_with_secret_values(
+                    &bilingual_error_json(&safe_err),
+                    &data.secret_values,
+                );
+                let err_headers = json_content_type_headers();
+                persist_gateway_log(
+                    &state,
+                    GatewayLogEntry {
+                        project_id: Some(data.project.id),
+                        api_id: Some(api_entry.id),
+                        example_id: Some(ex_entry.id),
+                        protocol: "http".to_string(),
+                        api_name: Some(api_entry.spec.name.clone()),
+                        example_name: Some(stub.name.clone()),
+                        request_method: Some(method),
+                        request_path: Some(sub_path),
+                        request_headers: headers,
+                        request_query: query,
+                        request_body: Some(request_text),
+                        response_status: Some(i32::from(status_code)),
+                        response_headers: err_headers.clone(),
+                        response_body: Some(err_body.clone()),
+                        response_body_raw: None,
+                        match_diagnostics: Some(diagnostics_json(
+                            "pre_step_error",
+                            Some(&safe_err.code),
+                        )),
+                        latency_ms: Some(elapsed_ms_i32(started_at)),
+                        delay_ms: Some(0),
+                        total_ms: Some(elapsed_ms_i32(started_at)),
+                        client_ip,
+                        matched_rule: Some("stub_error".to_string()),
+                        steps_detail: None,
+                    },
+                    &data.secret_values,
+                )
+                .await;
+                return build_full_response(status_code, &err_headers, Bytes::from(err_body));
+            }
+        }
+    } else {
+        None
+    };
+
+    let delay_ms = compute_delay_ms_capped(stub);
+    if delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+
+    let status_code = if stub.status_code == 0 {
+        200
+    } else {
+        stub.status_code
+    };
+
+    let render_ctx = build_template_context(
+        &method,
+        &effective_path,
+        &headers,
+        &query,
+        &path_params,
+        &headers,
+        body_json,
+        vars,
+    );
+
+    let mut resp_headers = render_response_headers_async(
+        merge_headers(&data.global_headers, &stub.response_headers),
+        render_ctx.clone(),
+        faker_locale.clone(),
+        Arc::clone(&state.outbound_policy),
+    )
+    .await;
+
+    // Static asset delivery fallback (`asset_refs` or `asset_delivery == "attachment"`).
+    let asset_key_opt = ex_entry
+        .asset_refs
+        .first()
+        .cloned()
+        .or_else(|| {
+            if stub.asset_delivery.trim().eq_ignore_ascii_case("attachment")
+                && !stub.response_body.trim().is_empty()
+            {
+                Some(stub.response_body.trim().to_string())
+            } else {
+                None
+            }
+        });
+
+    if let Some(asset_ref) = asset_key_opt {
+        if stub.asset_delivery.trim().eq_ignore_ascii_case("attachment")
+            || stub.response_body.trim().is_empty()
+        {
+            match load_project_static_asset(&state, data.project.id, &asset_ref).await {
+                Ok(Some(asset)) => {
+                    if !resp_headers.contains_key("content-type") && !asset.mime_type.is_empty() {
+                        resp_headers.insert("content-type".to_string(), asset.mime_type);
+                    }
+                    if stub.asset_delivery.trim().eq_ignore_ascii_case("attachment")
+                        && !resp_headers.contains_key("content-disposition")
+                    {
+                        let safe_name = asset.filename.replace(['"', '\r', '\n', '\\'], "_");
+                        resp_headers.insert(
+                            "content-disposition".to_string(),
+                            format!("attachment; filename=\"{safe_name}\""),
+                        );
+                    }
+                    scrub_headers_map(&mut resp_headers, &data.secret_values);
+                    let bytes = asset.content_bytes.unwrap_or_default();
+                    let preview = String::from_utf8_lossy(&bytes).into_owned();
+                    let total_ms = elapsed_ms_i32(started_at);
+                    let delay_i32 = i32::try_from(delay_ms).unwrap_or(i32::MAX);
+                    persist_gateway_log(
+                        &state,
+                        GatewayLogEntry {
+                            project_id: Some(data.project.id),
+                            api_id: Some(api_entry.id),
+                            example_id: Some(ex_entry.id),
+                            protocol: "http".to_string(),
+                            api_name: Some(api_entry.spec.name.clone()),
+                            example_name: Some(stub.name.clone()),
+                            request_method: Some(method),
+                            request_path: Some(sub_path),
+                            request_headers: headers,
+                            request_query: query,
+                            request_body: Some(request_text),
+                            response_status: Some(i32::from(status_code)),
+                            response_headers: resp_headers.clone(),
+                            response_body: Some(preview),
+                            response_body_raw: None,
+                            match_diagnostics: Some(diagnostics_json("stub_asset", Some(&asset_ref))),
+                            latency_ms: Some(total_ms.saturating_sub(delay_i32)),
+                            delay_ms: Some(delay_i32),
+                            total_ms: Some(total_ms),
+                            client_ip,
+                            matched_rule: Some("stub".to_string()),
+                            steps_detail,
+                        },
+                        &data.secret_values,
+                    )
+                    .await;
+                    return build_full_response(status_code, &resp_headers, Bytes::from(bytes));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let err_body = bilingual_error_json(&err);
+                    let err_headers = json_content_type_headers();
+                    return build_full_response(500, &err_headers, Bytes::from(err_body));
+                }
+            }
+        }
+    }
+
+    let rendered = match render_stub_body_async(
+        stub.response_body.clone(),
+        stub.response_format.clone(),
+        render_ctx,
+        faker_locale,
+        Arc::clone(&state.outbound_policy),
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(err) => {
+            let safe_err = scrub_bilingual_error(err, &data.secret_values);
+            let err_status = gateway_error_status(&safe_err);
+            let err_body = scrub_text_with_secret_values(
+                &bilingual_error_json(&safe_err),
+                &data.secret_values,
+            );
+            let err_headers = json_content_type_headers();
+            persist_gateway_log(
+                &state,
+                GatewayLogEntry {
+                    project_id: Some(data.project.id),
+                    api_id: Some(api_entry.id),
+                    example_id: Some(ex_entry.id),
+                    protocol: "http".to_string(),
+                    api_name: Some(api_entry.spec.name.clone()),
+                    example_name: Some(stub.name.clone()),
+                    request_method: Some(method),
+                    request_path: Some(sub_path),
+                    request_headers: headers,
+                    request_query: query,
+                    request_body: Some(request_text),
+                    response_status: Some(i32::from(err_status)),
+                    response_headers: err_headers.clone(),
+                    response_body: Some(err_body.clone()),
+                    response_body_raw: Some(stub.response_body.clone()),
+                    match_diagnostics: Some(diagnostics_json(
+                        "template_error",
+                        Some(&safe_err.code),
+                    )),
+                    latency_ms: Some(elapsed_ms_i32(started_at)),
+                    delay_ms: Some(i32::try_from(delay_ms).unwrap_or(i32::MAX)),
+                    total_ms: Some(elapsed_ms_i32(started_at)),
+                    client_ip,
+                    matched_rule: Some("stub_error".to_string()),
+                    steps_detail,
+                },
+                &data.secret_values,
+            )
+            .await;
+            return build_full_response(err_status, &err_headers, Bytes::from(err_body));
+        }
+    };
+
+    let safe_rendered = scrub_text_with_secret_values(&rendered, &data.secret_values);
+    scrub_headers_map(&mut resp_headers, &data.secret_values);
+
+    if !resp_headers.contains_key("content-type") {
+        let default_ct = if stub.response_format.eq_ignore_ascii_case("json")
+            || safe_rendered.trim_start().starts_with('{')
+            || safe_rendered.trim_start().starts_with('[')
+        {
+            "application/json; charset=utf-8"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        resp_headers.insert("content-type".to_owned(), default_ct.to_owned());
+    }
+
+    let total_ms = elapsed_ms_i32(started_at);
+    let delay_i32 = i32::try_from(delay_ms).unwrap_or(i32::MAX);
+    persist_gateway_log(
+        &state,
+        GatewayLogEntry {
+            project_id: Some(data.project.id),
+            api_id: Some(api_entry.id),
+            example_id: Some(ex_entry.id),
+            protocol: "http".to_string(),
+            api_name: Some(api_entry.spec.name.clone()),
+            example_name: Some(stub.name.clone()),
+            request_method: Some(method),
+            request_path: Some(sub_path),
+            request_headers: headers,
+            request_query: query,
+            request_body: Some(request_text),
+            response_status: Some(i32::from(status_code)),
+            response_headers: resp_headers.clone(),
+            response_body: Some(safe_rendered.clone()),
+            response_body_raw: Some(stub.response_body.clone()),
+            match_diagnostics: Some(diagnostics_json("stub", None)),
+            latency_ms: Some(total_ms.saturating_sub(delay_i32)),
+            delay_ms: Some(delay_i32),
+            total_ms: Some(total_ms),
+            client_ip,
+            matched_rule: Some("stub".to_string()),
+            steps_detail,
+        },
+        &data.secret_values,
+    )
+    .await;
+
+    build_full_response(status_code, &resp_headers, Bytes::from(safe_rendered))
+}
+
+async fn load_project_static_asset(
+    state: &AppState,
+    project_id: Uuid,
+    asset_ref: &str,
+) -> Result<Option<GatewayStaticAssetRow>, BilingualError> {
+    sqlx::query_as::<_, GatewayStaticAssetRow>(
+        r#"
+        SELECT a.mime_type, a.filename, o.content_bytes
+        FROM simmock_assets a
+        LEFT JOIN simmock_storage_objects o ON o.id = a.object_id
+        WHERE a.project_id = $1 AND (a.asset_key = $2 OR a.relative_path = $2)
+        LIMIT 1
+        "#,
+    )
+    .bind(project_id)
+    .bind(asset_ref)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| {
+        BilingualError::new(
+            "gateway.asset_load_failed",
+            "读取项目静态资源失败",
+            "Failed to load project static asset",
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_graphql(
+    state: AppState,
+    data: Arc<GatewayProjectData>,
+    method: String,
+    sub_path: String,
+    effective_path: String,
+    headers: BTreeMap<String, String>,
+    query: BTreeMap<String, String>,
+    request_text: String,
+    body_json: Option<Value>,
+    api_index: usize,
+    path_params: BTreeMap<String, String>,
+    client_ip: Option<String>,
+    started_at: Instant,
+) -> http::Response<BoxBody> {
+    let api_entry = &data.apis[api_index];
+    let mut vars = merge_api_scoped_vars(&data, api_entry.id);
+
+    let gql_req = GraphQlRequest {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        operation_name: body_json
+            .as_ref()
+            .and_then(|b| b.get("operationName").or_else(|| b.get("operation_name")))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        query: body_json
+            .as_ref()
+            .and_then(|b| b.get("query"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        variables: body_json.as_ref().and_then(|b| b.get("variables")).cloned(),
+        body: body_json.clone(),
+    };
+
+    let Some((ex_entry, resolved_operation_name)) =
+        select_graphql_stub(api_entry, &gql_req, &query, &path_params, &vars)
+    else {
+        let miss_err = BilingualError::new(
+            "mock.graphql_not_found",
+            "未匹配到对应的 GraphQL 示例桩",
+            "No matching GraphQL stub example found",
+        );
+        let resp_body = bilingual_error_json(&miss_err);
+        let resp_headers = json_content_type_headers();
+        persist_gateway_log(
+            &state,
+            GatewayLogEntry {
+                project_id: Some(data.project.id),
+                api_id: Some(api_entry.id),
+                example_id: None,
+                protocol: protocol_str(ProtocolKind::Graphql).to_string(),
+                api_name: Some(api_entry.spec.name.clone()),
+                example_name: None,
+                request_method: Some(method),
+                request_path: Some(sub_path),
+                request_headers: headers,
+                request_query: query,
+                request_body: Some(request_text),
+                response_status: Some(404),
+                response_headers: resp_headers.clone(),
+                response_body: Some(resp_body.clone()),
+                response_body_raw: None,
+                match_diagnostics: Some(diagnostics_json("miss", None)),
+                latency_ms: Some(elapsed_ms_i32(started_at)),
+                delay_ms: Some(0),
+                total_ms: Some(elapsed_ms_i32(started_at)),
+                client_ip,
+                matched_rule: Some("miss".to_string()),
+                steps_detail: None,
+            },
+            &data.secret_values,
+        )
+        .await;
+        return build_full_response(404, &resp_headers, Bytes::from(resp_body));
+    };
+
+    let stub = &ex_entry.stub;
+    let faker_locale = non_empty_owned(&data.project.faker_locale);
+
+    let mut pre_ctx = build_template_context(
+        &method,
+        &effective_path,
+        &headers,
+        &query,
+        &path_params,
+        &headers,
+        body_json.clone(),
+        &vars,
+    );
+    if let Value::Object(map) = &mut pre_ctx {
+        map.insert(
+            "graphql".to_owned(),
+            json!({
+                "operationName": resolved_operation_name,
+                "operation_name": resolved_operation_name,
+                "query": gql_req.query,
+                "variables": gql_req.variables.clone().unwrap_or_else(|| json!({})),
+            }),
+        );
+    }
+
+    let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
+        match execute_pre_steps(
+            &state,
+            data.project.id,
+            &api_entry.spec.pre_steps,
+            &stub.pre_steps,
+            &mut vars,
+            &pre_ctx,
+            faker_locale.as_deref(),
+        )
+        .await
+        {
+            Ok(trace) => Some(Value::Array(trace)),
+            Err(err) => {
+                let safe_err = scrub_bilingual_error(err, &data.secret_values);
+                let err_status = gateway_error_status(&safe_err);
+                let err_body = scrub_text_with_secret_values(
+                    &bilingual_error_json(&safe_err),
+                    &data.secret_values,
+                );
+                let err_headers = json_content_type_headers();
+                persist_gateway_log(
+                    &state,
+                    GatewayLogEntry {
+                        project_id: Some(data.project.id),
+                        api_id: Some(api_entry.id),
+                        example_id: Some(ex_entry.id),
+                        protocol: "graphql".to_string(),
+                        api_name: Some(api_entry.spec.name.clone()),
+                        example_name: Some(stub.name.clone()),
+                        request_method: Some(method),
+                        request_path: Some(sub_path),
+                        request_headers: headers,
+                        request_query: query,
+                        request_body: Some(request_text),
+                        response_status: Some(i32::from(err_status)),
+                        response_headers: err_headers.clone(),
+                        response_body: Some(err_body.clone()),
+                        response_body_raw: None,
+                        match_diagnostics: Some(diagnostics_json(
+                            "pre_step_error",
+                            Some(&safe_err.code),
+                        )),
+                        latency_ms: Some(elapsed_ms_i32(started_at)),
+                        delay_ms: Some(0),
+                        total_ms: Some(elapsed_ms_i32(started_at)),
+                        client_ip,
+                        matched_rule: Some("stub_error".to_string()),
+                        steps_detail: None,
+                    },
+                    &data.secret_values,
+                )
+                .await;
+                return build_full_response(err_status, &err_headers, Bytes::from(err_body));
+            }
+        }
+    } else {
+        None
+    };
+
+    let delay_ms = compute_delay_ms_capped(stub);
+    if delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+
+    let mut render_ctx = build_template_context(
+        &method,
+        &effective_path,
+        &headers,
+        &query,
+        &path_params,
+        &headers,
+        body_json,
+        &vars,
+    );
+    if let Value::Object(map) = &mut render_ctx {
+        map.insert(
+            "graphql".to_owned(),
+            json!({
+                "operationName": resolved_operation_name,
+                "operation_name": resolved_operation_name,
+                "query": gql_req.query,
+                "variables": gql_req.variables.clone().unwrap_or_else(|| json!({})),
+            }),
+        );
+    }
+
+    let rendered = match render_stub_body_async(
+        stub.response_body.clone(),
+        stub.response_format.clone(),
+        render_ctx.clone(),
+        faker_locale.clone(),
+        Arc::clone(&state.outbound_policy),
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(err) => {
+            let safe_err = scrub_bilingual_error(err, &data.secret_values);
+            let err_status = gateway_error_status(&safe_err);
+            let resp_body = scrub_text_with_secret_values(
+                &bilingual_error_json(&safe_err),
+                &data.secret_values,
+            );
+            let resp_headers = json_content_type_headers();
+            persist_gateway_log(
+                &state,
+                GatewayLogEntry {
+                    project_id: Some(data.project.id),
+                    api_id: Some(api_entry.id),
+                    example_id: Some(ex_entry.id),
+                    protocol: "graphql".to_string(),
+                    api_name: Some(api_entry.spec.name.clone()),
+                    example_name: Some(stub.name.clone()),
+                    request_method: Some(method),
+                    request_path: Some(sub_path),
+                    request_headers: headers,
+                    request_query: query,
+                    request_body: Some(request_text),
+                    response_status: Some(i32::from(err_status)),
+                    response_headers: resp_headers.clone(),
+                    response_body: Some(resp_body.clone()),
+                    response_body_raw: Some(stub.response_body.clone()),
+                    match_diagnostics: Some(diagnostics_json(
+                        "template_error",
+                        Some(&safe_err.code),
+                    )),
+                    latency_ms: Some(elapsed_ms_i32(started_at)),
+                    delay_ms: Some(i32::try_from(delay_ms).unwrap_or(i32::MAX)),
+                    total_ms: Some(elapsed_ms_i32(started_at)),
+                    client_ip,
+                    matched_rule: Some("stub_error".to_string()),
+                    steps_detail,
+                },
+                &data.secret_values,
+            )
+            .await;
+            return build_full_response(err_status, &resp_headers, Bytes::from(resp_body));
+        }
+    };
+
+    let status_code = if stub.status_code == 0 {
+        200
+    } else {
+        stub.status_code
+    };
+    let mut resp_headers = render_response_headers_async(
+        merge_headers(&data.global_headers, &stub.response_headers),
+        render_ctx,
+        faker_locale,
+        Arc::clone(&state.outbound_policy),
+    )
+    .await;
+    scrub_headers_map(&mut resp_headers, &data.secret_values);
+    if !resp_headers.contains_key("content-type") {
+        resp_headers.insert(
+            "content-type".to_owned(),
+            "application/json; charset=utf-8".to_owned(),
+        );
+    }
+
+    let safe_rendered = scrub_text_with_secret_values(&rendered, &data.secret_values);
+
+    let total_ms = elapsed_ms_i32(started_at);
+    let delay_i32 = i32::try_from(delay_ms).unwrap_or(i32::MAX);
+    persist_gateway_log(
+        &state,
+        GatewayLogEntry {
+            project_id: Some(data.project.id),
+            api_id: Some(api_entry.id),
+            example_id: Some(ex_entry.id),
+            protocol: "graphql".to_string(),
+            api_name: Some(api_entry.spec.name.clone()),
+            example_name: Some(stub.name.clone()),
+            request_method: Some(method),
+            request_path: Some(sub_path),
+            request_headers: headers,
+            request_query: query,
+            request_body: Some(request_text),
+            response_status: Some(i32::from(status_code)),
+            response_headers: resp_headers.clone(),
+            response_body: Some(safe_rendered.clone()),
+            response_body_raw: Some(stub.response_body.clone()),
+            match_diagnostics: Some(diagnostics_json("stub", resolved_operation_name.as_deref())),
+            latency_ms: Some(total_ms.saturating_sub(delay_i32)),
+            delay_ms: Some(delay_i32),
+            total_ms: Some(total_ms),
+            client_ip,
+            matched_rule: Some("stub".to_string()),
+            steps_detail,
+        },
+        &data.secret_values,
+    )
+    .await;
+
+    build_full_response(status_code, &resp_headers, Bytes::from(safe_rendered))
+}
+
+fn protocol_str(kind: ProtocolKind) -> &'static str {
+    match kind {
+        ProtocolKind::Http => "http",
+        ProtocolKind::Graphql => "graphql",
+        ProtocolKind::Sse => "sse",
+        ProtocolKind::Websocket => "websocket",
+        ProtocolKind::Grpc => "grpc",
+    }
+}
+
+fn select_graphql_stub<'a>(
+    api: &'a GatewayApiEntry,
+    gql_req: &GraphQlRequest,
+    query: &BTreeMap<String, String>,
+    path_params: &BTreeMap<String, String>,
+    vars: &BTreeMap<String, Value>,
+) -> Option<(&'a GatewayExampleEntry, Option<String>)> {
+    if api.examples.is_empty() {
+        return None;
+    }
+
+    let effective_variables = gql_req
+        .variables
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            gql_req
+                .body
+                .as_ref()
+                .and_then(|b| b.get("variables"))
+                .filter(|v| !v.is_null())
+        })
+        .cloned();
+
+    let vars_match_req = MatchRequest {
+        method: gql_req.method.clone(),
+        path: gql_req.path.clone(),
+        headers: gql_req.headers.clone(),
+        body: effective_variables,
+        vars: vars.clone(),
+        ..MatchRequest::default()
+    };
+    let full_body_match_req = MatchRequest {
+        method: gql_req.method.clone(),
+        path: gql_req.path.clone(),
+        headers: gql_req.headers.clone(),
+        query: query.clone(),
+        path_params: path_params.clone(),
+        body: gql_req.body.clone(),
+        vars: vars.clone(),
+        ..MatchRequest::default()
+    };
+
+    let mut hits: Vec<(&GatewayExampleEntry, u32, Option<String>)> = Vec::new();
+    for entry in &api.examples {
+        let ex = &entry.stub;
+        let mut operation_name = None;
+        let mut operation_operator = MatchOperator::EqualTo;
+        let mut var_map = BTreeMap::new();
+        let mut body_extra_map = BTreeMap::new();
+
+        for (k, v) in &ex.match_body {
+            if matches!(
+                k.as_str(),
+                "operationName"
+                    | "operation_name"
+                    | "$.operationName"
+                    | "jsonpath:$.operationName"
+                    | "$.operation_name"
+                    | "jsonpath:$.operation_name"
+            ) {
+                let (op, val) = extract_string_operator_and_value(v);
+                operation_operator = op;
+                operation_name = val;
+            } else if let Some(rest) = k.strip_prefix("jsonpath:$.variables.") {
+                var_map.insert(format!("jsonpath:$.{rest}"), v.clone());
+            } else if let Some(rest) = k.strip_prefix("$.variables.") {
+                var_map.insert(format!("jsonpath:$.{rest}"), v.clone());
+            } else if let Some(rest) = k.strip_prefix("variables.") {
+                var_map.insert(format!("jsonpath:$.{rest}"), v.clone());
+            } else if matches!(k.as_str(), "query" | "$.query" | "jsonpath:$.query") {
+                body_extra_map.insert(k.clone(), v.clone());
+            } else {
+                var_map.insert(k.clone(), v.clone());
+            }
+        }
+
+        let has_op_check = operation_name.is_some()
+            || matches!(
+                operation_operator,
+                MatchOperator::Exists | MatchOperator::Absent
+            );
+
+        let op_rule = GraphQlStubRule {
+            path: String::new(),
+            method: None,
+            operation_name,
+            operation_operator,
+            variable_predicates: Vec::new(),
+            header_predicates: Vec::new(),
+            match_mode: MatchMode::All,
+        };
+        let op_res = match_graphql(gql_req, &op_rule);
+
+        let header_and_var_predicates = StubCandidate::from_maps(
+            &ex.name,
+            ex.match_mode,
+            ex.is_default,
+            ex.sort_order,
+            (!ex.match_headers.is_empty()).then_some(&ex.match_headers),
+            None,
+            None,
+            (!var_map.is_empty()).then_some(&var_map),
+        )
+        .predicates;
+
+        let extra_predicates = StubCandidate::from_maps(
+            &ex.name,
+            ex.match_mode,
+            ex.is_default,
+            ex.sort_order,
+            None,
+            (!ex.match_query.is_empty()).then_some(&ex.match_query),
+            (!ex.match_path_params.is_empty()).then_some(&ex.match_path_params),
+            (!body_extra_map.is_empty()).then_some(&body_extra_map),
+        )
+        .predicates;
+
+        let mut total_predicates = 0usize;
+        let mut passed_predicates = 0usize;
+
+        if has_op_check {
+            total_predicates += 1;
+            if op_res.matched {
+                passed_predicates += 1;
+            }
+        }
+
+        for rule in &header_and_var_predicates {
+            total_predicates += 1;
+            if evaluate_rule(&vars_match_req, rule).matched {
+                passed_predicates += 1;
+            }
+        }
+
+        for rule in &extra_predicates {
+            total_predicates += 1;
+            if evaluate_rule(&full_body_match_req, rule).matched {
+                passed_predicates += 1;
+            }
+        }
+
+        let matched = if total_predicates == 0 {
+            true
+        } else {
+            match ex.match_mode {
+                MatchMode::All => passed_predicates == total_predicates,
+                MatchMode::Any => passed_predicates >= 1,
+            }
+        };
+        if !matched {
+            continue;
+        }
+
+        let score = if ex.is_default {
+            0
+        } else if total_predicates == 0 {
+            1
+        } else {
+            match ex.match_mode {
+                MatchMode::All => 1_000_u32.saturating_add(
+                    u32::try_from(total_predicates)
+                        .unwrap_or(u32::MAX / 10)
+                        .saturating_mul(10),
+                ),
+                MatchMode::Any => u32::try_from(passed_predicates)
+                    .unwrap_or(u32::MAX / 5)
+                    .saturating_mul(5),
+            }
+        };
+        hits.push((entry, score, op_res.operation_name));
+    }
+
+    hits.sort_by(|(a, a_score, _), (b, b_score, _)| {
+        a.stub
+            .is_default
+            .cmp(&b.stub.is_default)
+            .then_with(|| b_score.cmp(a_score))
+            .then_with(|| a.stub.sort_order.cmp(&b.stub.sort_order))
+            .then_with(|| a.stub.name.cmp(&b.stub.name))
+    });
+
+    hits.into_iter().next().map(|(entry, _, op)| (entry, op))
+}

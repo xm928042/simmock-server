@@ -2108,6 +2108,11 @@ pub async fn create_bank_operation(
     )
     .await?;
 
+    if let Some(ds_id) = validated.datasource_id {
+        ensure_caller_can_bind_datasource(&ctx.state.pool, &mut tx, &principal, &project, ds_id)
+            .await?;
+    }
+
     let insert_res = sqlx::query_as::<_, BankOperationDto>(
         r#"
         INSERT INTO simmock_bank_operations (
@@ -2313,6 +2318,11 @@ pub async fn patch_bank_operation(
     )
     .await?;
 
+    if let Some(ds_id) = validated.datasource_id {
+        ensure_caller_can_bind_datasource(&ctx.state.pool, &mut tx, &principal, &project, ds_id)
+            .await?;
+    }
+
     let update_res = sqlx::query_as::<_, BankOperationDto>(
         r#"
         UPDATE simmock_bank_operations
@@ -2454,6 +2464,40 @@ pub async fn delete_bank_operation(
             "deleted_operation_id": op_id
         }),
     ))
+}
+
+async fn ensure_caller_can_bind_datasource(
+    pool: &PgPool,
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    principal: &crate::auth::AuthPrincipal,
+    project: &crate::auth::ProjectRecord,
+    ds_id: Uuid,
+) -> Result<(), ServerError> {
+    let ds_row = sqlx::query_as::<_, DataSourceRow>(
+        r#"
+        SELECT
+            id, project_id, key, name, scope, managed_by_server,
+            db_type, host, port, database_name, username,
+            secrets_ciphertext, description, preset_id, is_enabled
+        FROM simmock_data_sources
+        WHERE id = $1 AND project_id = $2
+        "#,
+    )
+    .bind(ds_id)
+    .bind(project.id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| {
+        ServerError::not_found(
+            "指定的数据源不存在或不属于当前项目",
+            "Referenced `datasource_id` does not exist in this project",
+        )
+    })?;
+
+    if ds_row.managed_by_server || ds_row.preset_id.is_some() {
+        let _ = authorize_datasource_execution(pool, principal, project, &ds_row).await?;
+    }
+    Ok(())
 }
 
 fn scrub_secret_list_from_error(mut err: ServerError, secrets: &[String]) -> ServerError {

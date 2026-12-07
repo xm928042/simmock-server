@@ -1,12 +1,16 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
+use chrono::{Datelike, NaiveDate, Utc};
 use simmock_runner::{BankConnectorConfig, BankConnectorManager};
 use simmock_template::{OutboundCaller, OutboundPolicy, ServerStrictPolicy};
 use sqlx::PgPool;
+use tokio::sync::RwLock;
 
 use crate::bank::ServerDbSecretProvider;
 use crate::config::ServerConfig;
+use crate::error::ServerError;
 
 /// Shared application state passed across all HTTP routers and middleware.
 #[derive(Clone)]
@@ -15,6 +19,7 @@ pub struct AppState {
     pub config: ServerConfig,
     pub outbound_policy: Arc<dyn OutboundPolicy>,
     pub bank_manager: Arc<BankConnectorManager>,
+    pub ensured_log_partitions: Arc<RwLock<HashSet<(i32, u32)>>>,
 }
 
 impl fmt::Debug for AppState {
@@ -56,7 +61,40 @@ impl AppState {
             config,
             outbound_policy,
             bank_manager,
+            ensured_log_partitions: Arc::new(RwLock::new(HashSet::new())),
         }
+    }
+
+    /// Ensures the monthly PostgreSQL partition for `simmock_request_logs` exists for `target_date`,
+    /// calling `simmock_ensure_monthly_partition` at most once per `(year, month)` per process.
+    pub async fn ensure_request_log_partition(&self, target_date: NaiveDate) -> Result<(), ServerError> {
+        let key = (target_date.year(), target_date.month());
+        {
+            let guard = self.ensured_log_partitions.read().await;
+            if guard.contains(&key) {
+                return Ok(());
+            }
+        }
+
+        let mut guard = self.ensured_log_partitions.write().await;
+        if guard.contains(&key) {
+            return Ok(());
+        }
+
+        sqlx::query_scalar::<_, String>("SELECT simmock_ensure_monthly_partition($1, $2)")
+            .bind("simmock_request_logs")
+            .bind(target_date)
+            .fetch_one(&self.pool)
+            .await?;
+
+        guard.insert(key);
+        Ok(())
+    }
+
+    /// Ensures the current UTC month's partition exists for `simmock_request_logs`.
+    pub async fn ensure_current_request_log_partition(&self) -> Result<(), ServerError> {
+        self.ensure_request_log_partition(Utc::now().date_naive())
+            .await
     }
 
     /// Returns a reference to the PostgreSQL connection pool.

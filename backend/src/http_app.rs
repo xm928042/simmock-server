@@ -16,9 +16,10 @@ use tower::Service;
 use uuid::Uuid;
 
 use crate::error::ServerError;
+use crate::gateway::{self, BoxBody};
 use crate::routers::{
-    apis, assets, audit, auth, bank, directories, examples, health, logs, members, presets,
-    projects, settings, tokens, users, RequestContext,
+    apis, assets, audit, auth, bank, directories, examples, health, load_plans, logs, members,
+    presets, projects, scenarios, settings, tokens, users, RequestContext,
 };
 use crate::state::AppState;
 
@@ -306,24 +307,73 @@ impl Service<Request<Full<Bytes>>> for SimMockHttpService {
                 ));
             }
 
+            if gateway::is_gateway_request(&parts.method, parts.uri.path(), &parts.headers) {
+                let gw_resp = gateway::handle_gateway_request(
+                    state,
+                    peer_addr,
+                    parts,
+                    collected,
+                    None,
+                    request_id.clone(),
+                )
+                .await;
+                let (gw_parts, gw_body) = gw_resp.into_parts();
+                let bytes = gw_body
+                    .collect()
+                    .await
+                    .map(|c| c.to_bytes())
+                    .unwrap_or_default();
+                let mut full_resp = Response::from_parts(gw_parts, Full::new(bytes));
+                attach_request_id_header(&mut full_resp, &request_id);
+                return Ok(full_resp);
+            }
+
             Ok(Self::dispatch_parts(state, peer_addr, parts, collected).await)
         })
     }
 }
 
-/// Streams a `hyper::body::Incoming` request with strict 1 MiB body protection and dispatches via [`SimMockHttpService`].
+/// Streams a `hyper::body::Incoming` request with strict 1 MiB body protection and dispatches
+/// either to the public multi-protocol Mock Gateway (`BoxBody` streaming/upgrades/HTTP2 trailers)
+/// or to management `/api/...` routes via [`SimMockHttpService`].
 pub async fn handle_incoming_request(
     state: AppState,
     peer_addr: Option<SocketAddr>,
     req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
-    let (parts, mut body) = req.into_parts();
-    let request_id = resolve_request_id(&parts.headers);
+) -> Result<Response<BoxBody>, Infallible> {
+    let request_id = resolve_request_id(req.headers());
 
-    if let Err(err) = check_content_length(&parts.headers) {
-        return Ok(error_response_with_request_id(err, &request_id));
+    if let Err(err) = check_content_length(req.headers()) {
+        return Ok(error_response_with_request_id(err, &request_id).map(|b| b.boxed()));
     }
 
+    if gateway::is_gateway_request(req.method(), req.uri().path(), req.headers())
+        && gateway::is_ws_upgrade_headers(req.headers())
+    {
+        let mut builder = Request::builder()
+            .method(req.method().clone())
+            .uri(req.uri().clone())
+            .version(req.version());
+        if let Some(h) = builder.headers_mut() {
+            *h = req.headers().clone();
+        }
+        let (parts, _) = builder
+            .body(())
+            .unwrap_or_else(|_| Request::new(()))
+            .into_parts();
+        let on_upgrade = hyper::upgrade::on(req);
+        return Ok(gateway::handle_gateway_request(
+            state,
+            peer_addr,
+            parts,
+            Bytes::new(),
+            Some(on_upgrade),
+            request_id,
+        )
+        .await);
+    }
+
+    let (parts, mut body) = req.into_parts();
     let mut buf = BytesMut::new();
     while let Some(frame_res) = body.frame().await {
         match frame_res {
@@ -333,7 +383,8 @@ pub async fn handle_incoming_request(
                         return Ok(error_response_with_request_id(
                             ServerError::payload_too_large(MAX_JSON_BODY_BYTES),
                             &request_id,
-                        ));
+                        )
+                        .map(|b| b.boxed()));
                     }
                     buf.extend_from_slice(chunk);
                 }
@@ -342,12 +393,28 @@ pub async fn handle_incoming_request(
                 return Ok(error_response_with_request_id(
                     ServerError::bad_request("读取请求流失败", "Failed to read HTTP body stream"),
                     &request_id,
-                ));
+                )
+                .map(|b| b.boxed()));
             }
         }
     }
 
-    Ok(SimMockHttpService::dispatch_parts(state, peer_addr, parts, buf.freeze()).await)
+    let body_bytes = buf.freeze();
+    if gateway::is_gateway_request(&parts.method, parts.uri.path(), &parts.headers) {
+        return Ok(gateway::handle_gateway_request(
+            state,
+            peer_addr,
+            parts,
+            body_bytes,
+            None,
+            request_id,
+        )
+        .await);
+    }
+
+    Ok(SimMockHttpService::dispatch_parts(state, peer_addr, parts, body_bytes)
+        .await
+        .map(|b| b.boxed()))
 }
 
 async fn route_request(
@@ -634,6 +701,40 @@ async fn route_request(
         ["api", "projects", project_ref, "bank-operations", op_id, "execute"] => match *method {
             Method::POST => bank::execute_bank_operation(ctx, project_ref, op_id).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "scenarios"] => match *method {
+            Method::GET => scenarios::list_scenarios(ctx, project_ref).await,
+            Method::POST => scenarios::create_scenario(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "scenarios", scenario_id] => match *method {
+            Method::GET => scenarios::get_scenario(ctx, project_ref, scenario_id).await,
+            Method::PATCH => scenarios::patch_scenario(ctx, project_ref, scenario_id).await,
+            Method::DELETE => scenarios::delete_scenario(ctx, project_ref, scenario_id).await,
+            _ => {
+                return method_not_allowed_response(
+                    method,
+                    "GET, PATCH, DELETE",
+                    &ctx.request_id,
+                )
+            }
+        },
+        ["api", "projects", project_ref, "load-plans"] => match *method {
+            Method::GET => load_plans::list_load_plans(ctx, project_ref).await,
+            Method::POST => load_plans::create_load_plan(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "load-plans", plan_id] => match *method {
+            Method::GET => load_plans::get_load_plan(ctx, project_ref, plan_id).await,
+            Method::PATCH => load_plans::patch_load_plan(ctx, project_ref, plan_id).await,
+            Method::DELETE => load_plans::delete_load_plan(ctx, project_ref, plan_id).await,
+            _ => {
+                return method_not_allowed_response(
+                    method,
+                    "GET, PATCH, DELETE",
+                    &ctx.request_id,
+                )
+            }
         },
         _ => Err(ServerError::not_found("路由不存在", "Route not found")),
     };

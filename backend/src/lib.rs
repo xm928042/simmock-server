@@ -5,6 +5,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod gateway;
 pub mod http_app;
 pub mod logging;
 pub mod routers;

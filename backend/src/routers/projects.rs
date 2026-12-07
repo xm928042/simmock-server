@@ -5,6 +5,7 @@ use http_body_util::Full;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{FromRow, Postgres, QueryBuilder};
+use url::Url;
 use uuid::Uuid;
 
 use crate::audit::{record_audit_log, AuditLogEntry};
@@ -61,6 +62,8 @@ struct CreateProjectRequest {
     global_headers: Option<Value>,
     #[serde(default)]
     cors_origins: Option<Value>,
+    #[serde(default)]
+    upstream_proxy: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +90,8 @@ struct PatchProjectRequest {
     global_headers: Option<Value>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     cors_origins: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    upstream_proxy: Option<Option<Value>>,
 }
 
 fn validate_default_port(port: i32) -> Result<(), ServerError> {
@@ -146,6 +151,103 @@ fn validate_cors_origins(val: &Value) -> Result<(), ServerError> {
                 "Wildcard `*` is not allowed in `cors_origins`",
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_upstream_proxy(val: &Value) -> Result<(), ServerError> {
+    let obj = val.as_object().ok_or_else(|| {
+        ServerError::validation_failed(
+            "upstream_proxy 必须为 JSON 对象",
+            "Project `upstream_proxy` must be a JSON object",
+        )
+    })?;
+
+    let enabled = match obj.get("enabled") {
+        Some(v) => v.as_bool().ok_or_else(|| {
+            ServerError::validation_failed(
+                "upstream_proxy.enabled 必须为布尔值",
+                "`upstream_proxy.enabled` must be a boolean",
+            )
+        })?,
+        None => false,
+    };
+
+    if let Some(rec) = obj.get("record_misses").or_else(|| obj.get("record_on_miss")) {
+        if !rec.is_null() && !rec.is_boolean() {
+            return Err(ServerError::validation_failed(
+                "upstream_proxy.record_misses 必须为布尔值",
+                "`upstream_proxy.record_misses` must be a boolean",
+            ));
+        }
+    }
+
+    let has_base_url = match obj.get("base_url") {
+        Some(v) if !v.is_null() => {
+            let raw = v.as_str().ok_or_else(|| {
+                ServerError::validation_failed(
+                    "upstream_proxy.base_url 必须为字符串",
+                    "`upstream_proxy.base_url` must be a string",
+                )
+            })?;
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                validate_max_chars(trimmed, 2048, "upstream_proxy.base_url", "upstream_proxy.base_url")?;
+                let parsed = Url::parse(trimmed).map_err(|_| {
+                    ServerError::validation_failed(
+                        "upstream_proxy.base_url 格式无效",
+                        "`upstream_proxy.base_url` is not a valid URL",
+                    )
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+                    return Err(ServerError::validation_failed(
+                        "upstream_proxy.base_url 必须使用包含主机名的 http 或 https 协议",
+                        "`upstream_proxy.base_url` must use http or https with a valid host",
+                    ));
+                }
+                if !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                {
+                    return Err(ServerError::validation_failed(
+                        "upstream_proxy.base_url 不允许包含用户名密码、查询参数或片段",
+                        "`upstream_proxy.base_url` must not contain userinfo, query parameters, or fragments",
+                    ));
+                }
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+
+    let has_env_slug = match obj.get("target_env_slug") {
+        Some(v) if !v.is_null() => {
+            let raw = v.as_str().ok_or_else(|| {
+                ServerError::validation_failed(
+                    "upstream_proxy.target_env_slug 必须为字符串",
+                    "`upstream_proxy.target_env_slug` must be a string",
+                )
+            })?;
+            let trimmed = raw.trim();
+            validate_max_chars(
+                trimmed,
+                64,
+                "upstream_proxy.target_env_slug",
+                "upstream_proxy.target_env_slug",
+            )?;
+            !trimmed.is_empty()
+        }
+        _ => false,
+    };
+
+    if enabled && !has_base_url && !has_env_slug {
+        return Err(ServerError::validation_failed(
+            "开启 upstream_proxy 时必须提供 base_url 或 target_env_slug",
+            "Enabling `upstream_proxy` requires `base_url` or `target_env_slug`",
+        ));
     }
     Ok(())
 }
@@ -290,6 +392,13 @@ pub async fn create_project(ctx: &RequestContext) -> Result<Response<Full<Bytes>
     }
     let cors_origins = body.cors_origins.filter(|v| !v.is_null());
 
+    if let Some(ref proxy) = body.upstream_proxy {
+        if !proxy.is_null() {
+            validate_upstream_proxy(proxy)?;
+        }
+    }
+    let upstream_proxy = body.upstream_proxy.filter(|v| !v.is_null());
+
     let is_public = body.is_public.unwrap_or(false);
     let record_misses = body.record_misses.unwrap_or(false);
 
@@ -298,9 +407,9 @@ pub async fn create_project(ctx: &RequestContext) -> Result<Response<Full<Bytes>
         r#"
         INSERT INTO simmock_projects (
             code, name, description, faker_locale, base_path, default_port,
-            global_headers, cors_origins, owner_id, is_public, record_misses, log_retention_days
+            global_headers, cors_origins, upstream_proxy, owner_id, is_public, record_misses, log_retention_days
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         RETURNING
             id, code, name, description, faker_locale, base_path, default_port,
             global_headers, cors_origins, upstream_proxy, default_datasource_id,
@@ -316,6 +425,7 @@ pub async fn create_project(ctx: &RequestContext) -> Result<Response<Full<Bytes>
     .bind(default_port)
     .bind(&global_headers)
     .bind(&cors_origins)
+    .bind(&upstream_proxy)
     .bind(user.user_id)
     .bind(is_public)
     .bind(record_misses)
@@ -462,6 +572,19 @@ pub async fn patch_project(
         None => None,
     };
 
+    let validated_upstream_proxy = match body.upstream_proxy {
+        Some(Some(val)) => {
+            if val.is_null() {
+                Some(None)
+            } else {
+                validate_upstream_proxy(&val)?;
+                Some(Some(val))
+            }
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
+
     let mut tx = ctx.state.pool.begin().await?;
     // Re-read the project row under `FOR UPDATE` so concurrent partial updates never clobber fields.
     let locked_project = sqlx::query_as::<_, ProjectRecord>(
@@ -494,6 +617,8 @@ pub async fn patch_project(
         .global_headers
         .unwrap_or_else(|| locked_project.global_headers.clone());
     let cors_origins = validated_cors_origins.unwrap_or_else(|| locked_project.cors_origins.clone());
+    let upstream_proxy =
+        validated_upstream_proxy.unwrap_or_else(|| locked_project.upstream_proxy.clone());
     let is_public = body.is_public.unwrap_or(locked_project.is_public);
     let is_disabled = body.is_disabled.unwrap_or(locked_project.is_disabled);
     let record_misses = body.record_misses.unwrap_or(locked_project.record_misses);
@@ -512,8 +637,9 @@ pub async fn patch_project(
             log_retention_days = $9,
             global_headers = $10,
             cors_origins = $11,
+            upstream_proxy = $12,
             updated_at = NOW()
-        WHERE id = $12
+        WHERE id = $13
         RETURNING
             id, code, name, description, faker_locale, base_path, default_port,
             global_headers, cors_origins, upstream_proxy, default_datasource_id,
@@ -532,6 +658,7 @@ pub async fn patch_project(
     .bind(log_retention_days)
     .bind(&global_headers)
     .bind(&cors_origins)
+    .bind(&upstream_proxy)
     .bind(project.id)
     .fetch_optional(&mut *tx)
     .await?
