@@ -15,9 +15,9 @@ use http_body_util::{BodyExt, Full};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use simmock_protocol::{
-    validate_project_secrets, LatencySummaryMs, LoadReportEnvelope, LoadReportSource,
-    LoadReportSummary, LoadTimeseriesPoint, SimMockProjectEnvelope, SlaOperator, SlaResultEntry,
-    LOAD_REPORT_FORMAT,
+    compute_project_sync_plan, validate_project_secrets, LatencySummaryMs, LoadReportEnvelope,
+    LoadReportSource, LoadReportSummary, LoadTimeseriesPoint, SimMockProjectEnvelope, SlaOperator,
+    SlaResultEntry, LOAD_REPORT_FORMAT,
 };
 use simmock_runner::{
     encode_hdr_histogram_b64, histogram_to_latency_summary, merge_hdr_histograms_b64,
@@ -1615,7 +1615,153 @@ async fn environments_blobs_and_bidirectional_sync_e2e() {
             "secrets_ciphertext must be cleared when no secret variables remain"
         );
 
-        let _ = BTreeMap::<String, String>::new();
+        // 9i. Final review P1/P2: Reject stale push when `pull_count > 0` (`base_hashes` or Desktop `plan`)
+        let (st, _, pull_t0) = send_req(
+            &state,
+            Method::GET,
+            "/api/projects/sync-alpha/sync/pull",
+            Some(member_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let base_hashes_t0: BTreeMap<String, String> =
+            serde_json::from_value(pull_t0["base_hashes"].clone()).unwrap();
+        let client_env_t0: SimMockProjectEnvelope =
+            serde_json::from_value(pull_t0["project"].clone()).unwrap();
+
+        // Concurrent user B adds a new API on Server after T0 pull
+        let (st, _, created_concurrent) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/sync-alpha/apis",
+            Some(member_jwt),
+            &[],
+            Some(json!({
+                "name": "Concurrent Added API",
+                "protocol": "http",
+                "method": "GET",
+                "path": "/concurrent-added",
+                "status": "published"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let concurrent_api_id = created_concurrent["api"]["id"].as_str().unwrap().to_string();
+
+        // Client A edits description locally and pushes with T0 `base_hashes` (`conflict_count == 0`, `pull_count >= 1`)
+        let mut stale_push_proj = pull_t0["project"].clone();
+        stale_push_proj["project"]["description"] = json!("Stale client edit before pulling concurrent API");
+        let (st, _, stale_conflict_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/sync-alpha/sync/push",
+            Some(member_jwt),
+            &[],
+            Some(json!({
+                "project": stale_push_proj,
+                "base_hashes": base_hashes_t0,
+                "conflict_strategy": "fail"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(stale_conflict_res["error"]["code"], "server.sync_conflict");
+        assert!(stale_conflict_res["pull_count"].as_u64().unwrap() >= 1);
+
+        // Concurrent API on server must remain intact
+        let (st, _, _) = send_req(
+            &state,
+            Method::GET,
+            &format!("/api/projects/sync-alpha/apis/{concurrent_api_id}"),
+            Some(viewer_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Desktop-style `{ project, plan, include_local_envs }` push must also enforce CAS against concurrent server changes
+        let mut desk_local_env = client_env_t0.clone();
+        desk_local_env.environments.retain(|e| e.scope != simmock_protocol::EnvironmentScope::Local);
+        desk_local_env.project.description = "Desktop local edit".to_string();
+        let desk_plan_t0 = compute_project_sync_plan(
+            &base_hashes_t0,
+            &desk_local_env,
+            &client_env_t0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(desk_plan_t0.conflict_count, 0);
+        assert_eq!(desk_plan_t0.pull_count, 0);
+
+        let (st, _, desk_conflict) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/sync-alpha/sync/push",
+            Some(member_jwt),
+            &[],
+            Some(json!({
+                "project": desk_local_env,
+                "plan": desk_plan_t0,
+                "include_local_envs": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(desk_conflict["error"]["code"], "server.sync_conflict");
+        assert!(desk_conflict["pull_count"].as_u64().unwrap() >= 1);
+
+        // Re-pull fresh snapshot, compute fresh plan, and push Desktop payload -> 200 OK
+        let (st, _, pull_t1) = send_req(
+            &state,
+            Method::GET,
+            "/api/projects/sync-alpha/sync/pull?env_scope=server",
+            Some(member_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let fresh_base: BTreeMap<String, String> =
+            serde_json::from_value(pull_t1["base_hashes"].clone()).unwrap();
+        let server_env_t1: SimMockProjectEnvelope =
+            serde_json::from_value(pull_t1["project"].clone()).unwrap();
+        let mut desk_fresh = server_env_t1.clone();
+        desk_fresh.project.description = "Desktop merged clean push".to_string();
+        let fresh_plan =
+            compute_project_sync_plan(&fresh_base, &desk_fresh, &server_env_t1, false).unwrap();
+        let (st, _, desk_ok) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/sync-alpha/sync/push",
+            Some(member_jwt),
+            &[],
+            Some(json!({
+                "project": desk_fresh,
+                "plan": fresh_plan,
+                "include_local_envs": false
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(desk_ok["synced"], true);
+
+        // Malformed `plan` returns 400 validation_failed
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/sync-alpha/sync/push",
+            Some(member_jwt),
+            &[],
+            Some(json!({
+                "project": desk_fresh,
+                "plan": "invalid-plan"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
     });
 
     let res = handle.await;

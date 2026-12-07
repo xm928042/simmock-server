@@ -901,7 +901,24 @@ fn parse_sync_push_body(raw: Value) -> Result<ParsedPushRequest, ServerError> {
     };
 
     let base_hashes = match obj.get("base_hashes") {
-        None | Some(Value::Null) => None,
+        None | Some(Value::Null) => match obj.get("plan") {
+            None | Some(Value::Null) => None,
+            Some(plan_val) => {
+                let plan = serde_json::from_value::<SyncPlan>(plan_val.clone()).map_err(|_| {
+                    ServerError::validation_failed(
+                        "plan 必须为合法的 SyncPlan 对象",
+                        "`plan` must be a valid SyncPlan object",
+                    )
+                })?;
+                let mut derived = BTreeMap::new();
+                for item in plan.items {
+                    if let Some(base_hash) = item.base_hash.filter(|h| !h.is_empty()) {
+                        derived.insert(item.entity_key, base_hash);
+                    }
+                }
+                Some(derived)
+            }
+        },
         Some(val) => Some(
             serde_json::from_value::<BTreeMap<String, String>>(val.clone()).map_err(|_| {
                 ServerError::validation_failed(
@@ -1299,16 +1316,51 @@ fn validate_incoming_envelope(incoming: &SimMockProjectEnvelope) -> Result<(), S
 }
 
 fn conflict_response(plan: &SyncPlan, request_id: &str) -> Response<Full<Bytes>> {
+    let (message_zh, message_en) = if plan.conflict_count > 0 && plan.pull_count > 0 {
+        (
+            format!(
+                "检测到 {} 项三路同步冲突及 {} 项未拉取远端变更，请先拉取合并或显式强制推送",
+                plan.conflict_count, plan.pull_count
+            ),
+            format!(
+                "Detected {} three-way sync conflicts and {} unpulled remote changes; pull and merge or force push",
+                plan.conflict_count, plan.pull_count
+            ),
+        )
+    } else if plan.conflict_count > 0 {
+        (
+            format!(
+                "检测到 {} 项三路同步冲突，请先解决冲突或显式强制推送",
+                plan.conflict_count
+            ),
+            format!(
+                "Detected {} three-way sync conflicts; resolve conflicts or force push",
+                plan.conflict_count
+            ),
+        )
+    } else {
+        (
+            format!(
+                "检测到 {} 项未拉取的远端变更，请先执行 sync pull 合并或显式强制推送",
+                plan.pull_count
+            ),
+            format!(
+                "Detected {} unpulled remote changes; run sync pull to merge or force push",
+                plan.pull_count
+            ),
+        )
+    };
     json_response(
         StatusCode::CONFLICT,
         &json!({
             "error": {
                 "code": "server.sync_conflict",
-                "message_zh": format!("检测到 {} 项三路同步冲突，请先解决冲突或显式强制推送", plan.conflict_count),
-                "message_en": format!("Detected {} three-way sync conflicts; resolve conflicts or force push", plan.conflict_count),
+                "message_zh": message_zh,
+                "message_en": message_en,
                 "request_id": request_id
             },
             "conflict_count": plan.conflict_count,
+            "pull_count": plan.pull_count,
             "plan": plan
         }),
     )
@@ -1586,7 +1638,7 @@ async fn sync_push_tx(
                 effective_include_local_envs,
             )
             .map_err(map_protocol_err)?;
-            if plan.conflict_count > 0 {
+            if plan.conflict_count > 0 || plan.pull_count > 0 {
                 return Ok(SyncPushTxOutcome::Conflict(Box::new(plan)));
             }
         }
