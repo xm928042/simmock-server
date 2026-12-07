@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  backend:
+    name: Rust Backend & PG16 E2E
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: simmock
+          POSTGRES_PASSWORD: simmock_test_pass
+          POSTGRES_DB: simmock_test
+        ports:
+          - 15432:5432
+        options: >-
+          --health-cmd="pg_isready -U simmock -d simmock_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend -> target
+
+      - name: Check backend targets
+        working-directory: backend
+        run: cargo check --all-targets --locked
+
+      - name: Run backend Clippy
+        working-directory: backend
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run unit & PostgreSQL 16 E2E suites
+        working-directory: backend
+        env:
+          SIMMOCK_TEST_DB_URL: postgres://simmock:simmock_test_pass@127.0.0.1:15432/simmock_test
+        run: cargo test --locked -- --test-threads=1
+
+  frontend:
+    name: Vue 3 Frontend & Guard Suites
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Typecheck Vue 3 application
+        working-directory: frontend
+        run: ./node_modules/.bin/vue-tsc --noEmit
+
+      - name: Build production bundle
+        working-directory: frontend
+        run: npm run build
+
+      - name: Run frontend verification guards
+        working-directory: frontend
+        run: |
+          node --experimental-strip-types --import ./scripts/register-guard-hook.mjs scripts/iter4a3-console.test.mts
+          node --experimental-strip-types scripts/iter4b-ai-workflow.test.mts
+          node --experimental-strip-types scripts/simmock-naming.test.mts

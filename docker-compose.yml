@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${SIMMOCK_PG_USER:-simmock}
+      POSTGRES_PASSWORD: ${SIMMOCK_PG_PASSWORD:?set SIMMOCK_PG_PASSWORD in .env}
+      POSTGRES_DB: ${SIMMOCK_PG_DB:-simmock}
+    volumes:
+      - simmock_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-simmock} -d $${POSTGRES_DB:-simmock}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  simmock-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${SIMMOCK_PORT:-8000}:8000"
+    environment:
+      DATABASE_URL: postgres://${SIMMOCK_PG_USER:-simmock}:${SIMMOCK_PG_PASSWORD:?set SIMMOCK_PG_PASSWORD in .env}@postgres:5432/${SIMMOCK_PG_DB:-simmock}
+      SIMMOCK_BIND_ADDR: 0.0.0.0:8000
+      SIMMOCK_JWT_SECRET: ${SIMMOCK_JWT_SECRET:?set SIMMOCK_JWT_SECRET in .env}
+      SIMMOCK_MASTER_KEY: ${SIMMOCK_MASTER_KEY:?set SIMMOCK_MASTER_KEY in .env}
+      SIMMOCK_STATIC_DIR: /app/static
+      SIMMOCK_SERVE_STATIC: "true"
+      RUST_LOG: ${RUST_LOG:-info}
+
+volumes:
+  simmock_pg_data:

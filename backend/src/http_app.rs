@@ -1,12 +1,14 @@
 use std::convert::Infallible;
 use std::future::Future;
+use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
-use http::header::{ALLOW, CONTENT_LENGTH, CONTENT_TYPE};
+use http::header::{ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -1099,13 +1101,240 @@ async fn route_request(
             Method::POST => ai_workflows::cancel_workflow_task(ctx, task_id).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
-        _ => Err(ServerError::not_found("路由不存在", "Route not found")),
+        _ => {
+            if !matches!(seg_refs.first().copied(), Some("api" | "mock")) {
+                if let Some(static_root) = ctx.state.config.static_dir.clone() {
+                    let method_owned = method.clone();
+                    let segments_owned = segments.clone();
+                    let req_id = ctx.request_id.clone();
+                    return tokio::task::spawn_blocking(move || {
+                        serve_static_spa(&static_root, &method_owned, &segments_owned, &req_id)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        error_response_with_request_id(
+                            ServerError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "server.static_error",
+                                "静态资源读取失败",
+                                "Failed to read static asset",
+                            ),
+                            &ctx.request_id,
+                        )
+                    });
+                }
+            }
+            Err(ServerError::not_found("路由不存在", "Route not found"))
+        }
     };
 
     match result {
         Ok(resp) => resp,
         Err(err) => error_response_with_request_id(err, &ctx.request_id),
     }
+}
+
+fn static_not_found(request_id: &str) -> Response<Full<Bytes>> {
+    error_response_with_request_id(
+        ServerError::not_found("静态资源不存在", "Static asset not found"),
+        request_id,
+    )
+}
+
+fn has_static_asset_extension(segment: &str) -> bool {
+    let Some((_stem, ext)) = segment.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "js" | "mjs"
+            | "css"
+            | "map"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "ico"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "eot"
+            | "otf"
+            | "json"
+            | "wasm"
+            | "txt"
+            | "xml"
+            | "pdf"
+            | "html"
+            | "htm"
+    )
+}
+
+fn static_content_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("otf") => "font/otf",
+        Some("eot") => "application/vnd.ms-fontobject",
+        Some("wasm") => "application/wasm",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("xml") => "application/xml; charset=utf-8",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+fn serve_static_file_response(
+    canonical_root: &Path,
+    canonical_file: &Path,
+    method: &Method,
+    request_id: &str,
+) -> Response<Full<Bytes>> {
+    let file = match std::fs::File::open(canonical_file) {
+        Ok(f) => f,
+        Err(_) => return static_not_found(request_id),
+    };
+    let mut buf = Vec::new();
+    let limit = (MAX_BLOB_BODY_BYTES as u64).saturating_add(1);
+    if file.take(limit).read_to_end(&mut buf).is_err() {
+        return static_not_found(request_id);
+    }
+    if buf.len() > MAX_BLOB_BODY_BYTES {
+        return error_response_with_request_id(
+            ServerError::payload_too_large(MAX_BLOB_BODY_BYTES),
+            request_id,
+        );
+    }
+
+    let content_type = static_content_type(canonical_file);
+    let len_str = buf.len().to_string();
+    let body = if *method == Method::HEAD {
+        Full::new(Bytes::new())
+    } else {
+        Full::new(Bytes::from(buf))
+    };
+
+    let rel = canonical_file.strip_prefix(canonical_root).ok();
+    let is_immutable_asset = rel
+        .and_then(|p| p.components().next())
+        .and_then(|c| c.as_os_str().to_str())
+        == Some("assets");
+    let is_html = matches!(
+        canonical_file.extension().and_then(|e| e.to_str()),
+        Some("html" | "htm")
+    );
+    let cache_control = if is_html {
+        "no-cache"
+    } else if is_immutable_asset {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    };
+
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    if let Ok(hv) = HeaderValue::from_str(content_type) {
+        resp.headers_mut().insert(CONTENT_TYPE, hv);
+    }
+    if let Ok(lv) = HeaderValue::from_str(&len_str) {
+        resp.headers_mut().insert(CONTENT_LENGTH, lv);
+    }
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    attach_request_id_header(&mut resp, request_id);
+    resp
+}
+
+fn serve_static_spa(
+    static_root: &Path,
+    method: &Method,
+    segments: &[String],
+    request_id: &str,
+) -> Response<Full<Bytes>> {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return method_not_allowed_response(method, "GET, HEAD", request_id);
+    }
+    for seg in segments {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains('/')
+            || seg.contains('\\')
+            || seg.contains('\0')
+            || seg.contains(':')
+        {
+            return static_not_found(request_id);
+        }
+    }
+
+    let Ok(canonical_root) = std::fs::canonicalize(static_root) else {
+        return static_not_found(request_id);
+    };
+
+    let candidate: PathBuf = if segments.is_empty() {
+        canonical_root.join("index.html")
+    } else {
+        segments
+            .iter()
+            .fold(canonical_root.clone(), |acc, seg| acc.join(seg))
+    };
+
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(_) => {
+            let Ok(canonical_target) = std::fs::canonicalize(&candidate) else {
+                return static_not_found(request_id);
+            };
+            if !canonical_target.starts_with(&canonical_root) {
+                return static_not_found(request_id);
+            }
+            if canonical_target.is_file() {
+                return serve_static_file_response(
+                    &canonical_root,
+                    &canonical_target,
+                    method,
+                    request_id,
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return static_not_found(request_id),
+    }
+
+    if segments.first().map(String::as_str) == Some("assets")
+        || segments.last().is_some_and(|s| has_static_asset_extension(s))
+    {
+        return static_not_found(request_id);
+    }
+
+    let index_candidate = canonical_root.join("index.html");
+    let Ok(canonical_index) = std::fs::canonicalize(&index_candidate) else {
+        return static_not_found(request_id);
+    };
+    if !canonical_index.starts_with(&canonical_root) || !canonical_index.is_file() {
+        return static_not_found(request_id);
+    }
+    serve_static_file_response(&canonical_root, &canonical_index, method, request_id)
 }
 
 #[cfg(test)]
@@ -1159,5 +1388,172 @@ mod tests {
 
         assert!(decode_path_segments("/api/users/..").is_err());
         assert!(decode_path_segments("/api/projects/a%2Fb").is_err());
+    }
+
+    #[tokio::test]
+    async fn static_spa_hosting_serves_assets_fallbacks_and_blocks_api_mock_and_traversal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::config::ServerConfig;
+
+        static STATIC_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = STATIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "simmock_server_static_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let assets_dir = root.join("assets");
+        std::fs::create_dir_all(&assets_dir).expect("create static assets dir");
+        std::fs::write(root.join("index.html"), "<!doctype html><html><body>SimMock</body></html>")
+            .expect("write index.html");
+        std::fs::write(assets_dir.join("app.js"), "console.log('ok');").expect("write app.js");
+
+        let outside = std::env::temp_dir().join(format!(
+            "simmock_server_static_outside_{}_{}.txt",
+            std::process::id(),
+            seq
+        ));
+        std::fs::write(&outside, "TOP_SECRET").expect("write outside file");
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&outside, assets_dir.join("leak.txt"));
+        }
+
+        let cfg = ServerConfig::new(
+            "postgres://simmock:simmock@127.0.0.1:15432/simmock_test",
+            "127.0.0.1:0",
+            "jwt-secret",
+            "master-key",
+            3600,
+            5,
+        )
+        .expect("config")
+        .with_static_dir(Some(root.clone()));
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy(&cfg.database_url)
+            .expect("lazy pool");
+        let state = AppState::new(pool, cfg);
+        let mut svc = SimMockHttpService::new(state);
+
+        // 1. Root serves index.html with no-cache
+        let req_root = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp_root = svc.call(req_root).await.unwrap();
+        assert_eq!(resp_root.status(), StatusCode::OK);
+        assert_eq!(
+            resp_root.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            resp_root.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        // 2. Asset GET & HEAD work with immutable caching and accurate Content-Length
+        let req_js = Request::builder()
+            .method(Method::GET)
+            .uri("/assets/app.js")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp_js = svc.call(req_js).await.unwrap();
+        assert_eq!(resp_js.status(), StatusCode::OK);
+        assert_eq!(
+            resp_js.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            resp_js.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        let req_head = Request::builder()
+            .method(Method::HEAD)
+            .uri("/assets/app.js")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp_head = svc.call(req_head).await.unwrap();
+        assert_eq!(resp_head.status(), StatusCode::OK);
+        assert_eq!(
+            resp_head.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some("18")
+        );
+        assert!(resp_head.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // 3. SPA client route falls back to index.html
+        let req_spa = Request::builder()
+            .method(Method::GET)
+            .uri("/projects/demo/apis")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp_spa = svc.call(req_spa).await.unwrap();
+        assert_eq!(resp_spa.status(), StatusCode::OK);
+        let spa_bytes = resp_spa.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&spa_bytes).unwrap().contains("SimMock"));
+
+        // 4. Missing asset & /api/* MUST return 404 JSON via service, and /mock* MUST return 404 JSON in route_request.
+        for missing_uri in ["/assets/missing.js", "/api/nonexistent", "/api"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(missing_uri)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = svc.call(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "uri={missing_uri}");
+            assert_eq!(
+                resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("application/json; charset=utf-8")
+            );
+        }
+        for mock_uri in ["/mock", "/mock/nonexistent"] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(mock_uri)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let (parts, _body) = req.into_parts();
+            let resp = SimMockHttpService::dispatch_parts(
+                svc.state.clone(),
+                None,
+                parts,
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "uri={mock_uri}");
+            assert_eq!(
+                resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("application/json; charset=utf-8")
+            );
+        }
+
+        // 5. Symlink escape & traversal must be blocked with 404/400, never leaked
+        #[cfg(unix)]
+        {
+            let req_leak = Request::builder()
+                .method(Method::GET)
+                .uri("/assets/leak.txt")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp_leak = svc.call(req_leak).await.unwrap();
+            assert_eq!(resp_leak.status(), StatusCode::NOT_FOUND);
+        }
+        let direct_trav = serve_static_spa(&root, &Method::GET, &["..".to_owned(), "etc".to_owned()], "r1");
+        assert_eq!(direct_trav.status(), StatusCode::NOT_FOUND);
+
+        // 6. Non-GET/HEAD method on static route returns 405 Method Not Allowed
+        let req_post = Request::builder()
+            .method(Method::POST)
+            .uri("/projects/demo")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp_post = svc.call(req_post).await.unwrap();
+        assert_eq!(resp_post.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_file(&outside);
     }
 }

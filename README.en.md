@@ -1,18 +1,16 @@
-# SimMock — Self-Hosted Dynamic API Mocking Platform
+# SimMock — Self-Hosted Dynamic API Mock & Collaboration Platform
 
-[简体中文](README.md) | English
+English | [简体中文](README.md)
 
-> **Self-Hosted Dynamic API Mocking Platform** · Programmable Templates (`$if` / `$repeat` / `$set` / `$switch` / `$raw`) · Data Bank (SQL / HTTP) · Upstream Proxy & Recording · OpenAPI 3 / 3.1 & CI CLI · 93-Locale Faker · AI Assistant
+> **Self-Hosted Multi-Protocol API Mock, Sync & Load Studio** · `minijinja` Programmable Templates (`$if` / `$repeat` / `$set` / `$switch` / `$raw`) · Data Bank (SQL / Redis) · Dual-Track Sync & Load Archive · `simmock-cli` & Pure-Rust AI Workflow Engine
 
 <p align="center">
   <img src="frontend/public/logo.svg" alt="SimMock" width="140" />
 </p>
 
-> Built from years of hands-on QA work to solve real pain points across upstream/downstream connectivity, dynamic mocking, environment isolation, and test data—delivering flexible dynamic responses that support development, testing, and team management.
+> Built from hands-on QA engineering experience to solve upstream/downstream environment coupling, dynamic mocking, dual-track environment isolation, and test data management with flexible programmatic responses.
 
-**SimMock** is an **open-source, self-hosted Web API Mocking Platform** designed for developers, QA engineers, and multi-team collaboration. It unifies **API management, multi-stub rule-based routing, a programmable template engine, live SQL/HTTP data sources (Data Bank), fallback upstream proxy & traffic recording, OpenAPI 3 & CI CLI contract gates, a global AI assistant, call logs, and team RBAC with audit trails** in one workbench.
-
-The backend runs on **FastAPI (async) + MySQL 8.0** with a **Vue 3 + TypeScript + Element Plus** frontend. Its template engine extends a **Jinja2 sandbox** with JSON directives and 93-locale Faker support, and production ships as a **single same-origin Docker container** ready for air-gapped or private intranet deployment.
+**SimMock** is an **open-source, self-hosted API Mocking and Collaboration Platform** built on a pure safe Rust backend (**`hyper 1` / `tower 0.5` + `sqlx 0.8` + PostgreSQL 16** embedding the upstream **`simmock-core`** shared kernel) and a **Vue 3 + TypeScript + Element Plus** frontend. All management routes use clean unversioned `/api/...` paths backed by **43 normalized PostgreSQL tables** (`JSONB`, `GIN`, `pg_trgm`, partial unique indexes, and monthly declarative range partitions), and production ships via a **single-container Rust + Vue 3 Docker image** with zero Python/JS sandbox dependencies.
 
 <p align="center">
   <img src="docs/showcase/assets/en/hero.gif" alt="SimMock workbench demo" width="900" />
@@ -20,22 +18,22 @@ The backend runs on **FastAPI (async) + MySQL 8.0** with a **Vue 3 + TypeScript 
 
 **Highlights:**
 
-- 🎯 **Multi-Response Rule Routing per API**: Configure multiple response templates (stubs) per endpoint with Header / Query / Path / Body match conditions (equals, regex, existence; `all` / `any` match modes), priority ordering, and default fallback—plus fixed/random/weak-network latency simulation (800–3000ms) and binary/image asset responses
-- ⚡ **Programmable Template Engine + 93-Locale Faker**: Jinja2 sandbox extended with `$if / $repeat / $set / $switch / $raw` directives, 30+ built-in functions, and full Faker locales (e.g., `${faker_zh.name()}`, `${faker.mobile()}`), supporting Python arithmetic/expressions on generated values (`${random_int(1, 100) - 1}`) and cross-API upstream chaining (`${upstream.api[id].body.*}`)
-- 🧩 **Data Bank (SQL / HTTP) & Pre/Post Steps**: Connect real MySQL / PostgreSQL / SQLite / HTTP upstream sources (read-only by default; self-hosted sources can opt into writes) and inject query results via `${vars.interface.*}` / `${vars.global.*}` or pre/post execution steps
-- 🔀 **Fallback Upstream Proxy & Traffic Recording**: Set an upstream `base_url` to proxy unmatched requests to a real backend for gradual migration; enable automatic miss recording or one-click "Record as template" directly from call logs
-- 📜 **OpenAPI 3 / 3.1 Import/Export & CI Contract CLI**: Bidirectional native JSON and OpenAPI 3/3.1 import/export (`rename / skip / overwrite` conflict strategies) plus `python -m app.cli openapi export / import / lint / diff` for CI contract gating
-- 🤖 **Global AI Assistant**: OpenAI-compatible multi-provider setup with automatic reasoning-switch detection; chat-driven template generation/repair, selection editing, vision-to-template from screenshots, Data Bank SQL/HTTP generation, and call-log anomaly / P95-P99 latency diagnostics
-- 🛡️ **Team Governance, Audit & Security**: 6-tier RBAC roles, 50-version snapshots with field-level diff/rollback, comments, optimistic locking (`ETag`/`If-Match`), audit logs with restore, Prometheus `/metrics`, unified outbound SSRF protection (denylist-first private/reserved blocking + IP pinning against DNS rebinding), `secret_box` encryption, and render guardrails
+- 🎯 **Multi-Response Rule Routing per API**: Configure multiple response templates (stubs) per endpoint with Header / Query / Path / Body condition matching (equals, regex, existence; `all` / `any` modes), priority ordering, default fallback, weak-network latency simulation, and content-addressed asset responses.
+- ⚡ **Pure-Rust Programmable Template Engine + 12-Locale Faker (`simmock-core`)**: Sandboxed `minijinja` evaluation with `$if / $repeat / $set / $switch / $raw` directives, 30+ built-in helpers, native arithmetic (`${random_int(1, 100) - 1}`), checksum-valid Chinese identity/financial generators, and 12 embedded locales (`${faker_zh.name()}`, `${faker.mobile()}`), with zero JS or Python runtime.
+- 🧩 **Managed Data Bank (MySQL / PostgreSQL / SQLite / Redis) & Pre/Post Steps**: Connect external SQL and Redis data sources (enforcing lexical read-only gates by default and `ServerStrictPolicy` SSRF/DNS-rebinding protection; application storage itself strictly uses PostgreSQL 16) plus `super_admin` server-managed presets (`<server-managed>` placeholders) and three-scope variables (`${vars.*}`).
+- 🔀 **Single-Port Multi-Protocol Mock Gateway & Dual-Track Sync**: Mounts HTTP, GraphQL, SSE, and WebSocket on `/mock/{project_code}/{*sub_path}` (plus HTTP/2 gRPC multi-project routing via `x-simmock-project` metadata or `<project_code>.grpc.<domain>`), strict CORS origin allowlists (rejecting `*`), policy-guarded fallback proxy & miss recording, monthly partitioned call logs, dual-track (`local`/`server`) three-way sync (`/api/projects/{ref}/sync/pull|push`), and lossless `HdrHistogram` V2/zlib load report trend archiving.
+- 📜 **Multi-Format Contract Importers & Distributed `simmock-cli`**: Native project JSON, Postman, OpenAPI 3 / Swagger, cURL, HAR, and `.proto` import/export paired with `simmock-cli` (`validate`, `mock`, `run`, `load --remote-workers --push-server`, `worker --grpc-listen`, `sync`) for CI gates and multi-node load clusters.
+- 🤖 **Pure-Rust AI Assistant & Multi-Step Workflow Engine**: OpenAI-compatible provider management (`HKDF+AES-256-GCM` encryption + `ServerStrictPolicy`), fail-closed user permission toggles, context trimming, 10 MiB raster-only multimodal uploads (SVG blocked), SSE streaming, replay-resistant single-use Confirm Tokens, and two-stage DAG Workflow orchestration (`plan` / `clarifications` / 4-digest approval / `active_effect_id` scope locks / reconcile / replan / strict LIFO `scope_epoch` undo) with interactive `AiWorkflowView` console.
+- 🛡️ **Team Governance & Cryptographic Security**: `super_admin` platform governance + 4-tier project RBAC (`viewer < member < admin < owner`), single-display `smp_` project tokens, RFC 9106 `Argon2id`, `HKDF-SHA256 + AES-256-GCM` AAD encryption, HS256 JWT session revocation (`token_version`), advisory concurrency locks, and recursive secret scrubbing across audit logs and traces.
 
 ---
 
 ## Table of Contents
 
 1. [10-Second Template Tour](#10-second-template-tour)
-2. [What it does](#what-it-does)
+2. [Capabilities Overview](#capabilities-overview)
 3. [Quickstart](#quickstart)
-4. [UI tour](#ui-tour)
+4. [UI Tour](#ui-tour)
 5. [Architecture](#architecture)
 6. [Documentation](#documentation)
 7. [License](#license)
@@ -44,7 +42,7 @@ The backend runs on **FastAPI (async) + MySQL 8.0** with a **Vue 3 + TypeScript 
 
 ## 10-Second Template Tour
 
-### 1. Request-Driven Dynamic Rendering (Locals, Random Arithmetic, 93-Locale Faker, Loops & Conditions)
+### 1. Request-Driven Dynamic Rendering (Locals, Arithmetic, Embedded Faker, Loops & Conditions)
 
 **1. Request** (project `demo`, endpoint `/orders/preview`):
 
@@ -52,7 +50,7 @@ The backend runs on **FastAPI (async) + MySQL 8.0** with a **Vue 3 + TypeScript 
 curl 'http://localhost:8000/mock/demo/orders/preview?vip=1'
 ```
 
-**2. Response template** (combines `$set`, `${raw_score - 1}`, multi-locale Faker, `$repeat`, `$if`, and `default()` for optional query params):
+**2. Response template** (combines `$set`, `${raw_score - 1}`, embedded Faker, `$repeat`, `$if`, and `default()`):
 
 ```json
 {
@@ -64,8 +62,8 @@ curl 'http://localhost:8000/mock/demo/orders/preview?vip=1'
   "score_adjusted": "${raw_score - 1}",
   "user": {
     "id": "${snowflake()}",
-    "name": "${faker('en_US').name()}",
-    "phone": "${faker('en_US').phone_number()}"
+    "name": "${faker_zh.name()}",
+    "mobile": "${faker.mobile()}"
   },
   "items": [
     "${repeat(count)}",
@@ -82,7 +80,7 @@ curl 'http://localhost:8000/mock/demo/orders/preview?vip=1'
 }
 ```
 
-**3. Live preview / actual response** (assuming `vars.global.env="staging"`, `count=2`, and `raw_score=95`):
+**3. Live response** (assuming `vars.global.env="staging"`, `count=2`, and `raw_score=95`):
 
 ```json
 {
@@ -90,8 +88,8 @@ curl 'http://localhost:8000/mock/demo/orders/preview?vip=1'
   "score_adjusted": 94,
   "user": {
     "id": 807271079524433921,
-    "name": "Sarah Miller",
-    "phone": "555-019-2834"
+    "name": "刘丹",
+    "mobile": "17615514495"
   },
   "items": [
     { "seq": 1, "sku": "9c570f8a" },
@@ -101,221 +99,83 @@ curl 'http://localhost:8000/mock/demo/orders/preview?vip=1'
 }
 ```
 
-> Without `?vip=1`, `vip_notice` switches to `"Standard lane"`; every request re-evaluates random values, Snowflake IDs, Faker fields, and the `items` count.
-
 ---
 
-### 2. Cross-API Upstream Response Chaining (Stateful via `X-Mock-Session`)
+## Capabilities Overview
 
-**1. Call API A first (create order, `id=12`)**:
-
-```bash
-curl -H 'X-Mock-Session: s-1001' 'http://localhost:8000/mock/demo/orders/create'
-```
-
-API A template:
-
-```json
-{
-  "order_id": "${uuid_short()}",
-  "pay_status": "${random_choice(['paid', 'unpaid'])}",
-  "amount": "${random_int(10, 99)}"
-}
-```
-
-Suppose API A returns:
-
-```json
-{
-  "order_id": "a93e71b2",
-  "pay_status": "paid",
-  "amount": 68
-}
-```
-
-**2. Call API B with the same `X-Mock-Session` (query order status, `id=13`)**:
-
-```bash
-curl -H 'X-Mock-Session: s-1001' 'http://localhost:8000/mock/demo/orders/status'
-```
-
-API B template (reads API A's actual response in the same session and branches accordingly):
-
-```json
-{
-  "$if": "default(upstream.api[12].body.pay_status, '') == 'paid'",
-  "$then": {
-    "code": 0,
-    "order_id": "${upstream.api[12].body.order_id}",
-    "upstream_http_status": "${upstream.api[12].status}",
-    "paid": true
-  },
-  "$else": {
-    "code": 404,
-    "order_id": "${default(upstream.api[12].body.order_id, '')}",
-    "paid": false
-  }
-}
-```
-
-**3. API B actual response**:
-
-```json
-{
-  "code": 0,
-  "order_id": "a93e71b2",
-  "upstream_http_status": 200,
-  "paid": true
-}
-```
-
-> If API A randomly returned `"unpaid"`, API B takes `$else` and returns `{"code": 404, "order_id": "a93e71b2", "paid": false}`. If API A has not been called yet, `default()` falls back `order_id` to `""` without raising an error.
-
----
-
-## What it does
-
-| Capability | What you get | Manual |
-|------------|--------------|--------|
-| **API mocking & multi-stub routing** | Project → directory → API → multiple stubs; Header / Query / Path / Body match conditions (equals, regex, existence; `all`/`any`), priority routing & default fallback | [§4](docs/user-manual.en.md#4-apis-and-templates-api-and-stubs) · [§5](docs/user-manual.en.md#5-match-conditions-match-conditions) |
-| **Fallback proxy & recording** | Forward unmatched requests to a real upstream `base_url` for gradual mocking; auto-record misses or convert any call log into a default stub | [§4.5](docs/user-manual.en.md#45-fallback-upstream-proxy-and-recording-fallback-upstream) |
-| **Programmable templates & Faker** | Jinja2 sandbox + `$if / $repeat / $set / $switch / $raw` JSON directives + 30+ built-in functions + 93-locale Faker + Python expressions | [§7](docs/user-manual.en.md#7-template-syntax-template-syntax) · [§8](docs/user-manual.en.md#8-built-in-function-library-functions) |
-| **Cross-API chaining & pre/post steps** | Reference prior API responses via `${upstream.api[id].*}` in the same session; execute pre/post SQL or HTTP steps per response | [§7.9b](docs/user-manual.en.md#79b-upstream-response-references-upstream-response) |
-| **Data bank & variables** | SQL / HTTP operation assets (read-only by default; opt-in writes for self-hosted sources) plus interface and global variables (`${vars.*}`) | [§7.9](docs/user-manual.en.md#79-variables-and-data-bank-data-bank) |
-| **OpenAPI 3 & CI CLI** | Native JSON and OpenAPI 3/3.1 import/export (`rename/skip/overwrite`); `python -m app.cli openapi export / import / lint / diff` for CI gates | [§17](docs/user-manual.en.md#17-import-and-export-port) · [§22](docs/user-manual.en.md#22-command-line-openapi--ci-cli-openapi) |
-| **Latency & binary assets** | Fixed, ranged random, and weak-network latency profiles (800–3000ms); inline image and attachment responses from the asset library | [§7.12](docs/user-manual.en.md#712-latency-simulation-delay) · [§7.13](docs/user-manual.en.md#713-asset-library-and-asset-responses-assets) |
-| **Global AI assistant** | OpenAI-compatible multi-provider config with reasoning-switch probing; template generation/repair, selection edits, screenshot-to-template, SQL/HTTP generation, log & P95/P99 triage | [§23](docs/user-manual.en.md#23-ai-assistant-ai-assistant) |
-| **Collaboration, RBAC & audit** | 6-tier RBAC roles, 50-version snapshots with diff/rollback, comments, optimistic locking (`If-Match` / `ETag`), audit logs with restore | [§4.7](docs/user-manual.en.md#47-collaboration-comments-version-diff-and-optimistic-locking-collaboration) · [§16](docs/user-manual.en.md#16-members-and-permissions-members) · [§18](docs/user-manual.en.md#18-audit-log-and-change-history-audit) |
-| **Try It & observability** | Smart-prefilled Try It drawer with 4 body formats; full request/response call logs, matched-rule tracing & Prometheus `/metrics` | [§9](docs/user-manual.en.md#9-try-it-drawer-try-runner) · [§10](docs/user-manual.en.md#10-call-logs-log-rules) |
-| **Security & render guardrails** | bcrypt, JWT, login rate limiting, `secret_box` encryption, unified outbound SSRF protection (IP pinning against DNS rebinding), repeat/depth/timeout limits | [§13](docs/user-manual.en.md#13-ssrf-and-security-safety) |
-| **Single-container deployment** | `./dev-start.sh` for local dev; production ships as one same-origin Docker image (`port 80`) with `./pack-for-offline.sh` air-gap export | [DEPLOY.en.md](DEPLOY.en.md) |
+| Module | Capabilities | Manual |
+|---|---|---|
+| **Multi-Stub Routing** | Project -> Directory -> API -> Multiple Stubs; Header / Query / Path / Body condition matching (`all` / `any`), priority, default fallback | [§4](docs/user-manual.en.md#4-api-and-stubs) · [§5](docs/user-manual.en.md#5-match-conditions) |
+| **Upstream Proxy & Recording** | Forward misses via upstream `base_url`; automatic miss recording & one-click stub promotion (protected by `ServerStrictPolicy`) | [§4.5](docs/user-manual.en.md#45-fallback-upstream) |
+| **Rust Template Engine & Faker** | Sandboxed `minijinja` + `$if / $repeat / $set / $switch / $raw` directives + 30+ helpers + checksum-valid CN & 12-locale Faker | [§7](docs/user-manual.en.md#7-template-syntax) · [§8](docs/user-manual.en.md#8-functions) |
+| **Data Bank & Steps** | Pre/post execution steps against MySQL / PostgreSQL / SQLite / Redis + HTTP with lexical write gates and `${vars.*}` binding | [§7.9](docs/user-manual.en.md#79-variables-and-data-bank) |
+| **Multi-Format Contracts & CLI** | Native JSON, Postman, OpenAPI 3/Swagger, cURL, HAR, `.proto`; distributed `simmock-cli` (`validate` / `load --remote-workers` / `sync`) | [§17](docs/user-manual.en.md#17-import-and-export) · [§22](docs/user-manual.en.md#22-cli-openapi) |
+| **AI Assistant & Workflow Engine** | Multi-provider chat, replay-protected Confirm Tokens, and DAG Workflows with 4-digest approvals, scope locks & LIFO undo | [§23](docs/user-manual.en.md#23-ai-assistant) |
+| **Collaboration, Sync & Load** | `super_admin` + 4-tier RBAC, `smp_` tokens, 43-table PG16 schema, dual-track sync (`/sync/pull` · `/sync/push` · 32 MiB blobs), lossless HdrHistogram trends | [§16](docs/user-manual.en.md#16-members) · [§18](docs/user-manual.en.md#18-audit-logs) |
+| **Container & Compose Delivery** | Multi-stage Rust + Vue 3 SPA image (`SIMMOCK_STATIC_DIR`), `/api/health/ready`, and `docker compose up -d` | [DEPLOY.en.md](DEPLOY.en.md) |
 
 ---
 
 ## Quickstart
 
-### Local Development
-
-> **Fastest path**: with Docker, Python 3.13 and Node 22.18+ installed, `./dev-start.sh` starts MySQL, the backend (:8000) and the frontend (:5173) in one go.
+### Option 1: Docker Compose (Recommended)
 
 ```bash
-./dev-start.sh
-# frontend http://localhost:5173  backend http://localhost:8000  login admin / admin123
+cp .env.example .env
+# Edit .env with strong PostgreSQL credentials and `openssl rand -hex 32` values for SIMMOCK_JWT_SECRET / SIMMOCK_MASTER_KEY
+docker compose up -d --build
+
+# Verify readiness and initialize the first super_admin account (empty DB only)
+curl -f http://127.0.0.1:8000/api/health/ready
+curl -sSf -X POST http://127.0.0.1:8000/api/auth/setup \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"YourStrongPassword!2026"}'
 ```
 
-| Service | Address | Notes |
-|---------|---------|-------|
-| Frontend | `http://localhost:5173` | Vue 3 + Vite workbench (Vite proxies `/api` to the backend) |
-| Backend | `http://localhost:8000` | FastAPI, `/docs` serves the generated API reference |
-| MySQL | `127.0.0.1:13306` | container `simmock-mysql`, database `simmock` / `mockuser` / `mockpass` |
-
-### Production Deployment (Docker)
-
-Production packages the frontend dist, backend API, and mock engine into a single same-origin container exposing port `80` (requires **MySQL 8.0+**):
-
-1. **Create the database and initialize the schema** ([simmock_schema.sql](simmock_schema.sql) includes `DROP TABLE` and is for fresh initialization only; it creates 41 `simmock_*` tables and seeds `admin` / `admin123`):
+### Option 2: Local Development & PostgreSQL 16 Verification
 
 ```bash
-mysql -h <MySQL-IP> -P 3306 -u <user> -p -e \
-  "CREATE DATABASE IF NOT EXISTS simmock CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-mysql -h <MySQL-IP> -P 3306 -u <user> -p simmock < simmock_schema.sql
+# 1. Start PostgreSQL 16 test instance
+docker run -d --name simmock-pg-test \
+  -e POSTGRES_USER=simmock \
+  -e POSTGRES_PASSWORD=simmock_test_pass \
+  -e POSTGRES_DB=simmock_test \
+  -p 127.0.0.1:15432:5432 \
+  postgres:16
+
+# 2. Check, run PG16 E2E suites, Clippy, and launch backend
+cd backend
+export SIMMOCK_DATABASE_URL="postgres://simmock:simmock_test_pass@127.0.0.1:15432/simmock_test"
+export SIMMOCK_JWT_SECRET="replace-with-random-jwt-secret"
+export SIMMOCK_MASTER_KEY="replace-with-random-master-key"
+
+SIMMOCK_TEST_DB_URL="$SIMMOCK_DATABASE_URL" cargo test --locked -- --test-threads=1
+cargo clippy --locked --all-targets -- -D warnings
+cargo run --locked
 ```
-
-2. **Create a read-only database connection file** (keeps credentials out of `docker inspect`):
-
-```bash
-mkdir -p /opt/simmock/secrets
-echo 'mysql+aiomysql://mockuser:your-password@<MySQL-IP>:3306/simmock' > /opt/simmock/secrets/db_url
-chmod 600 /opt/simmock/secrets/db_url
-```
-
-3. **Build the image and start the container**:
-
-```bash
-docker build -t simmock-platform:latest .
-docker run -d \
-  --name simmock-app \
-  --restart unless-stopped \
-  -p 80:80 \
-  -v simmock-data:/app/data \
-  -v /opt/simmock/secrets/db_url:/app/secrets/db_url:ro \
-  -e SIMMOCK_DB_URL_FILE=/app/secrets/db_url \
-  simmock-platform:latest
-```
-
-4. **Verify readiness and sign in**:
-
-```bash
-curl -f http://localhost/api/v1/health/ready
-```
-
-Open `http://<server-ip>`, sign in as `admin` / `admin123`, and change the password immediately.
-
-> For air-gapped environments, run `./pack-for-offline.sh [amd64|arm64]` to export an offline archive; see [DEPLOY.en.md](DEPLOY.en.md) for TLS/HTTPS, encryption keys, and full operations guidance.
-
----
-
-## UI tour
-
-Recorded from the running system (English UI, data from the showcase project):
-
-**Dynamic templates: `$repeat` / `$if` / variables**
-
-<p align="center">
-  <img src="docs/showcase/assets/en/template.gif" alt="Dynamic templates: $repeat / $if / variables" width="880" />
-</p>
-
-**Send a request, inspect the response and log**
-
-<p align="center">
-  <img src="docs/showcase/assets/en/try-log.gif" alt="Try runner and call logs" width="880" />
-</p>
-
-**Data bank: SQL queries and reusable variables**
-
-<p align="center">
-  <img src="docs/showcase/assets/en/databank.gif" alt="Data bank: SQL queries and reusable variables" width="880" />
-</p>
-
-| APIs & template matching | Call logs |
-|---|---|
-| ![APIs and template matching](docs/showcase/assets/en/shots/shot-api-stub.png) | ![Call logs](docs/showcase/assets/en/shots/shot-logs.png) |
-
-| AI assistant | Projects |
-|---|---|
-| ![AI template assistant](docs/showcase/assets/en/shots/shot-ai.png) | ![Projects](docs/showcase/assets/en/shots/shot-projects.png) |
-
-| Template editor and live preview | Data bank and variables |
-|---|---|
-| ![Template editor and live preview](docs/showcase/assets/en/shots/shot-template.png) | ![Data bank and variables](docs/showcase/assets/en/shots/shot-databank.png) |
-
-> Assets are recorded and generated from the real system by `scripts/showcase/run.sh`; see
-> [docs/showcase/README.md](docs/showcase/README.md) to re-run them.
 
 ---
 
 ## Architecture
 
 | Layer | Technology |
-|-------|------------|
-| Backend | FastAPI (Python 3.13) · SQLAlchemy 2.x (async) |
-| Database | MySQL 8.0 (production and tests, the only dialect) |
-| Frontend | Vue 3 + TypeScript + Vite + Element Plus |
-| Template engine | Jinja2 sandbox + custom JSON directive extensions + 93-locale Faker |
-| Container | Docker (single container: frontend dist + backend + mock engine + uvicorn) |
+|---|---|
+| Backend Server | Pure safe Rust (`hyper 1` + `tower 0.5` + `sqlx 0.8`, `#![forbid(unsafe_code)]`), embedding upstream `simmock-core` |
+| Database | **PostgreSQL 16** (strict single dialect: `pg_trgm`, `JSONB` + `GIN`, partial unique indexes, monthly partitions + `sqlx::migrate!`) |
+| Cryptography & Auth | RFC 9106 `Argon2id` · `HKDF-SHA256 + AES-256-GCM` (`smenc:` + AAD) · HS256 JWT (`token_version`) · `smp_` project tokens |
+| Frontend Workbench | Vue 3 + TypeScript + Vite + Element Plus (unversioned `/api/...` routes, same-origin static SPA or `http://localhost:5173` dev) |
 
 ---
 
 ## Documentation
 
-- Chinese README: [README.md](README.md)
-- English user manual (23 chapters): [docs/user-manual.en.md](docs/user-manual.en.md)
-- Chinese user manual (23 chapters): [docs/user-manual.md](docs/user-manual.md)
-- Production deployment guide: [DEPLOY.en.md](DEPLOY.en.md) · [简体中文](DEPLOY.md)
-- Database architecture & schema guide: [docs/database.en.md](docs/database.en.md) · [简体中文](docs/database.md)
+- Simplified Chinese README: [README.md](README.md)
+- User Manual (23 Chapters): [docs/user-manual.en.md](docs/user-manual.en.md) · [简体中文](docs/user-manual.md)
+- Deployment Guide: [DEPLOY.en.md](DEPLOY.en.md) · [简体中文](DEPLOY.md)
+- Database Architecture: [docs/database.en.md](docs/database.en.md) · [简体中文](docs/database.md)
 
 ---
 
 ## License
 
-This project is licensed under the [Apache License 2.0](LICENSE).
+Released under the [Apache License 2.0](LICENSE).

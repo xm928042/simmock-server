@@ -47,6 +47,8 @@
 | `SIMMOCK_JWT_SECRET` | HS256 JWT 签名密钥 | **必填**，非空高熵密钥 |
 | `SIMMOCK_MASTER_KEY` | HKDF 主加密密钥 | **必填**，非空高熵密钥 |
 | `SIMMOCK_BIND_ADDR` | HTTP 监听地址 | `0.0.0.0:8000` |
+| `SIMMOCK_STATIC_DIR` | Vue 3 前端构建产物 (`dist/`) 只读托管目录（可选） | 未设置（容器默认 `/app/static`） |
+| `SIMMOCK_SERVE_STATIC` | 是否启用静态 SPA 托管 | `true`（设为 `false`/`0` 关闭） |
 | `SIMMOCK_JWT_TTL_SECS` | JWT 有效期（秒） | `86400` |
 | `SIMMOCK_MAX_DB_CONNECTIONS` | SQLx 连接池上限 | `20` |
 | `RUST_LOG` | 日志过滤指令 | `info` |

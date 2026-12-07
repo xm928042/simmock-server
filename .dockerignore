@@ -1,59 +1,32 @@
-# Python
-__pycache__/
-*.pyc
-*.pyo
-*.egg-info/
-.pytest_cache/
-.coverage
-htmlcov/
-backend/.venv/
-.venv/
-backend/*.db
+# Rust build artifacts & local DB state
+backend/target/
 backend/.env
-backend/.pytest_cache/
-backend/.ruff_cache/
-backend/.local/
-backend/simmock.egg-info/
-backend/tests/
-backend/benchmark/
+backend/*.db
 
-# 前端
+# Node / Vite frontend build outputs
 frontend/node_modules/
 frontend/dist/
 frontend/scripts/
 frontend/test-results/
 frontend/playwright-report/
-frontend/src/**/*.vue.js
-frontend/src/api/*.js
-frontend/src/views/*.js
-frontend/src/stores/*.js
-frontend/src/components/*.js
-frontend/src/router.js
-frontend/src/main.js
 
-# 通用与非运行时目录（保持构建上下文精简，避免把本地截图/密钥/演示视频打进上下文）
+# Non-runtime docs, media, and workspace metadata
+.git/
+.gitignore
+.github/
 .DS_Store
 .idea/
 .vscode/
-.git/
-.gitignore
-.worktrees/
-.claude/
-.ruff_cache/
-scripts/
+.env
+.env.*
 docs/showcase/
 docs/audit/
 *.png
-db_url
+*.log
+*.tar.gz
+AGENTS.md
 simmock_schema.sql
 README.md
 README.en.md
 DEPLOY.md
 DEPLOY.en.md
-AGENTS.md
-DESIGN.md
-PRODUCT.md
-pack-for-offline.sh
-dev-start.sh
-simmock-platform-*.tar.gz
-*.tar.gz

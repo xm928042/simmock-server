@@ -25,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(bind_addr = %cfg.bind_addr, "SimMock Server listening");
 
     let state = AppState::new(pool, cfg);
-    let shutdown = tokio::signal::ctrl_c();
+    let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
 
     loop {
@@ -63,4 +63,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     state.pool.close().await;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

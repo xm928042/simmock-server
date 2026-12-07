@@ -24,7 +24,7 @@
 - ⚡ **纯 Rust 可编程模板引擎 + 多语种 Faker（`simmock-core`）**：基于 `minijinja` 沙箱扩展 `$if / $repeat / $set / $switch / $raw` JSON 指令与 30+ 内置函数，支持 `${random_int(1, 100) - 1}` 等原生沙箱表达式、中文真校验位生成与 12 主流语种内嵌 Faker（如 `${faker_zh.name()}`、`${faker.mobile()}`），彻底零 JS/Python 解释器依赖
 - 🧩 **数据银行（MySQL / PG / SQLite / Redis）与前后置步骤**：直接连接外部数据库与 Redis 数据源执行只读/显式授权操作（服务自身存储坚守 PostgreSQL 16 唯一方言），支持 `super_admin` 系统预设数据源托管（项目只读脱敏占位 `<server-managed>` + 用户级授权）、三域加密变量与 `${vars.*}` 上下文联动；默认通过 `ServerStrictPolicy` 严格防御 SSRF / DNS Rebinding
 - 🔀 **单端口全协议 Mock 网关、透传录制与双轨三路同步**：提供免用户 JWT 的 `/mock/{project_code}/{*sub_path}`（HTTP / GraphQL / SSE / WebSocket）与 HTTP/2 gRPC 多项目路由（原生识别 `x-simmock-project` Metadata 与 `<project_code>.grpc.<domain>` Authority），支持项目精确 CORS 白名单（禁 `*`）、受 `ServerStrictPolicy` 保护的上游 `base_url` 反向代理与自动录制、按月分区的脱敏请求日志，以及对接 SimMock Desktop / `simmock-cli` 的双轨三路哈希双向同步（`/api/projects/{ref}/sync/pull|push`）与月度压测报告无损趋势归档
-- 📜 **多格式契约导入导出 & `simmock-cli` 门禁**：内置 `simmock-protocol` 原生项目契约、Postman、OpenAPI 3 / Swagger、cURL、HAR、`.proto` 导入导出，配套 `simmock-cli`（`validate` / `mock` / `run` / `load --push-server` / `sync`）接入 CI 门禁
+- 📜 **多格式契约导入导出 & `simmock-cli` 分布式压测**：内置 `simmock-protocol` 原生项目契约、Postman、OpenAPI 3 / Swagger、cURL、HAR、`.proto` 导入导出，配套 `simmock-cli`（`validate` / `mock` / `run` / `load --remote-workers --push-server` / `worker --grpc-listen` / `sync`）接入 CI 门禁与多机集群压测
 - 🤖 **纯 Rust AI 助手与多步工作流引擎（`PRD-04B`）**：提供 OpenAI 兼容多供应商接入（`openai_chat` / `openai_responses`，`HKDF+AES-256-GCM` 密文保护与 `ServerStrictPolicy` 出站守卫）、Fail-Closed 用户权限开关与授权偏好、上下文预算裁剪、10 MiB 多模态安全光栅图片（拒绝 SVG）、SSE 流式对话、绑定 `user_id + conversation_id + SHA-256` 的单次防重放 Confirm Token 与一跳撤回，以及两阶段大纲规划 / 澄清 / 4-Digest 审批绑定 / 作用域锁（`active_effect_id`） / Ambiguous Reconcile + Generation 递增 / 严格 LIFO Epoch 撤回与 `AiWorkflowView` 交互控制台
 - 🛡️ **团队协作、RBAC 与密码学安全底座**：`super_admin` 平台超管与 4 级项目 RBAC（`viewer < member < admin < owner`）、`smp_` 项目令牌（仅创建返回一次明文）、RFC 9106 `Argon2id`、`HKDF-SHA256 + AES-256-GCM` AAD 密文加密、HS256 JWT 会话版本吊销、防并发建议锁及审计日志脱敏（已在本阶段完成并实测验证）
 
@@ -184,17 +184,33 @@ curl -H 'X-Mock-Session: s-1001' 'http://localhost:8000/mock/demo/orders/status'
 | **数据银行与变量体系** | 外部数据源只读/受控操作与全局/接口/场景三级唯一作用域变量（`${vars.interface.*}` / `${vars.global.*}`） | [§7.9](docs/user-manual.md#79-变量与数据银行data-bank) |
 | **多协议契约与 `simmock-cli`** | 原生项目 JSON、Postman、OpenAPI 3/Swagger、`.proto` 转换；配套 `simmock-cli` 执行 `validate / sync / load` | [§17](docs/user-manual.md#17-导入与导出port) · [§22](docs/user-manual.md#22-命令行openapi--cicli-openapi) |
 | **延迟模拟与资源库响应** | 固定延迟 / 区间随机 / 弱网模拟；内容寻址资源库内联图片与二进制附件响应 | [§7.12](docs/user-manual.md#712-延迟模拟delay) · [§7.13](docs/user-manual.md#713-资源库与资源响应assets) |
-| **全局 AI 工作流引擎** | OpenAI 兼容多供应商、多步规划器（Planner/Reconcile/Replan）、Confirm Token 审批绑定与副作用撤回（后续迭代接入） | [§23](docs/user-manual.md#23-ai-助手ai-assistant) |
+| **全局 AI 工作流引擎** | OpenAI 兼容多供应商、多步规划器（Planner/Reconcile/Replan）、4-Digest 审批绑定与 LIFO 副作用撤回 | [§23](docs/user-manual.md#23-ai-助手ai-assistant) |
 | **团队协作、双轨同步与审计** | `super_admin` 与 4 级项目角色（`viewer < member < admin < owner`）、`smp_` 令牌、43 表持久化底座、双轨环境管理、桌面端/`simmock-cli` 双向同步（`/sync/pull` · `/sync/push` · 32 MiB `assets/blobs`）与操作审计日志脱敏 | [§4.7](docs/user-manual.md#47-协作评论版本-diff-与乐观锁collaboration) · [§16](docs/user-manual.md#16-成员与权限members) · [§18](docs/user-manual.md#18-审计日志与变更历史audit) |
 | **试一试、压测归档与可观测性** | 分区化请求日志（`PARTITION BY RANGE (created_at)`）、`pg_trgm` 检索、三段式场景与压测计划控制台，以及月度分区压测报告归档与无损 HdrHistogram V2/zlib 趋势聚合（`p50/p95/p99`） | [§9](docs/user-manual.md#9-试一试抽屉try-runner) · [§10](docs/user-manual.md#10-调用日志log-rules) |
 | **安全与渲染护栏** | RFC 9106 Argon2id、HKDF+AES-256-GCM AAD 密文、HS256 JWT 会话版本吊销、`smp_` 项目令牌与审计脱敏；出站 SSRF 防护与渲染超时/深度护栏 | [§13](docs/user-manual.md#13-ssrf-与安全safety) |
-| **PostgreSQL 16 单一真源部署** | 本地 Docker `postgres:16` + Rust 后端 `sqlx::migrate!` 自动建表；独立多架构镜像打包留待发布加固阶段收敛 | [DEPLOY.md](DEPLOY.md) |
+| **PostgreSQL 16 容器化部署** | 纯 Rust + Vue 3 SPA 多阶段 Docker 镜像与 `docker compose up -d`（PostgreSQL 16 + `sqlx::migrate!` 自动建表 + `/api/health/ready` 探针） | [DEPLOY.md](DEPLOY.md) |
 
 ---
 
 ## 快速开始
 
-### 本地开发与测试（Rust 后端 + PostgreSQL 16）
+### 方式一：Docker Compose 一键部署（推荐）
+
+```bash
+cp .env.example .env
+# 编辑 .env，填写高强度 PostgreSQL 密码与 openssl rand -hex 32 生成的 SIMMOCK_JWT_SECRET / SIMMOCK_MASTER_KEY
+docker compose up -d --build
+
+# 等待就绪探针通过后，初始化平台首个超级管理员（无默认硬编码密码，仅空库可安全执行一次）
+curl -f http://127.0.0.1:8000/api/health/ready
+curl -sSf -X POST http://127.0.0.1:8000/api/auth/setup \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"YourStrongPassword!2026"}'
+```
+
+更多生产配置与反代规范详见 [DEPLOY.md](DEPLOY.md)。
+
+### 方式二：本地开发与测试（Rust 后端 + PostgreSQL 16）
 
 > **PostgreSQL 唯一方言**：`simmock-server` 应用自身持久化与测试仅支持 **PostgreSQL 16+**（强制校验证明连接串为 `postgres://` 或 `postgresql://`）。
 

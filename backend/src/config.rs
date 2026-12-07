@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 
 use url::Url;
 
@@ -22,6 +23,7 @@ pub struct ServerConfig {
     pub master_key: String,
     pub jwt_ttl_secs: u64,
     pub max_db_connections: u32,
+    pub static_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -33,6 +35,7 @@ impl fmt::Debug for ServerConfig {
             .field("master_key", &"[REDACTED]")
             .field("jwt_ttl_secs", &self.jwt_ttl_secs)
             .field("max_db_connections", &self.max_db_connections)
+            .field("static_dir", &self.static_dir)
             .finish()
     }
 }
@@ -147,7 +150,15 @@ impl ServerConfig {
             master_key,
             jwt_ttl_secs,
             max_db_connections,
+            static_dir: None,
         })
+    }
+
+    /// Configures an optional static directory for hosting built Vue SPA assets.
+    #[must_use]
+    pub fn with_static_dir(mut self, static_dir: impl Into<Option<PathBuf>>) -> Self {
+        self.static_dir = static_dir.into();
+        self
     }
 
     /// Loads configuration from process environment variables.
@@ -200,6 +211,20 @@ impl ServerConfig {
             _ => DEFAULT_MAX_DB_CONNECTIONS,
         };
 
+        let serve_static_enabled = std::env::var("SIMMOCK_SERVE_STATIC")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+            .unwrap_or(true);
+        let static_dir = if serve_static_enabled {
+            std::env::var("SIMMOCK_STATIC_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+
         Self::new(
             database_url,
             bind_addr,
@@ -208,6 +233,7 @@ impl ServerConfig {
             jwt_ttl_secs,
             max_db_connections,
         )
+        .map(|cfg| cfg.with_static_dir(static_dir))
     }
 }
 
