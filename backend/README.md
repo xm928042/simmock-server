@@ -1,6 +1,6 @@
 # SimMock Server Backend（Rust + PostgreSQL 16）
 
-`simmock-server/backend` 是基于纯安全 Rust（`#[forbid(unsafe_code)]`）构建的团队协作与动态 Mock 服务端核心，直接嵌入上游共享内核 `simmock-core`（锁定远端 Git 提交），采用 **PostgreSQL 16 作为唯一持久化与测试方言**。
+`simmock-server/backend` 是基于纯安全 Rust（`#![forbid(unsafe_code)]`）构建的团队协作与动态 Mock 服务端核心，直接嵌入上游共享内核 `simmock-core`（锁定远端 Git 提交），采用 **PostgreSQL 16 作为唯一持久化与测试方言**。
 
 ## 核心架构模块
 

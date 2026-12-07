@@ -501,7 +501,29 @@ async fn route_request(
         );
     }
 
-    let segments = match decode_path_segments(raw_path) {
+    let effective_path: &str = if ctx.state.config.static_dir.is_some()
+        && matches!(*method, Method::GET | Method::HEAD)
+        && raw_path.len() > 1
+        && raw_path.ends_with('/')
+        && !raw_path.ends_with("//")
+    {
+        let stripped = raw_path.trim_end_matches('/');
+        if matches!(
+            decode_path_segments(stripped)
+                .ok()
+                .and_then(|s| s.into_iter().next())
+                .as_deref(),
+            Some("api" | "mock")
+        ) {
+            raw_path
+        } else {
+            stripped
+        }
+    } else {
+        raw_path
+    };
+
+    let segments = match decode_path_segments(effective_path) {
         Ok(segs) => segs,
         Err(err) => return error_response_with_request_id(err, &ctx.request_id),
     };
@@ -1236,10 +1258,10 @@ fn serve_static_file_response(
         .and_then(|p| p.components().next())
         .and_then(|c| c.as_os_str().to_str())
         == Some("assets");
-    let is_html = matches!(
-        canonical_file.extension().and_then(|e| e.to_str()),
-        Some("html" | "htm")
-    );
+    let is_html = canonical_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm"));
     let cache_control = if is_html {
         "no-cache"
     } else if is_immutable_asset {
@@ -1484,19 +1506,29 @@ mod tests {
         );
         assert!(resp_head.into_body().collect().await.unwrap().to_bytes().is_empty());
 
-        // 3. SPA client route falls back to index.html
-        let req_spa = Request::builder()
-            .method(Method::GET)
-            .uri("/projects/demo/apis")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        let resp_spa = svc.call(req_spa).await.unwrap();
-        assert_eq!(resp_spa.status(), StatusCode::OK);
-        let spa_bytes = resp_spa.into_body().collect().await.unwrap().to_bytes();
-        assert!(std::str::from_utf8(&spa_bytes).unwrap().contains("SimMock"));
+        // 3. SPA client routes (both without and with single trailing slash) fall back to index.html
+        for spa_uri in ["/projects/demo/apis", "/projects/", "/projects/demo/apis/"] {
+            let req_spa = Request::builder()
+                .method(Method::GET)
+                .uri(spa_uri)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp_spa = svc.call(req_spa).await.unwrap();
+            assert_eq!(resp_spa.status(), StatusCode::OK, "spa_uri={spa_uri}");
+            let spa_bytes = resp_spa.into_body().collect().await.unwrap().to_bytes();
+            assert!(std::str::from_utf8(&spa_bytes).unwrap().contains("SimMock"));
+        }
 
-        // 4. Missing asset & /api/* MUST return 404 JSON via service, and /mock* MUST return 404 JSON in route_request.
-        for missing_uri in ["/assets/missing.js", "/api/nonexistent", "/api"] {
+        // 4. Missing asset, /assets/, /projects//, & /api/* MUST return 404 JSON via service, and /mock* MUST return 404 JSON in route_request.
+        for missing_uri in [
+            "/assets/missing.js",
+            "/assets/",
+            "/projects//",
+            "/api/nonexistent",
+            "/api",
+            "/api/",
+            "/%61pi/",
+        ] {
             let req = Request::builder()
                 .method(Method::GET)
                 .uri(missing_uri)
@@ -1509,7 +1541,7 @@ mod tests {
                 Some("application/json; charset=utf-8")
             );
         }
-        for mock_uri in ["/mock", "/mock/nonexistent"] {
+        for mock_uri in ["/mock", "/mock/", "/mock/nonexistent"] {
             let req = Request::builder()
                 .method(Method::GET)
                 .uri(mock_uri)

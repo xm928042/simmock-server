@@ -211,19 +211,9 @@ impl ServerConfig {
             _ => DEFAULT_MAX_DB_CONNECTIONS,
         };
 
-        let serve_static_enabled = std::env::var("SIMMOCK_SERVE_STATIC")
-            .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
-            .unwrap_or(true);
-        let static_dir = if serve_static_enabled {
-            std::env::var("SIMMOCK_STATIC_DIR")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        } else {
-            None
-        };
+        let serve_static = std::env::var("SIMMOCK_SERVE_STATIC").ok();
+        let raw_static_dir = std::env::var("SIMMOCK_STATIC_DIR").ok();
+        let static_dir = parse_static_dir_setting(serve_static.as_deref(), raw_static_dir.as_deref());
 
         Self::new(
             database_url,
@@ -235,6 +225,22 @@ impl ServerConfig {
         )
         .map(|cfg| cfg.with_static_dir(static_dir))
     }
+}
+
+fn parse_static_dir_setting(
+    serve_static: Option<&str>,
+    raw_static_dir: Option<&str>,
+) -> Option<PathBuf> {
+    let enabled = serve_static
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+        .unwrap_or(true);
+    if !enabled {
+        return None;
+    }
+    raw_static_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -250,6 +256,21 @@ mod tests {
         let u2 = validate_postgres_url("postgresql://simmock:secret@localhost:5432/simmock")
             .expect("postgresql:// should be valid");
         assert_eq!(u2.scheme(), "postgresql");
+    }
+
+    #[test]
+    fn static_dir_env_parser_respects_flag_and_blank_values() {
+        assert_eq!(
+            parse_static_dir_setting(None, Some("/app/static")),
+            Some(PathBuf::from("/app/static"))
+        );
+        assert_eq!(
+            parse_static_dir_setting(Some("true"), Some(" /app/static ")),
+            Some(PathBuf::from("/app/static"))
+        );
+        assert_eq!(parse_static_dir_setting(Some("false"), Some("/app/static")), None);
+        assert_eq!(parse_static_dir_setting(Some("0"), Some("/app/static")), None);
+        assert_eq!(parse_static_dir_setting(Some("true"), Some("   ")), None);
     }
 
     #[test]

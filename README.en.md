@@ -101,17 +101,89 @@ curl 'http://localhost:8000/mock/demo/orders/preview?vip=1'
 
 ---
 
+### 2. Cross-API Upstream Response Chaining (Stateful via `X-Mock-Session`)
+
+**1. Call API A first (create order, `id=12`)**:
+
+```bash
+curl -H 'X-Mock-Session: s-1001' 'http://localhost:8000/mock/demo/orders/create'
+```
+
+API A template:
+
+```json
+{
+  "order_id": "${uuid_short()}",
+  "pay_status": "${random_choice(['paid', 'unpaid'])}",
+  "amount": "${random_int(10, 99)}"
+}
+```
+
+Suppose API A returns:
+
+```json
+{
+  "order_id": "a93e71b2",
+  "pay_status": "paid",
+  "amount": 68
+}
+```
+
+**2. Call API B with the same `X-Mock-Session` (query order status, `id=13`)**:
+
+```bash
+curl -H 'X-Mock-Session: s-1001' 'http://localhost:8000/mock/demo/orders/status'
+```
+
+API B template (reads API A's actual response in the same session and branches accordingly):
+
+```json
+{
+  "$if": "default(upstream.api[12].body.pay_status, '') == 'paid'",
+  "$then": {
+    "code": 0,
+    "order_id": "${upstream.api[12].body.order_id}",
+    "upstream_http_status": "${upstream.api[12].status}",
+    "paid": true
+  },
+  "$else": {
+    "code": 404,
+    "order_id": "${default(upstream.api[12].body.order_id, '')}",
+    "paid": false
+  }
+}
+```
+
+**3. API B actual response**:
+
+```json
+{
+  "code": 0,
+  "order_id": "a93e71b2",
+  "upstream_http_status": 200,
+  "paid": true
+}
+```
+
+> If API A randomly returned `"unpaid"`, API B takes `$else` and returns `{"code": 404, "order_id": "a93e71b2", "paid": false}`. If API A has not been called yet, `default()` falls back `order_id` to `""` without raising an error.
+
+---
+
 ## Capabilities Overview
 
 | Module | Capabilities | Manual |
 |---|---|---|
-| **Multi-Stub Routing** | Project -> Directory -> API -> Multiple Stubs; Header / Query / Path / Body condition matching (`all` / `any`), priority, default fallback | [§4](docs/user-manual.en.md#4-api-and-stubs) · [§5](docs/user-manual.en.md#5-match-conditions) |
-| **Upstream Proxy & Recording** | Forward misses via upstream `base_url`; automatic miss recording & one-click stub promotion (protected by `ServerStrictPolicy`) | [§4.5](docs/user-manual.en.md#45-fallback-upstream) |
-| **Rust Template Engine & Faker** | Sandboxed `minijinja` + `$if / $repeat / $set / $switch / $raw` directives + 30+ helpers + checksum-valid CN & 12-locale Faker | [§7](docs/user-manual.en.md#7-template-syntax) · [§8](docs/user-manual.en.md#8-functions) |
-| **Data Bank & Steps** | Pre/post execution steps against MySQL / PostgreSQL / SQLite / Redis + HTTP with lexical write gates and `${vars.*}` binding | [§7.9](docs/user-manual.en.md#79-variables-and-data-bank) |
-| **Multi-Format Contracts & CLI** | Native JSON, Postman, OpenAPI 3/Swagger, cURL, HAR, `.proto`; distributed `simmock-cli` (`validate` / `load --remote-workers` / `sync`) | [§17](docs/user-manual.en.md#17-import-and-export) · [§22](docs/user-manual.en.md#22-cli-openapi) |
-| **AI Assistant & Workflow Engine** | Multi-provider chat, replay-protected Confirm Tokens, and DAG Workflows with 4-digest approvals, scope locks & LIFO undo | [§23](docs/user-manual.en.md#23-ai-assistant) |
-| **Collaboration, Sync & Load** | `super_admin` + 4-tier RBAC, `smp_` tokens, 43-table PG16 schema, dual-track sync (`/sync/pull` · `/sync/push` · 32 MiB blobs), lossless HdrHistogram trends | [§16](docs/user-manual.en.md#16-members) · [§18](docs/user-manual.en.md#18-audit-logs) |
+| **Multi-Stub Routing** | Project -> Directory -> API -> Multiple Stubs; Header / Query / Path / Body condition matching (`all` / `any`), priority, default fallback | [§4](docs/user-manual.en.md#4-apis-and-templates-api-and-stubs) · [§5](docs/user-manual.en.md#5-match-conditions-match-conditions) |
+| **Upstream Proxy & Recording** | Forward misses via upstream `base_url`; automatic miss recording & one-click stub promotion (protected by `ServerStrictPolicy`) | [§4.5](docs/user-manual.en.md#45-fallback-upstream-proxy-and-recording-fallback-upstream) |
+| **Rust Template Engine & Faker** | Sandboxed `minijinja` + `$if / $repeat / $set / $switch / $raw` directives + 30+ helpers + checksum-valid CN & 12-locale Faker | [§7](docs/user-manual.en.md#7-template-syntax-template-syntax) · [§8](docs/user-manual.en.md#8-built-in-function-library-functions) |
+| **Cross-API Chaining & Steps** | Structured three-phase steps and context extraction; MySQL / PostgreSQL / SQLite / Redis & HTTP steps (`ServerStrictPolicy` + lexical write gates) | [§7.9b](docs/user-manual.en.md#79b-upstream-response-references-upstream-response) |
+| **Data Bank & Variables** | External datasource controlled operations plus global, interface, and scenario variables (`${vars.interface.*}` / `${vars.global.*}`) | [§7.9](docs/user-manual.en.md#79-variables-and-data-bank-data-bank) |
+| **Multi-Format Contracts & CLI** | Native JSON, Postman, OpenAPI 3/Swagger, cURL, HAR, `.proto`; distributed `simmock-cli` (`validate` / `load --remote-workers` / `sync`) | [§17](docs/user-manual.en.md#17-import-and-export-port) · [§22](docs/user-manual.en.md#22-command-line-openapi--ci-cli-openapi) |
+| **Latency & Asset Library** | Fixed, ranged random, and weak-network latency simulation; content-addressed inline image and binary asset responses | [§7.12](docs/user-manual.en.md#712-latency-simulation-delay) · [§7.13](docs/user-manual.en.md#713-asset-library-and-asset-responses-assets) |
+| **AI Assistant & Workflow Engine** | Multi-provider chat, replay-protected Confirm Tokens, and DAG Workflows with 4-digest approvals, scope locks & LIFO undo | [§23](docs/user-manual.en.md#23-ai-assistant-ai-assistant) |
+| **Collaboration, Sync & Load** | `super_admin` + 4-tier RBAC, `smp_` tokens, 43-table PG16 schema, dual-track sync (`/sync/pull` · `/sync/push` · 32 MiB blobs), lossless HdrHistogram trends | [§4.7](docs/user-manual.en.md#47-collaboration-comments-version-diff-and-optimistic-locking-collaboration) · [§16](docs/user-manual.en.md#16-members-and-permissions-members) · [§18](docs/user-manual.en.md#18-audit-log-and-change-history-audit) |
+| **Try It & Observability** | Partitioned call logs (`PARTITION BY RANGE`), `pg_trgm` search, three-phase scenario & load consoles, lossless latency trends | [§9](docs/user-manual.en.md#9-try-it-drawer-try-runner) · [§10](docs/user-manual.en.md#10-call-logs-log-rules) |
+| **Security & Render Guardrails** | RFC 9106 Argon2id, HKDF+AES-256-GCM AAD, HS256 JWT revocation, `smp_` tokens, audit scrubbing, SSRF & render budgets | [§13](docs/user-manual.en.md#13-ssrf-and-security-safety) |
 | **Container & Compose Delivery** | Multi-stage Rust + Vue 3 SPA image (`SIMMOCK_STATIC_DIR`), `/api/health/ready`, and `docker compose up -d` | [DEPLOY.en.md](DEPLOY.en.md) |
 
 ---
@@ -152,7 +224,58 @@ export SIMMOCK_MASTER_KEY="replace-with-random-master-key"
 SIMMOCK_TEST_DB_URL="$SIMMOCK_DATABASE_URL" cargo test --locked -- --test-threads=1
 cargo clippy --locked --all-targets -- -D warnings
 cargo run --locked
+
+# 3. Bootstrap first super_admin and check readiness
+curl -sSf -X POST http://127.0.0.1:8000/api/auth/setup \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"YourStrongPassword!2026"}'
+curl -f http://127.0.0.1:8000/api/health/ready
 ```
+
+| Component | Endpoint | Notes |
+|---|---|---|
+| Rust Backend | `http://127.0.0.1:8000` | `hyper` + `tower` + `sqlx`, unversioned `/api/...`, auto-runs `migrations/` |
+| PostgreSQL 16 | `127.0.0.1:15432` | 43 normalized tables (`pg_trgm`/`GIN`/partial unique indexes/monthly partitions), see [simmock_schema.sql](simmock_schema.sql) |
+| Frontend Workbench | `http://localhost:5173` | Vue 3 + Vite developer console (in production served same-origin from `/app/static`) |
+
+---
+
+## UI Tour
+
+Recorded from the running system (English UI, data from the showcase project):
+
+**Dynamic templates: `$repeat` / `$if` / variables**
+
+<p align="center">
+  <img src="docs/showcase/assets/en/template.gif" alt="Dynamic templates: $repeat / $if / variables" width="880" />
+</p>
+
+**Send a request, inspect the response and log**
+
+<p align="center">
+  <img src="docs/showcase/assets/en/try-log.gif" alt="Try runner and call logs" width="880" />
+</p>
+
+**Data bank: SQL queries and reusable variables**
+
+<p align="center">
+  <img src="docs/showcase/assets/en/databank.gif" alt="Data bank: SQL queries and reusable variables" width="880" />
+</p>
+
+| APIs & template matching | Call logs |
+|---|---|
+| ![APIs and template matching](docs/showcase/assets/en/shots/shot-api-stub.png) | ![Call logs](docs/showcase/assets/en/shots/shot-logs.png) |
+
+| AI assistant | Projects |
+|---|---|
+| ![AI template assistant](docs/showcase/assets/en/shots/shot-ai.png) | ![Projects](docs/showcase/assets/en/shots/shot-projects.png) |
+
+| Template editor and live preview | Data bank and variables |
+|---|---|
+| ![Template editor and live preview](docs/showcase/assets/en/shots/shot-template.png) | ![Data bank and variables](docs/showcase/assets/en/shots/shot-databank.png) |
+
+> Assets are recorded and generated from the real system by `scripts/showcase/run.sh`; see
+> [docs/showcase/README.md](docs/showcase/README.md) to re-run them.
 
 ---
 
