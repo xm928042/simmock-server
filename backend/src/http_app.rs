@@ -1,15 +1,33 @@
-use bytes::Bytes;
-use http::header::CONTENT_TYPE;
-use http::{HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::Full;
-use hyper::body::Incoming;
-use serde_json::{json, Value};
-use sqlx::PgPool;
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Instant;
 
-use crate::db::check_readiness;
+use bytes::{Bytes, BytesMut};
+use http::header::{ALLOW, CONTENT_LENGTH, CONTENT_TYPE};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use percent_encoding::percent_decode_str;
+use serde_json::Value;
+use tower::Service;
+use uuid::Uuid;
+
 use crate::error::ServerError;
+use crate::routers::{
+    audit, auth, health, members, projects, settings, tokens, users, RequestContext,
+};
+use crate::state::AppState;
+
+/// Hard ceiling for incoming JSON request bodies (1 MiB).
+pub const MAX_JSON_BODY_BYTES: usize = 1_048_576;
+
+static X_REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
 
 /// Serializes any JSON value into a standard UTF-8 HTTP response.
+#[must_use]
 pub fn json_response(status: StatusCode, payload: &Value) -> Response<Full<Bytes>> {
     let bytes = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
     let mut resp = Response::new(Full::new(Bytes::from(bytes)));
@@ -21,21 +39,493 @@ pub fn json_response(status: StatusCode, payload: &Value) -> Response<Full<Bytes
     resp
 }
 
-/// Minimal Task 1 HTTP handler exposing liveness and PostgreSQL readiness probes.
-pub async fn handle_health_routes(
-    pool: &PgPool,
-    req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
-    let resp = match (req.method(), req.uri().path()) {
-        (&Method::GET, "/api/health") => json_response(StatusCode::OK, &json!({ "status": "ok" })),
-        (&Method::GET, "/api/health/ready") => match check_readiness(pool).await {
-            Ok(()) => json_response(
-                StatusCode::OK,
-                &json!({ "status": "ready", "dialect": "postgresql" }),
-            ),
-            Err(err) => err.into_http_response(),
-        },
-        _ => ServerError::not_found("路由不存在", "Route not found").into_http_response(),
+fn attach_request_id_header(resp: &mut Response<Full<Bytes>>, request_id: &str) {
+    if let Ok(val) = HeaderValue::from_str(request_id) {
+        resp.headers_mut().insert(X_REQUEST_ID_HEADER.clone(), val);
+    }
+}
+
+fn error_response_with_request_id(err: ServerError, request_id: &str) -> Response<Full<Bytes>> {
+    let mut resp = err.with_request_id(request_id).into_http_response();
+    attach_request_id_header(&mut resp, request_id);
+    resp
+}
+
+fn method_not_allowed_response(
+    method: &Method,
+    allowed: &'static str,
+    request_id: &str,
+) -> Response<Full<Bytes>> {
+    let mut resp = error_response_with_request_id(
+        ServerError::method_not_allowed(method.as_str()),
+        request_id,
+    );
+    resp.headers_mut()
+        .insert(ALLOW, HeaderValue::from_static(allowed));
+    resp
+}
+
+/// Extracts a safe `x-request-id` header or generates a fresh UUIDv4.
+#[must_use]
+pub fn resolve_request_id(headers: &HeaderMap) -> String {
+    if let Some(raw) = headers.get(&X_REQUEST_ID_HEADER) {
+        if let Ok(s) = raw.to_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+            {
+                return trimmed.to_string();
+            }
+        }
+    }
+    Uuid::new_v4().to_string()
+}
+
+fn parse_ip_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some(sock.ip().to_string());
+    }
+    if let Some(bracketed) = trimmed.strip_prefix('[') {
+        if let Some((inside, _rest)) = bracketed.split_once(']') {
+            if let Ok(ip) = inside.parse::<IpAddr>() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Safely extracts a validated client IP from `Forwarded`, `X-Forwarded-For`, or connection peer address.
+#[must_use]
+pub fn extract_client_ip(headers: &HeaderMap, peer_addr: Option<SocketAddr>) -> Option<String> {
+    if let Some(forwarded) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+        for entry in forwarded.split(',') {
+            for param in entry.split(';') {
+                let param = param.trim();
+                if let Some((k, v)) = param.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("for") {
+                        if let Some(ip) = parse_ip_candidate(v) {
+                            return Some(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next() {
+            if let Some(ip) = parse_ip_candidate(first) {
+                return Some(ip);
+            }
+        }
+    }
+
+    peer_addr.map(|addr| addr.ip().to_string())
+}
+
+fn is_versioned_api_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v") else {
+        return false;
     };
-    Ok(resp)
+    let digit_count = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_count == 0 {
+        return false;
+    }
+    matches!(rest.as_bytes().get(digit_count), None | Some(b'/'))
+}
+
+fn decode_path_segments(raw_path: &str) -> Result<Vec<String>, ServerError> {
+    if !raw_path.starts_with('/') {
+        return Err(ServerError::not_found("路由不存在", "Route not found"));
+    }
+    let trimmed = &raw_path[1..];
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    for raw_seg in trimmed.split('/') {
+        if raw_seg.is_empty() {
+            return Err(ServerError::not_found("路由不存在", "Route not found"));
+        }
+        let decoded = percent_decode_str(raw_seg)
+            .decode_utf8()
+            .map_err(|_| {
+                ServerError::bad_request(
+                    "请求路径包含无效 UTF-8 编码",
+                    "Request path contains invalid UTF-8 percent-encoding",
+                )
+            })?
+            .into_owned();
+        if decoded.is_empty()
+            || decoded == "."
+            || decoded == ".."
+            || decoded.contains('/')
+            || decoded.contains('\0')
+        {
+            return Err(ServerError::bad_request(
+                "请求路径包含非法片段",
+                "Request path contains invalid segment",
+            ));
+        }
+        out.push(decoded);
+    }
+    Ok(out)
+}
+
+fn check_content_length(headers: &HeaderMap) -> Result<(), ServerError> {
+    if let Some(val) = headers.get(CONTENT_LENGTH) {
+        let len_str = val.to_str().map_err(|_| {
+            ServerError::bad_request("无效的 Content-Length 头", "Invalid Content-Length header")
+        })?;
+        let parsed = len_str.trim().parse::<usize>().map_err(|_| {
+            ServerError::bad_request("无效的 Content-Length 头", "Invalid Content-Length header")
+        })?;
+        if parsed > MAX_JSON_BODY_BYTES {
+            return Err(ServerError::payload_too_large(MAX_JSON_BODY_BYTES));
+        }
+    }
+    Ok(())
+}
+
+/// Unified `tower::Service` HTTP router for SimMock Server.
+#[derive(Clone, Debug)]
+pub struct SimMockHttpService {
+    state: AppState,
+    peer_addr: Option<SocketAddr>,
+}
+
+impl SimMockHttpService {
+    /// Creates a new [`SimMockHttpService`] without a peer socket address (ideal for in-process tests).
+    #[must_use]
+    pub fn new(state: AppState) -> Self {
+        Self {
+            state,
+            peer_addr: None,
+        }
+    }
+
+    /// Creates a new [`SimMockHttpService`] bound to a specific client socket address.
+    #[must_use]
+    pub fn with_peer_addr(state: AppState, peer_addr: Option<SocketAddr>) -> Self {
+        Self { state, peer_addr }
+    }
+
+    async fn dispatch_parts(
+        state: AppState,
+        peer_addr: Option<SocketAddr>,
+        parts: http::request::Parts,
+        body_bytes: Bytes,
+    ) -> Response<Full<Bytes>> {
+        let started_at = Instant::now();
+        let request_id = resolve_request_id(&parts.headers);
+        let client_ip = extract_client_ip(&parts.headers, peer_addr);
+        let method = parts.method;
+        let raw_path = parts.uri.path().to_string();
+        let query_raw = parts.uri.query().unwrap_or_default().to_string();
+
+        if body_bytes.len() > MAX_JSON_BODY_BYTES {
+            return error_response_with_request_id(
+                ServerError::payload_too_large(MAX_JSON_BODY_BYTES),
+                &request_id,
+            );
+        }
+
+        let ctx = RequestContext {
+            state,
+            request_id: request_id.clone(),
+            client_ip,
+            headers: parts.headers,
+            query_raw,
+            body: body_bytes,
+        };
+
+        let mut resp = route_request(&ctx, &method, &raw_path).await;
+        attach_request_id_header(&mut resp, &request_id);
+
+        let latency_ms = started_at.elapsed().as_millis();
+        tracing::info!(
+            method = %method,
+            path = %raw_path,
+            status = resp.status().as_u16(),
+            request_id = %request_id,
+            latency_ms = %latency_ms,
+            "HTTP request completed"
+        );
+        resp
+    }
+}
+
+impl Service<Request<Full<Bytes>>> for SimMockHttpService {
+    type Response = Response<Full<Bytes>>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request<Full<Bytes>>) -> Self::Future {
+        let state = self.state.clone();
+        let peer_addr = self.peer_addr;
+
+        Box::pin(async move {
+            let (parts, body) = req.into_parts();
+            let request_id = resolve_request_id(&parts.headers);
+
+            if let Err(err) = check_content_length(&parts.headers) {
+                return Ok(error_response_with_request_id(err, &request_id));
+            }
+
+            let collected = match body.collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => {
+                    return Ok(error_response_with_request_id(
+                        ServerError::bad_request("读取请求体失败", "Failed to read request body"),
+                        &request_id,
+                    ));
+                }
+            };
+
+            if collected.len() > MAX_JSON_BODY_BYTES {
+                return Ok(error_response_with_request_id(
+                    ServerError::payload_too_large(MAX_JSON_BODY_BYTES),
+                    &request_id,
+                ));
+            }
+
+            Ok(Self::dispatch_parts(state, peer_addr, parts, collected).await)
+        })
+    }
+}
+
+/// Streams a `hyper::body::Incoming` request with strict 1 MiB body protection and dispatches via [`SimMockHttpService`].
+pub async fn handle_incoming_request(
+    state: AppState,
+    peer_addr: Option<SocketAddr>,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let (parts, mut body) = req.into_parts();
+    let request_id = resolve_request_id(&parts.headers);
+
+    if let Err(err) = check_content_length(&parts.headers) {
+        return Ok(error_response_with_request_id(err, &request_id));
+    }
+
+    let mut buf = BytesMut::new();
+    while let Some(frame_res) = body.frame().await {
+        match frame_res {
+            Ok(frame) => {
+                if let Some(chunk) = frame.data_ref() {
+                    if buf.len().saturating_add(chunk.len()) > MAX_JSON_BODY_BYTES {
+                        return Ok(error_response_with_request_id(
+                            ServerError::payload_too_large(MAX_JSON_BODY_BYTES),
+                            &request_id,
+                        ));
+                    }
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            Err(_) => {
+                return Ok(error_response_with_request_id(
+                    ServerError::bad_request("读取请求流失败", "Failed to read HTTP body stream"),
+                    &request_id,
+                ));
+            }
+        }
+    }
+
+    Ok(SimMockHttpService::dispatch_parts(state, peer_addr, parts, buf.freeze()).await)
+}
+
+async fn route_request(
+    ctx: &RequestContext,
+    method: &Method,
+    raw_path: &str,
+) -> Response<Full<Bytes>> {
+    if is_versioned_api_path(raw_path) {
+        return error_response_with_request_id(
+            ServerError::not_found(
+                "不支持带版本号的 API 路径，请使用无版本前缀 /api/...",
+                "Versioned API paths are not supported; use unversioned /api/...",
+            ),
+            &ctx.request_id,
+        );
+    }
+
+    let segments = match decode_path_segments(raw_path) {
+        Ok(segs) => segs,
+        Err(err) => return error_response_with_request_id(err, &ctx.request_id),
+    };
+
+    let seg_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    if let ["api", seg, ..] = seg_refs.as_slice() {
+        if let Some(rest) = seg.strip_prefix('v') {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return error_response_with_request_id(
+                    ServerError::not_found(
+                        "不支持带版本号的 API 路径，请使用无版本前缀 /api/...",
+                        "Versioned API paths are not supported; use unversioned /api/...",
+                    ),
+                    &ctx.request_id,
+                );
+            }
+        }
+    }
+    let result: Result<Response<Full<Bytes>>, ServerError> = match seg_refs.as_slice() {
+        ["api", "health"] => match *method {
+            Method::GET => Ok(health::get_health(ctx).await),
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "health", "ready"] => match *method {
+            Method::GET => health::get_ready(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "auth", "setup"] => match *method {
+            Method::POST => auth::setup(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "auth", "login"] => match *method {
+            Method::POST => auth::login(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "auth", "logout"] => match *method {
+            Method::POST => auth::logout(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "auth", "me"] => match *method {
+            Method::GET => auth::me(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "auth", "change-password"] => match *method {
+            Method::POST => auth::change_password(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "users"] => match *method {
+            Method::GET => users::list_users(ctx).await,
+            Method::POST => users::create_user(ctx).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "users", user_id] => match *method {
+            Method::PATCH => users::patch_user(ctx, user_id).await,
+            _ => return method_not_allowed_response(method, "PATCH", &ctx.request_id),
+        },
+        ["api", "projects"] => match *method {
+            Method::GET => projects::list_projects(ctx).await,
+            Method::POST => projects::create_project(ctx).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref] => match *method {
+            Method::GET => projects::get_project(ctx, project_ref).await,
+            Method::PATCH => projects::patch_project(ctx, project_ref).await,
+            Method::DELETE => projects::delete_project(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, PATCH, DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "members"] => match *method {
+            Method::GET => members::list_members(ctx, project_ref).await,
+            Method::POST => members::add_member(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "members", user_id] => match *method {
+            Method::PATCH => members::patch_member(ctx, project_ref, user_id).await,
+            Method::DELETE => members::delete_member(ctx, project_ref, user_id).await,
+            _ => return method_not_allowed_response(method, "PATCH, DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "tokens"] => match *method {
+            Method::GET => tokens::list_tokens(ctx, project_ref).await,
+            Method::POST => tokens::create_token(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "tokens", token_id] => match *method {
+            Method::DELETE => tokens::revoke_token(ctx, project_ref, token_id).await,
+            _ => return method_not_allowed_response(method, "DELETE", &ctx.request_id),
+        },
+        ["api", "audit-logs"] => match *method {
+            Method::GET => audit::list_global_audit_logs(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "audit-logs"] => match *method {
+            Method::GET => audit::list_project_audit_logs(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "system", "settings"] => match *method {
+            Method::GET => settings::list_settings(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "system", "settings", key] => match *method {
+            Method::PUT => settings::put_setting(ctx, key).await,
+            _ => return method_not_allowed_response(method, "PUT", &ctx.request_id),
+        },
+        _ => Err(ServerError::not_found("路由不存在", "Route not found")),
+    };
+
+    match result {
+        Ok(resp) => resp,
+        Err(err) => error_response_with_request_id(err, &ctx.request_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versioned_api_path_detection() {
+        assert!(is_versioned_api_path("/api/v1/health"));
+        assert!(is_versioned_api_path("/api/v2/users"));
+        assert!(is_versioned_api_path("/api/v10"));
+        assert!(!is_versioned_api_path("/api/health"));
+        assert!(!is_versioned_api_path("/api/version"));
+        assert!(!is_versioned_api_path("/api/v"));
+    }
+
+    #[test]
+    fn request_id_and_client_ip_extraction() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("req_abc-123:1"));
+        assert_eq!(resolve_request_id(&headers), "req_abc-123:1");
+
+        headers.insert("x-request-id", HeaderValue::from_static("bad value with spaces"));
+        let generated = resolve_request_id(&headers);
+        assert!(Uuid::parse_str(&generated).is_ok());
+
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.195, 70.41.3.18"),
+        );
+        assert_eq!(
+            extract_client_ip(&headers, None).as_deref(),
+            Some("203.0.113.195")
+        );
+
+        headers.insert(
+            "forwarded",
+            HeaderValue::from_static("for=\"[2001:db8:cafe::17]:4711\";proto=https"),
+        );
+        assert_eq!(
+            extract_client_ip(&headers, None).as_deref(),
+            Some("2001:db8:cafe::17")
+        );
+    }
+
+    #[test]
+    fn decode_path_segments_handles_percent_encoding_and_blocks_traversal() {
+        let segs = decode_path_segments("/api/system/settings/ai.openai%3Adefault")
+            .expect("valid percent-encoded segment");
+        assert_eq!(segs, vec!["api", "system", "settings", "ai.openai:default"]);
+
+        assert!(decode_path_segments("/api/users/..").is_err());
+        assert!(decode_path_segments("/api/projects/a%2Fb").is_err());
+    }
 }

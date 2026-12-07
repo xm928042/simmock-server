@@ -306,6 +306,26 @@ impl ServerError {
             "Ciphertext authentication or decryption failed",
         )
     }
+
+    #[must_use]
+    pub fn payload_too_large(max_bytes: usize) -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "server.payload_too_large",
+            format!("请求体大小超出限制（最大 {max_bytes} 字节）"),
+            format!("Request payload exceeds maximum allowed size ({max_bytes} bytes)"),
+        )
+    }
+
+    #[must_use]
+    pub fn method_not_allowed(method: &str) -> Self {
+        Self::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "server.method_not_allowed",
+            format!("当前路径不支持 HTTP 方法 `{method}`"),
+            format!("HTTP method `{method}` is not allowed for this route"),
+        )
+    }
     /// Converts this error into a standard HTTP JSON response (`Full<Bytes>`).
     #[must_use]
     pub fn into_http_response(self) -> Response<Full<Bytes>> {
@@ -385,6 +405,8 @@ mod tests {
             ServerError::last_owner_protected(),
             ServerError::crypto_error("加密失败", "crypto error"),
             ServerError::decryption_failed(),
+            ServerError::payload_too_large(1024),
+            ServerError::method_not_allowed("POST"),
         ];
 
         for err in errors {

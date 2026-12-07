@@ -5,6 +5,9 @@ pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod http_app;
+pub mod logging;
+pub mod routers;
+pub mod state;
 
 pub use audit::{record_audit_log, AuditActorType, AuditLogEntry};
 pub use auth::{
@@ -12,3 +15,6 @@ pub use auth::{
     validate_project_code, AuthPrincipal, AuthenticatedProjectToken, AuthenticatedUser,
     ProjectAccess, ProjectRecord, ProjectRole, TokenScope, RESERVED_PROJECT_CODES,
 };
+pub use http_app::{handle_incoming_request, SimMockHttpService, MAX_JSON_BODY_BYTES};
+pub use logging::init_tracing;
+pub use state::AppState;
