@@ -18,8 +18,9 @@ use uuid::Uuid;
 use crate::error::ServerError;
 use crate::gateway::{self, BoxBody};
 use crate::routers::{
-    apis, assets, audit, auth, bank, directories, environments, examples, health, load_plans, logs,
-    members, presets, projects, scenarios, settings, sync, tokens, users, RequestContext,
+    apis, assets, audit, auth, bank, directories, environments, examples, health, load_plans,
+    load_reports, logs, members, presets, projects, scenarios, settings, sync, tokens, users,
+    RequestContext,
 };
 use crate::state::AppState;
 
@@ -821,6 +822,20 @@ async fn route_request(
                     &ctx.request_id,
                 )
             }
+        },
+        ["api", "projects", project_ref, "load-reports"] => match *method {
+            Method::GET => load_reports::list_load_reports(ctx, project_ref).await,
+            Method::POST => load_reports::create_load_report(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "load-reports", "trends"] => match *method {
+            Method::GET => load_reports::get_load_report_trends(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "load-reports", report_id] => match *method {
+            Method::GET => load_reports::get_load_report(ctx, project_ref, report_id).await,
+            Method::DELETE => load_reports::delete_load_report(ctx, project_ref, report_id).await,
+            _ => return method_not_allowed_response(method, "GET, DELETE", &ctx.request_id),
         },
         _ => Err(ServerError::not_found("路由不存在", "Route not found")),
     };

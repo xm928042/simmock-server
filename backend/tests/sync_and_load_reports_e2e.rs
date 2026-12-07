@@ -1,14 +1,29 @@
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use bytes::Bytes;
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Utc};
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use http::header::{ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, ETAG};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use simmock_protocol::{validate_project_secrets, SimMockProjectEnvelope};
+use simmock_protocol::{
+    validate_project_secrets, LatencySummaryMs, LoadReportEnvelope, LoadReportSource,
+    LoadReportSummary, LoadTimeseriesPoint, SimMockProjectEnvelope, SlaOperator, SlaResultEntry,
+    LOAD_REPORT_FORMAT,
+};
+use simmock_runner::{
+    encode_hdr_histogram_b64, histogram_to_latency_summary, merge_hdr_histograms_b64,
+    new_latency_histogram, record_latency_us, RunnerHttpClient, RunnerHttpRequest,
+};
+use simmock_template::{DesktopLocalPolicy, OutboundCaller};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tower::Service;
@@ -1601,6 +1616,938 @@ async fn environments_blobs_and_bidirectional_sync_e2e() {
         );
 
         let _ = BTreeMap::<String, String>::new();
+    });
+
+    let res = handle.await;
+    db.cleanup().await;
+    res.expect("E2E test task panicked");
+}
+
+#[tokio::test]
+async fn load_reports_partitioned_archive_and_lossless_trends_e2e() {
+    init_tracing();
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+    let pool = db.pool.clone();
+
+    let handle = tokio::spawn(async move {
+        // 1. Setup superadmin, member, viewer, two projects, and smp_ read/write tokens
+        let (st, _, setup_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/auth/setup",
+            None,
+            &[],
+            Some(json!({
+                "username": "superadmin",
+                "password": "SuperAdmin!2026"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let super_jwt = setup_res["access_token"].as_str().unwrap().to_string();
+
+        let mut user_tokens = HashMap::new();
+        let mut user_ids = HashMap::new();
+        for uname in ["alice_member", "bob_viewer"] {
+            let (st, _, res) = send_req(
+                &state,
+                Method::POST,
+                "/api/users",
+                Some(&super_jwt),
+                &[],
+                Some(json!({
+                    "username": uname,
+                    "password": "Password!2026"
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED);
+            user_ids.insert(uname, res["user"]["id"].as_str().unwrap().to_string());
+
+            let (st, _, login_res) = send_req(
+                &state,
+                Method::POST,
+                "/api/auth/login",
+                None,
+                &[],
+                Some(json!({
+                    "username": uname,
+                    "password": "Password!2026"
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            user_tokens.insert(uname, login_res["access_token"].as_str().unwrap().to_string());
+        }
+        let member_jwt = &user_tokens["alice_member"];
+        let viewer_jwt = &user_tokens["bob_viewer"];
+
+        let (st, _, proj_a_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects",
+            Some(&super_jwt),
+            &[],
+            Some(json!({
+                "code": "load-alpha",
+                "name": "Load Alpha"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let proj_a_id = Uuid::parse_str(proj_a_res["project"]["id"].as_str().unwrap()).unwrap();
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects",
+            Some(&super_jwt),
+            &[],
+            Some(json!({
+                "code": "load-beta",
+                "name": "Load Beta"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        for (uname, role) in [("alice_member", "member"), ("bob_viewer", "viewer")] {
+            let (st, _, _) = send_req(
+                &state,
+                Method::POST,
+                "/api/projects/load-alpha/members",
+                Some(&super_jwt),
+                &[],
+                Some(json!({
+                    "user_id": user_ids[uname],
+                    "role": role
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED);
+        }
+
+        let (st, _, read_tok_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/tokens",
+            Some(&super_jwt),
+            &[],
+            Some(json!({ "name": "ci-read", "scopes": "read" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let read_token = read_tok_res["plaintext_token"].as_str().unwrap().to_string();
+
+        let (st, _, write_tok_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/tokens",
+            Some(&super_jwt),
+            &[],
+            Some(json!({ "name": "ci-write", "scopes": "write" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let write_token = write_tok_res["plaintext_token"].as_str().unwrap().to_string();
+
+        // 2. Create Scenario + LoadPlan in `load-alpha`
+        let (st, _, sc_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/scenarios",
+            Some(member_jwt),
+            &[],
+            Some(json!({
+                "scenario_key": "checkout-flow",
+                "name": "Checkout Flow",
+                "main_steps": []
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let scenario_id = sc_res["scenario"]["id"].as_str().unwrap().to_string();
+
+        let (st, _, lp_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-plans",
+            Some(member_jwt),
+            &[],
+            Some(json!({
+                "plan_key": "peak-load",
+                "name": "Peak Load Plan",
+                "scenario_id": scenario_id,
+                "target_env_slug": "staging",
+                "profile": {
+                    "mode": "fixed_vu",
+                    "max_vus": 50,
+                    "duration_sec": 60
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let plan_id = lp_res["load_plan"]["id"].as_str().unwrap().to_string();
+
+        // 3. Construct two real HdrHistograms with skewed sample counts so lossless merged p99 != naive mean of p99s
+        let mut hist_1 = new_latency_histogram();
+        for _ in 0..980 {
+            record_latency_us(&mut hist_1, 10_000); // 10ms
+        }
+        for _ in 0..20 {
+            record_latency_us(&mut hist_1, 20_000); // 20ms
+        }
+        let b64_1 = encode_hdr_histogram_b64(&hist_1).expect("encode hist_1");
+        let lat_1 = histogram_to_latency_summary(&hist_1);
+
+        let mut hist_2 = new_latency_histogram();
+        for _ in 0..50 {
+            record_latency_us(&mut hist_2, 100_000); // 100ms
+        }
+        for _ in 0..50 {
+            record_latency_us(&mut hist_2, 500_000); // 500ms
+        }
+        let b64_2 = encode_hdr_histogram_b64(&hist_2).expect("encode hist_2");
+        let lat_2 = histogram_to_latency_summary(&hist_2);
+
+        let report_1 = LoadReportEnvelope {
+            format: LOAD_REPORT_FORMAT.to_string(),
+            report_id: "rep-cli-001".to_string(),
+            project_code: "load-alpha".to_string(),
+            plan_id: "peak-load".to_string(),
+            scenario_id: "checkout-flow".to_string(),
+            source: LoadReportSource::Cli,
+            started_at: "2026-12-01T10:00:00Z".to_string(),
+            ended_at: "2026-12-01T10:01:00Z".to_string(),
+            summary: LoadReportSummary {
+                total_requests: 1000,
+                success_requests: 995,
+                failed_requests: 5,
+                avg_rps: 16.67,
+                peak_rps: 25.0,
+                latency_ms: lat_1.clone(),
+                error_breakdown: BTreeMap::from([("http_5xx".to_string(), 5)]),
+            },
+            sla_passed: true,
+            sla_results: vec![SlaResultEntry {
+                metric: "p99_ms".to_string(),
+                operator: SlaOperator::Lte,
+                threshold: 50.0,
+                actual: lat_1.p99,
+                passed: true,
+            }],
+            timeseries_1s: vec![LoadTimeseriesPoint {
+                second: 1,
+                rps: 16.67,
+                active_vus: 10,
+                errors: 0,
+                p99_ms: lat_1.p99,
+            }],
+            hdr_histogram_b64: Some(b64_1.clone()),
+        };
+
+        // 4. Push Report 1 over a real TcpListener using RunnerHttpClient (exact `simmock-cli --push-server` wire format) + `smp_` write token
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp listener");
+        let addr = listener.local_addr().unwrap();
+        let tcp_state = state.clone();
+        let server_task = tokio::spawn(async move {
+            if let Ok((stream, peer)) = listener.accept().await {
+                let io = hyper_util::rt::TokioIo::new(stream);
+                let svc = hyper::service::service_fn(move |req| {
+                    handle_incoming_request(tcp_state.clone(), Some(peer), req)
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(io, svc)
+                .await;
+            }
+        });
+
+        let cli_client = RunnerHttpClient::new(
+            Arc::new(DesktopLocalPolicy::default()),
+            OutboundCaller::RunnerStep,
+        );
+        let mut push_req = RunnerHttpRequest::new(
+            "POST",
+            format!("http://{addr}/api/projects/load-alpha/load-reports"),
+        );
+        push_req
+            .headers
+            .insert("content-type".to_string(), "application/json".to_string());
+        push_req
+            .headers
+            .insert("authorization".to_string(), format!("Bearer {write_token}"));
+        push_req.body = Some(serde_json::to_vec(&report_1).unwrap());
+
+        let push_resp = cli_client
+            .execute(push_req)
+            .await
+            .expect("RunnerHttpClient push over TCP");
+        assert_eq!(push_resp.status, 201);
+        let push_json_1: Value = serde_json::from_slice(&push_resp.body).unwrap();
+        let report_1_id = push_json_1["load_report"]["id"].as_str().unwrap().to_string();
+        assert_eq!(push_json_1["load_report"]["report_key"], "rep-cli-001");
+        assert_eq!(push_json_1["load_report"]["plan_id"], plan_id);
+        assert_eq!(push_json_1["load_report"]["plan_key"], "peak-load");
+        assert_eq!(push_json_1["load_report"]["scenario_id"], scenario_id);
+        assert_eq!(push_json_1["load_report"]["scenario_key"], "checkout-flow");
+        assert_eq!(push_json_1["load_report"]["has_hdr_histogram"], true);
+        assert!(push_json_1["load_report"]["created_by"].is_null());
+        let _ = server_task.await;
+
+        // 5. Push Report 2 (Desktop source, SLA failed, later timestamp) using JWT Member
+        let report_2 = LoadReportEnvelope {
+            format: LOAD_REPORT_FORMAT.to_string(),
+            report_id: "rep-desktop-002".to_string(),
+            project_code: "load-alpha".to_string(),
+            plan_id: plan_id.clone(),
+            scenario_id: scenario_id.clone(),
+            source: LoadReportSource::Desktop,
+            started_at: "2026-12-02T10:00:00Z".to_string(),
+            ended_at: "2026-12-02T10:01:00Z".to_string(),
+            summary: LoadReportSummary {
+                total_requests: 100,
+                success_requests: 80,
+                failed_requests: 20,
+                avg_rps: 1.67,
+                peak_rps: 5.0,
+                latency_ms: lat_2.clone(),
+                error_breakdown: BTreeMap::from([("timeout".to_string(), 20)]),
+            },
+            sla_passed: false,
+            sla_results: vec![SlaResultEntry {
+                metric: "p99_ms".to_string(),
+                operator: SlaOperator::Lte,
+                threshold: 50.0,
+                actual: lat_2.p99,
+                passed: false,
+            }],
+            timeseries_1s: vec![LoadTimeseriesPoint {
+                second: 1,
+                rps: 1.67,
+                active_vus: 5,
+                errors: 1,
+                p99_ms: lat_2.p99,
+            }],
+            hdr_histogram_b64: Some(b64_2.clone()),
+        };
+
+        let (st, _, push_json_2) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(serde_json::to_value(&report_2).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let report_2_id = push_json_2["load_report"]["id"].as_str().unwrap().to_string();
+        assert_eq!(push_json_2["load_report"]["source"], "desktop");
+        assert!(push_json_2["load_report"]["created_by"].is_string());
+
+        // Ad-hoc report with unsynced local plan_id/scenario_id resolves cleanly to NULL
+        let adhoc_report = LoadReportEnvelope {
+            format: LOAD_REPORT_FORMAT.to_string(),
+            report_id: "rep-adhoc-003".to_string(),
+            project_code: "".to_string(),
+            plan_id: "unsynced-local-plan".to_string(),
+            scenario_id: "unsynced-local-scenario".to_string(),
+            source: LoadReportSource::Worker,
+            started_at: "2026-12-03T10:00:00Z".to_string(),
+            ended_at: "2026-12-03T10:00:30Z".to_string(),
+            summary: LoadReportSummary {
+                total_requests: 10,
+                success_requests: 10,
+                failed_requests: 0,
+                avg_rps: 1.0,
+                peak_rps: 2.0,
+                latency_ms: LatencySummaryMs {
+                    min: 1.0,
+                    avg: 2.0,
+                    p50: 2.0,
+                    p90: 3.0,
+                    p95: 3.5,
+                    p99: 4.0,
+                    p999: 4.0,
+                    max: 4.0,
+                },
+                error_breakdown: BTreeMap::new(),
+            },
+            sla_passed: true,
+            sla_results: vec![],
+            timeseries_1s: vec![],
+            hdr_histogram_b64: None,
+        };
+        let (st, _, adhoc_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(serde_json::to_value(&adhoc_report).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert!(adhoc_res["load_report"]["plan_id"].is_null());
+        assert!(adhoc_res["load_report"]["scenario_id"].is_null());
+        assert_eq!(adhoc_res["load_report"]["has_hdr_histogram"], false);
+
+        // 6. Verify current monthly partition exists in `pg_inherits`
+        let expected_part_name = format!("simmock_load_reports_p{}", Utc::now().format("%Y%m"));
+        let part_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_inherits WHERE inhparent = 'simmock_load_reports'::regclass AND inhrelid = to_regclass($1)",
+        )
+        .bind(&expected_part_name)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            part_count, 1,
+            "expected monthly partition {expected_part_name} in pg_inherits"
+        );
+
+        // 7. Rejections
+        let mut bad_format = serde_json::to_value(&report_1).unwrap();
+        bad_format["format"] = json!("wrong-format");
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(bad_format),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let mut wrong_proj = serde_json::to_value(&report_1).unwrap();
+        wrong_proj["project_code"] = json!("load-beta");
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(wrong_proj),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let mut bad_time = serde_json::to_value(&report_1).unwrap();
+        bad_time["started_at"] = json!("2026-12-05T10:00:00Z");
+        bad_time["ended_at"] = json!("2026-12-04T10:00:00Z");
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(bad_time),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let mut bad_counts = serde_json::to_value(&report_1).unwrap();
+        bad_counts["summary"]["total_requests"] = json!(10);
+        bad_counts["summary"]["success_requests"] = json!(8);
+        bad_counts["summary"]["failed_requests"] = json!(5);
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(bad_counts),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let mut bad_lat = serde_json::to_value(&report_1).unwrap();
+        bad_lat["summary"]["latency_ms"]["min"] = json!(50.0);
+        bad_lat["summary"]["latency_ms"]["max"] = json!(10.0);
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(bad_lat),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let mut corrupt_hdr = serde_json::to_value(&report_1).unwrap();
+        corrupt_hdr["hdr_histogram_b64"] = json!("not-valid-base64!!!");
+        let (st, _, corrupt_err) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(corrupt_hdr),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(corrupt_err["error"]["code"], "server.invalid_hdr_histogram");
+
+        // Forged V2 payload_len = 0xFFFF_FFFF -> 400 without OOM
+        let mut forged_v2 = Vec::with_capacity(40);
+        forged_v2.extend_from_slice(&0x1c84_9313u32.to_be_bytes());
+        forged_v2.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        forged_v2.extend_from_slice(&0u32.to_be_bytes());
+        forged_v2.extend_from_slice(&3u32.to_be_bytes());
+        forged_v2.extend_from_slice(&1u64.to_be_bytes());
+        forged_v2.extend_from_slice(&3_600_000_000u64.to_be_bytes());
+        forged_v2.extend_from_slice(&1.0f64.to_be_bytes());
+        let forged_v2_b64 = BASE64_STANDARD.encode(&forged_v2);
+        let mut forged_len_req = serde_json::to_value(&report_1).unwrap();
+        forged_len_req["hdr_histogram_b64"] = json!(forged_v2_b64);
+        let (st, _, forged_err) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(forged_len_req),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(forged_err["error"]["code"], "server.invalid_hdr_histogram");
+
+        // Zlib bomb inflating > 2 MiB -> 400 without OOM
+        let mut raw_bomb = Vec::with_capacity(4 + 3 * 1024 * 1024);
+        raw_bomb.extend_from_slice(&0x1c84_9313u32.to_be_bytes());
+        raw_bomb.resize(4 + 3 * 1024 * 1024, 0u8);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&raw_bomb).unwrap();
+        let compressed_bomb = encoder.finish().unwrap();
+        let mut bomb_envelope = Vec::with_capacity(8 + compressed_bomb.len());
+        bomb_envelope.extend_from_slice(&0x1c84_9314u32.to_be_bytes());
+        bomb_envelope.extend_from_slice(&(compressed_bomb.len() as u32).to_be_bytes());
+        bomb_envelope.extend_from_slice(&compressed_bomb);
+        let bomb_b64 = BASE64_STANDARD.encode(&bomb_envelope);
+        assert!(bomb_b64.len() < 524_288);
+        let mut bomb_req = serde_json::to_value(&report_1).unwrap();
+        bomb_req["hdr_histogram_b64"] = json!(bomb_b64);
+        let (st, _, bomb_err) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(bomb_req),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(bomb_err["error"]["code"], "server.invalid_hdr_histogram");
+
+        // sigfig = 5 V2 header -> 400 without 49 MiB allocation
+        let mut sigfig5_v2 = Vec::with_capacity(40);
+        sigfig5_v2.extend_from_slice(&0x1c84_9313u32.to_be_bytes());
+        sigfig5_v2.extend_from_slice(&0u32.to_be_bytes());
+        sigfig5_v2.extend_from_slice(&0u32.to_be_bytes());
+        sigfig5_v2.extend_from_slice(&5u32.to_be_bytes());
+        sigfig5_v2.extend_from_slice(&1u64.to_be_bytes());
+        sigfig5_v2.extend_from_slice(&3_600_000_000u64.to_be_bytes());
+        sigfig5_v2.extend_from_slice(&1.0f64.to_be_bytes());
+        let mut sigfig5_req = serde_json::to_value(&report_1).unwrap();
+        sigfig5_req["hdr_histogram_b64"] = json!(BASE64_STANDARD.encode(&sigfig5_v2));
+        let (st, _, sigfig5_err) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(sigfig5_req),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(sigfig5_err["error"]["code"], "server.invalid_hdr_histogram");
+
+        // hdr_histogram_b64 > 524_288 chars -> 400
+        let mut huge_b64_req = serde_json::to_value(&report_1).unwrap();
+        huge_b64_req["hdr_histogram_b64"] = json!("A".repeat(524_289));
+        let (st, _, huge_b64_err) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(huge_b64_req),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(huge_b64_err["error"]["code"], "server.invalid_hdr_histogram");
+
+        // summary.error_breakdown u64 saturation + secret scrubbing
+        let mut sat_report = adhoc_report.clone();
+        sat_report.report_id = "rep-sat-scrub-004".to_string();
+        sat_report.summary.error_breakdown = BTreeMap::from([
+            ("Bearer tok_a".to_string(), u64::MAX),
+            ("Bearer tok_b".to_string(), 1),
+        ]);
+        let (st, _, sat_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            Some(serde_json::to_value(&sat_report).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let sat_breakdown = &sat_res["load_report"]["summary"]["error_breakdown"];
+        assert_eq!(sat_breakdown["Bearer [REDACTED]"], u64::MAX);
+        assert!(sat_breakdown.get("Bearer tok_a").is_none());
+        assert!(sat_breakdown.get("Bearer tok_b").is_none());
+
+        // Viewer JWT and smp_ read token cannot push reports
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(viewer_jwt),
+            &[],
+            Some(serde_json::to_value(&report_1).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports",
+            Some(&read_token),
+            &[],
+            Some(serde_json::to_value(&report_1).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Method Not Allowed + Allow headers
+        let (st, hdrs, _) = send_req(
+            &state,
+            Method::PUT,
+            "/api/projects/load-alpha/load-reports",
+            Some(member_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(hdrs.get(ALLOW).unwrap(), "GET, POST");
+
+        let (st, hdrs, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/load-alpha/load-reports/trends",
+            Some(member_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(hdrs.get(ALLOW).unwrap(), "GET");
+
+        let (st, hdrs, _) = send_req(
+            &state,
+            Method::PATCH,
+            &format!("/api/projects/load-alpha/load-reports/{report_1_id}"),
+            Some(member_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(hdrs.get(ALLOW).unwrap(), "GET, DELETE");
+
+        // 8. Query `GET /load-reports` filtering & lightweight DTO check
+        let (st, _, list_by_plan) = send_req(
+            &state,
+            Method::GET,
+            "/api/projects/load-alpha/load-reports?plan_id=peak-load",
+            Some(viewer_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list_by_plan["total"], 2);
+        let first_item = &list_by_plan["items"][0];
+        assert!(first_item.get("timeseries_1s").is_none());
+        assert!(first_item.get("hdr_histogram_b64").is_none());
+        assert_eq!(first_item["has_hdr_histogram"], true);
+        assert_eq!(first_item["plan_key"], "peak-load");
+
+        let (st, _, list_cli) = send_req(
+            &state,
+            Method::GET,
+            "/api/projects/load-alpha/load-reports?source=cli&sla_passed=true",
+            Some(&read_token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list_cli["total"], 1);
+        assert_eq!(list_cli["items"][0]["id"], report_1_id);
+
+        // Invalid filter enums rejected with 400
+        let (st, _, _) = send_req(
+            &state,
+            Method::GET,
+            "/api/projects/load-alpha/load-reports?source=bogus",
+            Some(viewer_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::GET,
+            "/api/projects/load-alpha/load-reports?sla_passed=maybe",
+            Some(viewer_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 9. `GET /load-reports/{id}` full detail & cross-project IDOR -> 404
+        let (st, _, detail_res) = send_req(
+            &state,
+            Method::GET,
+            &format!("/api/projects/load-alpha/load-reports/{report_1_id}"),
+            Some(viewer_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(detail_res["load_report"]["hdr_histogram_b64"], b64_1);
+        assert_eq!(detail_res["load_report"]["timeseries_1s"].as_array().unwrap().len(), 1);
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::GET,
+            &format!("/api/projects/load-beta/load-reports/{report_1_id}"),
+            Some(&super_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // 10. `GET /load-reports/trends`: chronological order, pass_rate == 0.5, lossless merged_latency_ms
+        let (st, _, trends_res) = send_req(
+            &state,
+            Method::GET,
+            "/api/projects/load-alpha/load-reports/trends?plan_id=peak-load",
+            Some(viewer_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let points = trends_res["points"].as_array().unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0]["id"], report_1_id);
+        assert_eq!(points[1]["id"], report_2_id);
+        assert!(
+            points[0]["started_at"].as_str().unwrap() < points[1]["started_at"].as_str().unwrap()
+        );
+        assert_eq!(trends_res["summary"]["total_reports"], 2);
+        assert_eq!(trends_res["summary"]["passed_reports"], 1);
+        assert!((trends_res["summary"]["pass_rate"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+
+        let expected_merged = histogram_to_latency_summary(
+            &merge_hdr_histograms_b64(&[b64_1.as_str(), b64_2.as_str()]).unwrap(),
+        );
+        let actual_merged: LatencySummaryMs =
+            serde_json::from_value(trends_res["summary"]["merged_latency_ms"].clone()).unwrap();
+        assert_eq!(actual_merged, expected_merged);
+
+        let naive_mean_p99 = (lat_1.p99 + lat_2.p99) / 2.0;
+        assert!(
+            (actual_merged.p99 - naive_mean_p99).abs() > 100.0,
+            "merged p99 ({}) must be lossless HdrHistogram percentile, not naive mean ({})",
+            actual_merged.p99,
+            naive_mean_p99
+        );
+
+        // 10b. `trends` resilience when DB contains corrupted non-empty `hdr_histogram_b64` rows alongside valid rows
+        let plan_uuid = Uuid::parse_str(&plan_id).unwrap();
+        let sc_uuid = Uuid::parse_str(&scenario_id).unwrap();
+        let corrupt_row_id_1 = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            INSERT INTO simmock_load_reports (
+                project_id, plan_id, scenario_id, report_key, source,
+                started_at, ended_at, summary, sla_passed, sla_results,
+                timeseries_1s, hdr_histogram_b64, created_at
+            )
+            VALUES (
+                $1, $2, $3, 'rep-corrupt-db-row', 'cli',
+                '2026-12-03T11:00:00Z'::timestamptz, '2026-12-03T11:01:00Z'::timestamptz,
+                $4, true, '[]'::jsonb, '[]'::jsonb, 'not-valid-corrupted-b64!!!', NOW()
+            )
+            RETURNING id
+            "#,
+        )
+        .bind(proj_a_id)
+        .bind(plan_uuid)
+        .bind(sc_uuid)
+        .bind(serde_json::to_value(&adhoc_report.summary).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let corrupt_row_id_2 = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            INSERT INTO simmock_load_reports (
+                project_id, plan_id, scenario_id, report_key, source,
+                started_at, ended_at, summary, sla_passed, sla_results,
+                timeseries_1s, hdr_histogram_b64, created_at
+            )
+            VALUES (
+                $1, $2, $3, 'rep-forged-db-row', 'cli',
+                '2026-12-03T12:00:00Z'::timestamptz, '2026-12-03T12:01:00Z'::timestamptz,
+                $4, true, '[]'::jsonb, '[]'::jsonb, $5, NOW()
+            )
+            RETURNING id
+            "#,
+        )
+        .bind(proj_a_id)
+        .bind(plan_uuid)
+        .bind(sc_uuid)
+        .bind(serde_json::to_value(&adhoc_report.summary).unwrap())
+        .bind(&forged_v2_b64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        // Row 3: passes V2 header prevalidation (payload_len=2, sigfig=3) but has truncated varint bytes,
+        // exercising the per-report fallback merge path in `get_load_report_trends`.
+        let mut bad_varint_v2 = Vec::with_capacity(42);
+        bad_varint_v2.extend_from_slice(&0x1c84_9313u32.to_be_bytes());
+        bad_varint_v2.extend_from_slice(&2u32.to_be_bytes());
+        bad_varint_v2.extend_from_slice(&0u32.to_be_bytes());
+        bad_varint_v2.extend_from_slice(&3u32.to_be_bytes());
+        bad_varint_v2.extend_from_slice(&1u64.to_be_bytes());
+        bad_varint_v2.extend_from_slice(&3_600_000_000u64.to_be_bytes());
+        bad_varint_v2.extend_from_slice(&1.0f64.to_be_bytes());
+        bad_varint_v2.extend_from_slice(&[0x80, 0x80]);
+        let bad_varint_b64 = BASE64_STANDARD.encode(&bad_varint_v2);
+
+        let corrupt_row_id_3 = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            INSERT INTO simmock_load_reports (
+                project_id, plan_id, scenario_id, report_key, source,
+                started_at, ended_at, summary, sla_passed, sla_results,
+                timeseries_1s, hdr_histogram_b64, created_at
+            )
+            VALUES (
+                $1, $2, $3, 'rep-bad-varint-db-row', 'cli',
+                '2026-12-03T13:00:00Z'::timestamptz, '2026-12-03T13:01:00Z'::timestamptz,
+                $4, true, '[]'::jsonb, '[]'::jsonb, $5, NOW()
+            )
+            RETURNING id
+            "#,
+        )
+        .bind(proj_a_id)
+        .bind(plan_uuid)
+        .bind(sc_uuid)
+        .bind(serde_json::to_value(&adhoc_report.summary).unwrap())
+        .bind(&bad_varint_b64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let (st, _, resilient_trends) = send_req(
+            &state,
+            Method::GET,
+            "/api/projects/load-alpha/load-reports/trends?plan_id=peak-load",
+            Some(viewer_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resilient_trends["summary"]["total_reports"], 5);
+        let resilient_merged: LatencySummaryMs =
+            serde_json::from_value(resilient_trends["summary"]["merged_latency_ms"].clone())
+                .unwrap();
+        assert_eq!(resilient_merged, expected_merged);
+
+        sqlx::query("DELETE FROM simmock_load_reports WHERE id IN ($1, $2, $3)")
+            .bind(corrupt_row_id_1)
+            .bind(corrupt_row_id_2)
+            .bind(corrupt_row_id_3)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 11. `DELETE /load-reports/{id}`: rejected 403 for Member & smp_ write token, 200 for Admin + audit log
+        let (st, _, _) = send_req(
+            &state,
+            Method::DELETE,
+            &format!("/api/projects/load-alpha/load-reports/{report_1_id}"),
+            Some(member_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::DELETE,
+            &format!("/api/projects/load-alpha/load-reports/{report_1_id}"),
+            Some(&write_token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _, del_res) = send_req(
+            &state,
+            Method::DELETE,
+            &format!("/api/projects/load-alpha/load-reports/{report_1_id}"),
+            Some(&super_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(del_res["ok"], true);
+        assert_eq!(del_res["deleted_load_report_id"], report_1_id);
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::GET,
+            &format!("/api/projects/load-alpha/load-reports/{report_1_id}"),
+            Some(viewer_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let audit_actions: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM simmock_audit_logs WHERE project_id = $1 AND target_type = 'load_report' ORDER BY created_at ASC",
+        )
+        .bind(proj_a_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(audit_actions.contains(&"load_report.create".to_string()));
+        assert!(audit_actions.contains(&"load_report.delete".to_string()));
     });
 
     let res = handle.await;

@@ -1977,6 +1977,7 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
+ "flate2",
  "futures-util",
  "hex",
  "hkdf",

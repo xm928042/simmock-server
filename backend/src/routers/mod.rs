@@ -8,6 +8,7 @@ pub mod environments;
 pub mod examples;
 pub mod health;
 pub mod load_plans;
+pub mod load_reports;
 pub mod logs;
 pub mod members;
 pub mod presets;
