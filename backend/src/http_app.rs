@@ -17,7 +17,8 @@ use uuid::Uuid;
 
 use crate::error::ServerError;
 use crate::routers::{
-    audit, auth, health, members, projects, settings, tokens, users, RequestContext,
+    apis, assets, audit, auth, directories, examples, health, logs, members, projects, settings,
+    tokens, users, RequestContext,
 };
 use crate::state::AppState;
 
@@ -450,6 +451,80 @@ async fn route_request(
         ["api", "projects", project_ref, "tokens", token_id] => match *method {
             Method::DELETE => tokens::revoke_token(ctx, project_ref, token_id).await,
             _ => return method_not_allowed_response(method, "DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "directories"] => match *method {
+            Method::GET => directories::list_directories(ctx, project_ref).await,
+            Method::POST => directories::create_directory(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "directories", dir_id] => match *method {
+            Method::PATCH => directories::patch_directory(ctx, project_ref, dir_id).await,
+            Method::DELETE => directories::delete_directory(ctx, project_ref, dir_id).await,
+            _ => return method_not_allowed_response(method, "PATCH, DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "apis"] => match *method {
+            Method::GET => apis::list_apis(ctx, project_ref).await,
+            Method::POST => apis::create_api(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "apis", api_id] => match *method {
+            Method::GET => apis::get_api(ctx, project_ref, api_id).await,
+            Method::PATCH => apis::patch_api(ctx, project_ref, api_id).await,
+            Method::DELETE => apis::delete_api(ctx, project_ref, api_id).await,
+            _ => return method_not_allowed_response(method, "GET, PATCH, DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "apis", api_id, "examples"] => match *method {
+            Method::GET => examples::list_examples(ctx, project_ref, api_id).await,
+            Method::POST => examples::create_example(ctx, project_ref, api_id).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "apis", api_id, "examples", example_id] => match *method {
+            Method::GET => examples::get_example(ctx, project_ref, api_id, example_id).await,
+            Method::PATCH => examples::patch_example(ctx, project_ref, api_id, example_id).await,
+            Method::DELETE => examples::delete_example(ctx, project_ref, api_id, example_id).await,
+            _ => return method_not_allowed_response(method, "GET, PATCH, DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "apis", api_id, "examples", example_id, "versions"] => {
+            match *method {
+                Method::GET => {
+                    examples::list_example_versions(ctx, project_ref, api_id, example_id).await
+                }
+                _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+            }
+        }
+        ["api", "projects", project_ref, "apis", api_id, "examples", example_id, "versions", version_no, "rollback"] => {
+            match *method {
+                Method::POST => {
+                    examples::rollback_example_version(
+                        ctx,
+                        project_ref,
+                        api_id,
+                        example_id,
+                        version_no,
+                    )
+                    .await
+                }
+                _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+            }
+        }
+        ["api", "projects", project_ref, "assets"] => match *method {
+            Method::GET => assets::list_assets(ctx, project_ref).await,
+            Method::POST => assets::create_asset(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "assets", asset_id] => match *method {
+            Method::GET => assets::get_asset(ctx, project_ref, asset_id).await,
+            Method::DELETE => assets::delete_asset(ctx, project_ref, asset_id).await,
+            _ => return method_not_allowed_response(method, "GET, DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "logs"] => match *method {
+            Method::GET => logs::list_logs(ctx, project_ref).await,
+            Method::DELETE => logs::clear_logs(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "logs", log_id] => match *method {
+            Method::GET => logs::get_log(ctx, project_ref, log_id).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "audit-logs"] => match *method {
             Method::GET => audit::list_global_audit_logs(ctx).await,

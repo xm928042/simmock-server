@@ -1,6 +1,11 @@
+pub mod apis;
+pub mod assets;
 pub mod audit;
 pub mod auth;
+pub mod directories;
+pub mod examples;
 pub mod health;
+pub mod logs;
 pub mod members;
 pub mod projects;
 pub mod settings;
@@ -212,6 +217,13 @@ pub fn unique_violation_constraint(err: &sqlx::Error) -> Option<String> {
             None
         }
     })
+}
+
+/// Returns `true` if `err` is a PostgreSQL foreign key violation (`23503`).
+#[must_use]
+pub fn is_foreign_key_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .is_some_and(|db_err| db_err.code().as_deref() == Some("23503"))
 }
 
 /// Deserializes an optional nullable JSON field (`missing` -> `None`, `null` -> `Some(None)`, `val` -> `Some(Some(val))`).
