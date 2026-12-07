@@ -185,8 +185,8 @@ curl -H 'X-Mock-Session: s-1001' 'http://localhost:8000/mock/demo/orders/status'
 | **多协议契约与 `simmock-cli`** | 原生项目 JSON、Postman、OpenAPI 3/Swagger、`.proto` 转换；配套 `simmock-cli` 执行 `validate / sync / load` | [§17](docs/user-manual.md#17-导入与导出port) · [§22](docs/user-manual.md#22-命令行openapi--cicli-openapi) |
 | **延迟模拟与资源库响应** | 固定延迟 / 区间随机 / 弱网模拟；内容寻址资源库内联图片与二进制附件响应 | [§7.12](docs/user-manual.md#712-延迟模拟delay) · [§7.13](docs/user-manual.md#713-资源库与资源响应assets) |
 | **全局 AI 工作流引擎** | OpenAI 兼容多供应商、多步规划器（Planner/Reconcile/Replan）、Confirm Token 审批绑定与副作用撤回（后续迭代接入） | [§23](docs/user-manual.md#23-ai-助手ai-assistant) |
-| **团队协作、RBAC 与审计** | `super_admin` 与 4 级项目角色（`viewer < member < admin < owner`）、`smp_` 令牌、43 表持久化底座与操作审计日志脱敏 | [§4.7](docs/user-manual.md#47-协作评论版本-diff-与乐观锁collaboration) · [§16](docs/user-manual.md#16-成员与权限members) · [§18](docs/user-manual.md#18-审计日志与变更历史audit) |
-| **试一试与可观测性** | 分区化请求日志（`PARTITION BY RANGE (created_at)`）、`pg_trgm` 检索与压测报告归档 | [§9](docs/user-manual.md#9-试一试抽屉try-runner) · [§10](docs/user-manual.md#10-调用日志log-rules) |
+| **团队协作、双轨同步与审计** | `super_admin` 与 4 级项目角色（`viewer < member < admin < owner`）、`smp_` 令牌、43 表持久化底座、双轨环境管理、桌面端/`simmock-cli` 双向同步（`/sync/pull` · `/sync/push` · 32 MiB `assets/blobs`）与操作审计日志脱敏 | [§4.7](docs/user-manual.md#47-协作评论版本-diff-与乐观锁collaboration) · [§16](docs/user-manual.md#16-成员与权限members) · [§18](docs/user-manual.md#18-审计日志与变更历史audit) |
+| **试一试、压测归档与可观测性** | 分区化请求日志（`PARTITION BY RANGE (created_at)`）、`pg_trgm` 检索、三段式场景与压测计划控制台，以及月度分区压测报告归档与无损 HdrHistogram V2/zlib 趋势聚合（`p50/p95/p99`） | [§9](docs/user-manual.md#9-试一试抽屉try-runner) · [§10](docs/user-manual.md#10-调用日志log-rules) |
 | **安全与渲染护栏** | RFC 9106 Argon2id、HKDF+AES-256-GCM AAD 密文、HS256 JWT 会话版本吊销、`smp_` 项目令牌与审计脱敏；出站 SSRF 防护与渲染超时/深度护栏 | [§13](docs/user-manual.md#13-ssrf-与安全safety) |
 | **PostgreSQL 16 单一真源部署** | 本地 Docker `postgres:16` + Rust 后端 `sqlx::migrate!` 自动建表；独立多架构镜像打包留待发布加固阶段收敛 | [DEPLOY.md](DEPLOY.md) |
 
@@ -237,7 +237,7 @@ curl -sSf -X POST http://127.0.0.1:8000/api/auth/setup \
 |---|---|---|
 | Rust 后端 | `http://127.0.0.1:8000` | `hyper` + `tower` + `sqlx`，无版本前缀 `/api/...`，启动自动应用 `migrations/` |
 | PostgreSQL 16 | `127.0.0.1:15432` | 43 张规范化表（含 `pg_trgm`/`GIN`/部分唯一索引/月度分区表），全量参考 [simmock_schema.sql](simmock_schema.sql) |
-| 前端协作台 | `http://localhost:5173` | Vue 3 + Vite 工作台（随后续迭代增量演进接入新接口） |
+| 前端协作台 | `http://localhost:5173` | Vue 3 + Vite 工作台（已接入双轨环境、三段式场景与压测计划、压测报告趋势等团队控制台视图） |
 
 4. **就绪检查**：
 
@@ -293,7 +293,7 @@ curl -f http://127.0.0.1:8000/api/health/ready
 | 后端服务 | 纯 Rust（`hyper 1` + `tower 0.5` + `sqlx 0.8`），直嵌 `simmock-core` 共享内核 |
 | 数据库 | **PostgreSQL 16**（唯一方言：`pg_trgm` / `JSONB` + `GIN` / 部分唯一索引 / 月度分区表 + `sqlx::migrate!`） |
 | 密码学与鉴权 | RFC 9106 Argon2id · HKDF-SHA256 + AES-256-GCM (`smenc:` + AAD) · HS256 JWT (`token_version`) · `smp_` 项目令牌 |
-| 前端 | Vue 3 + TypeScript + Vite（团队协作台随迭代增量对齐无版本 `/api/...` 接口） |
+| 前端 | Vue 3 + TypeScript + Vite（团队协作台已增量接入 `ProjectEnvironmentsView`、`ProjectScenariosView`、`LoadReportsView` 及无版本 `/api/...` 接口） |
 
 ---
 

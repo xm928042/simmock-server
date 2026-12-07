@@ -11,9 +11,14 @@
     - 目录树（`POST`/`PATCH` 含项目级咨询锁防并发环路）：`GET/POST /api/projects/{ref}/directories`、`PATCH/DELETE /api/projects/{ref}/directories/{dir_id}`
     - 五协议接口（HTTP / GraphQL / SSE / WebSocket / gRPC，支持 `pg_trgm` 检索）：`GET/POST /api/projects/{ref}/apis`、`GET/PATCH/DELETE /api/projects/{ref}/apis/{api_id}`
     - 示例 Stub（`If-Match`/`ETag` 乐观锁 + 50 版本滚动保留与回滚）：`GET/POST /api/projects/{ref}/apis/{api_id}/examples`、`GET/PATCH/DELETE .../examples/{example_id}`、`GET .../versions`、`POST .../versions/{version_no}/rollback`
-    - 内容寻址资产（SHA-256 去重与 `.proto` 仓储）：`GET/POST /api/projects/{ref}/assets`、`GET/DELETE /api/projects/{ref}/assets/{asset_id}`（支持 `?download=true` 与 `nosniff`）
+    - 内容寻址资产与同步大对象 Blob（SHA-256 去重与 32 MiB 直传）：`GET/POST /api/projects/{ref}/assets`、`GET/DELETE /api/projects/{ref}/assets/{asset_id}`（支持 `?download=true` 与 `nosniff`）、`GET/PUT /api/projects/{ref}/assets/blobs/{sha256}`
     - 分区请求日志：`GET /api/projects/{ref}/logs`、`GET /api/projects/{ref}/logs/{log_id}`、`DELETE /api/projects/{ref}/logs`（`Admin+`）
-    - 三段式场景与压测计划：`GET/POST /api/projects/{ref}/scenarios`、`GET/PATCH/DELETE .../scenarios/{scenario_id}`（含 `detect_main_bank_ops` 警告）、`GET/POST /api/projects/{ref}/load-plans`、`GET/PATCH/DELETE .../load-plans/{plan_id}`（含 `validate_sla_rules`）。
+    - 三段式场景与压测计划：`GET/POST /api/projects/{ref}/scenarios`、`GET/PATCH/DELETE .../scenarios/{scenario_id}`（含 `detect_main_bank_ops` 警告）、`GET/POST /api/projects/{ref}/load-plans`、`GET/PATCH/DELETE .../load-plans/{plan_id}`（含 `validate_sla_rules`）
+    - 双轨环境管理与双向同步（兼容桌面端与 `simmock-cli`）：
+      - `GET/POST /api/projects/{ref}/environments`、`GET/PATCH/DELETE .../environments/{env_id}`（`local`/`server` 双轨作用域、HKDF+AES-256-GCM AAD 密钥保护与读接口脱敏占位）
+      - `GET/POST /api/projects/{ref}/sync/pull`、`POST /api/projects/{ref}/sync/push`（Canonical Hash 增量对齐、服务端权威时间戳推进、实体/环境变量/数据银行操作三向合并与 CAS 推送校验）
+    - 月度分区压测报告归档与无损趋势聚合：
+      - `GET/POST /api/projects/{ref}/load-reports`、`GET/DELETE /api/projects/{ref}/load-reports/{report_id}`、`GET /api/projects/{ref}/load-reports/trends`（2 MiB HdrHistogram V2/zlib 预校验与服务端无损直方图合并计算 p50/p95/p99，严禁客户端加权平均近似）
 - **托管数据银行与系统预设（`src/bank.rs`、`src/routers/presets.rs`、`src/routers/bank.rs`）**：
   - 平台预设数据源（仅 `super_admin`）：`GET/POST /api/datasource-presets`、`GET/PATCH/DELETE /api/datasource-presets/{preset_id}`、`POST .../test`、`GET/POST .../grants`、`DELETE .../grants/{project_ref}`。授权后在项目生成 `managed_by_server = TRUE` 只读脱敏占位（`<server-managed>`），项目内禁止修改/删除。
   - 项目数据银行：`GET/POST /api/projects/{ref}/datasources`、`GET/PATCH/DELETE .../datasources/{ds_id}`、`POST .../datasources/{ds_id}/test`、`GET/POST .../datasources/{ds_id}/user-grants`（`Admin+`）、`DELETE .../user-grants/{user_id}`、`GET/POST /api/projects/{ref}/bank-variables`、`PATCH/DELETE .../bank-variables/{var_id}`、`GET/POST /api/projects/{ref}/bank-operations`、`GET/PATCH/DELETE .../bank-operations/{op_id}`、`POST .../bank-operations/{op_id}/execute`。
