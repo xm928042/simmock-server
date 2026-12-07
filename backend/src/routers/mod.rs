@@ -4,6 +4,7 @@ pub mod audit;
 pub mod auth;
 pub mod bank;
 pub mod directories;
+pub mod environments;
 pub mod examples;
 pub mod health;
 pub mod load_plans;
@@ -13,6 +14,7 @@ pub mod presets;
 pub mod projects;
 pub mod scenarios;
 pub mod settings;
+pub mod sync;
 pub mod tokens;
 pub mod users;
 

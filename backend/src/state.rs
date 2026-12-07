@@ -19,7 +19,7 @@ pub struct AppState {
     pub config: ServerConfig,
     pub outbound_policy: Arc<dyn OutboundPolicy>,
     pub bank_manager: Arc<BankConnectorManager>,
-    pub ensured_log_partitions: Arc<RwLock<HashSet<(i32, u32)>>>,
+    pub ensured_partitions: Arc<RwLock<HashSet<(String, i32, u32)>>>,
 }
 
 impl fmt::Debug for AppState {
@@ -61,34 +61,56 @@ impl AppState {
             config,
             outbound_policy,
             bank_manager,
-            ensured_log_partitions: Arc::new(RwLock::new(HashSet::new())),
+            ensured_partitions: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
-    /// Ensures the monthly PostgreSQL partition for `simmock_request_logs` exists for `target_date`,
-    /// calling `simmock_ensure_monthly_partition` at most once per `(year, month)` per process.
-    pub async fn ensure_request_log_partition(&self, target_date: NaiveDate) -> Result<(), ServerError> {
-        let key = (target_date.year(), target_date.month());
+    /// Ensures the monthly PostgreSQL partition for `table_name` (`simmock_request_logs` or
+    /// `simmock_load_reports`) exists for `target_date`, calling `simmock_ensure_monthly_partition`
+    /// at most once per `(table_name, year, month)` per process.
+    pub async fn ensure_monthly_partition(
+        &self,
+        table_name: &str,
+        target_date: NaiveDate,
+    ) -> Result<(), ServerError> {
+        if !matches!(table_name, "simmock_request_logs" | "simmock_load_reports") {
+            return Err(ServerError::validation_failed(
+                format!("不支持的分区表 `{table_name}`"),
+                format!("Unsupported partitioned table `{table_name}`"),
+            ));
+        }
+
+        let key = (
+            table_name.to_string(),
+            target_date.year(),
+            target_date.month(),
+        );
         {
-            let guard = self.ensured_log_partitions.read().await;
+            let guard = self.ensured_partitions.read().await;
             if guard.contains(&key) {
                 return Ok(());
             }
         }
 
-        let mut guard = self.ensured_log_partitions.write().await;
+        let mut guard = self.ensured_partitions.write().await;
         if guard.contains(&key) {
             return Ok(());
         }
 
-        sqlx::query_scalar::<_, String>("SELECT simmock_ensure_monthly_partition($1, $2)")
-            .bind("simmock_request_logs")
+        sqlx::query_scalar::<_, String>("SELECT simmock_ensure_monthly_partition($1, $2::date)")
+            .bind(table_name)
             .bind(target_date)
             .fetch_one(&self.pool)
             .await?;
 
         guard.insert(key);
         Ok(())
+    }
+
+    /// Ensures the monthly PostgreSQL partition for `simmock_request_logs` exists for `target_date`.
+    pub async fn ensure_request_log_partition(&self, target_date: NaiveDate) -> Result<(), ServerError> {
+        self.ensure_monthly_partition("simmock_request_logs", target_date)
+            .await
     }
 
     /// Ensures the current UTC month's partition exists for `simmock_request_logs`.

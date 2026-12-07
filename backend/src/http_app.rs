@@ -18,13 +18,16 @@ use uuid::Uuid;
 use crate::error::ServerError;
 use crate::gateway::{self, BoxBody};
 use crate::routers::{
-    apis, assets, audit, auth, bank, directories, examples, health, load_plans, logs, members,
-    presets, projects, scenarios, settings, tokens, users, RequestContext,
+    apis, assets, audit, auth, bank, directories, environments, examples, health, load_plans, logs,
+    members, presets, projects, scenarios, settings, sync, tokens, users, RequestContext,
 };
 use crate::state::AppState;
 
 /// Hard ceiling for incoming JSON request bodies (1 MiB).
 pub const MAX_JSON_BODY_BYTES: usize = 1_048_576;
+
+/// Hard ceiling for content-addressed asset blob uploads (`PUT .../assets/blobs/{sha256}`, 32 MiB).
+pub const MAX_BLOB_BODY_BYTES: usize = 33_554_432;
 
 static X_REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
 
@@ -186,7 +189,46 @@ fn decode_path_segments(raw_path: &str) -> Result<Vec<String>, ServerError> {
     Ok(out)
 }
 
-fn check_content_length(headers: &HeaderMap) -> Result<(), ServerError> {
+fn max_body_bytes_for_request(method: &Method, raw_path: &str) -> usize {
+    if *method == Method::PUT {
+        if let Ok(segments) = decode_path_segments(raw_path) {
+            let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+            if matches!(
+                refs.as_slice(),
+                ["api", "projects", _, "assets", "blobs", _]
+            ) {
+                return MAX_BLOB_BODY_BYTES;
+            }
+        }
+    }
+    MAX_JSON_BODY_BYTES
+}
+
+async fn precheck_blob_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    raw_path: &str,
+) -> Result<(), ServerError> {
+    let segments = decode_path_segments(raw_path)?;
+    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let ["api", "projects", project_ref, "assets", "blobs", sha256_raw] = refs.as_slice() else {
+        return Ok(());
+    };
+    assets::validate_sha256_hex(sha256_raw)?;
+    let principal =
+        crate::auth::authenticate_request(&state.pool, &state.config.jwt_secret, headers).await?;
+    let project = crate::auth::resolve_project(&state.pool, project_ref).await?;
+    let _access = crate::auth::authorize_project_access(
+        &state.pool,
+        &principal,
+        &project,
+        crate::auth::ProjectRole::Member,
+    )
+    .await?;
+    Ok(())
+}
+
+fn check_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<(), ServerError> {
     if let Some(val) = headers.get(CONTENT_LENGTH) {
         let len_str = val.to_str().map_err(|_| {
             ServerError::bad_request("无效的 Content-Length 头", "Invalid Content-Length header")
@@ -194,8 +236,8 @@ fn check_content_length(headers: &HeaderMap) -> Result<(), ServerError> {
         let parsed = len_str.trim().parse::<usize>().map_err(|_| {
             ServerError::bad_request("无效的 Content-Length 头", "Invalid Content-Length header")
         })?;
-        if parsed > MAX_JSON_BODY_BYTES {
-            return Err(ServerError::payload_too_large(MAX_JSON_BODY_BYTES));
+        if parsed > max_bytes {
+            return Err(ServerError::payload_too_large(max_bytes));
         }
     }
     Ok(())
@@ -236,10 +278,11 @@ impl SimMockHttpService {
         let method = parts.method;
         let raw_path = parts.uri.path().to_string();
         let query_raw = parts.uri.query().unwrap_or_default().to_string();
+        let max_body_bytes = max_body_bytes_for_request(&method, &raw_path);
 
-        if body_bytes.len() > MAX_JSON_BODY_BYTES {
+        if body_bytes.len() > max_body_bytes {
             return error_response_with_request_id(
-                ServerError::payload_too_large(MAX_JSON_BODY_BYTES),
+                ServerError::payload_too_large(max_body_bytes),
                 &request_id,
             );
         }
@@ -285,9 +328,15 @@ impl Service<Request<Full<Bytes>>> for SimMockHttpService {
         Box::pin(async move {
             let (parts, body) = req.into_parts();
             let request_id = resolve_request_id(&parts.headers);
+            let max_body_bytes = max_body_bytes_for_request(&parts.method, parts.uri.path());
 
-            if let Err(err) = check_content_length(&parts.headers) {
+            if let Err(err) = check_content_length(&parts.headers, max_body_bytes) {
                 return Ok(error_response_with_request_id(err, &request_id));
+            }
+            if max_body_bytes == MAX_BLOB_BODY_BYTES {
+                if let Err(err) = precheck_blob_upload(&state, &parts.headers, parts.uri.path()).await {
+                    return Ok(error_response_with_request_id(err, &request_id));
+                }
             }
 
             let collected = match body.collect().await {
@@ -300,9 +349,9 @@ impl Service<Request<Full<Bytes>>> for SimMockHttpService {
                 }
             };
 
-            if collected.len() > MAX_JSON_BODY_BYTES {
+            if collected.len() > max_body_bytes {
                 return Ok(error_response_with_request_id(
-                    ServerError::payload_too_large(MAX_JSON_BODY_BYTES),
+                    ServerError::payload_too_large(max_body_bytes),
                     &request_id,
                 ));
             }
@@ -342,9 +391,15 @@ pub async fn handle_incoming_request(
     req: Request<Incoming>,
 ) -> Result<Response<BoxBody>, Infallible> {
     let request_id = resolve_request_id(req.headers());
+    let max_body_bytes = max_body_bytes_for_request(req.method(), req.uri().path());
 
-    if let Err(err) = check_content_length(req.headers()) {
+    if let Err(err) = check_content_length(req.headers(), max_body_bytes) {
         return Ok(error_response_with_request_id(err, &request_id).map(|b| b.boxed()));
+    }
+    if max_body_bytes == MAX_BLOB_BODY_BYTES {
+        if let Err(err) = precheck_blob_upload(&state, req.headers(), req.uri().path()).await {
+            return Ok(error_response_with_request_id(err, &request_id).map(|b| b.boxed()));
+        }
     }
 
     if gateway::is_gateway_request(req.method(), req.uri().path(), req.headers())
@@ -379,9 +434,9 @@ pub async fn handle_incoming_request(
         match frame_res {
             Ok(frame) => {
                 if let Some(chunk) = frame.data_ref() {
-                    if buf.len().saturating_add(chunk.len()) > MAX_JSON_BODY_BYTES {
+                    if buf.len().saturating_add(chunk.len()) > max_body_bytes {
                         return Ok(error_response_with_request_id(
-                            ServerError::payload_too_large(MAX_JSON_BODY_BYTES),
+                            ServerError::payload_too_large(max_body_bytes),
                             &request_id,
                         )
                         .map(|b| b.boxed()));
@@ -583,6 +638,37 @@ async fn route_request(
             Method::GET => assets::get_asset(ctx, project_ref, asset_id).await,
             Method::DELETE => assets::delete_asset(ctx, project_ref, asset_id).await,
             _ => return method_not_allowed_response(method, "GET, DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "assets", "blobs", sha256] => match *method {
+            Method::HEAD => assets::head_asset_blob(ctx, project_ref, sha256).await,
+            Method::PUT => assets::put_asset_blob(ctx, project_ref, sha256).await,
+            Method::GET => assets::get_asset_blob(ctx, project_ref, sha256).await,
+            _ => return method_not_allowed_response(method, "HEAD, PUT, GET", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "environments"] => match *method {
+            Method::GET => environments::list_environments(ctx, project_ref).await,
+            Method::POST => environments::create_environment(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "environments", env_id] => match *method {
+            Method::GET => environments::get_environment(ctx, project_ref, env_id).await,
+            Method::PATCH => environments::patch_environment(ctx, project_ref, env_id).await,
+            Method::DELETE => environments::delete_environment(ctx, project_ref, env_id).await,
+            _ => {
+                return method_not_allowed_response(
+                    method,
+                    "GET, PATCH, DELETE",
+                    &ctx.request_id,
+                )
+            }
+        },
+        ["api", "projects", project_ref, "sync", "pull"] => match *method {
+            Method::GET => sync::sync_pull(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "sync", "push"] => match *method {
+            Method::POST => sync::sync_push(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "projects", project_ref, "logs"] => match *method {
             Method::GET => logs::list_logs(ctx, project_ref).await,

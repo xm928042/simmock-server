@@ -2,7 +2,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG};
 use http::{HeaderName, HeaderValue, Response, StatusCode};
 use http_body_util::Full;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -16,8 +16,11 @@ use uuid::Uuid;
 use crate::audit::{record_audit_log, AuditLogEntry};
 use crate::auth::{authorize_project_access, resolve_project, ProjectRole};
 use crate::error::ServerError;
-use crate::http_app::{json_response, MAX_JSON_BODY_BYTES};
-use crate::routers::{parse_uuid_param, unique_violation_constraint, validate_max_chars, RequestContext};
+use crate::http_app::{json_response, MAX_BLOB_BODY_BYTES, MAX_JSON_BODY_BYTES};
+use crate::routers::{
+    is_foreign_key_violation, parse_uuid_param, unique_violation_constraint, validate_max_chars,
+    RequestContext,
+};
 
 const VALID_ASSET_KINDS: &[&str] = &["proto", "dataset_csv", "mock_attachment", "url"];
 const RFC5987_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -639,4 +642,295 @@ pub async fn delete_asset(
         StatusCode::OK,
         &json!({ "deleted": true, "id": deleted.0 }),
     ))
+}
+
+#[derive(Debug, FromRow)]
+struct BlobHeadRow {
+    size_bytes: i64,
+    mime: String,
+    filename: String,
+    delivery: String,
+}
+
+#[derive(Debug, FromRow)]
+struct BlobGetRow {
+    content_bytes: Option<Vec<u8>>,
+    mime: String,
+    filename: String,
+    delivery: String,
+}
+
+/// Validates that `raw` is a strict 64-character lowercase hexadecimal SHA-256 digest.
+pub fn validate_sha256_hex(raw: &str) -> Result<String, ServerError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64
+        || !trimmed
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(ServerError::validation_failed(
+            "sha256 必须为 64 位小写十六进制摘要",
+            "`sha256` must be a 64-character lowercase hexadecimal digest",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_mime_type(raw: &str) -> Result<String, ServerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("application/octet-stream".to_string());
+    }
+    validate_max_chars(trimmed, 120, "MIME 类型", "mime_type")?;
+    if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
+        return Err(ServerError::validation_failed(
+            "mime_type 包含非法控制字符",
+            "`mime_type` contains invalid control characters",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn apply_blob_response_headers(
+    resp: &mut Response<Full<Bytes>>,
+    mime: &str,
+    size_bytes: usize,
+    sha256: &str,
+    delivery: &str,
+    filename: &str,
+) {
+    let content_type_val = HeaderValue::from_str(mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    resp.headers_mut().insert(CONTENT_TYPE, content_type_val);
+
+    if let Ok(len_val) = HeaderValue::from_str(&size_bytes.to_string()) {
+        resp.headers_mut().insert(CONTENT_LENGTH, len_val);
+    }
+    if let Ok(etag_val) = HeaderValue::from_str(&format!("\"{sha256}\"")) {
+        resp.headers_mut().insert(ETAG, etag_val);
+    }
+    let disposition = build_content_disposition(delivery, filename);
+    if let Ok(disp_val) = HeaderValue::from_str(&disposition) {
+        resp.headers_mut().insert(CONTENT_DISPOSITION, disp_val);
+    }
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+}
+
+/// `HEAD /api/projects/{project_ref}/assets/blobs/{sha256}` — checks project-owned blob existence (`Viewer+`).
+pub async fn head_asset_blob(
+    ctx: &RequestContext,
+    project_ref: &str,
+    sha256_raw: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let sha256 = validate_sha256_hex(sha256_raw)?;
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
+
+    let row = sqlx::query_as::<_, BlobHeadRow>(
+        r#"
+        SELECT o.size_bytes, o.mime, a.filename, a.delivery
+        FROM simmock_assets a
+        INNER JOIN simmock_storage_objects o ON o.id = a.object_id
+        WHERE a.project_id = $1 AND a.sha256 = $2 AND o.content_bytes IS NOT NULL
+        ORDER BY a.created_at ASC, a.id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(project.id)
+    .bind(&sha256)
+    .fetch_optional(&ctx.state.pool)
+    .await?
+    .ok_or_else(|| ServerError::not_found("资源二进制内容不存在", "Asset blob not found"))?;
+
+    let mut resp = Response::new(Full::new(Bytes::new()));
+    *resp.status_mut() = StatusCode::OK;
+    let size_usize = usize::try_from(row.size_bytes.max(0)).unwrap_or(0);
+    apply_blob_response_headers(
+        &mut resp,
+        &row.mime,
+        size_usize,
+        &sha256,
+        &row.delivery,
+        &row.filename,
+    );
+    Ok(resp)
+}
+
+/// `PUT /api/projects/{project_ref}/assets/blobs/{sha256}` — uploads content-addressed blob up to 32 MiB (`Member+`).
+pub async fn put_asset_blob(
+    ctx: &RequestContext,
+    project_ref: &str,
+    sha256_raw: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let sha256 = validate_sha256_hex(sha256_raw)?;
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
+
+    if ctx.body.len() > MAX_BLOB_BODY_BYTES {
+        return Err(ServerError::payload_too_large(MAX_BLOB_BODY_BYTES));
+    }
+
+    let actual_sha256 = hex::encode(Sha256::digest(&ctx.body));
+    if actual_sha256 != sha256 {
+        return Err(ServerError::new(
+            StatusCode::BAD_REQUEST,
+            "server.sha256_mismatch",
+            "上传内容实际 SHA-256 与请求路径摘要不匹配",
+            "Uploaded blob SHA-256 digest does not match path parameter",
+        ));
+    }
+
+    let mime_type = match ctx.query_param("mime_type") {
+        Some(raw) if !raw.trim().is_empty() => validate_mime_type(&raw)?,
+        _ => {
+            let db_mime: Option<String> = sqlx::query_scalar(
+                "SELECT mime_type FROM simmock_assets WHERE project_id = $1 AND sha256 = $2 ORDER BY created_at ASC LIMIT 1",
+            )
+            .bind(project.id)
+            .bind(&sha256)
+            .fetch_optional(&ctx.state.pool)
+            .await?;
+            match db_mime {
+                Some(m) if !m.trim().is_empty() => validate_mime_type(&m)?,
+                _ => "application/octet-stream".to_string(),
+            }
+        }
+    };
+
+    let size_bytes = i64::try_from(ctx.body.len()).map_err(|_| ServerError::internal_error())?;
+    let creator_id = principal.as_user().map(|u| u.user_id);
+
+    let mut tx = ctx.state.pool.begin().await?;
+    let object_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO simmock_storage_objects (source, content_bytes, mime, size_bytes, sha256, created_by)
+        VALUES ('db', $1, $2, $3, $4, $5)
+        ON CONFLICT (source, sha256) DO UPDATE
+            SET content_bytes = COALESCE(simmock_storage_objects.content_bytes, EXCLUDED.content_bytes),
+                size_bytes = CASE
+                    WHEN simmock_storage_objects.content_bytes IS NULL THEN EXCLUDED.size_bytes
+                    ELSE simmock_storage_objects.size_bytes
+                END
+        RETURNING id
+        "#,
+    )
+    .bind(ctx.body.as_ref())
+    .bind(&mime_type)
+    .bind(size_bytes)
+    .bind(&sha256)
+    .bind(creator_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|err| {
+        if is_foreign_key_violation(&err) {
+            ServerError::not_found("目标项目或用户不存在", "Target project or user not found")
+        } else {
+            ServerError::from(err)
+        }
+    })?;
+
+    let linked_res = sqlx::query(
+        r#"
+        UPDATE simmock_assets
+        SET object_id = $1, updated_at = NOW()
+        WHERE project_id = $2 AND sha256 = $3 AND object_id IS NULL
+        "#,
+    )
+    .bind(object_id)
+    .bind(project.id)
+    .bind(&sha256)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| {
+        if is_foreign_key_violation(&err) {
+            ServerError::not_found("目标项目不存在", "Target project not found")
+        } else {
+            ServerError::from(err)
+        }
+    })?;
+
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry::from_principal(&principal, "asset.blob_upload", "asset_blob")
+            .with_project_id(Some(project.id))
+            .with_target_id(object_id.to_string())
+            .with_detail(json!({
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+                "mime_type": mime_type,
+                "linked_assets": linked_res.rows_affected()
+            }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "sha256": sha256,
+            "object_id": object_id,
+            "size_bytes": size_bytes
+        }),
+    ))
+}
+
+/// `GET /api/projects/{project_ref}/assets/blobs/{sha256}` — downloads project-owned blob bytes (`Viewer+`).
+pub async fn get_asset_blob(
+    ctx: &RequestContext,
+    project_ref: &str,
+    sha256_raw: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let sha256 = validate_sha256_hex(sha256_raw)?;
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
+
+    let row = sqlx::query_as::<_, BlobGetRow>(
+        r#"
+        SELECT o.content_bytes, o.mime, a.filename, a.delivery
+        FROM simmock_assets a
+        INNER JOIN simmock_storage_objects o ON o.id = a.object_id
+        WHERE a.project_id = $1 AND a.sha256 = $2 AND o.content_bytes IS NOT NULL
+        ORDER BY a.created_at ASC, a.id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(project.id)
+    .bind(&sha256)
+    .fetch_optional(&ctx.state.pool)
+    .await?
+    .ok_or_else(|| ServerError::not_found("资源二进制内容不存在", "Asset blob not found"))?;
+
+    let bytes = row
+        .content_bytes
+        .ok_or_else(|| ServerError::not_found("资源二进制内容不存在", "Asset blob not found"))?;
+    let size_usize = bytes.len();
+
+    let mut resp = Response::new(Full::new(Bytes::from(bytes)));
+    *resp.status_mut() = StatusCode::OK;
+    apply_blob_response_headers(
+        &mut resp,
+        &row.mime,
+        size_usize,
+        &sha256,
+        &row.delivery,
+        &row.filename,
+    );
+    Ok(resp)
 }

@@ -628,7 +628,7 @@ pub async fn load_gateway_project_data(
         SELECT slug, is_default, variables_json
         FROM simmock_environments
         WHERE project_id = $1
-        ORDER BY is_default DESC, created_at ASC
+        ORDER BY is_default DESC, CASE WHEN scope = 'server' THEN 0 ELSE 1 END ASC, created_at ASC
         "#,
     )
     .bind(project.id)
