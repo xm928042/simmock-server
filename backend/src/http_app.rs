@@ -15,12 +15,13 @@ use serde_json::Value;
 use tower::Service;
 use uuid::Uuid;
 
+use crate::ai::MAX_AI_IMAGE_BYTES;
 use crate::error::ServerError;
 use crate::gateway::{self, BoxBody};
 use crate::routers::{
-    apis, assets, audit, auth, bank, directories, environments, examples, health, load_plans,
-    load_reports, logs, members, presets, projects, scenarios, settings, sync, tokens, users,
-    RequestContext,
+    ai_assistant, ai_configs, apis, assets, audit, auth, bank, directories, environments,
+    examples, health, load_plans, load_reports, logs, members, presets, projects, scenarios,
+    settings, sync, tokens, users, RequestContext,
 };
 use crate::state::AppState;
 
@@ -191,15 +192,17 @@ fn decode_path_segments(raw_path: &str) -> Result<Vec<String>, ServerError> {
 }
 
 fn max_body_bytes_for_request(method: &Method, raw_path: &str) -> usize {
-    if *method == Method::PUT {
-        if let Ok(segments) = decode_path_segments(raw_path) {
-            let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
-            if matches!(
-                refs.as_slice(),
-                ["api", "projects", _, "assets", "blobs", _]
-            ) {
-                return MAX_BLOB_BODY_BYTES;
-            }
+    if let Ok(segments) = decode_path_segments(raw_path) {
+        let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+        if *method == Method::PUT
+            && matches!(refs.as_slice(), ["api", "projects", _, "assets", "blobs", _])
+        {
+            return MAX_BLOB_BODY_BYTES;
+        }
+        if *method == Method::POST
+            && matches!(refs.as_slice(), ["api", "ai", "assistant", "images"])
+        {
+            return MAX_AI_IMAGE_BYTES;
         }
     }
     MAX_JSON_BODY_BYTES
@@ -338,6 +341,10 @@ impl Service<Request<Full<Bytes>>> for SimMockHttpService {
                 if let Err(err) = precheck_blob_upload(&state, &parts.headers, parts.uri.path()).await {
                     return Ok(error_response_with_request_id(err, &request_id));
                 }
+            } else if max_body_bytes == MAX_AI_IMAGE_BYTES {
+                if let Err(err) = ai_assistant::precheck_ai_image_upload_guard(&state, &parts.headers).await {
+                    return Ok(error_response_with_request_id(err, &request_id));
+                }
             }
 
             let collected = match body.collect().await {
@@ -399,6 +406,10 @@ pub async fn handle_incoming_request(
     }
     if max_body_bytes == MAX_BLOB_BODY_BYTES {
         if let Err(err) = precheck_blob_upload(&state, req.headers(), req.uri().path()).await {
+            return Ok(error_response_with_request_id(err, &request_id).map(|b| b.boxed()));
+        }
+    } else if max_body_bytes == MAX_AI_IMAGE_BYTES {
+        if let Err(err) = ai_assistant::precheck_ai_image_upload_guard(&state, req.headers()).await {
             return Ok(error_response_with_request_id(err, &request_id).map(|b| b.boxed()));
         }
     }
@@ -836,6 +847,122 @@ async fn route_request(
             Method::GET => load_reports::get_load_report(ctx, project_ref, report_id).await,
             Method::DELETE => load_reports::delete_load_report(ctx, project_ref, report_id).await,
             _ => return method_not_allowed_response(method, "GET, DELETE", &ctx.request_id),
+        },
+        ["api", "ai", "providers"] => match *method {
+            Method::GET => ai_configs::list_system_providers(ctx).await,
+            Method::POST => ai_configs::create_system_provider(ctx).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "ai", "providers", config_id] => match *method {
+            Method::GET => ai_configs::get_system_provider(ctx, config_id).await,
+            Method::PUT | Method::PATCH => ai_configs::update_system_provider(ctx, config_id).await,
+            Method::DELETE => ai_configs::delete_system_provider(ctx, config_id).await,
+            _ => {
+                return method_not_allowed_response(
+                    method,
+                    "GET, PUT, PATCH, DELETE",
+                    &ctx.request_id,
+                )
+            }
+        },
+        ["api", "ai", "providers", config_id, "default"] => match *method {
+            Method::PUT => ai_configs::set_default_system_provider(ctx, config_id).await,
+            _ => return method_not_allowed_response(method, "PUT", &ctx.request_id),
+        },
+        ["api", "ai", "providers", config_id, "test"] => match *method {
+            Method::POST => ai_configs::test_system_provider(ctx, config_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "providers", config_id, "grant-candidates"] => match *method {
+            Method::GET => ai_configs::list_provider_grant_candidates(ctx, config_id).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "ai", "providers", config_id, "user-grants"] => match *method {
+            Method::POST => ai_configs::grant_provider_users(ctx, config_id).await,
+            Method::DELETE => ai_configs::revoke_provider_users(ctx, config_id).await,
+            _ => return method_not_allowed_response(method, "POST, DELETE", &ctx.request_id),
+        },
+        ["api", "users", "me", "ai-configs"] => match *method {
+            Method::GET => ai_configs::list_my_ai_configs(ctx).await,
+            Method::POST => ai_configs::create_my_ai_config(ctx).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "users", "me", "ai-configs", config_id] => match *method {
+            Method::GET => ai_configs::get_my_ai_config(ctx, config_id).await,
+            Method::PUT | Method::PATCH => ai_configs::update_my_ai_config(ctx, config_id).await,
+            Method::DELETE => ai_configs::delete_my_ai_config(ctx, config_id).await,
+            _ => {
+                return method_not_allowed_response(
+                    method,
+                    "GET, PUT, PATCH, DELETE",
+                    &ctx.request_id,
+                )
+            }
+        },
+        ["api", "users", "me", "ai-configs", config_id, "test"] => match *method {
+            Method::POST => ai_configs::test_my_ai_config(ctx, config_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "users", "me", "ai-config"] => match *method {
+            Method::PUT => ai_configs::set_my_selected_ai_config(ctx).await,
+            _ => return method_not_allowed_response(method, "PUT", &ctx.request_id),
+        },
+        ["api", "users", "me", "granted-ai-configs"] => match *method {
+            Method::GET => ai_configs::list_my_granted_ai_configs(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "users", "me", "granted-ai-configs", config_id] => match *method {
+            Method::PUT => ai_configs::set_my_granted_ai_config_pref(ctx, config_id).await,
+            _ => return method_not_allowed_response(method, "PUT", &ctx.request_id),
+        },
+        ["api", "users", "me", "available-ai-configs"] => match *method {
+            Method::GET => ai_configs::list_my_available_ai_configs(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "ai", "usage"] => match *method {
+            Method::GET => ai_configs::list_ai_usage(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "config"] => match *method {
+            Method::GET => ai_assistant::get_assistant_config(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "permissions"] => match *method {
+            Method::GET => ai_assistant::get_assistant_permissions(ctx).await,
+            Method::PUT => ai_assistant::put_assistant_permissions(ctx).await,
+            _ => return method_not_allowed_response(method, "GET, PUT", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "conversations"] => match *method {
+            Method::GET => ai_assistant::list_conversations(ctx).await,
+            Method::POST => ai_assistant::create_conversation(ctx).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "conversations", conv_id] => match *method {
+            Method::GET => ai_assistant::get_conversation(ctx, conv_id).await,
+            Method::PATCH => ai_assistant::rename_conversation(ctx, conv_id).await,
+            Method::DELETE => ai_assistant::delete_conversation(ctx, conv_id).await,
+            _ => return method_not_allowed_response(method, "GET, PATCH, DELETE", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "conversations", conv_id, "model"] => match *method {
+            Method::PUT => ai_assistant::set_conversation_model(ctx, conv_id).await,
+            _ => return method_not_allowed_response(method, "PUT", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "conversations", conv_id, "messages"] => match *method {
+            Method::GET => ai_assistant::list_conversation_messages(ctx, conv_id).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "images"] => match *method {
+            Method::POST => ai_assistant::upload_ai_image(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "images", image_id] => match *method {
+            Method::GET => ai_assistant::get_ai_image(ctx, image_id).await,
+            Method::DELETE => ai_assistant::delete_ai_image(ctx, image_id).await,
+            _ => return method_not_allowed_response(method, "GET, DELETE", &ctx.request_id),
+        },
+        ["api", "ai", "assistant", "stream"] => match *method {
+            Method::POST => ai_assistant::stream_assistant_chat(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         _ => Err(ServerError::not_found("路由不存在", "Route not found")),
     };
