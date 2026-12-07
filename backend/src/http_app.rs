@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use crate::error::ServerError;
 use crate::routers::{
-    apis, assets, audit, auth, directories, examples, health, logs, members, projects, settings,
-    tokens, users, RequestContext,
+    apis, assets, audit, auth, bank, directories, examples, health, logs, members, presets,
+    projects, settings, tokens, users, RequestContext,
 };
 use crate::state::AppState;
 
@@ -541,6 +541,99 @@ async fn route_request(
         ["api", "system", "settings", key] => match *method {
             Method::PUT => settings::put_setting(ctx, key).await,
             _ => return method_not_allowed_response(method, "PUT", &ctx.request_id),
+        },
+        ["api", "datasource-presets"] => match *method {
+            Method::GET => presets::list_presets(ctx).await,
+            Method::POST => presets::create_preset(ctx).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "datasource-presets", preset_id] => match *method {
+            Method::GET => presets::get_preset(ctx, preset_id).await,
+            Method::PATCH => presets::patch_preset(ctx, preset_id).await,
+            Method::DELETE => presets::delete_preset(ctx, preset_id).await,
+            _ => {
+                return method_not_allowed_response(
+                    method,
+                    "GET, PATCH, DELETE",
+                    &ctx.request_id,
+                )
+            }
+        },
+        ["api", "datasource-presets", preset_id, "test"] => match *method {
+            Method::POST => presets::test_preset(ctx, preset_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "datasource-presets", preset_id, "grants"] => match *method {
+            Method::GET => presets::list_preset_grants(ctx, preset_id).await,
+            Method::POST => presets::grant_preset_to_project(ctx, preset_id).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "datasource-presets", preset_id, "grants", project_ref] => match *method {
+            Method::DELETE => presets::revoke_preset_grant(ctx, preset_id, project_ref).await,
+            _ => return method_not_allowed_response(method, "DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "datasources"] => match *method {
+            Method::GET => bank::list_datasources(ctx, project_ref).await,
+            Method::POST => bank::create_datasource(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "datasources", ds_id] => match *method {
+            Method::GET => bank::get_datasource(ctx, project_ref, ds_id).await,
+            Method::PATCH => bank::patch_datasource(ctx, project_ref, ds_id).await,
+            Method::DELETE => bank::delete_datasource(ctx, project_ref, ds_id).await,
+            _ => {
+                return method_not_allowed_response(
+                    method,
+                    "GET, PATCH, DELETE",
+                    &ctx.request_id,
+                )
+            }
+        },
+        ["api", "projects", project_ref, "datasources", ds_id, "test"] => match *method {
+            Method::POST => bank::test_datasource(ctx, project_ref, ds_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "datasources", ds_id, "user-grants"] => match *method {
+            Method::GET => bank::list_user_grants(ctx, project_ref, ds_id).await,
+            Method::POST => bank::add_user_grant(ctx, project_ref, ds_id).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "datasources", ds_id, "user-grants", user_id] => {
+            match *method {
+                Method::DELETE => bank::delete_user_grant(ctx, project_ref, ds_id, user_id).await,
+                _ => return method_not_allowed_response(method, "DELETE", &ctx.request_id),
+            }
+        }
+        ["api", "projects", project_ref, "bank-variables"] => match *method {
+            Method::GET => bank::list_bank_variables(ctx, project_ref).await,
+            Method::POST => bank::create_bank_variable(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "bank-variables", var_id] => match *method {
+            Method::PATCH => bank::patch_bank_variable(ctx, project_ref, var_id).await,
+            Method::DELETE => bank::delete_bank_variable(ctx, project_ref, var_id).await,
+            _ => return method_not_allowed_response(method, "PATCH, DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "bank-operations"] => match *method {
+            Method::GET => bank::list_bank_operations(ctx, project_ref).await,
+            Method::POST => bank::create_bank_operation(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "bank-operations", op_id] => match *method {
+            Method::GET => bank::get_bank_operation(ctx, project_ref, op_id).await,
+            Method::PATCH => bank::patch_bank_operation(ctx, project_ref, op_id).await,
+            Method::DELETE => bank::delete_bank_operation(ctx, project_ref, op_id).await,
+            _ => {
+                return method_not_allowed_response(
+                    method,
+                    "GET, PATCH, DELETE",
+                    &ctx.request_id,
+                )
+            }
+        },
+        ["api", "projects", project_ref, "bank-operations", op_id, "execute"] => match *method {
+            Method::POST => bank::execute_bank_operation(ctx, project_ref, op_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         _ => Err(ServerError::not_found("路由不存在", "Route not found")),
     };
