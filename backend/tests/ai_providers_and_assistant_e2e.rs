@@ -947,6 +947,18 @@ async fn ai_providers_grants_budget_images_and_sse_chat_e2e() {
         .unwrap();
         assert_eq!(remaining_objs, 0);
 
+        let (st, _, del_pers) = send_req(
+            &local_state,
+            Method::DELETE,
+            &format!("/api/users/me/ai-configs/{pers_id}"),
+            Some(alice_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(del_pers["deleted"], true);
+
         let (st, _, del_prov) = send_req(
             &local_state,
             Method::DELETE,

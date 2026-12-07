@@ -1264,11 +1264,19 @@ pub async fn approve_workflow_step(
             merged.insert(k, v);
         }
         step.input_json = Value::Object(merged);
+        let next_body_text = step
+            .input_json
+            .get("response_body")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or(step.body_text.clone());
+        step.body_text = next_body_text.clone();
         sqlx::query(
-            "UPDATE simmock_ai_workflow_steps SET input_json = $2, updated_at = NOW() WHERE id = $1",
+            "UPDATE simmock_ai_workflow_steps SET input_json = $2, body_text = $3, updated_at = NOW() WHERE id = $1",
         )
         .bind(step.id)
         .bind(&step.input_json)
+        .bind(next_body_text)
         .execute(&mut *tx)
         .await?;
     }
@@ -2186,12 +2194,29 @@ pub async fn retry_workflow_step(
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
     let _ = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
 
+    let mut tx = ctx.state.pool.begin().await?;
+    let task_status: String = sqlx::query_scalar(
+        "SELECT status FROM simmock_ai_workflow_tasks WHERE id = $1 FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !matches!(
+        task_status.as_str(),
+        "failed" | "awaiting_approval" | "running" | "paused"
+    ) {
+        return Err(ServerError::conflict(
+            "当前任务状态不允许重试步骤（如已完成、已取消、待核对或重规划中）",
+            "Task status does not allow step retry",
+        ));
+    }
+
     let amb: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM simmock_ai_workflow_effects WHERE task_id = $1 AND step_key = $2 AND state = 'ambiguous'",
+        "SELECT id FROM simmock_ai_workflow_effects WHERE task_id = $1 AND step_key = $2 AND state = 'ambiguous' FOR UPDATE",
     )
     .bind(task_id)
     .bind(step_key_raw.trim())
-    .fetch_optional(&ctx.state.pool)
+    .fetch_optional(&mut *tx)
     .await?;
     if amb.is_some() {
         return Err(ServerError::conflict(
@@ -2200,7 +2225,7 @@ pub async fn retry_workflow_step(
         ));
     }
 
-    sqlx::query(
+    let step_res = sqlx::query(
         "UPDATE simmock_ai_workflow_steps
          SET status = 'awaiting_approval', error_code = NULL, error_detail = NULL,
              approval_digest = NULL, approved_at = NULL, updated_at = NOW()
@@ -2208,8 +2233,14 @@ pub async fn retry_workflow_step(
     )
     .bind(task_id)
     .bind(step_key_raw.trim())
-    .execute(&ctx.state.pool)
+    .execute(&mut *tx)
     .await?;
+    if step_res.rows_affected() == 0 {
+        return Err(ServerError::conflict(
+            "步骤不存在或当前不处于 failed / rejected 可重试状态",
+            "Workflow step not found or not in failed/rejected state for retry",
+        ));
+    }
 
     let updated = sqlx::query_as::<_, WorkflowTaskRow>(
         "UPDATE simmock_ai_workflow_tasks
@@ -2222,9 +2253,10 @@ pub async fn retry_workflow_step(
                    created_at, updated_at",
     )
     .bind(task_id)
-    .fetch_one(&ctx.state.pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     let full = assemble_task_payload(&ctx.state.pool, &updated).await?;
     Ok(json_response(StatusCode::OK, &full))
 }
@@ -2473,13 +2505,27 @@ pub async fn reject_replan(
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
     let _ = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
 
+    let mut tx = ctx.state.pool.begin().await?;
+    let task_status: String = sqlx::query_scalar(
+        "SELECT status FROM simmock_ai_workflow_tasks WHERE id = $1 FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if task_status != "replanning" {
+        return Err(ServerError::conflict(
+            "仅处于 replanning 状态的任务可执行重规划驳回",
+            "Only tasks in `replanning` status can reject replan",
+        ));
+    }
+
     sqlx::query(
         "UPDATE simmock_ai_workflow_steps
          SET status = 'awaiting_approval', updated_at = NOW()
          WHERE task_id = $1 AND status = 'rejected'",
     )
     .bind(task_id)
-    .execute(&ctx.state.pool)
+    .execute(&mut *tx)
     .await?;
 
     let updated = sqlx::query_as::<_, WorkflowTaskRow>(
@@ -2494,9 +2540,10 @@ pub async fn reject_replan(
                    created_at, updated_at",
     )
     .bind(task_id)
-    .fetch_one(&ctx.state.pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     let full = assemble_task_payload(&ctx.state.pool, &updated).await?;
     Ok(json_response(StatusCode::OK, &full))
 }
@@ -2581,7 +2628,8 @@ pub async fn cancel_workflow_task(
 
     let updated = sqlx::query_as::<_, WorkflowTaskRow>(
         "UPDATE simmock_ai_workflow_tasks
-         SET cancel_requested = TRUE, status = CASE WHEN status = 'completed' THEN status ELSE 'cancelled' END,
+         SET cancel_requested = CASE WHEN status = 'completed' THEN cancel_requested ELSE TRUE END,
+             status = CASE WHEN status = 'completed' THEN status ELSE 'cancelled' END,
              updated_at = NOW()
          WHERE id = $1
          RETURNING id, user_id, conversation_id, project_id, request_text, context_json,

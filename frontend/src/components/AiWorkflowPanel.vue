@@ -541,7 +541,7 @@
                   <span>{{ t('aiWorkflow.providers.addPersonal') }}</span>
                 </el-button>
                 <el-button
-                  v-if="authStore.user?.is_admin"
+                  v-if="isSuperAdmin"
                   :loading="mutating"
                   @click="onCreateSystemConfig"
                 >
@@ -575,7 +575,7 @@
               </el-table-column>
             </el-table>
 
-            <template v-if="authStore.user?.is_admin">
+            <template v-if="isSuperAdmin">
               <h2 class="aw-section-title aw-mt">{{ t('aiWorkflow.providers.systemTitle') }}</h2>
               <el-table :data="systemConfigs" size="small" stripe row-key="id">
                 <el-table-column prop="name" :label="t('aiWorkflow.providers.nameLabel')" min-width="120" />
@@ -781,6 +781,10 @@ const routeProjectId = computed(() => {
   const id = route.params.id
   return typeof id === 'string' && id.trim() ? id.trim() : ''
 })
+const isSuperAdmin = computed(() => {
+  const user = authStore.user as { is_admin?: boolean; is_super_admin?: boolean } | null | undefined
+  return Boolean(user?.is_super_admin || user?.is_admin)
+})
 
 const activeTab = ref('workflows')
 const projectFilter = ref(routeProjectId.value)
@@ -935,7 +939,7 @@ async function reloadProviders() {
       usage.value = data
     }),
   ]
-  if (authStore.user?.is_admin) {
+  if (isSuperAdmin.value) {
     tasksReq.push(
       listSystemAiConfigs({ silent: true }).then(({ data }) => {
         systemConfigs.value = data

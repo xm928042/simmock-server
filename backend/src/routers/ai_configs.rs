@@ -1264,19 +1264,6 @@ pub async fn delete_my_ai_config(
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
 
     let mut tx = ctx.state.pool.begin().await?;
-    let exists: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM simmock_ai_configs WHERE id = $1 AND scope = 'system' FOR UPDATE",
-    )
-    .bind(config_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if exists.is_none() {
-        return Err(ServerError::not_found(
-            "系统 AI 供应商不存在",
-            "AI provider not found",
-        ));
-    }
-
     let res = sqlx::query(
         "DELETE FROM simmock_ai_configs WHERE id = $1 AND scope = 'personal' AND owner_user_id = $2",
     )

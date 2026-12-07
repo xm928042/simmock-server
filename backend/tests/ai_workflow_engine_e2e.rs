@@ -1089,6 +1089,13 @@ async fn confirm_tokens_actions_and_workflow_state_machine_e2e() {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(done_task["status"], "completed");
+        for blocked_post in [
+            format!("/api/ai/workflows/tasks/{task_id}/steps/s1/retry"),
+            format!("/api/ai/workflows/tasks/{task_id}/replan/reject"),
+        ] {
+            let (st, _, _) = send_req(&state, Method::POST, &blocked_post, Some(&dev_jwt), &[], None).await;
+            assert_eq!(st, StatusCode::CONFLICT);
+        }
         let eff_s3_id = done_task["effects"]
             .as_array()
             .unwrap()
