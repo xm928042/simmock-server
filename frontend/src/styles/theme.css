@@ -152,6 +152,17 @@
   --mp-chip-regex-solid: var(--mp-chip-regex);
   /* 浅底上的同色文字（如 #ecf5ff 上的 ID 标）：#409eff 只有 2.53:1 */
   --mp-on-soft-info: #2f6690;
+  /* 多协议徽标：5 协议各自独立色相 / 实心底（白字对比度 ≥ 4.5:1） */
+  --mp-chip-proto-http: #475569;
+  --mp-chip-proto-graphql: #9d174d;
+  --mp-chip-proto-sse: #0f766e;
+  --mp-chip-proto-ws: #5b3a9e;
+  --mp-chip-proto-grpc: #2c5282;
+  --mp-chip-proto-http-solid: var(--mp-chip-proto-http);
+  --mp-chip-proto-graphql-solid: var(--mp-chip-proto-graphql);
+  --mp-chip-proto-sse-solid: var(--mp-chip-proto-sse);
+  --mp-chip-proto-ws-solid: var(--mp-chip-proto-ws);
+  --mp-chip-proto-grpc-solid: var(--mp-chip-proto-grpc);
 
   --el-border-color: var(--mp-color-border);
   --el-border-color-light: var(--mp-color-border);
@@ -2776,3 +2787,30 @@ a:not([class]):visited,
 .pa-config-dialog .el-dialog__footer {
   flex: none;
 }
+
+/*
+ * =========================================================================
+ * 多协议徽标（ProtocolBadge）：GraphQL / SSE / WebSocket / gRPC 共享。
+ * 实心底取 --mp-chip-proto-*-solid，白字对比度 ≥ 4.5:1；字号固定 11px，
+ * 与目录树 / 日志的既有方法徽标同规格（不低于 undersized-ui-text 的 11px 档）。
+ * =========================================================================
+ */
+.proto-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+  padding: 1px 5px;
+  border-radius: 3px;
+  letter-spacing: 0.4px;
+  color: #fff;
+  background: var(--mp-chip-proto-http-solid);
+  white-space: nowrap;
+}
+.proto-http { background: var(--mp-chip-proto-http-solid); }
+.proto-graphql { background: var(--mp-chip-proto-graphql-solid); }
+.proto-sse { background: var(--mp-chip-proto-sse-solid); }
+.proto-websocket { background: var(--mp-chip-proto-ws-solid); }
+.proto-grpc { background: var(--mp-chip-proto-grpc-solid); }

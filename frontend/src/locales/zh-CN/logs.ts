@@ -16,6 +16,7 @@ export default {
   method: '方法',
   apiId: '接口 ID',
   templateId: '模板 ID',
+  uuidPrefixPlaceholder: '完整 UUID 或前缀',
   numberPlaceholder: '请输入',
   selectedItems: '已选 {n} 条',
   deleteSelected: '删除选中',

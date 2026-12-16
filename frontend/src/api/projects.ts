@@ -1,50 +1,82 @@
 /**
- * 项目相关接口封装
+ * 项目相关接口封装（对齐 Rust 后端 UUID + `/api/projects` 契约）
  */
 import api from './client'
 import { currentLocaleTag } from '@/locales'
 import { uiLangFor } from '@/utils/uiLang'
+import { useAuthStore } from '@/stores/auth'
+
+export interface FallbackUpstreamConfig {
+  enabled: boolean
+  base_url: string
+  timeout_s: number
+  headers: Record<string, string>
+  allow_private: boolean
+}
 
 export interface Project {
-  id: number
+  id: string
   code: string
   name: string
   description?: string | null
+  base_path?: string
+  default_port?: number
   is_public: boolean
   is_disabled?: boolean
-  owner_id: number
+  owner_id: string
+  my_role?: 'owner' | 'admin' | 'member' | 'viewer'
   global_headers?: Record<string, string> | null
-  /** 项目级 CORS 来源（仅 /mock/*；后端拒绝 *） */
   cors_origins?: string[] | null
-  fallback_upstream?: {
+  upstream_proxy?: {
     enabled: boolean
-    base_url: string
-    timeout_s: number
-    headers: Record<string, string>
-    allow_private: boolean
+    base_url?: string | null
+    target_env_slug?: string | null
+    record_misses?: boolean
+    record_on_miss?: boolean
   } | null
+  /** 兼容旧设置页表单绑定（自动与 upstream_proxy 双向映射） */
+  fallback_upstream?: FallbackUpstreamConfig | null
   record_misses?: boolean
   log_retention_days?: number | null
-  /**
-   * 假数据语言（Faker locale，如 `zh_CN`）。决定模板里 faker 生成的
-   * 姓名/地址用什么语言。后端缺省为简体中文。
-   *
-   * 可选值**不要在前端硬编码** —— 用 `listFakerLocales()` 取，
-   * 列表来自 Faker 当前版本的可用 locale 集合。
-   */
   faker_locale?: string
-  default_datasource_id?: number | null
+  default_datasource_id?: string | null
   created_at?: string
   updated_at?: string
 }
 
-/**
- * 后端项目列表的分页响应壳。
- *
- * 后端用统一的 PaginatedResponse 包装，前端务必通过 .items 取数组。
- * 早期接口返回过纯数组，所以这里加注释提醒后续维护：不要再误把
- * res.data 直接当数组用。
- */
+function normalizeProject(raw: any): Project {
+  if (!raw || typeof raw !== 'object') return raw
+  const up = raw.upstream_proxy
+  const fallback = raw.fallback_upstream ?? (up ? {
+    enabled: Boolean(up.enabled),
+    base_url: String(up.base_url ?? ''),
+    timeout_s: Number(up.timeout_s ?? 10),
+    headers: (up.headers && typeof up.headers === 'object') ? up.headers : {},
+    allow_private: Boolean(up.allow_private ?? false),
+  } : null)
+  return {
+    ...raw,
+    id: String(raw.id ?? ''),
+    owner_id: String(raw.owner_id ?? ''),
+    default_datasource_id: raw.default_datasource_id != null ? String(raw.default_datasource_id) : null,
+    fallback_upstream: fallback,
+  }
+}
+
+function toBackendProjectPayload(payload: Partial<Project>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...payload }
+  if ('fallback_upstream' in payload && !('upstream_proxy' in payload)) {
+    const fb = payload.fallback_upstream
+    out.upstream_proxy = fb ? {
+      enabled: Boolean(fb.enabled),
+      base_url: fb.base_url?.trim() || null,
+      record_misses: payload.record_misses ?? undefined,
+    } : null
+    delete out.fallback_upstream
+  }
+  return out
+}
+
 export interface ProjectListResponse {
   items: Project[]
   total: number
@@ -52,71 +84,98 @@ export interface ProjectListResponse {
   page_size: number
 }
 
-/**
- * 拉取项目列表
- *
- * 参数 view 对齐后端 query 名（之前前端误传 scope=...，后端永远走默认 all
- * 视图，导致"公共"tab 也能看到私有项目）：
- *   - mine    我作为 owner 的项目
- *   - joined  我作为成员加入的项目
- *   - public  is_public=True 的项目
- *   - all     三者并集（默认）
- */
 export type ProjectListView = 'mine' | 'joined' | 'public' | 'all'
 
-export function listProjects(params?: { view?: ProjectListView; search?: string; page?: number; page_size?: number }) {
-  return api.get<ProjectListResponse>('/api/v1/projects', { params })
+export async function listProjects(params?: {
+  view?: ProjectListView
+  search?: string
+  q?: string
+  page?: number
+  page_size?: number
+}) {
+  const query: Record<string, unknown> = {
+    view: params?.view,
+    q: params?.q ?? params?.search,
+    page: params?.page,
+    page_size: params?.page_size,
+  }
+  const res = await api.get<ProjectListResponse>('/api/projects', { params: query })
+  return {
+    ...res,
+    data: {
+      ...res.data,
+      items: (res.data?.items ?? []).map(normalizeProject),
+    },
+  }
 }
 
-/** 获取项目详情 */
-export function getProject(id: number) {
-  return api.get<Project>(`/api/v1/projects/${id}`)
+/** 获取项目详情（自动解包 `{ project, effective_role }`） */
+export async function getProject(id: string) {
+  const res = await api.get<{ project: Project; effective_role?: string } | Project>(
+    `/api/projects/${encodeURIComponent(id)}`,
+  )
+  const raw = res.data as { project?: Project; effective_role?: string }
+  const proj = normalizeProject(raw?.project ?? res.data)
+  if (raw?.effective_role) {
+    proj.my_role = raw.effective_role as Project['my_role']
+  }
+  return { ...res, data: proj }
 }
 
 export interface MyRole {
-  role: 'owner' | 'member' | 'viewer' | 'guest'
+  role: 'owner' | 'admin' | 'member' | 'viewer' | 'guest'
+  is_super_admin: boolean
   is_admin: boolean
 }
 
-/* 当前用户在本项目中的唯一角色口径。silent：切项目失败不弹 toast。 */
-export function getMyRole(id: number) {
-  return api.get<MyRole>(`/api/v1/projects/${id}/my-role`, { silent: true })
+/** 当前用户在项目中的角色口径（复用 `GET /api/projects/{id}`） */
+export async function getMyRole(id: string) {
+  const res = await api.get<{ project: Project; effective_role: string }>(
+    `/api/projects/${encodeURIComponent(id)}`,
+    { silent: true },
+  )
+  const auth = useAuthStore()
+  const isSuperAdmin = Boolean(auth.user?.is_super_admin ?? auth.user?.is_admin)
+  const eff = (res.data?.effective_role ?? 'viewer') as MyRole['role']
+  return {
+    ...res,
+    data: {
+      role: eff,
+      is_super_admin: isSuperAdmin,
+      is_admin: isSuperAdmin,
+    } satisfies MyRole,
+  }
 }
 
-/**
- * 新建项目的默认假数据语言（D22）：跟随**界面语言**，不是浏览器语言。
- *
- * ⚠️ 英文给 `en` 而不是 `en_US`：`faker_locales.py` 已裁定 `${faker_en}`
- * 取中性的 `en`，落到 en_US 会让用户在不知情时拿到美国格式的地址/电话。
- */
 export function defaultFakerLocale(): string {
   return uiLangFor(currentLocaleTag()) === 'en' ? 'en' : 'zh_CN'
 }
 
 /** 创建项目 */
-export function createProject(payload: Partial<Project>) {
-  // 兜底放在 spread **之后**：对象 spread 会把显式 `undefined` / `null` 一起
-  // 覆盖进来，放在前面等于没兜底。
-  // 用 `||` 而不是 `??`：合法的 locale 一定是非空字符串，
-  // 空串只可能来自表单占位值 —— 用 `??` 会把它原样发给后端换来 422，
-  // 而用户的本意是「没选，用默认」。
-  // `.trim()` 兜纯空白：`||` 只认 falsy，' ' 是 truthy。
-  // `String(...)` 兜运行时非字符串：`42.trim()` 会抛
-  // TypeError，转成 '42' 交给后端（路由级校验回 400，不是 422 —— '42'
-  // 满足 schema 的 min_length=2，第六轮更正）。
-  // 后端 ProjectCreate 已接收该字段；缺省（老客户端）落 zh_CN。
-  return api.post<Project>('/api/v1/projects', {
+export async function createProject(payload: Partial<Project>) {
+  const body = toBackendProjectPayload({
     ...payload,
     faker_locale: String(payload.faker_locale ?? '').trim() || defaultFakerLocale(),
   })
+  const res = await api.post<{ project: Project; my_role?: string } | Project>('/api/projects', body)
+  const raw = res.data as { project?: Project; my_role?: string }
+  const proj = normalizeProject(raw?.project ?? res.data)
+  if (raw?.my_role) proj.my_role = raw.my_role as Project['my_role']
+  return { ...res, data: proj }
 }
 
-/** 更新项目 */
-export function updateProject(id: number, payload: Partial<Project>) {
-  return api.put<Project>(`/api/v1/projects/${id}`, payload)
+/** 更新项目（Rust 后端为 PATCH） */
+export async function updateProject(id: string, payload: Partial<Project>) {
+  const body = toBackendProjectPayload(payload)
+  const res = await api.patch<{ project: Project } | Project>(
+    `/api/projects/${encodeURIComponent(id)}`,
+    body,
+  )
+  const raw = res.data as { project?: Project }
+  return { ...res, data: normalizeProject(raw?.project ?? res.data) }
 }
 
 /** 删除项目 */
-export function deleteProject(id: number) {
-  return api.delete(`/api/v1/projects/${id}`)
+export function deleteProject(id: string) {
+  return api.delete(`/api/projects/${encodeURIComponent(id)}`)
 }

@@ -14,9 +14,7 @@
       <header class="ld-summary">
         <!-- 请求行：方法 + 命中点 + 路径 + 复制完整地址 -->
         <div class="ld-reqline">
-          <span :class="['m-tag', `m-${detail.request_method.toLowerCase()}`]">
-            {{ detail.request_method }}
-          </span>
+          <protocol-badge :protocol="detail.protocol" :method="detail.request_method" :path="detail.request_path" size="md" />
           <el-tag :type="statusTagType(detail.response_status)" size="small">
             {{ detail.response_status }}
           </el-tag>
@@ -152,9 +150,9 @@
               class="ld-upstream-row"
             >
               <el-tag size="small" type="info">{{ upstreamKindLabel(r.kind) }}</el-tag>
-              <span class="ld-upstream-id">#{{ r.id }}</span>
-              <span class="ld-upstream-snap">
-                {{ r.snapshotId === null ? '—' : t('logs.snapshot', { id: '#' + r.snapshotId }) }}
+              <span class="ld-upstream-id" :title="r.id">#{{ shortId(r.id) }}</span>
+              <span class="ld-upstream-snap" :title="r.snapshotId ?? undefined">
+                {{ r.snapshotId === null ? '—' : t('logs.snapshot', { id: '#' + shortId(r.snapshotId) }) }}
               </span>
               <span class="ld-upstream-at">{{ r.at ? formatTime(r.at) : '—' }}</span>
             </div>
@@ -281,6 +279,7 @@ import { isRawConfirmRequired } from '@/utils/logRecording'
 import type { LogDetail, LogStepDetail, LogStepsDetail } from '@/api/logs'
 import { formatTime } from '@/utils/datetime'
 import { copyToClipboard } from '@/utils/clipboard'
+import { shortId } from '@/utils/shortId'
 import { subPathOf } from '@/utils/lastCallContext'
 import {
   normalizeMatchDiagnostics,
@@ -292,6 +291,7 @@ import { matchRuleLabel } from '@/utils/matchRuleLabel'
 import { operatorLabel } from '@/utils/matchOps'
 import { specificErrorText } from '@/utils/errorText'
 import BodyPreviewBox from '@/components/common/BodyPreviewBox.vue'
+import ProtocolBadge from '@/components/workbench/ProtocolBadge.vue'
 import { fetchExampleImage, exampleImageErrorText } from '@/api/assetImage'
 import { useDrawerSize } from '@/composables/useDrawerSize'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
@@ -313,7 +313,7 @@ const props = defineProps<{
   visible: boolean
   detail: LogDetail | null
   /** 所属项目 id（回放跳转用） */
-  projectId?: number | null
+  projectId?: string | null
 }>()
 const emit = defineEmits<{ (e: 'update:visible', v: boolean): void }>()
 
@@ -449,11 +449,11 @@ const metaKv = computed(() => {
   const d = props.detail
   if (!d) return null
   const api = d.api_name
-    ? (d.api_id ? `${d.api_name} #${d.api_id}` : d.api_name)
-    : (d.api_id ? `#${d.api_id}` : '—')
+    ? (d.api_id ? `${d.api_name} #${shortId(d.api_id)}` : d.api_name)
+    : (d.api_id ? `#${shortId(d.api_id)}` : '—')
   const example = d.example_name
-    ? (d.example_id ? `${d.example_name} #${d.example_id}` : d.example_name)
-    : (d.example_id ? `#${d.example_id}` : '—')
+    ? (d.example_id ? `${d.example_name} #${shortId(d.example_id)}` : d.example_name)
+    : (d.example_id ? `#${shortId(d.example_id)}` : '—')
   const total = d.total_ms ?? d.latency_ms
   const base: Record<string, string> = {
     [t('logs.apiName')]: api,
@@ -507,9 +507,9 @@ const fullUrl = computed(() => {
  */
 interface UpstreamRefItem {
   kind: string
-  id: number
+  id: string
   /** 快照 id；脏数据/缺字段时为 null（展示「—」，不丢整条） */
-  snapshotId: number | null
+  snapshotId: string | null
   at: string
 }
 type LogDetailWithUpstream = LogDetail & { upstream_refs?: unknown }
@@ -523,10 +523,10 @@ function upstreamKindLabel(kind: string): string {
   const key = UPSTREAM_KIND_KEY[kind]
   return key ? t(key) : kind
 }
-/** 数字字段归一：只认 number 与纯数字字符串，其余 → null */
-function upstreamNum(v: unknown): number | null {
-  if (typeof v === 'number') return Number.isFinite(v) ? v : null
-  if (typeof v === 'string' && /^\d+$/.test(v.trim())) return Number(v.trim())
+/** ID 字段归一：支持 UUID 字符串与有限数字，其余 → null */
+function upstreamId(v: unknown): string | null {
+  if (typeof v === 'string' && v.trim()) return v.trim()
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v)
   return null
 }
 function normalizeUpstreamRefs(raw: unknown): UpstreamRefItem[] {
@@ -536,12 +536,12 @@ function normalizeUpstreamRefs(raw: unknown): UpstreamRefItem[] {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue
     const rec = item as Record<string, unknown>
     const kind = typeof rec.kind === 'string' ? rec.kind.trim() : ''
-    const id = upstreamNum(rec.id)
+    const id = upstreamId(rec.id)
     if (!kind || id === null) continue
     out.push({
       kind,
       id,
-      snapshotId: upstreamNum(rec.snapshot_id),
+      snapshotId: upstreamId(rec.snapshot_id),
       at: typeof rec.at === 'string' ? rec.at : '',
     })
   }
@@ -594,11 +594,11 @@ function matchConditionText(cond: MatchConditionView): string {
 function matchExampleLabel(ex: MatchExampleView): string {
   let label: string
   if (ex.name && ex.exampleId !== null) {
-    label = t('logs.matchTemplateLabel', { name: ex.name, id: ex.exampleId })
+    label = t('logs.matchTemplateLabel', { name: ex.name, id: shortId(ex.exampleId) })
   } else if (ex.name) {
     label = ex.name
   } else if (ex.exampleId !== null) {
-    label = `#${ex.exampleId}`
+    label = `#${shortId(ex.exampleId)}`
   } else {
     label = t('logs.matchTemplateUnnamed')
   }
@@ -839,8 +839,8 @@ async function onViewImage() {
     return
   }
   // 上面已判过 gate.ok，这里两个 id 必然存在（判据是 utils 的纯函数，单测覆盖）
-  const exId = props.detail!.example_id as number
-  const projectId = props.projectId as number
+  const exId = props.detail!.example_id as string
+  const projectId = props.projectId as string
   const ticket = assetHolder.begin()
   imgLoading.value = true
   try {

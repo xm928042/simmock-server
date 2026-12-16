@@ -96,5 +96,22 @@ eq(insertSuggestion('${vars.gl', 9, 'vars.global.uid'),
   { text: '${vars.global.uid}', caret: 18 },
   '整串就是一个片段')
 
+// ---- 6) 中文变量名补全 ----
+eq(typedTemplateFragment('${vars.global.阿萨'), 'vars.global.阿萨', '中文全局变量片段被识别')
+eq(
+  buildVarSuggestions('vars.global.阿', {
+    globalNames: ['阿萨德阿萨德', '其他变量'],
+    interfaceNames: [],
+    functionNames: [],
+  }),
+  ['vars.global.阿萨德阿萨德'],
+  '中文全局变量前缀匹配',
+)
+eq(
+  insertSuggestion('a ${vars.global.阿', 18, 'vars.global.阿萨德阿萨德'),
+  { text: 'a ${vars.global.阿萨德阿萨德}', caret: 23 },
+  '中文变量名插入替换整段片段',
+)
+
 console.log(`\n${pass + fails} 条断言：${pass} 通过, ${fails} 失败`)
 if (fails > 0) process.exit(1)

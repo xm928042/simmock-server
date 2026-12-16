@@ -2,7 +2,7 @@
 
 [English](DEPLOY.en.md) | 简体中文
 
-本文档适用于 **SimMock Server**（纯 Rust 服务端 + Vue 3 SPA + PostgreSQL 16）的生产容器化部署与二进制部署。全库 43 张规范化表结构设计、索引与月度声明式分区说明详见 [数据库文档](docs/database.md)。
+本文档适用于 **SimMock Server**（纯 Rust 服务端 + Vue 3 SPA + PostgreSQL 16）的生产容器化部署与二进制部署。全库 42 张规范化表结构设计、索引与月度声明式分区说明详见 [数据库文档](docs/database.md)。
 
 ---
 
@@ -44,7 +44,7 @@ docker compose up -d --build
 
 服务启动行为：
 1. `postgres:16-alpine` 完成初始化并通过 `pg_isready` 健康检查；
-2. `simmock-server` 自动运行嵌入式 `sqlx::migrate!` 事务迁移，创建全部 **43 张表**、部分唯一索引、触发器/函数（如 `simmock_ensure_monthly_partition`）与初始月度分区表；
+2. `simmock-server` 自动运行嵌入式 `sqlx::migrate!` 事务迁移，创建全部 **42 张表**、部分唯一索引、触发器/函数（如 `simmock_ensure_monthly_partition`）与初始月度分区表；
 3. 容器内置 `HEALTHCHECK` 每 15 秒探测 `GET http://127.0.0.1:8000/api/health/ready`（校验 PostgreSQL 连通性与 `simmock_users` 核心表就绪）。
 
 > 若需离线查看或预审计全量 SQL，可参阅仓库根目录同步维护的 [simmock_schema.sql](simmock_schema.sql)。
@@ -94,6 +94,8 @@ docker run -d \
 | `SIMMOCK_JWT_SECRET` | 必填 | 无 | HS256 JWT 签名密钥（非空高熵） |
 | `SIMMOCK_MASTER_KEY` | 必填 | 无 | HKDF-SHA256 + AES-256-GCM 主加密密钥（勿随意更换） |
 | `SIMMOCK_BIND_ADDR` | 可选 | `0.0.0.0:8000` | HTTP / HTTP/2 监听地址 |
+| `SIMMOCK_STORAGE_DIR` | 可选 | `./.simmock-storage`（Compose 为 `/app/.simmock-storage`） | 本地存储目录（挂载卷 `simmock_storage_data` 持久化） |
+| `SIMMOCK_TRUSTED_PROXIES` | 可选 | 空 | 逗号分隔可信反代 IP/CIDR（仅来自可信代理才读取 `Forwarded`/`X-Forwarded-For`） |
 | `SIMMOCK_STATIC_DIR` | 可选 | 未设置（镜像内置 `/app/static`） | Vue 3 构建产物 `dist/` 只读托管目录 |
 | `SIMMOCK_SERVE_STATIC` | 可选 | `true` | 是否托管前端静态 SPA（设为 `false`/`0` 关闭；开启时严格放行 `/api/*` 与 `/mock/*` 并拦截路径穿越） |
 | `SIMMOCK_JWT_TTL_SECS` | 可选 | `86400` | 登录会话 JWT 有效期（秒） |
@@ -109,26 +111,6 @@ docker run -d \
 2. 对 SSE 流式接口（`/api/ai/assistant/stream`、`/api/ai/workflows/*/stream` 与 `/mock/...` SSE）关闭代理缓冲：`proxy_buffering off;`；
 3. 若通过同端口对外暴露 HTTP/2 gRPC Mock（`<project_code>.grpc.<domain>` 或 `x-simmock-project` Metadata），请启用下游 HTTP/2（`grpc_pass` 或 L4/ALPN h2 透传）；
 4. 资产库单文件 Blob 上传与 AI 图片上传上限分别为 32 MiB 与 10 MiB，建议同步放宽反代 `client_max_body_size 40m;`。
-
----
-
-## 搭配分布式 `simmock-cli` 压测 Worker 与报告归档
-
-`simmock-cli`（来自 `simmock-core`）可作为无头 Runner 与分布式 HTTP/2 gRPC 压测工作节点运行，并将压测报告无损归档至 `simmock-server`（`/api/projects/{ref}/load-reports`）：
-
-```bash
-# 在多台压测发压节点启动分布式 gRPC Worker
-SIMMOCK_WORKER_TOKEN=cluster-secret simmock-cli worker --grpc-listen 0.0.0.0:50051 --auth-token-env SIMMOCK_WORKER_TOKEN
-
-# 由控制器分片调度并在完成后推送到服务端趋势看板（带 HdrHistogram 无损归并）
-SIMMOCK_WORKER_TOKEN=cluster-secret SIMMOCK_TOKEN=smp_your_project_token \
-  simmock-cli load ./mock --plan peak-load \
-  --remote-workers https://worker1.internal:50051,https://worker2.internal:50051 \
-  --worker-token-env SIMMOCK_WORKER_TOKEN \
-  --push-server https://mock.example.internal \
-  --token-env SIMMOCK_TOKEN \
-  --confirm-target
-```
 
 ---
 

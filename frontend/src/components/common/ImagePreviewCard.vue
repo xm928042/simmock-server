@@ -56,9 +56,9 @@ import {
 } from '@/utils/assetLibrary'
 
 const props = defineProps<{
-  projectId: number
+  projectId: string
   /** 未保存的草稿拿不到（端点读的是库里那份）→ 传 null / undefined */
-  exampleId: number | null | undefined
+  exampleId: string | null | undefined
   /** 有未保存改动时置灰：预览会是旧的 */
   dirty?: boolean
   /** `<img>` 的 alt，同时用作下载文件名 */

@@ -11,7 +11,8 @@ use crate::crypto;
 use crate::error::ServerError;
 use crate::http_app::json_response;
 use crate::routers::{
-    deserialize_double_option, escape_like_pattern, parse_uuid_param, unique_violation_constraint,
+    deserialize_double_option, escape_like_pattern, extract_uuid_prefix_filter,
+    is_foreign_key_violation, parse_uuid_param, push_uuid_filter, unique_violation_constraint,
     validate_max_chars, validate_password, validate_username, RequestContext, UserPublic,
 };
 
@@ -71,11 +72,12 @@ pub async fn list_users(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, S
     let _admin = principal.require_super_admin()?;
 
     let (page, page_size, offset) = ctx.pagination()?;
-    let q_filter = ctx
+    let q_raw = ctx
         .query_param("q")
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{}%", escape_like_pattern(&s)));
+        .filter(|s| !s.is_empty());
+    let q_id_filter = q_raw.as_deref().and_then(extract_uuid_prefix_filter);
+    let q_filter = q_raw.map(|s| format!("%{}%", escape_like_pattern(&s)));
 
     let is_super_admin_filter = match ctx.query_param("is_super_admin") {
         Some(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
@@ -91,6 +93,20 @@ pub async fn list_users(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, S
         _ => None,
     };
 
+    let is_disabled_filter = match ctx.query_param("is_disabled") {
+        Some(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => {
+                return Err(ServerError::validation_failed(
+                    "参数 is_disabled 必须为布尔值（true 或 false）",
+                    "Query parameter `is_disabled` must be a boolean (true or false)",
+                ));
+            }
+        },
+        _ => None,
+    };
+
     let mut count_qb: QueryBuilder<'_, Postgres> =
         QueryBuilder::new("SELECT COUNT(*) FROM simmock_users WHERE 1=1");
     if let Some(ref pattern) = q_filter {
@@ -98,11 +114,20 @@ pub async fn list_users(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, S
         count_qb.push_bind(pattern);
         count_qb.push(" ESCAPE '\\' OR COALESCE(display_name, '') ILIKE ");
         count_qb.push_bind(pattern);
-        count_qb.push(" ESCAPE '\\')");
+        count_qb.push(" ESCAPE '\\'");
+        if let Some(ref uf) = q_id_filter {
+            count_qb.push(" OR");
+            push_uuid_filter(&mut count_qb, "id", uf);
+        }
+        count_qb.push(")");
     }
     if let Some(is_sa) = is_super_admin_filter {
         count_qb.push(" AND is_super_admin = ");
         count_qb.push_bind(is_sa);
+    }
+    if let Some(is_dis) = is_disabled_filter {
+        count_qb.push(" AND is_disabled = ");
+        count_qb.push_bind(is_dis);
     }
 
     let total: i64 = count_qb
@@ -125,11 +150,20 @@ pub async fn list_users(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, S
         list_qb.push_bind(pattern);
         list_qb.push(" ESCAPE '\\' OR COALESCE(display_name, '') ILIKE ");
         list_qb.push_bind(pattern);
-        list_qb.push(" ESCAPE '\\')");
+        list_qb.push(" ESCAPE '\\'");
+        if let Some(ref uf) = q_id_filter {
+            list_qb.push(" OR");
+            push_uuid_filter(&mut list_qb, "id", uf);
+        }
+        list_qb.push(")");
     }
     if let Some(is_sa) = is_super_admin_filter {
         list_qb.push(" AND is_super_admin = ");
         list_qb.push_bind(is_sa);
+    }
+    if let Some(is_dis) = is_disabled_filter {
+        list_qb.push(" AND is_disabled = ");
+        list_qb.push_bind(is_dis);
     }
     list_qb.push(" ORDER BY created_at DESC, id ASC LIMIT ");
     list_qb.push_bind(page_size);
@@ -453,4 +487,168 @@ pub async fn patch_user(
     tx.commit().await?;
 
     Ok(json_response(StatusCode::OK, &json!({ "user": updated })))
+}
+
+#[derive(Debug, serde::Serialize, FromRow)]
+struct UserSearchItem {
+    id: Uuid,
+    username: String,
+    display_name: Option<String>,
+    is_super_admin: bool,
+    is_disabled: bool,
+}
+
+/// `GET /api/users/search` — active user autocomplete for authenticated JWT users.
+pub async fn search_users(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let _caller = principal.require_user()?;
+
+    let limit: i64 = match ctx.query_param("limit") {
+        Some(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| {
+                ServerError::validation_failed(
+                    "参数 limit 必须为整数",
+                    "Query parameter `limit` must be an integer",
+                )
+            })?
+            .clamp(1, 50),
+        _ => 10,
+    };
+
+    let q_filter = ctx
+        .query_param("q")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", escape_like_pattern(&s)));
+
+    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+        r#"
+        SELECT id, username, display_name, is_super_admin, is_disabled
+        FROM simmock_users
+        WHERE is_disabled = FALSE
+        "#,
+    );
+    if let Some(ref pattern) = q_filter {
+        qb.push(" AND (username ILIKE ");
+        qb.push_bind(pattern);
+        qb.push(" ESCAPE '\\' OR COALESCE(display_name, '') ILIKE ");
+        qb.push_bind(pattern);
+        qb.push(" ESCAPE '\\')");
+    }
+    qb.push(" ORDER BY username ASC LIMIT ");
+    qb.push_bind(limit);
+
+    let items = qb
+        .build_query_as::<UserSearchItem>()
+        .fetch_all(&ctx.state.pool)
+        .await?;
+
+    Ok(json_response(StatusCode::OK, &json!({ "items": items })))
+}
+
+/// `DELETE /api/users/{user_id}` — `super_admin` only user deletion with governance protection.
+pub async fn delete_user(
+    ctx: &RequestContext,
+    raw_user_id: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let admin = principal.require_super_admin()?;
+    let target_user_id = parse_uuid_param(raw_user_id, "用户 ID", "user_id")?;
+
+    if target_user_id == admin.user_id {
+        return Err(ServerError::conflict(
+            "不能删除当前登录的管理员账号",
+            "Cannot delete the currently authenticated administrator account",
+        ));
+    }
+
+    let mut tx = ctx.state.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(SUPER_ADMIN_GOVERNANCE_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+
+    let existing = sqlx::query_as::<_, LockedUserRow>(
+        r#"
+        SELECT
+            id, username, display_name, email, locale,
+            is_super_admin, is_disabled, must_change_password, token_version
+        FROM simmock_users
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(target_user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ServerError::not_found("用户不存在", "User not found"))?;
+
+    if existing.is_super_admin && !existing.is_disabled {
+        let other_active_super_admins: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT id
+            FROM simmock_users
+            WHERE is_super_admin = TRUE AND is_disabled = FALSE AND id <> $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(existing.id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if other_active_super_admins.is_empty() {
+            return Err(ServerError::conflict(
+                "不能删除系统最后一个活跃超级管理员",
+                "Cannot delete the last active super administrator",
+            ));
+        }
+    }
+
+    let owned_projects: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM simmock_projects WHERE owner_id = $1")
+            .bind(existing.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if owned_projects > 0 {
+        return Err(ServerError::conflict(
+            "该用户仍是项目所有者，请先移交或删除其项目后再删除账号",
+            "User still owns projects; transfer or delete those projects before deleting the user",
+        ));
+    }
+
+    let del_res = sqlx::query("DELETE FROM simmock_users WHERE id = $1")
+        .bind(existing.id)
+        .execute(&mut *tx)
+        .await;
+    if let Err(err) = del_res {
+        if is_foreign_key_violation(&err) {
+            return Err(ServerError::conflict(
+                "该用户存在受保护的关联审计/审批记录，无法直接删除，建议改为禁用账号",
+                "User has protected approval/audit records and cannot be deleted; disable the user instead",
+            ));
+        }
+        return Err(ServerError::from(err));
+    }
+
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry::from_principal(&principal, "user.delete", "user")
+            .with_target_id(existing.id.to_string())
+            .with_detail(json!({ "username": existing.username }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "deleted_user_id": existing.id
+        }),
+    ))
 }

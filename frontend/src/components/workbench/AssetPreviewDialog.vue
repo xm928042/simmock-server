@@ -38,7 +38,7 @@ import AssetResponsePreview from './AssetResponsePreview.vue'
 
 const props = defineProps<{
   modelValue: boolean
-  projectId: number
+  projectId: string
   asset: Asset | null
 }>()
 const emit = defineEmits<{ (e: 'update:modelValue', value: boolean): void }>()

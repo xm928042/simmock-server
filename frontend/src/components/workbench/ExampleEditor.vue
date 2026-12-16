@@ -25,26 +25,33 @@
           可见 label 只保留 Name，名称输入吃掉剩余宽度。
         -->
         <el-form-item>
-          <el-autocomplete
-            v-model="form.status_code"
-            :fetch-suggestions="statusCodeSuggestions"
-            :placeholder="t('exampleEditor.statusPlaceholder')"
-            class="meta-status-input"
-            :aria-label="t('exampleEditor.statusCode')"
-            :title="t('exampleEditor.statusCode')"
-            value-key="value"
-            @select="(item: any) => { form.status_code = Number(item.value) }"
+          <el-tooltip
+            :disabled="currentProtocol !== 'websocket'"
+            :content="t('protocol.wsStatusLockedTip')"
+            placement="top"
           >
-            <template #default="{ item }">
-              <span style="font-weight: 600">{{ item.value }}</span>
-              <span style="color: var(--mp-color-text-placeholder); margin-left: 8px; font-size: 12px">{{ item.label }}</span>
-            </template>
-          </el-autocomplete>
+            <el-autocomplete
+              v-model="form.status_code"
+              :fetch-suggestions="statusCodeSuggestions"
+              :placeholder="t('exampleEditor.statusPlaceholder')"
+              class="meta-status-input"
+              :aria-label="t('exampleEditor.statusCode')"
+              :title="t('exampleEditor.statusCode')"
+              :disabled="readonly || currentProtocol === 'websocket'"
+              value-key="value"
+              @select="(item: any) => { form.status_code = Number(item.value) }"
+            >
+              <template #default="{ item }">
+                <span style="font-weight: 600">{{ item.value }}</span>
+                <span style="color: var(--mp-color-text-placeholder); margin-left: 8px; font-size: 12px">{{ item.label }}</span>
+              </template>
+            </el-autocomplete>
+          </el-tooltip>
         </el-form-item>
         <!-- 延迟同样不挂外置 label：三个选项文案本身都含 delay
              （No delay / Fixed delay / Random delay），下拉自解释；
              组合语义用 role=group + aria-label 保留给读屏。 -->
-        <el-form-item class="meta-item-delay">
+        <el-form-item v-if="currentProtocol !== 'websocket'" class="meta-item-delay">
           <div class="delay-row" role="group" :aria-label="t('exampleEditor.delay')">
             <el-select
               v-model="form.delay_strategy"
@@ -184,6 +191,19 @@
           :aria-labelledby="`ee-match-tab-headers`"
         >
           <div class="ee-match-group">
+            <div v-if="currentProtocol === 'websocket'" class="ee-ws-protocol-bar">
+              <span class="ee-ws-protocol-label">{{ t('protocol.wsSubprotocolMatch') }}</span>
+              <el-input
+                :model-value="wsSubprotocolValue"
+                size="small"
+                clearable
+                :disabled="readonly"
+                class="ee-ws-protocol-input"
+                :placeholder="t('protocol.wsSubprotocolPlaceholder')"
+                :aria-label="t('protocol.wsSubprotocolMatch')"
+                @update:model-value="onWsSubprotocolInput"
+              />
+            </div>
             <div v-if="!matchConditions.headers.length" class="ee-match-empty">{{ t('exampleEditor.emptyHeaders') }}</div>
             <table v-else class="ee-match-tbl">
               <colgroup>
@@ -203,7 +223,7 @@
                   :suggestions="headerNameSuggestions"
                   :interface-vars="captureVarNames"
                   :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources"
-                  :project-id="props.projectId || 0"
+                  :project-id="props.projectId || ''"
                   :api-id="props.modelValue?.api_id"
                   :request-ctx="requestCtx"
                   @remove="removeMatchCondition('headers', idx)"
@@ -238,7 +258,7 @@
                   :key-placeholder="t('exampleEditor.keyQueryPH')"
                   :interface-vars="captureVarNames"
                   :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources"
-                  :project-id="props.projectId || 0"
+                  :project-id="props.projectId || ''"
                   :api-id="props.modelValue?.api_id"
                   :request-ctx="requestCtx"
                   @remove="removeMatchCondition('query', idx)"
@@ -274,7 +294,7 @@
                   :suggestions="pathParamSuggestions"
                   :interface-vars="captureVarNames"
                   :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources"
-                  :project-id="props.projectId || 0"
+                  :project-id="props.projectId || ''"
                   :api-id="props.modelValue?.api_id"
                   :request-ctx="requestCtx"
                   @remove="removeMatchCondition('path', idx)"
@@ -295,6 +315,12 @@
           v-show="activeMatch === 'body'" :id="`ee-match-pane-body`" role="tabpanel"
           :aria-labelledby="`ee-match-tab-body`"
         >
+          <graphql-match-helper
+            v-if="currentProtocol === 'graphql'"
+            :rows="matchConditions.body"
+            :readonly="readonly"
+            @update:rows="onGraphqlRowsUpdate"
+          />
           <div v-if="canHaveBody" class="ee-match-group">
             <div v-if="!matchConditions.body.length" class="ee-match-empty">{{ t('exampleEditor.emptyBody') }}</div>
             <table v-else class="ee-match-tbl">
@@ -315,7 +341,7 @@
                   :key-title="t('exampleEditor.keyBodyTitle')"
                   :interface-vars="captureVarNames"
                   :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources"
-                  :project-id="props.projectId || 0"
+                  :project-id="props.projectId || ''"
                   :api-id="props.modelValue?.api_id"
                   :request-ctx="requestCtx"
                   @remove="removeMatchCondition('body', idx)"
@@ -349,7 +375,7 @@
         <!-- 响应模板 Code 卡：头部（格式下拉 + 5 图标）→ 编辑器 → 内嵌预览 -->
         <code-template-card
           :preview-collapsed="previewCollapsed"
-          :class="{ 'ee-code-card--asset': isBinaryFormat }"
+          :class="{ 'ee-code-card--asset': isBinaryFormat, 'ee-code-card--structured': isStructuredProtocol }"
           @toggle-preview="onTogglePreview"
         >
           <template #format>
@@ -380,24 +406,31 @@
               而这两件事在界面上长得一模一样（实测反馈：「图片应该也属于资源
               类型，有必要区分吗」）。现在只有一个格式、一个语法。
             -->
-            <el-select
-              v-if="activeResp === 'b'"
-              v-model="responseFormat" class="ee-dark-sel" size="small" :disabled="readonly"
-              popper-class="ee-dark-popper" :aria-label="t('exampleEditor.respFormatAria')"
-              @change="onFormatChange"
-            >
-              <el-option label="JSON" value="json" />
-              <el-option label="XML" value="xml" />
-              <el-option label="HTML" value="html" />
-              <el-option label="Text" value="text" />
-              <el-option :label="t('exampleEditor.formatAsset')" value="asset" />
-            </el-select>
+            <template v-if="activeResp === 'b' && !isStructuredProtocol">
+              <span
+                v-if="isJsonOnlyProtocol"
+                class="ee-format-badge"
+                :title="currentProtocol === 'grpc' ? t('protocol.grpcBodyProtoJsonHint') : t('protocol.graphqlFormatLabel')"
+              >{{ currentProtocol === 'grpc' ? t('protocol.grpcFormatLabel') : t('protocol.graphqlFormatLabel') }}</span>
+              <el-select
+                v-else
+                v-model="responseFormat" class="ee-dark-sel" size="small" :disabled="readonly"
+                popper-class="ee-dark-popper" :aria-label="t('exampleEditor.respFormatAria')"
+                @change="onFormatChange"
+              >
+                <el-option label="JSON" value="json" />
+                <el-option label="XML" value="xml" />
+                <el-option label="HTML" value="html" />
+                <el-option label="Text" value="text" />
+                <el-option :label="t('exampleEditor.formatAsset')" value="asset" />
+              </el-select>
+            </template>
           </template>
           <template #actions>
             <!-- 统一 AI 助手入口：响应模板页的上下文由页面桥注册，不再在卡片头部挂旧模板助手按钮。 -->
-            <snippet-menu v-if="!readonly && activeResp === 'b' && !isBinaryFormat" @insert="onInsertSnippet" />
+            <snippet-menu v-if="!readonly && activeResp === 'b' && !isBinaryFormat" v-show="!isStructuredProtocol" @insert="onInsertSnippet" />
             <el-tooltip
-              v-if="!readonly && activeResp === 'b' && !isBinaryFormat"
+              v-if="!readonly && activeResp === 'b' && !isBinaryFormat && !isStructuredProtocol"
               :content="t('exampleEditor.funcLibTip')" placement="top"
             >
               <el-button size="small" link class="ee-code-action" :aria-label="t('exampleEditor.funcLibAria')" @click="functionVisible = true">
@@ -416,24 +449,24 @@
             </el-tooltip>
             <!-- 资源格式下 body 是 asset:<id>，按 JSON/XML 美化只会破坏它；
                  卡片接管正文后连按钮一起隐藏，而不是留下一个禁用的灰图标。 -->
-            <el-tooltip v-if="!readonly && activeResp === 'b' && !isBinaryFormat" :content="t('common.action.format')" placement="top">
+            <el-tooltip v-if="!readonly && activeResp === 'b' && !isBinaryFormat && !isStructuredProtocol" :content="t('common.action.format')" placement="top">
               <span class="ee-code-action-wrap">
                 <el-button size="small" link class="ee-code-action" @click="onFormatBody()">
                   <el-icon><brush /></el-icon>
                 </el-button>
               </span>
             </el-tooltip>
-            <el-tooltip v-if="activeResp === 'b'" :content="t('exampleEditor.copyTplTip')" placement="top">
+            <el-tooltip v-if="activeResp === 'b' && !isStructuredProtocol" :content="t('exampleEditor.copyTplTip')" placement="top">
               <el-button size="small" link class="ee-code-action" data-testid="tpl-copy-btn" @click="onCopyTemplate">
                 <el-icon><document-copy /></el-icon>
               </el-button>
             </el-tooltip>
-            <el-tooltip v-if="activeResp === 'b' && !isBinaryFormat" :content="t('exampleEditor.expandTplTip')" placement="top">
+            <el-tooltip v-if="activeResp === 'b' && !isBinaryFormat && !isStructuredProtocol" :content="t('exampleEditor.expandTplTip')" placement="top">
               <el-button size="small" link class="ee-code-action" data-testid="tpl-expand-btn" @click="expandVisible = true">
                 <el-icon><full-screen /></el-icon>
               </el-button>
             </el-tooltip>
-            <el-tooltip v-if="activeResp === 'b' && !isBinaryFormat" :content="t('exampleEditor.wrapTip')" placement="top">
+            <el-tooltip v-if="activeResp === 'b' && !isBinaryFormat && !isStructuredProtocol" :content="t('exampleEditor.wrapTip')" placement="top">
               <el-button
                 size="small" link class="ee-code-action" :class="{ 'is-wrap-on': wrapOn }"
                 data-testid="tpl-wrap-btn" :aria-pressed="wrapOn ? 'true' : 'false'" @click="toggleWrap"
@@ -442,7 +475,7 @@
               </el-button>
             </el-tooltip>
             <!-- 代码区 light/dark：只改外观，只读态也允许切换 -->
-            <el-tooltip v-if="activeResp === 'b' && !isBinaryFormat" :content="codeThemeStore.theme === 'dark' ? t('common.action.codeThemeToLight') : t('common.action.codeThemeToDark')" placement="top">
+            <el-tooltip v-if="activeResp === 'b' && !isBinaryFormat && !isStructuredProtocol" :content="codeThemeStore.theme === 'dark' ? t('common.action.codeThemeToLight') : t('common.action.codeThemeToDark')" placement="top">
               <el-button size="small" link class="ee-code-action" data-testid="tpl-theme-btn" :aria-label="codeThemeStore.theme === 'dark' ? t('common.action.codeThemeToLight') : t('common.action.codeThemeToDark')" @click="codeThemeStore.toggle()">
                 <el-icon><Sunny v-if="codeThemeStore.theme === 'light'" /><Moon v-else /></el-icon>
               </el-button>
@@ -454,12 +487,43 @@
               v-show="activeResp === 'h'" id="ee-resp-pane-h" role="tabpanel"
               aria-labelledby="ee-resp-tab-h"
             >
+              <div v-if="currentProtocol === 'grpc'" class="ee-grpc-quick">
+                <span class="ee-grpc-quick-title">{{ t('protocol.grpcStatusQuickAdd') }}</span>
+                <el-select
+                  :model-value="grpcStatusValue"
+                  class="ee-grpc-status-sel"
+                  size="small"
+                  clearable
+                  :disabled="readonly"
+                  popper-class="ee-dark-popper"
+                  :placeholder="t('protocol.grpcStatusHeader')"
+                  :aria-label="t('protocol.grpcStatusHeader')"
+                  @update:model-value="onGrpcStatusChange"
+                >
+                  <el-option
+                    v-for="opt in GRPC_STATUS_OPTIONS"
+                    :key="opt.value"
+                    :label="opt.label"
+                    :value="opt.value"
+                  />
+                </el-select>
+                <el-input
+                  :model-value="grpcMessageValue"
+                  class="ee-grpc-msg-input"
+                  size="small"
+                  :disabled="readonly"
+                  :placeholder="t('protocol.grpcMessageHeader')"
+                  :aria-label="t('protocol.grpcMessageHeader')"
+                  @update:model-value="onGrpcMessageInput"
+                />
+                <span class="ee-grpc-quick-hint">{{ t('protocol.grpcStatusHint') }}</span>
+              </div>
               <div class="ee-card-title ee-card-title--in-card">
                 {{ t('exampleEditor.respHeaders') }}
                 <span class="ee-card-hint">{{ t('exampleEditor.respHeadersHint') }}</span>
                 <help-icon :tip="t('exampleEditor.respHeadersHelp')" anchor="response-headers" />
               </div>
-              <kv-editor label="" :model-value="(form.response_headers as any) || {}" :readonly="readonly" :vars-enabled="true" :interface-vars="captureVarNames" :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="props.projectId || 0" :api-id="props.modelValue?.api_id" :locked-keys="isBinaryFormat ? CONTENT_TYPE_LOCK : []" :locked-hint="CONTENT_TYPE_LOCK_HINT" @update:model-value="form.response_headers = $event" />
+              <kv-editor label="" :model-value="(form.response_headers as any) || {}" :readonly="readonly" :vars-enabled="true" :interface-vars="captureVarNames" :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="props.projectId || ''" :api-id="props.modelValue?.api_id" :locked-keys="isBinaryFormat ? CONTENT_TYPE_LOCK : []" :locked-hint="CONTENT_TYPE_LOCK_HINT" @update:model-value="form.response_headers = $event" />
             </div>
             <div
               v-show="activeResp === 'b'" id="ee-resp-pane-b" role="tabpanel"
@@ -478,17 +542,36 @@
             -->
             <!-- 资源格式改用卡片：正文只有 asset:<id> 一种合法形态，用代码编辑器
                  会让用户在一个「写别的都错」的框里编辑；四态与动作见 AssetResponseCard。 -->
-            <asset-response-card
-              v-if="isBinaryFormat"
-              class="tpl-asset-card"
-              :body="form.response_body || ''"
-              :ref-state="refState"
+            <sse-events-editor
+              v-if="currentProtocol === 'sse'"
+              :model-value="form.sse_events"
+              :project-id="props.projectId"
+              :api-id="props.modelValue?.api_id"
               :readonly="readonly"
-              @pick="assetPickerVisible = true"
-              @remove="onRemoveAsset"
-              @update:body="onResponseBodyChange"
+              @update:model-value="form.sse_events = $event"
             />
-            <template-editor v-else ref="editorRef" :model-key="templateModelKey" :model-value="form.response_body || ''" class="tpl-monaco" :project-id="props.projectId || 0" :capture-vars="captureVarNames" :readonly="readonly" @update:model-value="onResponseBodyChange" />
+            <ws-rules-editor
+              v-else-if="currentProtocol === 'websocket'"
+              :model-value="form.ws_rules"
+              :project-id="props.projectId"
+              :api-id="props.modelValue?.api_id"
+              :readonly="readonly"
+              @update:model-value="form.ws_rules = $event"
+            />
+            <template v-else>
+              <div v-if="currentProtocol === 'grpc' && !isBinaryFormat" class="ee-grpc-proto-hint">{{ t('protocol.grpcBodyProtoJsonHint') }}</div>
+              <asset-response-card
+                v-if="isBinaryFormat"
+                class="tpl-asset-card"
+                :body="form.response_body || ''"
+                :ref-state="refState"
+                :readonly="readonly"
+                @pick="assetPickerVisible = true"
+                @remove="onRemoveAsset"
+                @update:body="onResponseBodyChange"
+              />
+              <template-editor v-else ref="editorRef" :model-key="templateModelKey" :model-value="form.response_body || ''" class="tpl-monaco" :project-id="props.projectId || ''" :capture-vars="captureVarNames" :readonly="readonly" @update:model-value="onResponseBodyChange" />
+            </template>
             </div>
           </template>
 
@@ -498,10 +581,16 @@
                否则「正文为空的新建 asset 模板」整块预览区都不渲染，
                用户永远看不到「保存后可预览」这条提示 —— 而那正是他此刻最需要知道的事。
                预览卡自己内部处理空/未保存/加载中/错误各种形态。 -->
-          <template v-if="activeResp === 'b' && (hasPreviewBody || isBinaryFormat)" #preview>
-            <div v-if="isBinaryFormat" class="preview-output">
+          <template
+            v-if="activeResp === 'b' && ((currentProtocol === 'sse' && (form.sse_events?.length ?? 0) > 0) || (currentProtocol !== 'sse' && currentProtocol !== 'websocket' && (hasPreviewBody || isBinaryFormat)))"
+            #preview
+          >
+            <div v-if="currentProtocol === 'sse'" class="preview-output">
+              <body-preview-box :text="sseWirePreview" format="text" />
+            </div>
+            <div v-else-if="isBinaryFormat" class="preview-output">
               <asset-response-preview
-                :project-id="props.projectId || 0"
+                :project-id="props.projectId || ''"
                 :body="form.response_body || ''"
                 :ref-id="referencedAssetId"
                 :asset="referencedAsset"
@@ -565,7 +654,7 @@
           </template>
 
           <!-- 预览标题行右侧的放大按钮（图标）：不随预览内容滚动 -->
-          <template v-if="activeResp === 'b'" #preview-actions>
+          <template v-if="activeResp === 'b' && !isStructuredProtocol" #preview-actions>
             <!--
               请求参数来源：原本是正文上方的两行说明，收成悬浮图标后
               预览正文才能与编辑器严格上下等高。
@@ -628,7 +717,7 @@
           <div class="preview-modal__body">
             <div v-if="isBinaryFormat" class="preview-output">
               <asset-response-preview
-                :project-id="props.projectId || 0"
+                :project-id="props.projectId || ''"
                 :body="form.response_body || ''"
                 :ref-id="referencedAssetId"
                 :asset="referencedAsset"
@@ -717,7 +806,7 @@
               </el-button>
             </el-tooltip>
           </div>
-          <template-editor ref="expandEditorRef" :model-value="form.response_body || ''" :project-id="props.projectId || 0" :capture-vars="captureVarNames" :readonly="readonly" @update:model-value="onResponseBodyChange" />
+          <template-editor ref="expandEditorRef" :model-value="form.response_body || ''" :project-id="props.projectId || ''" :capture-vars="captureVarNames" :readonly="readonly" @update:model-value="onResponseBodyChange" />
         </el-dialog>
           </el-tab-pane>
           <el-tab-pane name="pre" :lazy="true">
@@ -726,7 +815,7 @@
             </template>
         <ApiStepsPane kind="pre" :steps="props.apiPreSteps" :bank-ops="bankOps" :can-edit="!readonly" :ops-state="stepOpsState"
           :results="stepTestResults.pre" :testing-step-idx="testingStepIdx.pre"
-          @manage-bank="openBank" @edit-op="onEditStepOp" @test-step="(opId: number, i: number) => onTestStep('pre', opId, i)" />
+          @manage-bank="openBank" @edit-op="onEditStepOp" @test-step="(opId: string, i: number) => onTestStep('pre', opId, i)" />
           </el-tab-pane>
           <el-tab-pane name="post" :lazy="true">
             <template #label>
@@ -734,7 +823,7 @@
             </template>
         <ApiStepsPane kind="post" :steps="props.apiPostSteps" :bank-ops="bankOps" :can-edit="!readonly" :ops-state="stepOpsState"
           :results="stepTestResults.post" :testing-step-idx="testingStepIdx.post"
-          @manage-bank="openBank" @edit-op="onEditStepOp" @test-step="(opId: number, i: number) => onTestStep('post', opId, i)" />
+          @manage-bank="openBank" @edit-op="onEditStepOp" @test-step="(opId: string, i: number) => onTestStep('post', opId, i)" />
           </el-tab-pane>
         </el-tabs>
       </section>
@@ -886,7 +975,7 @@
          与放大编辑抽屉同理由：teleport 到 body 后 scoped 样式打不中。 -->
     <asset-picker
       v-model="assetPickerVisible"
-      :project-id="props.projectId || 0"
+      :project-id="props.projectId || ''"
       @pick="onAssetPicked"
     />
     <el-dialog
@@ -1020,11 +1109,15 @@
       @update:request-ctx="onTryCtxUpdate"
       :mock-base-url="props.mockBaseUrl || ''"
       :api-path="props.apiPath || '/'"
+      :api-method="props.apiMethod || 'GET'"
       :api-match-type="props.apiMatchType"
       :example-id="form.id ?? null"
       :api-id="props.modelValue?.api_id"
+      :api-protocol="currentProtocol"
+      :api-grpc-spec="props.apiGrpcSpec ?? null"
       :risks="tryRisks"
-      :project-id="props.projectId || 0"
+      :project-id="props.projectId || ''"
+      :project-code="props.projectCode || ''"
       :can-view-logs="isStrictMember !== false"
       @refill="refillTryCtx"
       @sent="() => schedulePreview(0)"
@@ -1033,7 +1126,7 @@
       v-if="bankVisible"
       v-model:visible="bankVisible"
       :readonly="readonly"
-      :project-id="props.projectId || 0"
+      :project-id="props.projectId || ''"
       :api-id="props.modelValue?.api_id"
       @changed="onBankChanged"
     />
@@ -1044,7 +1137,7 @@
     -->
     <bank-op-dialog
       v-model="bankOpDialogVisible"
-      :project-id="props.projectId || 0"
+      :project-id="props.projectId || ''"
       :readonly="readonly"
       :op="bankOpEditing"
       :api-id="props.modelValue?.api_id"
@@ -1063,6 +1156,7 @@ import { useI18n } from 'vue-i18n'
 // 打一条 resolveComponent 警告并**渲染成空**——按钮还在 DOM 里但 0 宽 0 高，
 import { ArrowDownBold, ArrowUpBold, Brush, ChatLineSquare, Check, Clock, Close, CopyDocument, Cpu, Delete, DocumentCopy, Fold, FullScreen, Loading, MagicStick, Moon, Picture, Plus, Promotion, QuestionFilled, Reading, RefreshLeft, SIcon, Sunny, Timer, TopRight, Warning } from '@/components/icons'
 import { ElMessage } from 'element-plus'
+import { shortId } from '@/utils/shortId'
 
 import { commentImagePath, createComment, createCommentWithImages, deleteComment, listComments, type ProjectComment } from '@/api/comments'
 import { fetchAvatarBlob } from '@/api/profile'
@@ -1098,7 +1192,7 @@ import TryRunner from './TryRunner.vue'
 import PreviewCallSource from './PreviewCallSource.vue'
 import { fetchAssetBlob, formatBytes, listAssets, type Asset } from '@/api/assets'
 import { smartFillCtx } from '@/utils/smartRequest'
-import { filterMarkersForDisplay } from '@/utils/previewMarkers'
+import { filterMarkersForDisplay, resolveEffectiveIsJson } from '@/utils/previewMarkers'
 import {
   ctxFromLastCall,
   mergeAutoHeaders,
@@ -1134,8 +1228,13 @@ import {
 } from '@/utils/highlight'
 import KvEditor from './KvEditor.vue'
 import MatchCondRow from './MatchCondRow.vue'
+import GraphqlMatchHelper from './GraphqlMatchHelper.vue'
+import SseEventsEditor from './SseEventsEditor.vue'
+import WsRulesEditor from './WsRulesEditor.vue'
 import { type MatchCond as MatchCondition, countEnabledConds } from '@/utils/matchOps'
-import { countEnabledHeaders, headerEntryEnabled } from '@/utils/httpBodyFormat'
+import { normalizeProtocol } from '@/utils/protocolMeta'
+import { formatSseWirePreview } from '@/utils/sseParser'
+import { countEnabledHeaders } from '@/utils/httpBodyFormat'
 import VarInput from './VarInput.vue'
 import TemplateEditor from './TemplateEditor.vue'
 import CodeTemplateCard from './CodeTemplateCard.vue'
@@ -1153,7 +1252,7 @@ import {
 } from '@/utils/assetLibrary'
 import { approveOperationRun } from '@/utils/bankWriteGuard'
 import { buildStepTestFailure, buildStepTestResult, type StepTestResult } from '@/utils/stepTestFormat'
-import type { ApiStep, MatchType } from '@/api/apis'
+import type { ApiProtocol, ApiStep, GrpcMethodSpec, MatchType } from '@/api/apis'
 import { copyToClipboard } from '@/utils/clipboard'
 import HelpIcon from '@/components/common/HelpIcon.vue'
 import BodyPreviewBox from '@/components/common/BodyPreviewBox.vue'
@@ -1207,7 +1306,9 @@ const codeThemeStore = useCodeThemeStore()
 const props = defineProps<{
   modelValue: ApiExample
   /** 所属项目 id：数据银行（前置步骤/AI 助手）按项目拉取操作资产 */
-  projectId?: number
+  projectId?: string
+  /** 所属项目 code：gRPC grpcurl 命令自动注入 x-simmock-project 路由头 */
+  projectCode?: string
   /** Mock 端点的基础 URL（origin + /mock/{code}），用于试一试抽屉
    *  里"测试发送"按钮拼出完整 URL；试一试里的模拟 path 拼在它后面。 */
   mockBaseUrl?: string
@@ -1217,6 +1318,10 @@ const props = defineProps<{
   apiMatchType?: MatchType
   /** 当前 API 的 method（GET/POST/...），试一试打开时对齐模拟请求方式 */
   apiMethod?: string
+  /** 当前 API 的协议类型（http / graphql / sse / websocket / grpc） */
+  apiProtocol?: ApiProtocol
+  /** 当前 API 的 gRPC 规范（仅 protocol === 'grpc' 时存在） */
+  apiGrpcSpec?: GrpcMethodSpec | null
   /** 只读（公开项目访客）：表单禁用 + 隐藏写操作按钮，试一试/AI 生成等照常用 */
   readonly?: boolean
   /** 接口级前后置步骤（ApiDetailView 透传，与 form.pre_steps/post_steps 同引用，原地编辑） */
@@ -1254,8 +1359,26 @@ function normalizeDelayFields(target: Partial<ApiExample>) {
   }
 }
 
+function cloneProtocolFields(raw?: ApiExample | null): Pick<ApiExample, 'sse_events' | 'ws_rules'> {
+  return {
+    sse_events: Array.isArray(raw?.sse_events) ? raw.sse_events.map((e) => ({ ...e })) : null,
+    ws_rules: raw?.ws_rules ? JSON.parse(JSON.stringify(raw.ws_rules)) : null,
+  }
+}
+
+function normalizedExampleSnapshot(raw: ApiExample): ApiExample {
+  return { ...raw, ...cloneProtocolFields(raw) }
+}
+
 const _initial = { ...props.modelValue }
+_initial.sse_events = Array.isArray(props.modelValue.sse_events)
+  ? props.modelValue.sse_events.map((e) => ({ ...e }))
+  : null
+_initial.ws_rules = props.modelValue.ws_rules
+  ? JSON.parse(JSON.stringify(props.modelValue.ws_rules))
+  : null
 normalizeDelayFields(_initial)
+if (normalizeProtocol(props.apiProtocol) === 'websocket') _initial.status_code = 101
 const form = reactive<ApiExample>(_initial)
 // 载入时的正文基线：保存前只在“用户真的改过正文”时才静默格式化。
 // 不能用长度阈值判断（P2-1）：600KB~1MB 的紧凑 JSON 美化后会膨胀过 1MB，
@@ -1465,7 +1588,7 @@ onBeforeUnmount(() => {
 const bankVisible = ref(false)
 const bankOps = ref<BankOperation[]>([])
 /** 加载成功的是哪个项目的 bankOps（切项目自动失效，避免旧列表冒充新项目） */
-const bankOpsLoadedFor = ref<number | null>(null)
+const bankOpsLoadedFor = ref<string | null>(null)
 const bankOpsLoaded = computed(
   () => props.projectId != null && bankOpsLoadedFor.value === props.projectId,
 )
@@ -1539,7 +1662,7 @@ const interfaceVarSources = computed<Record<string, string>>(() =>
     (bankOps.value || []).flatMap((o) =>
       ((o.capture_rules || []) as { var: string; scope?: string }[])
         .filter((r) => r.scope !== 'global')
-        .map((r) => [r.var, o.name || `#${o.id}`])),
+        .map((r) => [r.var, o.name || `#${shortId(o.id)}`])),
   ),
 )
 /** `scope === 'global'` 的规则 → 来源映射（`${vars.global.*}` 的 hover 用它）。 */
@@ -1548,7 +1671,7 @@ const globalVarSources = computed<Record<string, string>>(() =>
     (bankOps.value || []).flatMap((o) =>
       ((o.capture_rules || []) as { var: string; scope?: string }[])
         .filter((r) => r.scope === 'global')
-        .map((r) => [r.var, o.name || `#${o.id}`])),
+        .map((r) => [r.var, o.name || `#${shortId(o.id)}`])),
   ),
 )
 
@@ -1603,7 +1726,7 @@ async function loadBankOps() {
  */
 function onBankChanged() {
   invalidateBankVars(props.projectId || undefined)
-  invalidateProjectPreviewCache(props.projectId || 0)
+  invalidateProjectPreviewCache(props.projectId || '')
   loadBankOps()
   // 省略实参 = force：绕过缓存重拉，不能复用刚才那份旧的
   editorRef.value?.refreshBankVars?.()
@@ -1620,7 +1743,7 @@ function onBankChanged() {
  */
 let editorRefreshEpoch = 0
 const queuedEditorTasks = new Set<'ops' | 'vars' | 'asset'>()
-function queueEditorTask(kind: 'ops' | 'vars' | 'asset', pid: number, run: () => void): void {
+function queueEditorTask(kind: 'ops' | 'vars' | 'asset', pid: string, run: () => void): void {
   if (queuedEditorTasks.has(kind)) return
   queuedEditorTasks.add(kind)
   const epoch = editorRefreshEpoch
@@ -1679,12 +1802,12 @@ let stepTestSeq = 0
  * 「试运行」同一条闸门（approveOperationRun 抽到 utils/bankWriteGuard
  * 共用，避免两处实现漂移）。
  */
-async function onTestStep(phase: 'pre' | 'post', opId: number, stepIdx: number) {
+async function onTestStep(phase: 'pre' | 'post', opId: string, stepIdx: number) {
   const pid = props.projectId
   if (!pid || props.readonly) return
   const op = bankOps.value.find((o) => o.id === opId)
   if (!op) {
-    ElMessage.warning(t('exampleEditor.opMissing', { id: opId }))
+    ElMessage.warning(t('exampleEditor.opMissing', { id: shortId(opId) }))
     return
   }
   const capturedSeq = ++stepTestSeq
@@ -1740,11 +1863,11 @@ function openBank() {
 /** 步骤行 ✏️：只开这一个操作的编辑弹窗，不开数据银行抽屉。
  *  行数据取自 bankOps —— 那正是下拉的数据源，行上的 ✏️ 也只在该操作存在时出现，
  *  取不到说明它刚被删（另一端并发），给个提示而不是静默无反应。 */
-function onEditStepOp(opId: number) {
+function onEditStepOp(opId: string) {
   if (props.readonly) return
   const row = (bankOps.value || []).find((o) => o.id === opId)
   if (!row) {
-    ElMessage.warning(t('exampleEditor.opMissing', { id: opId }))
+    ElMessage.warning(t('exampleEditor.opMissing', { id: shortId(opId) }))
     loadBankOps()
     return
   }
@@ -1813,7 +1936,7 @@ async function refreshSampleVars(): Promise<void> {
   // 直接返回（sampleVars.ts）。这里挡在更外层，语义上也不该为访客拉变量。
   if (isStrictMember.value === false) return
   const seq = ++sampleVarsSeq
-  const projectId = props.projectId || 0
+  const projectId = props.projectId || ''
   const apiId = props.modelValue?.api_id ?? undefined
   const [interfaceValues, globalValues] = await Promise.all([
     loadSampleVarValues(projectId, captureVarNames.value, 'interface', apiId),
@@ -1831,7 +1954,7 @@ function getPageState(): PageState | null {
   return {
     kind: 'example_editor',
     page_token: '',
-    project_id: props.projectId || 0,
+    project_id: props.projectId || '',
     api_id: props.modelValue?.api_id ?? null,
     example_id: props.modelValue?.id ?? null,
     response_format: responseFormat.value === 'text' ? 'text' : 'json',
@@ -1908,11 +2031,13 @@ const exampleId = computed(() => form.id)
 /* 当前最新版本号，保存时作为 If-Match；null=未取到，退回 last-write-wins */
 const latestVersion = ref<number | null>(null)
 /** latestVersion 对应的 example id：区分「同一示例刷新失败」与「切换示例」 */
-let latestVersionForId: number | null = null
+let latestVersionForId: string | null = null
 
 async function loadLatestVersion() {
   const id = props.modelValue?.id
-  if (!id) {
+  const pid = props.projectId
+  const aid = props.modelValue?.api_id
+  if (!id || !pid || !aid) {
     latestVersion.value = null
     latestVersionForId = null
     return
@@ -1920,7 +2045,7 @@ async function loadLatestVersion() {
   // 切换示例后立即清掉旧示例的版本号，防止新版本查询返回前用户保存把旧版本带进 If-Match
   if (latestVersionForId !== id) latestVersion.value = null
   try {
-    const { data } = await listExampleVersions(id)
+    const { data } = await listExampleVersions(pid, aid, id)
     // 请求期间切换了 example：丢弃过期响应
     if (props.modelValue?.id !== id) return
     latestVersion.value = data[0]?.version_no ?? null
@@ -1940,9 +2065,11 @@ async function loadLatestVersion() {
  */
 async function fetchLatestVersion(): Promise<number | null | undefined> {
   const id = props.modelValue?.id
-  if (!id) return undefined
+  const pid = props.projectId
+  const aid = props.modelValue?.api_id
+  if (!id || !pid || !aid) return undefined
   try {
-    const { data } = await listExampleVersions(id)
+    const { data } = await listExampleVersions(pid, aid, id)
     if (props.modelValue?.id !== id) return undefined
     return data[0]?.version_no ?? null
   } catch {
@@ -2030,6 +2157,91 @@ const matchConditions = ref<Record<MatchGroup, MatchCondition[]>>({
   body: [],
   path: [],
 })
+
+function onGraphqlRowsUpdate(rows: MatchCondition[]): void {
+  matchConditions.value.body = rows
+}
+
+const WS_SUBPROTOCOL_HEADER = 'sec-websocket-protocol'
+function isWsSubprotocolRow(row: MatchCondition): boolean {
+  return row.key.trim().toLowerCase() === WS_SUBPROTOCOL_HEADER && row.operator === 'equalTo'
+}
+function newHeaderCondKey(): string {
+  return `hdr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+const wsSubprotocolValue = computed<string>({
+  get: () => matchConditions.value.headers.find(isWsSubprotocolRow)?.value || '',
+  set: (value) => {
+    if (props.readonly) return
+    const headers = matchConditions.value.headers
+    const idx = headers.findIndex(isWsSubprotocolRow)
+    const next = headers.map((row) => ({ ...row }))
+    if (!value) {
+      if (idx < 0) return
+      next.splice(idx, 1)
+      matchConditions.value.headers = next
+      return
+    }
+    if (idx >= 0) {
+      next[idx] = { ...next[idx], value, enabled: true }
+    } else {
+      next.push({
+        _key: newHeaderCondKey(),
+        key: 'Sec-WebSocket-Protocol',
+        operator: 'equalTo',
+        value,
+        caseInsensitive: false,
+        enabled: true,
+      })
+    }
+    matchConditions.value.headers = next
+  },
+})
+function onWsSubprotocolInput(value: string): void {
+  wsSubprotocolValue.value = value
+}
+
+const GRPC_STATUS_OPTIONS = [
+  { value: '0', label: '0 OK' },
+  { value: '3', label: '3 INVALID_ARGUMENT' },
+  { value: '5', label: '5 NOT_FOUND' },
+  { value: '7', label: '7 PERMISSION_DENIED' },
+  { value: '13', label: '13 INTERNAL' },
+  { value: '14', label: '14 UNAVAILABLE' },
+]
+function responseHeaderValue(name: string): string {
+  const headers = (form.response_headers || {}) as Record<string, unknown>
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === name.toLowerCase())
+  if (!key) return ''
+  const value = headers[key]
+  if (typeof value === 'string') return value
+  if (value == null) return ''
+  if (typeof value === 'object' && 'value' in (value as any)) {
+    return String((value as any).value ?? '')
+  }
+  return String(value)
+}
+function setResponseHeader(name: string, value: string | null | undefined): void {
+  if (props.readonly) return
+  const headers: Record<string, any> = { ...((form.response_headers as any) || {}) }
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === name.toLowerCase())
+  const nextValue = value == null ? '' : String(value)
+  if (!nextValue) {
+    if (!key) return
+    delete headers[key]
+  } else {
+    headers[key || name] = nextValue
+  }
+  form.response_headers = headers as any
+}
+const grpcStatusValue = computed<string>(() => responseHeaderValue('grpc-status'))
+const grpcMessageValue = computed<string>(() => responseHeaderValue('grpc-message'))
+function onGrpcStatusChange(value: string | null | undefined): void {
+  setResponseHeader('grpc-status', value ?? '')
+}
+function onGrpcMessageInput(value: string): void {
+  setResponseHeader('grpc-message', value)
+}
 
 const matchHeaderPreset = ref('')
 
@@ -2171,6 +2383,15 @@ function pathParamSuggestions(query: string, cb: (results: { value: string }[]) 
 const activeTop = ref<'match' | 'resp' | 'pre'>('resp')
 const activeResp = ref<'h' | 'b'>('b')
 const activeMatch = ref<'headers' | 'query' | 'path' | 'body'>('headers')
+/** 当前 API 协议（归一化，缺省 http） */
+const currentProtocol = computed<ApiProtocol>(() => normalizeProtocol(props.apiProtocol))
+const isStructuredProtocol = computed(() =>
+  currentProtocol.value === 'sse' || currentProtocol.value === 'websocket',
+)
+const isJsonOnlyProtocol = computed(() =>
+  currentProtocol.value === 'grpc' || currentProtocol.value === 'graphql',
+)
+const sseWirePreview = computed(() => formatSseWirePreview(form.sse_events || []))
 /** 响应头条数（响应子切换计数用） */
 const respHeaderCount = computed(() => countEnabledHeaders(form.response_headers as Record<string, unknown> | null))
 /** 匹配子切换选项（带计数） */
@@ -2204,10 +2425,31 @@ watch(matchSegOptions, (opts) => {
   if (!opts.some((o) => o.value === activeMatch.value)) activeMatch.value = 'headers'
 })
 /** 响应子切换选项（响应头带计数） */
-const respSegOptions = computed<{ label: string; count: number; value: 'h' | 'b' }[]>(() => [
-  { label: t('exampleEditor.segHeaders'), count: respHeaderCount.value, value: 'h' },
-  { label: t('exampleEditor.segBody'), count: 0, value: 'b' },
-])
+const wsRulesCount = computed(() => {
+  const rules = form.ws_rules
+  if (!rules) return 0
+  return (rules.on_connect?.length || 0)
+    + (rules.on_message?.length || 0)
+    + (rules.interval_push?.enabled ? 1 : 0)
+})
+const respSegOptions = computed<{ label: string; count: number; value: 'h' | 'b' }[]>(() => {
+  if (currentProtocol.value === 'sse') {
+    return [
+      { label: t('exampleEditor.segHeaders'), count: respHeaderCount.value, value: 'h' },
+      { label: t('protocol.sseSectionEvents'), count: form.sse_events?.length || 0, value: 'b' },
+    ]
+  }
+  if (currentProtocol.value === 'websocket') {
+    return [
+      { label: t('protocol.wsSectionHandshake'), count: respHeaderCount.value, value: 'h' },
+      { label: t('protocol.wsRulesTabLabel'), count: wsRulesCount.value, value: 'b' },
+    ]
+  }
+  return [
+    { label: t('exampleEditor.segHeaders'), count: respHeaderCount.value, value: 'h' },
+    { label: t('exampleEditor.segBody'), count: 0, value: 'b' },
+  ]
+})
 
 // 编辑器实例引用：函数库插入片段时用 editorRef.value?.insert(text)；
 // 换行开关用 updateOptions 下发 wordWrap（TemplateEditor 已 expose，monaco 未就绪时排队）
@@ -2260,29 +2502,12 @@ const pendingSaveTpl = ref<string | null>(null)
  * 用户在「响应头」里手写 `Content-Type: text/plain` 而格式仍是 JSON 时，
  * 真跑走文本、预览却按 JSON → 假红线。
  */
-const effectiveIsJson = computed(() => {
-  const headers = (form.response_headers || {}) as Record<string, unknown>
-  let explicit = ''
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() !== 'content-type') continue
-    // ⚠️ 与后端一致：**未勾选（enabled:false）的响应头不参与**。
-    // 后端先跳过禁用头再 `_pick_content_type`，前端若不跳会拿一个"不会下发"的 CT
-    // 去推断 is_json → 预览与真跑方向不一致。
-    if (!headerEntryEnabled(v)) continue
-    explicit = typeof v === 'string' ? v : String((v as any)?.value ?? '')
-    break
-  }
-  // 与后端逐条对齐：
-  // ① 显式 CT 是**空串** → 后端 `str(v) or "application/json"` 回落 JSON；
-  // ② 显式 CT 是**可渲染模板**（含 `${`）→ 前端求不了值，退回「按格式派发」，
-  //    不能当成 text（否则真跑 JSON、预览 text → 漏红线）。
-  const fromFormat = RESP_FORMAT_TO_CT[responseFormat.value] || 'application/json'
-  let ct: string
-  if (explicit === '') ct = 'application/json'
-  else if (explicit.includes('${')) ct = fromFormat
-  else ct = explicit
-  return ct.toLowerCase().split(';', 1)[0].trim() === 'application/json'
-})
+const effectiveIsJson = computed(() =>
+  resolveEffectiveIsJson(
+    responseFormat.value,
+    form.response_headers as Record<string, unknown> | null,
+  ),
+)
 
 /**
  * "未保存修改"追踪（按需对比，无持续监听）：
@@ -2296,7 +2521,7 @@ const effectiveIsJson = computed(() => {
 function snapshotOf(v: ApiExample): string {
   return JSON.stringify(v)
 }
-let savedSnapshot = snapshotOf(props.modelValue)
+let savedSnapshot = snapshotOf(normalizedExampleSnapshot(toRaw(form)))
 /**
  * 窄语义：只看当前 form 与已保存快照是否一致（**不含**其它格式的草稿）。
  *
@@ -2571,8 +2796,8 @@ function openSourceLog() {
  * 把命中该模板所必需的请求信息自动带进模拟上下文，减少手填
  * method/path 对齐所属 API（apiMethod/apiPath）
  * match_headers/match_query 的可还原条件回填（如 header num 必须=1 → 自动填 num=1）
- * body 两层合成：match_body 条件 + 模板里 request.json.* 引用的建议值
- * （如 repeat(request.json.num) 或 default(request.json.num, 3) → 生成 {"num": 3}）
+ * body 两层合成：match_body 条件 + 模板里 request.body.* 引用的建议值
+ * （如 repeat(request.body.num) 或 default(request.body.num, 3) → 生成 {"num": 3}）
  * 只补缺不覆盖：用户已调过的 header/query/body 键保持不动。
  */
 function onOpenTry() {
@@ -2713,7 +2938,9 @@ function hasPrevVersion(no: number) {
 let diffSeq = 0
 async function openDiff(baseNo: number, targetNo: number) {
   const exampleId = props.modelValue?.id
-  if (!exampleId) return
+  const pid = props.projectId
+  const aid = props.modelValue?.api_id
+  if (!exampleId || !pid || !aid) return
   const seq = ++diffSeq
   diffBase.value = baseNo
   diffTarget.value = targetNo
@@ -2721,7 +2948,7 @@ async function openDiff(baseNo: number, targetNo: number) {
   diffLoading.value = true
   diffRows.value = []
   try {
-    const { data } = await diffExampleVersions(exampleId, baseNo, targetNo)
+    const { data } = await diffExampleVersions(pid, aid, exampleId, baseNo, targetNo)
     if (seq !== diffSeq) return
     diffRows.value = data.changes
   } catch {
@@ -2760,7 +2987,7 @@ const sortedComments = computed(() => {
   const dir = commentSort.value === 'desc' ? -1 : 1
   return [...comments.value].sort((a, b) => {
     const byTime = a.created_at.localeCompare(b.created_at)
-    return (byTime || a.id - b.id) * dir
+    return (byTime || a.id.localeCompare(b.id)) * dir
   })
 })
 async function toggleCommentSort() {
@@ -2777,7 +3004,7 @@ const commentImageLimit = 4
 const commentImages = ref<{ blob: Blob; url: string }[]>([])
 const commentImageBusy = ref(false)
 const commentImageInput = ref<HTMLInputElement | null>(null)
-const cmtImageUrls = reactive<Record<number, string>>({})
+const cmtImageUrls = reactive<Record<string, string>>({})
 let cmtImageToken = 0
 const commentPreviewOpen = ref(false)
 const commentPreviewSrc = ref<string | null>(null)
@@ -2866,7 +3093,7 @@ async function loadCommentImageThumbs(rows: ProjectComment[]) {
   }))
 }
 
-async function openCommentImage(imageId: number) {
+async function openCommentImage(imageId: string) {
   const projectId = props.projectId
   if (!projectId) return
   try {
@@ -2917,7 +3144,7 @@ async function loadComments() {
 /* 评论头像：Bearer 受保护端点 <img> 发不了请求，必须 axios 取 Blob 转 objectURL
    （同 useAvatarUrl 机制）；列表场景逐条 fetch，objectURL 按 comment id 缓存，
    组件卸载时统一 revoke。上限 200 条，量级安全。 */
-const cmtAvatars = reactive<Record<number, string>>({})
+const cmtAvatars = reactive<Record<string, string>>({})
 let cmtAvatarToken = 0
 
 async function loadCommentAvatars(rows: ProjectComment[]) {
@@ -2981,10 +3208,12 @@ async function postComment() {
   }
 }
 
-async function removeComment(id: number) {
+async function removeComment(id: string) {
+  const projectId = props.projectId
+  if (!projectId) return
   if (!(await confirmAction(t('exampleEditor.commentDeleteConfirm')))) return
   try {
-    await deleteComment(id)
+    await deleteComment(projectId, id)
     comments.value = comments.value.filter((c) => c.id !== id)
   } catch {
     // 全局拦截器已提示具体原因，这里不重复弹
@@ -3005,10 +3234,13 @@ async function openVersions() {
 
 let versionsSeq = 0
 async function loadVersions() {
+  const pid = props.projectId
+  const aid = props.modelValue?.api_id
+  if (!pid || !aid || !exampleId.value) return
   const seq = ++versionsSeq
   versionsLoading.value = true
   try {
-    const { data } = await listExampleVersions(exampleId.value)
+    const { data } = await listExampleVersions(pid, aid, exampleId.value)
     if (seq !== versionsSeq) return
     versions.value = data
   } catch {
@@ -3020,8 +3252,11 @@ async function loadVersions() {
 
 let versionDetailSeq = 0
 async function viewVersion(no: number) {
+  const pid = props.projectId
+  const aid = props.modelValue?.api_id
+  if (!pid || !aid || !exampleId.value) return
   const seq = ++versionDetailSeq
-  const { data } = await getExampleVersion(exampleId.value, no)
+  const { data } = await getExampleVersion(pid, aid, exampleId.value, no)
   if (seq !== versionDetailSeq) return
   versionDetail.value = data
 }
@@ -3034,7 +3269,9 @@ watch(() => props.modelValue?.id, () => {
 })
 
 async function onRollback(no: number) {
-  if (props.readonly) return
+  const pid = props.projectId
+  const aid = props.modelValue?.api_id
+  if (props.readonly || !pid || !aid || !exampleId.value) return
   if (
     !(await confirmAction(
       t('exampleEditor.rollbackConfirm', { no }),
@@ -3045,8 +3282,10 @@ async function onRollback(no: number) {
   }
   versionsLoading.value = true
   try {
-    const { data } = await rollbackExample(exampleId.value, no)
+    const { data } = await rollbackExample(pid, aid, exampleId.value, no)
     Object.assign(form, data)
+    form.sse_events = Array.isArray(data.sse_events) ? data.sse_events.map((e) => ({ ...e })) : null
+    form.ws_rules = data.ws_rules ? JSON.parse(JSON.stringify(data.ws_rules)) : null
     loadedBody = data.response_body || ''
     savedSnapshot = snapshotOf(toRaw(form)) // 回滚即保存态，后续对比以此为准
     // 回滚等同于「回到已保存快照」：草稿也应清空，否则旧草稿会盖过回滚回来的正文。
@@ -3178,7 +3417,7 @@ function onAssetPicked(a: Asset) {
   form.response_body = `asset:${a.id}`
   resetAssetDelivery()
   schedulePreview(0)
-  ElMessage.success(t('exampleEditor.assetReferenced', { id: a.id }))
+  ElMessage.success(t('exampleEditor.assetReferenced', { id: shortId(a.id) }))
 }
 
 /**
@@ -3212,7 +3451,7 @@ function onRemoveAsset() {
  * 出现两个引用 / 前后带别的东西都判不出 id —— 界面上却会「看起来有引用」。
  * 一条模板因此**至多一个**引用，标量 ref 够用，不需要数组。
  */
-const referencedAssetId = computed<number | null>(() => {
+const referencedAssetId = computed<string | null>(() => {
   if (!isBinaryFormat.value) return null
   const parsed = parseAssetRef(form.response_body)
   return parsed.kind === 'ok' ? parsed.id : null
@@ -3400,6 +3639,10 @@ function onFormatChange(fmt: string) {
  * 找不到任何映射时不动 responseFormat（保留上一轮选择 / 默认 json）。
  */
 function syncFormatFromHeaders(fallbackToDefault = false) {
+  if (isJsonOnlyProtocol.value) {
+    responseFormat.value = 'json'
+    return
+  }
   // 判定逻辑搬进 `utils/assetLibrary.ts::resolveFormatOnLoad`。
   //
   // 搬动理由（实测，不是推测）：原先它内联在这里，而测试运行器**无法 import
@@ -3414,6 +3657,15 @@ function syncFormatFromHeaders(fallbackToDefault = false) {
   if (next) responseFormat.value = next
   else if (fallbackToDefault) responseFormat.value = 'json'
 }
+
+watch(currentProtocol, (proto) => {
+  if (proto === 'websocket') form.status_code = 101
+  if (!isJsonOnlyProtocol.value) return
+  responseFormat.value = 'json'
+  if ((form as any).response_format && (form as any).response_format !== 'json') {
+    ;(form as any).response_format = 'json'
+  }
+})
 
 function onFormatBody(opts: { silent?: boolean } = {}) {
   const silent = !!opts.silent
@@ -3590,6 +3842,7 @@ async function runPreview() {
           mode: 'auto',
           format: responseFormat.value,
           is_json: effectiveIsJson.value,
+          response_headers: (form.response_headers || {}) as Record<string, unknown>,
         },
         { silent: true, signal: abort.signal },
       ),
@@ -3792,9 +4045,10 @@ async function onSave(opts: { silent?: boolean; source?: 'manual' | 'ai_apply' }
     // **未保存的新文本** → 落地时版本比对会把告警指向错误版本，且不能整行覆写新编辑。
     const targetExampleId = payload.id
     const targetApiId = payload.api_id ?? (form as any).api_id
+    if (!props.projectId || !targetApiId) return
     const snapBeforeSave = snapshotOf(payload)
     const savedTplSnapshot = form.response_body || ''
-    const resp = await updateExample(targetExampleId, payload, opts.source, latestVersion.value)
+    const resp = await updateExample(props.projectId, targetApiId, targetExampleId, payload, opts.source, latestVersion.value)
     const data = resp.data
     invalidatePreviewCacheForExample(data.id)
     if (form.id !== targetExampleId || (form as any).api_id !== targetApiId) {
@@ -3832,6 +4086,8 @@ async function onSave(opts: { silent?: boolean; source?: 'manual' | 'ai_apply' }
       // 先把服务器返回值合入 form，再用 form 当前状态做 snapshot，
       // 保证 snapshot 的属性顺序与 form 一致，避免对比误判为有修改
       Object.assign(form, data)
+      form.sse_events = Array.isArray(data.sse_events) ? data.sse_events.map((e) => ({ ...e })) : null
+      form.ws_rules = data.ws_rules ? JSON.parse(JSON.stringify(data.ws_rules)) : null
       savedSnapshot = snapshotOf(toRaw(form))
       // 保存成功：用户已确认落库，草稿使命完成。清空避免下次切换时旧草稿复活。
       draftByFormat.value = {}
@@ -3923,9 +4179,9 @@ function focusTplEditor() {
 
 function currentPreviewCacheKey(): string {
   return buildPreviewCacheKey({
-    projectId: props.projectId || 0,
-    apiId: form.api_id || props.modelValue?.api_id || 0,
-    exampleId: form.id || props.modelValue?.id || 0,
+    projectId: props.projectId || '',
+    apiId: form.api_id || props.modelValue?.api_id || '',
+    exampleId: form.id || props.modelValue?.id || '',
     format: responseFormat.value,
     responseBody: form.response_body || '',
     responseHeaders: form.response_headers as Record<string, unknown> | null,
@@ -3954,8 +4210,8 @@ schedulePreview(
   ) ? 400 : 0,
 )
 
-let skipNextModelSyncForId: number | null = null
-const templateModelKey = computed(() => `p:${props.projectId || 0}:ex:${props.modelValue?.id ?? 'new'}`)
+let skipNextModelSyncForId: string | null = null
+const templateModelKey = computed(() => `p:${props.projectId || ''}:ex:${props.modelValue?.id ?? 'new'}`)
 
 // 父组件切换 example 时重置本组件状态
 watch(
@@ -3974,6 +4230,8 @@ watch(
     }
     skipNextModelSyncForId = null
     Object.assign(form, next)
+    form.sse_events = Array.isArray(next.sse_events) ? next.sse_events.map((e) => ({ ...e })) : null
+    form.ws_rules = next.ws_rules ? JSON.parse(JSON.stringify(next.ws_rules)) : null
     loadedBody = next.response_body || ''
     // 反推 responseFormat：切到另一条模板时映射不到显式格式须复位为 'json'，防上一条 asset/xml 格式泄漏
     syncFormatFromHeaders(next.id !== prev?.id)
@@ -4047,6 +4305,7 @@ watch(
       (form as any).asset_delivery = null
     }
     normalizeDelayFields(form)
+    if (currentProtocol.value === 'websocket') form.status_code = 101
     // 所有 form 修改完成后再取 snapshot，作为新的干净基线
     savedSnapshot = snapshotOf(toRaw(form))
   },
@@ -4118,6 +4377,11 @@ watch([
   () => props.modelValue?.api_id,
   () => props.projectId,
 ], () => { void refreshSampleVars() })
+// 响应头中修改或停用 Content-Type 引起有效 JSON 判定变化时，立即刷新预览与校验标记。
+// 必须声明在 responseFormat 与首次 syncFormatFromHeaders() 之后，避免 setup 阶段同步求值触发 TDZ。
+watch(effectiveIsJson, (next, prev) => {
+  if (next !== prev) schedulePreview(0)
+})
 onBeforeUnmount(() => {
   // 作废在途的「最近一次调用」请求：卸载后不再改状态、不再触发预览。
   lastCallSeq += 1
@@ -4700,6 +4964,31 @@ useAssistantOverlay(() => expandVisible.value || diffVisible.value || commentsVi
   min-height: 28px;
 }
 .ee-dark-sel :deep(.el-select__selected-item) { color: var(--code-text); font-size: 12.5px; }
+.ee-format-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--code-border);
+  border-radius: var(--mp-radius-sm);
+  background: var(--code-bg-chip);
+  color: var(--code-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+  box-sizing: border-box;
+}
+.ee-grpc-proto-hint {
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  border-bottom: 1px solid var(--code-border);
+  color: var(--code-text-secondary);
+  background: var(--code-bg-soft);
+  box-sizing: border-box;
+}
 
 /* 旧的原生 select 口径（保留给其它地方用，不再用于这两处） */
 .ee-dark-sel-native {
@@ -5947,6 +6236,37 @@ useAssistantOverlay(() => expandVisible.value || diffVisible.value || commentsVi
   flex: 0 0 auto;
   min-height: 0;
 }
+.ee-left :deep(.code-card.ee-code-card--structured) {
+  min-height: 0;
+  flex: 0 0 auto;
+}
+.ee-code-card--structured :deep(.code-card__editor) {
+  flex: 0 0 auto;
+  min-height: 0;
+}
+.ee-code-card--structured :deep(#ee-resp-pane-b) {
+  height: auto;
+}
+.ee-code-card--structured :deep(.code-card__preview) {
+  flex: 0 0 auto;
+  min-height: 0;
+}
+.ee-code-card--structured :deep(.code-card__preview-body) {
+  height: auto;
+  max-height: none;
+  overflow: visible;
+}
+.ee-code-card--structured :deep(.code-card__preview-body .preview-output) {
+  height: auto;
+  overflow: visible;
+}
+.ee-code-card--structured :deep(.code-card__preview-body .mp-body-box) {
+  flex: 0 0 auto;
+  height: auto;
+  max-height: none !important;
+  overflow-y: visible !important;
+  overflow-x: auto;
+}
 
 /*
  * ==========================================================================
@@ -5988,5 +6308,62 @@ useAssistantOverlay(() => expandVisible.value || diffVisible.value || commentsVi
 .ee-left :deep(#ee-resp-pane-h .kv-editor) {
   flex: 0 0 auto;
   overflow: visible;
+}
+
+/* WebSocket 子协议快捷匹配条 */
+.ee-ws-protocol-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--code-border);
+  border-radius: var(--mp-radius-sm);
+  background: var(--code-bg-soft);
+  color: var(--code-text);
+}
+.ee-ws-protocol-label {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--code-text-secondary);
+}
+.ee-ws-protocol-input {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+/* gRPC 响应头快捷填写条 */
+.ee-grpc-quick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--code-border);
+  border-radius: var(--mp-radius-sm);
+  background: var(--code-bg-soft);
+  color: var(--code-text);
+}
+.ee-grpc-quick-title {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--code-text-secondary);
+}
+.ee-grpc-status-sel {
+  width: 176px;
+  max-width: 100%;
+}
+.ee-grpc-msg-input {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.ee-grpc-quick-hint {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--code-text-secondary);
 }
 </style>

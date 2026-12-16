@@ -34,11 +34,11 @@ export type PageKind = 'example_editor' | 'bank_op'
  * operation_id / datasource_id 为 null 的情况也照常下发。
  */
 export interface PageIdentity {
-  project_id?: number | null
-  api_id?: number | null
-  example_id?: number | null
-  operation_id?: number | null
-  datasource_id?: number | null
+  project_id?: string | null
+  api_id?: string | null
+  example_id?: string | null
+  operation_id?: string | null
+  datasource_id?: string | null
   page_token?: string | null
 }
 

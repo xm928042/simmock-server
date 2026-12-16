@@ -15,9 +15,9 @@ export type GrantStatusFilter = boolean | null
  * `grantedIds` 是「该预设已授权项目 id」集合：先取授权列表，再过滤候选，
  * 所以授予/撤销后调用方重新拉一遍即可自动生效。
  */
-export function filterGrantCandidates<T extends { id: number }>(
+export function filterGrantCandidates<T extends { id: string }>(
   rows: readonly T[],
-  grantedIds: ReadonlySet<number>,
+  grantedIds: ReadonlySet<string>,
   status: GrantStatusFilter,
 ): T[] {
   if (status == null) return [...rows]

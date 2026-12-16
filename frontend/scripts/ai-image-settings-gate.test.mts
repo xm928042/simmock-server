@@ -34,11 +34,11 @@ const codeOnly = (src: string): string =>
 const view = codeOnly(read('src/views/SystemSettingsView.vue'))
 
 console.log('\n== 后端分组：AI 图片并入存储 ==')
-const defs = readRaw('../../backend/app/services/system_settings.py')
-const defEntries = [...defs.matchAll(/\n    "([a-z0-9_]+)": \{([\s\S]*?)\n    \},/g)].map((m) => ({
-  key: m[1],
-  group: m[2].match(/"group": "([^"]+)"/)?.[1] ?? '',
-  groupEn: m[2].match(/"group_en": "([^"]+)"/)?.[1] ?? '',
+const defs = readRaw('../../backend/src/settings_registry.rs')
+const defEntries = [...defs.matchAll(/SettingDef\s*\{([\s\S]*?)\n\s*\},/g)].map((m) => ({
+  key: m[1].match(/key:\s*"([a-z0-9_]+)"/)?.[1] ?? '',
+  group: m[1].match(/group:\s*"([^"]+)"/)?.[1] ?? '',
+  groupEn: m[1].match(/group_en:\s*"([^"]+)"/)?.[1] ?? '',
 }))
 yes(
   defEntries.length > 0 && defEntries.every((e) => e.group !== 'AI 图片' && e.groupEn !== 'AI images'),
@@ -79,7 +79,6 @@ const STORAGE_EXPECTED = [
   'storage_s3_path_prefix',
   'asset_quota_mb',
   'asset_max_file_mb',
-  'asset_batch_files',
 ]
 const storageKeys = defEntries.filter((e) => e.group === '存储').map((e) => e.key)
 yes(

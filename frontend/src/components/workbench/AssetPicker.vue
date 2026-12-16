@@ -144,7 +144,7 @@ import AssetRefCell from './AssetRefCell.vue'
 const { t } = useI18n()
 
 const visible = defineModel<boolean>({ default: false })
-const props = defineProps<{ projectId: number }>()
+const props = defineProps<{ projectId: string }>()
 const emit = defineEmits<{ (e: 'pick', asset: Asset): void }>()
 useAssistantOverlay(() => visible.value, 'asset-picker')
 
@@ -160,23 +160,13 @@ const kindFilter = ref<'' | 'upload' | 'url'>('')
 /** ID 输入框的**原始**字符串：单独存是因为校验要针对用户实际敲的东西 */
 const assetIdRaw = ref('')
 /** 校验通过、真正发给后端的 id。null = 不过滤 */
-const assetIdFilter = ref<number | null>(null)
-/** ID 非法时的就地提示；非空时**不发请求** */
+const assetIdFilter = ref<string | null>(null)
 const idError = ref('')
 
-/** 缩略图缓存与资源库页共用同一套记账/淘汰逻辑（模块级单例闸门） */
 let cache: ThumbCache = createThumbCache()
-/** 当前这一页的 id：淘汰时受保护，否则一整页原图会互相挤掉（见 evictThumbs） */
-const keepIds = new Set<number>()
+const keepIds = new Set<string>()
 
-/**
- * 读 ID 输入框。
- *
- * 返回 `undefined` 表示「**不要发请求**」—— 非法值就地提示就停。
- * 这是前端那道防线；后端 `asset_id: int = Query(None, ge=1)` 是第二道，
- * 两者互不依赖（前端拦体验，后端拦契约）。
- */
-function readIdFilter(): number | null | undefined {
+function readIdFilter(): string | null | undefined {
   const res = parseAssetIdFilter(assetIdRaw.value)
   if (!res.ok) {
     idError.value = res.message
@@ -265,7 +255,7 @@ function prefetch(list: Asset[]) {
 /** 缩略图增删的信号量：缓存是普通对象不是响应式，模板要靠它重渲染 */
 const thumbTick = ref(0)
 function bumpThumbTick() { thumbTick.value += 1 }
-function thumbUrlForRow(id: number): string | undefined {
+function thumbUrlForRow(id: string): string | undefined {
   void thumbTick.value   // 建立依赖：tick 变则重算
   return thumbUrlFor(cache, id)
 }
@@ -339,7 +329,7 @@ onBeforeUnmount(() => {
 }
 .ap-search { flex: 1 1 220px; min-width: 0; }
 .ap-kind { flex: 0 0 118px; }
-.ap-id { flex: 0 0 130px; }
+.ap-id { flex: 0 0 176px; }
 /* 错误提示占独立一行，不挤动表格 —— 表格在跳动会让「哪行被筛掉了」更难判断 */
 .ap-err {
   margin: 0 0 8px;

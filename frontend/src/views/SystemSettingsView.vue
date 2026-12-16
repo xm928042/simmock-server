@@ -7,7 +7,7 @@
 -->
 <template>
   <app-shell>
-    <section v-if="auth.user?.is_admin" ref="rootRef" class="sys-settings set-page">
+    <section v-if="auth.user?.is_super_admin ?? auth.user?.is_admin" ref="rootRef" class="sys-settings set-page">
       <header class="mp-page-head mp-sec ss-head">
         <div class="ss-title">
           <h1 class="mp-title">{{ t('settings.title') }}</h1>
@@ -548,7 +548,7 @@
             <span class="ss-hint">{{ t('settings.keyHint') }}</span>
           </el-form-item>
           <el-form-item :label="t('settings.fieldTimeout')">
-            <el-input-number v-model="provForm.default_timeout_s" :min="5" :max="600" />
+            <el-input-number v-model="provForm.default_timeout_s" :min="5" :max="180" />
           </el-form-item>
           <!--
             Token预算：与个人级 AI 配置同义同源（同一张 AIConfig 表）。
@@ -856,7 +856,6 @@ import {
   type DSPreset,
   type DSPresetPayload,
 } from '@/api/aiProviders'
-import { encryptField, withFreshPubkey } from '@/api/crypto'
 import { confirmAction } from '@/utils/confirm'
 import { dsPresetNeedsPassword, dsPresetPasswordRequired } from '@/utils/dsPresetPassword'
 import { filterGrantCandidates } from '@/utils/grantFilter'
@@ -1094,10 +1093,10 @@ async function load() {
 const providers = ref<AIProvider[]>([])
 const provDialogVisible = ref(false)
 const provSaving = ref(false)
-const provForm = ref<Partial<AIProviderPayload> & { id?: number }>({})
+const provForm = ref<Partial<AIProviderPayload> & { id?: string }>({})
 const provTestVisible = ref(false)
 const provTestKey = ref('')
-const provTestId = ref(0)
+const provTestId = ref('')
 /** 测试 Key 来源：stored=用已存托管 Key（不传 Key），input=本次输入 */
 const provTestMode = ref<'stored' | 'input'>('input')
 const provTestHasKey = ref(false)
@@ -1136,7 +1135,7 @@ function openProvDialog(row?: AIProvider) {
 }
 
 /** 行内启停：与《个人中心 → 个人 AI 配置》卡片同一交互（partial update，失败回滚） */
-const provEnabledSaving = reactive(new Set<number>())
+const provEnabledSaving = reactive(new Set<string>())
 
 async function onToggleProvEnabled(row: AIProvider, value: boolean) {
   const prev = row.is_enabled
@@ -1155,7 +1154,7 @@ async function onToggleProvEnabled(row: AIProvider, value: boolean) {
 }
 
 /** 默认全员开关：只发这一个字段（后端 partial update），失败回滚避免界面说谎 */
-const defaultAllSaving = reactive(new Set<number>())
+const defaultAllSaving = reactive(new Set<string>())
 
 async function onToggleDefaultAll(row: AIProvider, value: boolean) {
   const prev = !!row.default_all
@@ -1440,7 +1439,7 @@ const dsPresets = ref<DSPreset[]>([])
 /* 预设筛选：与《项目设置 → 数据源》卡片列表对齐后，仅保留一个查询框 */
 const dsPresetQuery = ref('')
 /** 行内测试 loading：与项目设置的数据源卡片同口径（按行转圈） */
-const testingDsPresetId = ref<number | null>(null)
+const testingDsPresetId = ref<string | null>(null)
 const filteredDsPresets = computed(() => {
   const q = dsPresetQuery.value.trim().toLowerCase()
   if (!q) return dsPresets.value
@@ -1474,7 +1473,7 @@ function dsPresetNoPassword(row: DSPreset) {
 }
 const dsProvDialogVisible = ref(false)
 const dsProvSaving = ref(false)
-const dsProvForm = ref<Partial<DSPresetPayload> & { id?: number }>({})
+const dsProvForm = ref<Partial<DSPresetPayload> & { id?: string }>({})
 const dsProvFormRef = ref<FormInstance>()
 /** 编辑态：当前预设是否已有托管密码（决定占位与「清除密码」是否可用） */
 const dsProvRowHasPassword = ref(false)
@@ -1571,22 +1570,9 @@ async function onSaveDsProv() {
     const { password, clear_password, ...rest } = f
     const payload = { ...rest } as DSPresetPayload
     if (clear_password) payload.clear_password = true
-    const doSave = async () => {
-      if (f.id) await updateDSPreset(f.id, payload)
-      else await createDSPreset(payload)
-    }
-    if (password) {
-      await withFreshPubkey(async () => {
-        const enc = await encryptField(password)
-        if (enc) {
-          payload.password_cipher = enc.cipher
-          payload.key_id = enc.key_id
-        }
-        await doSave()
-      })
-    } else {
-      await doSave()
-    }
+    if (password) payload.password = password
+    if (f.id) await updateDSPreset(f.id, payload)
+    else await createDSPreset(payload)
     ElMessage.success(t('settings.presetSaved'))
     dsProvDialogVisible.value = false
     await reloadDsPresets()
@@ -1634,13 +1620,13 @@ async function onDeleteDsProv(row: DSPreset) {
 
 // ---- 数据源预设授权（项目维度，保留） ----
 const grantVisible = ref(false)
-const grantTargetId = ref(0)
+const grantTargetId = ref('')
 const grantTargetName = ref('')
 const grantPresetRow = ref<DSPreset | null>(null)
 const grantSearch = ref('')
 const dsGrantStatusFilter = ref<boolean | null>(null)
-const grantCandidates = ref<{ id: number; name: string; code: string }[]>([])
-const grantedIds = ref<Set<number>>(new Set())
+const grantCandidates = ref<{ id: string; name: string; code: string }[]>([])
+const grantedIds = ref<Set<string>>(new Set())
 /** 表格实际渲染的行：候选列表按「全部 / 已授权 / 未授权」过滤（纯客户端，
  *  授权/撤销后 refreshGrants 重拉两份数据，筛选结果自动跟着变）。 */
 const grantVisibleRows = computed(() =>
@@ -1678,11 +1664,11 @@ async function onGrantSearch() {
     search: grantSearch.value.trim() || undefined, page_size: 50,
   })
   if (seq !== dsSearchSeq || grantTargetId.value !== targetId || !grantVisible.value) return
-  grantCandidates.value = (data.items ?? data ?? []).map((p: { id: number; name: string; code: string }) => ({
+  grantCandidates.value = (data.items ?? data ?? []).map((p: { id: string; name: string; code: string }) => ({
     id: p.id, name: p.name, code: p.code,
   }))
 }
-async function onGrantOne(row: { id: number; name: string }) {
+async function onGrantOne(row: { id: string; name: string }) {
   grantSaving.value = true
   try {
     await grantDSPreset(grantTargetId.value, [row.id])
@@ -1692,7 +1678,7 @@ async function onGrantOne(row: { id: number; name: string }) {
     grantSaving.value = false
   }
 }
-async function onRevokeOne(row: { id: number; name: string }) {
+async function onRevokeOne(row: { id: string; name: string }) {
   // 二次确认：撤销授权会删掉项目里的系统数据源并解绑操作（设计选项 A）
   const ok = await confirmAction(
     t('settings.revokeConfirm', {
@@ -1718,15 +1704,15 @@ async function onRevokeOne(row: { id: number; name: string }) {
 
 // AI 个人授权 ----
 /** 弹窗绑定哪份系统配置；空表示未打开过。 */
-const grantProviderId = ref<number | null>(null)
+const grantProviderId = ref<string | null>(null)
 const aiGrantVisible = ref(false)
 const aiGrantProviderName = computed(
   () => providers.value.find((p) => p.id === grantProviderId.value)?.name ?? '',
 )
 const grantQuery = ref('')
-const grantProjectFilter = ref<number | null>(null)
+const grantProjectFilter = ref<string | null>(null)
 const grantStatusFilter = ref<'all' | 'yes' | 'no'>('all')
-const projectOptions = ref<{ id: number; name: string }[]>([])
+const projectOptions = ref<{ id: string; name: string }[]>([])
 const grantRows = ref<AIGrantCandidate[]>([])
 const grantSelection = ref<AIGrantCandidate[]>([])
 const grantLoading = ref(false)
@@ -1745,7 +1731,7 @@ async function ensureProjectOptions() {
   if (projectOptions.value.length) return
   try {
     const { data } = await listProjects({ page_size: 200 })
-    const items = (data.items ?? data ?? []) as { id: number; name: string }[]
+    const items = (data.items ?? data ?? []) as { id: string; name: string }[]
     projectOptions.value = items.map((p) => ({ id: p.id, name: p.name }))
   } catch {
     projectOptions.value = []

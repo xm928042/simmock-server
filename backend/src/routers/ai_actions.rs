@@ -252,6 +252,9 @@ pub async fn apply_action(ctx: &RequestContext) -> Result<Response<Full<Bytes>>,
         ctx.client_ip.as_deref(),
     )
     .await?;
+    if let Some(pid) = project_id {
+        ctx.state.invalidate_gateway_cache(pid).await;
+    }
 
     Ok(json_response(
         StatusCode::OK,
@@ -274,7 +277,7 @@ pub async fn undo_action(
     let action_id = parse_uuid_param(action_id_raw, "动作 ID", "action_id")?;
     let body: UndoActionRequest = ctx.parse_json()?;
 
-    undo_applied_action(
+    let project_id = undo_applied_action(
         &ctx.state.pool,
         &principal,
         action_id,
@@ -283,6 +286,9 @@ pub async fn undo_action(
         ctx.client_ip.as_deref(),
     )
     .await?;
+    if let Some(pid) = project_id {
+        ctx.state.invalidate_gateway_cache(pid).await;
+    }
 
     Ok(json_response(StatusCode::OK, &json!({ "undone": true })))
 }

@@ -1,0 +1,2015 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use http::{Response, StatusCode};
+use http_body_util::Full;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use simmock_faker::locales::{EMBEDDED_LOCALES, DEFAULT_LOCALE_CODE};
+use simmock_template::{
+    build_template_context, builtin_function_catalog, parse_urlencoded_form, TemplateRequestContext,
+};
+use uuid::Uuid;
+
+use crate::auth::{authorize_project_access, resolve_project, AuthPrincipal, ProjectRole};
+use crate::bank::{bank_variable_aad, decrypt_bank_secret, scrub_json_with_secret_values, scrub_text_with_secret_values};
+use crate::error::ServerError;
+use crate::gateway::build_template_engine;
+use crate::http_app::json_response;
+use crate::routers::{parse_uuid_param, RequestContext};
+
+#[derive(Debug, Default, Deserialize)]
+struct BodyRowInput {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RequestCtxInput {
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    headers: Option<Value>,
+    #[serde(default)]
+    query: Option<Value>,
+    #[serde(default)]
+    path_params: Option<Value>,
+    #[serde(default)]
+    body: Option<Value>,
+    #[serde(default)]
+    client_ip: Option<String>,
+    #[serde(default)]
+    body_format: Option<String>,
+    #[serde(default)]
+    body_rows: Option<Vec<BodyRowInput>>,
+    #[serde(default)]
+    form: Option<Value>,
+}
+
+fn value_to_string_map(val: Option<&Value>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Some(Value::Object(obj)) = val {
+        for (k, v) in obj {
+            let s = match v {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            map.insert(k.clone(), s);
+        }
+    }
+    map
+}
+
+#[derive(sqlx::FromRow)]
+struct PreviewBankVarRow {
+    id: Uuid,
+    name: String,
+    scope: String,
+    value: Option<String>,
+    secrets_ciphertext: Option<String>,
+    is_secret: bool,
+}
+
+async fn load_vars_context(
+    ctx: &RequestContext,
+    principal: &AuthPrincipal,
+    project_id_opt: Option<Uuid>,
+    api_id_opt: Option<Uuid>,
+) -> Result<(BTreeMap<String, Value>, Vec<String>, Option<String>), ServerError> {
+    let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+    let mut secrets: Vec<String> = Vec::new();
+    let mut faker_locale: Option<String> = None;
+
+    let Some(pid) = project_id_opt else {
+        return Ok((vars, secrets, faker_locale));
+    };
+
+    let project = match resolve_project(&ctx.state.pool, &pid.to_string()).await {
+        Ok(p) => p,
+        Err(_) => return Ok((vars, secrets, faker_locale)),
+    };
+    if authorize_project_access(&ctx.state.pool, principal, &project, ProjectRole::Viewer)
+        .await
+        .is_err()
+    {
+        return Ok((vars, secrets, faker_locale));
+    }
+    faker_locale = Some(project.faker_locale.clone());
+
+    let rows = sqlx::query_as::<_, PreviewBankVarRow>(
+        r#"
+        SELECT id, name, scope, value, secrets_ciphertext, is_secret
+        FROM simmock_bank_variables
+        WHERE project_id = $1
+          AND (scope = 'global' OR ($2::uuid IS NOT NULL AND scope = 'api' AND api_id = $2))
+        ORDER BY created_at ASC, name ASC
+        "#,
+    )
+    .bind(project.id)
+    .bind(api_id_opt)
+    .fetch_all(&ctx.state.pool)
+    .await?;
+
+    let mut global_map = Map::new();
+    let mut iface_map = Map::new();
+
+    for row in rows {
+        if row.is_secret {
+            if let Some(ct) = row.secrets_ciphertext.as_deref().filter(|s| !s.is_empty()) {
+                let pt = decrypt_bank_secret(
+                    &ctx.state.config.master_key,
+                    &bank_variable_aad(project.id, row.id),
+                    ct,
+                )?;
+                secrets.push(pt);
+            }
+            continue;
+        }
+        let jval = Value::String(row.value.unwrap_or_default());
+        if row.scope == "api" {
+            iface_map.insert(row.name.clone(), jval.clone());
+        } else {
+            global_map.insert(row.name.clone(), jval.clone());
+        }
+        if row.name != "global" && row.name != "interface" {
+            vars.insert(row.name, jval);
+        }
+    }
+
+    vars.insert("global".to_string(), Value::Object(global_map));
+    vars.insert("interface".to_string(), Value::Object(iface_map));
+
+    Ok((vars, secrets, faker_locale))
+}
+
+fn build_ctx_value(
+    req_opt: Option<&RequestCtxInput>,
+    vars: &BTreeMap<String, Value>,
+) -> Value {
+    let method = req_opt
+        .and_then(|r| r.method.as_deref())
+        .unwrap_or("GET")
+        .to_owned();
+    let path = req_opt
+        .and_then(|r| r.path.as_deref())
+        .unwrap_or("/")
+        .to_owned();
+    let headers = value_to_string_map(req_opt.and_then(|r| r.headers.as_ref()));
+    let query = value_to_string_map(req_opt.and_then(|r| r.query.as_ref()));
+    let path_params = value_to_string_map(req_opt.and_then(|r| r.path_params.as_ref()));
+    let client_ip = req_opt
+        .and_then(|r| r.client_ip.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut form = value_to_string_map(req_opt.and_then(|r| r.form.as_ref()));
+
+    let body_format = req_opt
+        .and_then(|r| r.body_format.as_deref())
+        .map(str::trim)
+        .unwrap_or("raw")
+        .to_ascii_lowercase();
+
+    let (body_json, raw_body) = if body_format == "none" {
+        form.clear();
+        (None, Some(String::new()))
+    } else if body_format == "urlencoded" || body_format == "form_data" {
+        let mut active_pairs: Vec<(String, String)> = Vec::new();
+        if let Some(rows) = req_opt.and_then(|r| r.body_rows.as_ref()) {
+            for row in rows {
+                if row.enabled.unwrap_or(true) && !row.key.is_empty() {
+                    active_pairs.push((row.key.clone(), row.value.clone()));
+                }
+            }
+        }
+        if !active_pairs.is_empty() && form.is_empty() {
+            for (k, v) in &active_pairs {
+                form.insert(k.clone(), v.clone());
+            }
+        }
+        let body_str_opt = req_opt.and_then(|r| r.body.as_ref()).and_then(|b| match b {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        });
+        if form.is_empty() && body_format == "urlencoded" {
+            if let Some(s) = body_str_opt.as_deref() {
+                form = parse_urlencoded_form(s);
+            }
+        }
+        let raw_str = if let Some(s) = body_str_opt {
+            Some(s)
+        } else if body_format == "urlencoded" && !active_pairs.is_empty() {
+            let encoded = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(active_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .finish();
+            Some(encoded)
+        } else if body_format == "urlencoded" && !form.is_empty() {
+            let encoded = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(form.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .finish();
+            Some(encoded)
+        } else {
+            None
+        };
+        (None, raw_str)
+    } else {
+        match req_opt.and_then(|r| r.body.as_ref()) {
+            Some(Value::String(s)) => {
+                (serde_json::from_str::<Value>(s).ok(), Some(s.clone()))
+            }
+            Some(Value::Null) | None => (None, None),
+            Some(other) => (
+                Some(other.clone()),
+                Some(serde_json::to_string(other).unwrap_or_default()),
+            ),
+        }
+    };
+
+    let mut ctx_val = build_template_context(&TemplateRequestContext {
+        method,
+        path,
+        headers: headers.clone(),
+        query,
+        path_params,
+        metadata: headers,
+        body_json,
+        raw_body,
+        form,
+        client_ip,
+        vars: vars.clone(),
+    });
+    if let Value::Object(ref mut obj) = ctx_val {
+        for (k, v) in vars {
+            if k != "global" && k != "interface" && !obj.contains_key(k) {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    ctx_val
+}
+
+#[derive(Debug, Deserialize)]
+struct PreviewTemplateRequest {
+    template: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    request: Option<RequestCtxInput>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    api_id: Option<String>,
+    #[serde(default)]
+    is_json: Option<bool>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    response_headers: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemplateEvalMode {
+    Json,
+    Text,
+    Asset,
+}
+
+fn extract_enabled_content_type(headers: Option<&Value>) -> Option<String> {
+    let Value::Object(map) = headers? else {
+        return None;
+    };
+    for (k, v) in map {
+        if !k.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        let enabled = match v {
+            Value::Object(obj) => obj
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            _ => true,
+        };
+        if !enabled {
+            continue;
+        }
+        let raw = match v {
+            Value::String(s) => s.as_str(),
+            Value::Object(obj) => obj.get("value").and_then(Value::as_str).unwrap_or(""),
+            _ => "",
+        };
+        return Some(raw.trim().to_owned());
+    }
+    None
+}
+
+fn resolve_template_eval_mode(
+    format: Option<&str>,
+    mode: Option<&str>,
+    is_json: Option<bool>,
+    response_headers: Option<&Value>,
+    template: &str,
+) -> TemplateEvalMode {
+    let fmt = format
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if let Some(ref f) = fmt {
+        if f == "asset" {
+            return TemplateEvalMode::Asset;
+        }
+        if f != "json" {
+            return TemplateEvalMode::Text;
+        }
+    }
+
+    let req_mode = mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if let Some(ref m) = req_mode {
+        if m == "json" {
+            return TemplateEvalMode::Json;
+        }
+        if m == "text" {
+            return TemplateEvalMode::Text;
+        }
+    }
+
+    if let Some(ct) = extract_enabled_content_type(response_headers) {
+        if !ct.is_empty() && !ct.contains("${") {
+            let mime = ct
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            return if mime == "application/json" || mime.ends_with("+json") {
+                TemplateEvalMode::Json
+            } else {
+                TemplateEvalMode::Text
+            };
+        }
+    }
+
+    if let Some(flag) = is_json {
+        return if flag {
+            TemplateEvalMode::Json
+        } else {
+            TemplateEvalMode::Text
+        };
+    }
+
+    if fmt.as_deref() == Some("json") {
+        return TemplateEvalMode::Json;
+    }
+
+    let trimmed = template.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        TemplateEvalMode::Json
+    } else {
+        TemplateEvalMode::Text
+    }
+}
+
+fn is_valid_asset_ref(body: &str) -> bool {
+    let trimmed = body.trim();
+    let Some(rest) = trimmed.strip_prefix("asset:") else {
+        return false;
+    };
+    if rest.is_empty() || rest.len() > 128 {
+        return false;
+    }
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+}
+
+fn is_json_directive_key(key: &str) -> bool {
+    matches!(
+        key,
+        "$set" | "$if" | "$then" | "$else" | "$switch" | "$default" | "$raw"
+    )
+}
+
+fn is_repeat_directive_head(head: &str) -> bool {
+    let t = head.trim();
+    if !(t.starts_with("${") && t.ends_with('}')) {
+        return false;
+    }
+    let inner = t[2..t.len() - 1].trim_start();
+    let Some(rest) = inner.strip_prefix("repeat") else {
+        return false;
+    };
+    rest.trim_start().starts_with('(')
+}
+
+fn json_value_has_directive(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| is_json_directive_key(k) || json_value_has_directive(v)),
+        Value::Array(items) => {
+            if let Some(Value::String(head)) = items.first() {
+                if is_repeat_directive_head(head) {
+                    return true;
+                }
+            }
+            items.iter().any(json_value_has_directive)
+        }
+        _ => false,
+    }
+}
+
+fn find_json_only_directive_pos(template: &str) -> Option<(usize, usize)> {
+    let trimmed = template.trim_start();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<Value>(template) {
+        if !json_value_has_directive(&parsed) {
+            return None;
+        }
+    }
+
+    enum Container {
+        Object,
+        Array { at_first_elem: bool },
+    }
+
+    let chars: Vec<char> = template.chars().collect();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut stack: Vec<Container> = Vec::new();
+
+    let advance = |ch: char, line: &mut usize, col: &mut usize| {
+        if ch == '\n' {
+            *line += 1;
+            *col = 1;
+        } else {
+            *col += ch.len_utf16();
+        }
+    };
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            advance(ch, &mut line, &mut col);
+            i += 1;
+            continue;
+        }
+
+        match ch {
+            '{' => {
+                if let Some(Container::Array { at_first_elem }) = stack.last_mut() {
+                    *at_first_elem = false;
+                }
+                stack.push(Container::Object);
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+            '}' => {
+                stack.pop();
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+            '[' => {
+                if let Some(Container::Array { at_first_elem }) = stack.last_mut() {
+                    *at_first_elem = false;
+                }
+                stack.push(Container::Array {
+                    at_first_elem: true,
+                });
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+            ']' => {
+                stack.pop();
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+            ',' => {
+                if let Some(Container::Array { at_first_elem }) = stack.last_mut() {
+                    *at_first_elem = false;
+                }
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+            '"' => {
+                let start_line = line;
+                let start_col = col;
+                let mut j = i + 1;
+                let mut raw_str = String::new();
+                let mut escaped = false;
+                let mut closed = false;
+                advance('"', &mut line, &mut col);
+                while j < chars.len() {
+                    let c = chars[j];
+                    advance(c, &mut line, &mut col);
+                    if escaped {
+                        raw_str.push(c);
+                        escaped = false;
+                    } else if c == '\\' {
+                        raw_str.push(c);
+                        escaped = true;
+                    } else if c == '"' {
+                        closed = true;
+                        break;
+                    } else {
+                        raw_str.push(c);
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    break;
+                }
+                let decoded =
+                    serde_json::from_str::<String>(&format!("\"{raw_str}\"")).unwrap_or(raw_str);
+                let mut k = j + 1;
+                while k < chars.len() && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                let followed_by_colon = k < chars.len() && chars[k] == ':';
+                if followed_by_colon && is_json_directive_key(&decoded) {
+                    return Some((start_line, start_col));
+                }
+                if let Some(Container::Array { at_first_elem }) = stack.last_mut() {
+                    if *at_first_elem && is_repeat_directive_head(&decoded) {
+                        return Some((start_line, start_col));
+                    }
+                    *at_first_elem = false;
+                }
+                i = j + 1;
+            }
+            _ => {
+                if let Some(Container::Array { at_first_elem }) = stack.last_mut() {
+                    *at_first_elem = false;
+                }
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+        }
+    }
+
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextExprSpan {
+    expr: String,
+    line: usize,
+    column: usize,
+    end_line: usize,
+    end_column: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextScanError {
+    code: &'static str,
+    message: &'static str,
+    message_en: &'static str,
+    line: usize,
+    column: usize,
+    end_line: usize,
+    end_column: usize,
+}
+
+fn scan_text_expressions_with_spans(input: &str) -> Result<Vec<TextExprSpan>, TextScanError> {
+    let bytes = input.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let mut run_end = i + 1;
+            while run_end < bytes.len() && bytes[run_end] == b'$' {
+                run_end += 1;
+            }
+            let dollar_count = run_end - i;
+
+            if bytes.get(run_end) == Some(&b'{') {
+                if dollar_count % 2 == 1 {
+                    let start_line = line;
+                    let start_col = col + dollar_count - 1;
+                    let open_brace_idx = run_end;
+                    let mut pos = open_brace_idx + 1;
+                    let mut cur_line = line;
+                    let mut cur_col = col + dollar_count + 1;
+                    let mut depth = 1usize;
+                    let mut in_quote: Option<u8> = None;
+                    let mut escaped = false;
+                    let mut closed_at: Option<usize> = None;
+
+                    while pos < bytes.len() {
+                        let b = bytes[pos];
+                        if b < 0x80 {
+                            if let Some(quote) = in_quote {
+                                if escaped {
+                                    escaped = false;
+                                } else if b == b'\\' {
+                                    escaped = true;
+                                } else if b == quote {
+                                    in_quote = None;
+                                }
+                            } else if b == b'\'' || b == b'"' {
+                                in_quote = Some(b);
+                            } else if b == b'{' {
+                                depth += 1;
+                            } else if b == b'}' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    closed_at = Some(pos);
+                                    break;
+                                }
+                            }
+                            if b == b'\n' {
+                                cur_line += 1;
+                                cur_col = 1;
+                            } else {
+                                cur_col += 1;
+                            }
+                            pos += 1;
+                        } else {
+                            let ch = input[pos..]
+                                .chars()
+                                .next()
+                                .expect("pos < bytes.len() guarantees valid char");
+                            cur_col += ch.len_utf16();
+                            pos += ch.len_utf8();
+                        }
+                    }
+
+                    let Some(close_idx) = closed_at else {
+                        return Err(TextScanError {
+                            code: "template.syntax_error",
+                            message: "模板表达式缺少闭合的 `}`",
+                            message_en: "Unclosed `${...}` template expression: missing closing `}`",
+                            line: start_line,
+                            column: start_col,
+                            end_line: cur_line,
+                            end_column: cur_col,
+                        });
+                    };
+
+                    let end_line = cur_line;
+                    let end_column = cur_col + 1;
+                    let expr = &input[open_brace_idx + 1..close_idx];
+                    if expr.trim().is_empty() {
+                        return Err(TextScanError {
+                            code: "template.syntax_error",
+                            message: "模板表达式 `${}` 不能为空",
+                            message_en: "Empty `${}` template expression",
+                            line: start_line,
+                            column: start_col,
+                            end_line,
+                            end_column,
+                        });
+                    }
+
+                    spans.push(TextExprSpan {
+                        expr: expr.to_owned(),
+                        line: start_line,
+                        column: start_col,
+                        end_line,
+                        end_column,
+                    });
+                    i = close_idx + 1;
+                    line = end_line;
+                    col = end_column;
+                    continue;
+                }
+
+                col += dollar_count;
+                i = run_end;
+                continue;
+            }
+
+            col += dollar_count;
+            i = run_end;
+            continue;
+        }
+
+        let ch = input[i..]
+            .chars()
+            .next()
+            .expect("i < bytes.len() guarantees valid char");
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += ch.len_utf16();
+        }
+        i += ch.len_utf8();
+    }
+
+    Ok(spans)
+}
+
+fn is_undefined_runtime_var(err: &simmock_template::BilingualError) -> bool {
+    err.code == "template.undefined_variable"
+        || err.en.contains("undefined")
+        || err.zh.contains("未定义")
+}
+
+fn directives_require_json_messages() -> (&'static str, &'static str) {
+    (
+        "当前响应格式不是 JSON：JSON 指令（$if / $switch / $set / $raw）不会被解析，会原样输出。请把响应格式改回 JSON，或改用 ${条件 ? A : B} 表达式。",
+        "The response format is not JSON: JSON directives ($if / $switch / $set / $raw) are not interpreted and will be emitted as-is. Switch the response format back to JSON, or use a ${condition ? A : B} expression instead.",
+    )
+}
+
+fn invalid_asset_body_messages() -> (&'static str, &'static str) {
+    (
+        "资源格式正文必须是合法的资源引用（如 asset:123 或 asset:demo-key）",
+        "Asset response body must be a valid asset reference (e.g. asset:123 or asset:demo-key)",
+    )
+}
+
+/// `POST /api/template/preview` — renders a template expression/AST using `simmock-template` (JWT User).
+pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let user = principal.require_user()?;
+    ctx.state
+        .check_template_rate_limit(&format!("user:{}", user.user_id))?;
+
+    let body: PreviewTemplateRequest = ctx.parse_json()?;
+    let project_id = match body.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_uuid_param(raw, "项目 ID", "project_id")?),
+        None => None,
+    };
+    let api_id = match body.api_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_uuid_param(raw, "接口 ID", "api_id")?),
+        None => None,
+    };
+
+    let eval_mode = resolve_template_eval_mode(
+        body.format.as_deref(),
+        body.mode.as_deref(),
+        body.is_json,
+        body.response_headers.as_ref(),
+        &body.template,
+    );
+
+    if eval_mode == TemplateEvalMode::Asset {
+        let trimmed = body.template.trim();
+        if trimmed.is_empty() {
+            return Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "valid": true,
+                    "mode": "asset",
+                    "rendered": "",
+                    "rendered_text": "",
+                    "output": "",
+                    "errors": [],
+                    "diagnostics": [],
+                    "error": null
+                }),
+            ));
+        }
+        if is_valid_asset_ref(trimmed) {
+            return Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "valid": true,
+                    "mode": "asset",
+                    "rendered": trimmed,
+                    "rendered_text": trimmed,
+                    "output": trimmed,
+                    "errors": [],
+                    "diagnostics": [],
+                    "error": null
+                }),
+            ));
+        }
+        let (msg_zh, msg_en) = invalid_asset_body_messages();
+        let err_obj = json!({
+            "code": "invalid_asset_body",
+            "message": msg_zh,
+            "message_en": msg_en,
+            "path": "$"
+        });
+        return Ok(json_response(
+            StatusCode::OK,
+            &json!({
+                "ok": false,
+                "valid": false,
+                "mode": "asset",
+                "rendered": null,
+                "rendered_text": "",
+                "output": null,
+                "errors": [err_obj],
+                "diagnostics": [err_obj],
+                "error": err_obj
+            }),
+        ));
+    }
+
+    if eval_mode == TemplateEvalMode::Text && find_json_only_directive_pos(&body.template).is_some()
+    {
+        let (msg_zh, msg_en) = directives_require_json_messages();
+        let err_obj = json!({
+            "code": "directives_require_json_format",
+            "message": msg_zh,
+            "message_en": msg_en,
+            "path": "$"
+        });
+        return Ok(json_response(
+            StatusCode::OK,
+            &json!({
+                "ok": false,
+                "valid": false,
+                "mode": "text",
+                "rendered": null,
+                "rendered_text": "",
+                "output": null,
+                "errors": [err_obj],
+                "diagnostics": [err_obj],
+                "error": err_obj
+            }),
+        ));
+    }
+
+    let (vars, secrets, faker_locale) =
+        load_vars_context(ctx, &principal, project_id, api_id).await?;
+    let eval_ctx = build_ctx_value(body.request.as_ref(), &vars);
+
+    let prefer_json = eval_mode == TemplateEvalMode::Json;
+    let outbound = Arc::clone(&ctx.state.outbound_policy);
+    let template_str = body.template.clone();
+    let _permit = ctx.state.acquire_template_render_permit().await?;
+    let render_res = tokio::task::spawn_blocking(move || {
+        let mut engine = build_template_engine(faker_locale.as_deref(), outbound);
+        if prefer_json {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&template_str) {
+                let val = engine.render_json(&parsed, &eval_ctx)?;
+                let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                return Ok::<(Value, String, &'static str), simmock_template::BilingualError>((
+                    val, text, "json",
+                ));
+            }
+        }
+        let text = engine.render_text(&template_str, &eval_ctx)?;
+        Ok((Value::String(text.clone()), text, "text"))
+    })
+    .await
+    .map_err(|_| ServerError::internal_error())?;
+
+    match render_res {
+        Ok((mut rendered_val, mut rendered_text, eff_mode)) => {
+            scrub_json_with_secret_values(&mut rendered_val, &secrets);
+            rendered_text = scrub_text_with_secret_values(&rendered_text, &secrets);
+            Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "valid": true,
+                    "mode": eff_mode,
+                    "rendered": rendered_val,
+                    "rendered_text": rendered_text,
+                    "output": rendered_text,
+                    "errors": [],
+                    "diagnostics": [],
+                    "error": null
+                }),
+            ))
+        }
+        Err(err) => {
+            let err_obj = json!({
+                "code": err.code,
+                "message": scrub_text_with_secret_values(&err.zh, &secrets),
+                "message_en": scrub_text_with_secret_values(&err.en, &secrets),
+                "path": null
+            });
+            Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": false,
+                    "valid": false,
+                    "mode": if prefer_json { "json" } else { "text" },
+                    "rendered": null,
+                    "rendered_text": "",
+                    "output": null,
+                    "errors": [err_obj],
+                    "diagnostics": [err_obj],
+                    "error": err_obj
+                }),
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ValidateTemplateRequest {
+    template: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    is_json: Option<bool>,
+    #[serde(default)]
+    response_headers: Option<Value>,
+}
+
+/// `POST /api/template/validate` — statically/syntactically validates a template (JWT User).
+pub async fn validate(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let user = principal.require_user()?;
+    ctx.state
+        .check_template_rate_limit(&format!("user:{}", user.user_id))?;
+
+    let body: ValidateTemplateRequest = ctx.parse_json()?;
+    let eval_mode = resolve_template_eval_mode(
+        body.format.as_deref(),
+        body.mode.as_deref(),
+        body.is_json,
+        body.response_headers.as_ref(),
+        &body.template,
+    );
+
+    let mut issues: Vec<Value> = Vec::new();
+    let template_str = body.template.clone();
+    let outbound = Arc::clone(&ctx.state.outbound_policy);
+
+    match eval_mode {
+        TemplateEvalMode::Asset => {
+            if !template_str.trim().is_empty() && !is_valid_asset_ref(&template_str) {
+                let (msg_zh, msg_en) = invalid_asset_body_messages();
+                issues.push(json!({
+                    "level": "error",
+                    "code": "invalid_asset_body",
+                    "message": msg_zh,
+                    "message_en": msg_en,
+                    "path": "$",
+                    "line": 1,
+                    "column": 1,
+                }));
+            }
+            let ok = issues.is_empty();
+            Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": ok,
+                    "valid": ok,
+                    "mode": "asset",
+                    "issues": issues
+                }),
+            ))
+        }
+        TemplateEvalMode::Text => {
+            if let Some((line, column)) = find_json_only_directive_pos(&template_str) {
+                let (msg_zh, msg_en) = directives_require_json_messages();
+                issues.push(json!({
+                    "level": "error",
+                    "code": "directives_require_json_format",
+                    "message": msg_zh,
+                    "message_en": msg_en,
+                    "path": "$",
+                    "line": line,
+                    "column": column,
+                }));
+            }
+
+            match scan_text_expressions_with_spans(&template_str) {
+                Err(scan_err) => {
+                    issues.push(json!({
+                        "level": "error",
+                        "code": scan_err.code,
+                        "message": scan_err.message,
+                        "message_en": scan_err.message_en,
+                        "path": null,
+                        "line": scan_err.line,
+                        "column": scan_err.column,
+                        "end_line": scan_err.end_line,
+                        "end_column": scan_err.end_column,
+                    }));
+                }
+                Ok(spans) => {
+                    if !spans.is_empty() {
+                        let dry_ctx = build_ctx_value(None, &BTreeMap::new());
+                        let _permit = ctx.state.acquire_template_render_permit().await?;
+                        let expr_issues = tokio::task::spawn_blocking(move || {
+                            let mut engine = build_template_engine(None, outbound);
+                            let mut out = Vec::new();
+                            for span in spans {
+                                let wrapped = format!("${{{}}}", span.expr);
+                                if let Err(err) = engine.render_text(&wrapped, &dry_ctx) {
+                                    if !is_undefined_runtime_var(&err) {
+                                        out.push(json!({
+                                            "level": "error",
+                                            "code": err.code,
+                                            "message": err.zh,
+                                            "message_en": err.en,
+                                            "path": null,
+                                            "line": span.line,
+                                            "column": span.column,
+                                            "end_line": span.end_line,
+                                            "end_column": span.end_column,
+                                        }));
+                                    }
+                                }
+                            }
+                            out
+                        })
+                        .await
+                        .map_err(|_| ServerError::internal_error())?;
+                        issues.extend(expr_issues);
+                    }
+                }
+            }
+
+            let ok = issues.is_empty();
+            Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": ok,
+                    "valid": ok,
+                    "mode": "text",
+                    "issues": issues
+                }),
+            ))
+        }
+        TemplateEvalMode::Json => {
+            if !template_str.trim().is_empty() {
+                if let Err(err) = serde_json::from_str::<Value>(&template_str) {
+                    issues.push(json!({
+                        "level": "error",
+                        "code": "template.invalid_json",
+                        "message": format!("JSON 语法错误：{err}"),
+                        "message_en": format!("Invalid JSON syntax: {err}"),
+                        "path": "$",
+                        "line": err.line(),
+                        "column": err.column(),
+                    }));
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        &json!({
+                            "ok": false,
+                            "valid": false,
+                            "mode": "json",
+                            "issues": issues
+                        }),
+                    ));
+                }
+            }
+
+            let dry_ctx = build_ctx_value(None, &BTreeMap::new());
+            let _permit = ctx.state.acquire_template_render_permit().await?;
+            let eval_res = tokio::task::spawn_blocking(move || {
+                let mut engine = build_template_engine(None, outbound);
+                if let Ok(parsed) = serde_json::from_str::<Value>(&template_str) {
+                    engine.render_json(&parsed, &dry_ctx).map(|_| ())
+                } else {
+                    engine.render_text(&template_str, &dry_ctx).map(|_| ())
+                }
+            })
+            .await
+            .map_err(|_| ServerError::internal_error())?;
+
+            if let Err(err) = eval_res {
+                if !is_undefined_runtime_var(&err) {
+                    issues.push(json!({
+                        "level": "error",
+                        "code": err.code,
+                        "message": err.zh,
+                        "message_en": err.en,
+                        "path": null,
+                    }));
+                }
+            }
+
+            let ok = issues.is_empty();
+            Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": ok,
+                    "valid": ok,
+                    "mode": "json",
+                    "issues": issues
+                }),
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonDuplicatesRequest {
+    text: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DuplicateKeyHit {
+    key: String,
+    path: String,
+    line: usize,
+    column: usize,
+}
+
+fn scan_json_duplicate_keys(text: &str) -> Result<Vec<DuplicateKeyHit>, ()> {
+    if serde_json::from_str::<Value>(text).is_err() {
+        return Err(());
+    }
+
+    enum Frame {
+        Object {
+            path: String,
+            seen: HashSet<String>,
+            expect_key: bool,
+        },
+        Array {
+            path: String,
+            index: usize,
+        },
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut hits: Vec<DuplicateKeyHit> = Vec::new();
+
+    let advance = |ch: char, line: &mut usize, col: &mut usize| {
+        if ch == '\n' {
+            *line += 1;
+            *col = 1;
+        } else {
+            *col += 1;
+        }
+    };
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            advance(ch, &mut line, &mut col);
+            i += 1;
+            continue;
+        }
+
+        match ch {
+            '{' => {
+                let child_path = match stack.last_mut() {
+                    Some(Frame::Array { path, index }) => format!("{path}[{index}]"),
+                    Some(Frame::Object { path, .. }) => path.clone(),
+                    None => "$".to_string(),
+                };
+                stack.push(Frame::Object {
+                    path: child_path,
+                    seen: HashSet::new(),
+                    expect_key: true,
+                });
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+            '}' => {
+                stack.pop();
+                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = false;
+                }
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+            '[' => {
+                let child_path = match stack.last() {
+                    Some(Frame::Array { path, index }) => format!("{path}[{index}]"),
+                    Some(Frame::Object { path, .. }) => path.clone(),
+                    None => "$".to_string(),
+                };
+                stack.push(Frame::Array {
+                    path: child_path,
+                    index: 0,
+                });
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+            ']' => {
+                stack.pop();
+                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = false;
+                }
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+            ',' => {
+                match stack.last_mut() {
+                    Some(Frame::Object { expect_key, .. }) => *expect_key = true,
+                    Some(Frame::Array { index, .. }) => *index += 1,
+                    None => {}
+                }
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+            ':' => {
+                if let Some(Frame::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = false;
+                }
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+            '"' => {
+                let start_line = line;
+                let start_col = col;
+                let mut j = i + 1;
+                let mut raw_str = String::new();
+                let mut escaped = false;
+                advance('"', &mut line, &mut col);
+                while j < chars.len() {
+                    let c = chars[j];
+                    advance(c, &mut line, &mut col);
+                    if escaped {
+                        raw_str.push(c);
+                        escaped = false;
+                    } else if c == '\\' {
+                        raw_str.push(c);
+                        escaped = true;
+                    } else if c == '"' {
+                        break;
+                    } else {
+                        raw_str.push(c);
+                    }
+                    j += 1;
+                }
+                let decoded = serde_json::from_str::<String>(&format!("\"{raw_str}\""))
+                    .unwrap_or(raw_str);
+                if let Some(Frame::Object {
+                    path,
+                    seen,
+                    expect_key,
+                }) = stack.last_mut()
+                {
+                    if *expect_key {
+                        let key_path = if decoded
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            && !decoded.is_empty()
+                        {
+                            format!("{path}.{decoded}")
+                        } else {
+                            format!("{path}[\"{decoded}\"]")
+                        };
+                        if !seen.insert(decoded.clone()) {
+                            hits.push(DuplicateKeyHit {
+                                key: decoded,
+                                path: key_path,
+                                line: start_line,
+                                column: start_col,
+                            });
+                        }
+                    }
+                }
+                i = j + 1;
+            }
+            _ => {
+                advance(ch, &mut line, &mut col);
+                i += 1;
+            }
+        }
+    }
+
+    Ok(hits)
+}
+
+/// `POST /api/template/json-duplicates` — detects duplicate object keys in raw JSON text (JWT User).
+pub async fn json_duplicates(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let _user = principal.require_user()?;
+
+    let body: JsonDuplicatesRequest = ctx.parse_json()?;
+    match scan_json_duplicate_keys(&body.text) {
+        Ok(duplicates) => Ok(json_response(
+            StatusCode::OK,
+            &json!({
+                "valid": true,
+                "duplicates": duplicates
+            }),
+        )),
+        Err(()) => Ok(json_response(
+            StatusCode::OK,
+            &json!({
+                "valid": false,
+                "duplicates": []
+            }),
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TryExpressionRequest {
+    expression: String,
+    #[serde(default)]
+    request: Option<RequestCtxInput>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    api_id: Option<String>,
+}
+
+fn json_type_label(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// `POST /api/template/try` — evaluates a single `${...}` expression (JWT User).
+pub async fn try_expression(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let user = principal.require_user()?;
+    ctx.state
+        .check_template_rate_limit(&format!("user:{}", user.user_id))?;
+
+    let body: TryExpressionRequest = ctx.parse_json()?;
+    let project_id = match body.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_uuid_param(raw, "项目 ID", "project_id")?),
+        None => None,
+    };
+    let api_id = match body.api_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_uuid_param(raw, "接口 ID", "api_id")?),
+        None => None,
+    };
+
+    let (vars, secrets, faker_locale) =
+        load_vars_context(ctx, &principal, project_id, api_id).await?;
+    let eval_ctx = build_ctx_value(body.request.as_ref(), &vars);
+    let expr = body.expression.clone();
+    let outbound = Arc::clone(&ctx.state.outbound_policy);
+
+    let _permit = ctx.state.acquire_template_render_permit().await?;
+    let res = tokio::task::spawn_blocking(move || {
+        let mut engine = build_template_engine(faker_locale.as_deref(), outbound);
+        engine.render_string(&expr, &eval_ctx)
+    })
+    .await
+    .map_err(|_| ServerError::internal_error())?;
+
+    match res {
+        Ok(mut val) => {
+            scrub_json_with_secret_values(&mut val, &secrets);
+            let rendered = match &val {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "value": val,
+                    "rendered": rendered,
+                    "type": json_type_label(&val),
+                    "error": null
+                }),
+            ))
+        }
+        Err(err) => {
+            let msg_zh = scrub_text_with_secret_values(&err.zh, &secrets);
+            let msg_en = scrub_text_with_secret_values(&err.en, &secrets);
+            Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": false,
+                    "value": null,
+                    "rendered": "",
+                    "type": null,
+                    "error": {
+                        "code": err.code,
+                        "message": msg_zh,
+                        "message_en": msg_en,
+                        "path": null
+                    }
+                }),
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveVarItemInput {
+    key: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveVarsRequest {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    api_id: Option<String>,
+    #[serde(default)]
+    items: Vec<ResolveVarItemInput>,
+}
+
+/// `POST /api/template/resolve-vars` — resolves batch form field variable placeholders (JWT User).
+pub async fn resolve_vars(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    const MAX_RESOLVE_VARS_ITEMS: usize = 100;
+    let principal = ctx.authenticate().await?;
+    let user = principal.require_user()?;
+    ctx.state
+        .check_template_rate_limit(&format!("user:{}", user.user_id))?;
+
+    let body: ResolveVarsRequest = ctx.parse_json()?;
+    if body.items.len() > MAX_RESOLVE_VARS_ITEMS {
+        return Err(ServerError::validation_failed(
+            format!("单次解析变量数量超出上限（最多 {MAX_RESOLVE_VARS_ITEMS} 项）"),
+            format!("`items` count exceeds maximum limit of {MAX_RESOLVE_VARS_ITEMS}"),
+        ));
+    }
+    let project_id = match body.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_uuid_param(raw, "项目 ID", "project_id")?),
+        None => None,
+    };
+    let api_id = match body.api_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_uuid_param(raw, "接口 ID", "api_id")?),
+        None => None,
+    };
+
+    let (vars, secrets, faker_locale) =
+        load_vars_context(ctx, &principal, project_id, api_id).await?;
+    let eval_ctx = build_ctx_value(None, &vars);
+    let outbound = Arc::clone(&ctx.state.outbound_policy);
+    let items_input = body.items;
+
+    let _permit = ctx.state.acquire_template_render_permit().await?;
+    let results = tokio::task::spawn_blocking(move || {
+        let mut engine = build_template_engine(faker_locale.as_deref(), outbound);
+        let mut out = Vec::with_capacity(items_input.len());
+        for item in items_input {
+            let source_text = item.text.or(item.value).unwrap_or_default();
+            let is_json_kind = item.kind.as_deref() == Some("json");
+            let render_attempt = if is_json_kind {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&source_text) {
+                    engine
+                        .render_json(&parsed, &eval_ctx)
+                        .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| v.to_string()))
+                } else {
+                    engine.render_text(&source_text, &eval_ctx)
+                }
+            } else {
+                engine.render_text(&source_text, &eval_ctx)
+            };
+
+            match render_attempt {
+                Ok(rendered) => {
+                    let safe = scrub_text_with_secret_values(&rendered, &secrets);
+                    out.push(json!({
+                        "key": item.key,
+                        "text": safe,
+                        "value": safe,
+                        "missing": [],
+                        "bad_expr": [],
+                        "truncated": false
+                    }));
+                }
+                Err(err) => {
+                    let is_undef = err.code == "template.undefined_variable"
+                        || err.en.contains("undefined")
+                        || err.zh.contains("未定义");
+                    let msg = scrub_text_with_secret_values(&err.en, &secrets);
+                    out.push(json!({
+                        "key": item.key,
+                        "text": null,
+                        "value": null,
+                        "missing": if is_undef { vec![msg.clone()] } else { vec![] },
+                        "bad_expr": if is_undef { vec![] } else { vec![msg] },
+                        "truncated": false
+                    }));
+                }
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|_| ServerError::internal_error())?;
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "items": results,
+            "results": results
+        }),
+    ))
+}
+
+/// `GET /api/template/faker/locales` — lists all 12 embedded `simmock-faker` locales (JWT User).
+pub async fn faker_locales(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let _user = principal.require_user()?;
+
+    let locales: Vec<Value> = EMBEDDED_LOCALES
+        .iter()
+        .map(|loc| {
+            json!({
+                "code": loc.code,
+                "short": loc.short_code,
+                "short_code": loc.short_code,
+                "label": loc.display_name_zh,
+                "label_en": loc.display_name_en,
+                "native": loc.display_name_zh,
+                "deprecated": "",
+                "deprecated_en": "",
+                "is_default": loc.is_default
+            })
+        })
+        .collect();
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "default": DEFAULT_LOCALE_CODE,
+            "locales": locales
+        }),
+    ))
+}
+
+/// `GET /api/template/functions` — returns built-in template function catalog (JWT User).
+pub async fn functions(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let _user = principal.require_user()?;
+
+    let category_filter = ctx
+        .query_param("category")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let categories = json!([
+        { "key": "random", "label": "随机生成", "label_en": "Random" },
+        { "key": "id", "label": "唯一标识", "label_en": "Identifiers" },
+        { "key": "time", "label": "日期时间", "label_en": "Time & Date" },
+        { "key": "encode", "label": "编码摘要", "label_en": "Encode & Hash" },
+        { "key": "utils", "label": "实用工具", "label_en": "Utilities" },
+        { "key": "http", "label": "HTTP 调用", "label_en": "HTTP Calls" }
+    ]);
+
+    let functions: Vec<Value> = builtin_function_catalog()
+        .iter()
+        .filter(|doc| {
+            category_filter
+                .as_deref()
+                .is_none_or(|c| doc.category.eq_ignore_ascii_case(c))
+        })
+        .map(|doc| {
+            json!({
+                "name": doc.name,
+                "signature": doc.signature,
+                "category": doc.category,
+                "description": doc.description_zh,
+                "description_en": doc.description_en,
+                "example": format!("${{{}}}", doc.signature),
+                "returns": "any",
+                "kind": "expr"
+            })
+        })
+        .collect();
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "categories": categories,
+            "functions": functions
+        }),
+    ))
+}
+
+/// `GET /api/template/manual` — serves localized user manual markdown (JWT User).
+pub async fn manual(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let _user = principal.require_user()?;
+
+    let lang = ctx
+        .query_param("lang")
+        .or_else(|| {
+            ctx.headers
+                .get("accept-language")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let is_en = lang.starts_with("en");
+
+    let zh_candidates = [
+        Path::new("/app/docs/user-manual.md").to_path_buf(),
+        Path::new("docs/user-manual.md").to_path_buf(),
+        Path::new("../docs/user-manual.md").to_path_buf(),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/user-manual.md"),
+    ];
+    let en_candidates = [
+        Path::new("/app/docs/user-manual.en.md").to_path_buf(),
+        Path::new("docs/user-manual.en.md").to_path_buf(),
+        Path::new("../docs/user-manual.en.md").to_path_buf(),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/user-manual.en.md"),
+    ];
+
+    let content = if is_en {
+        en_candidates
+            .iter()
+            .chain(zh_candidates.iter())
+            .find_map(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| {
+                "# SimMock User Manual\n\nSupports `${...}` template expressions, `${faker.*}` 12 locales, and `$set`/`$if`/`$switch`/`$raw` JSON AST directives.".to_string()
+            })
+    } else {
+        zh_candidates
+            .iter()
+            .find_map(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| {
+                "# SimMock 用户手册\n\n支持 `${...}` 模板表达式、`${faker.*}` 12 语种假数据与 `$set`/`$if`/`$switch`/`$raw` JSON AST 指令。".to_string()
+            })
+    };
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "format": "markdown",
+            "lang": if is_en { "en" } else { "zh" },
+            "content": content
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_ctx_value_handles_json_raw_urlencoded_none_and_client_ip() {
+        let vars = BTreeMap::new();
+
+        // 1. JSON string body + client_ip + path_params
+        let req_json = RequestCtxInput {
+            method: Some("POST".to_owned()),
+            path: Some("/orders/42".to_owned()),
+            path_params: Some(json!({ "id": "42" })),
+            body: Some(Value::String(r#"{"sku":"A1","qty":3}"#.to_owned())),
+            client_ip: Some(" 203.0.113.5 ".to_owned()),
+            ..RequestCtxInput::default()
+        };
+        let ctx_json = build_ctx_value(Some(&req_json), &vars);
+        assert_eq!(ctx_json["request"]["body"], json!({"sku": "A1", "qty": 3}));
+        assert_eq!(ctx_json["request"]["raw_body"], json!(r#"{"sku":"A1","qty":3}"#));
+        assert_eq!(ctx_json["request"]["client_ip"], json!("203.0.113.5"));
+        assert_eq!(ctx_json["request"]["path_params"]["id"], json!("42"));
+
+        // 2. Structured JSON object body
+        let req_obj = RequestCtxInput {
+            body: Some(json!({ "ok": true })),
+            ..RequestCtxInput::default()
+        };
+        let ctx_obj = build_ctx_value(Some(&req_obj), &vars);
+        assert_eq!(ctx_obj["request"]["body"], json!({ "ok": true }));
+        assert_eq!(ctx_obj["request"]["raw_body"], json!(r#"{"ok":true}"#));
+
+        // 3. Non-JSON raw body
+        let req_raw = RequestCtxInput {
+            body: Some(Value::String("<ping/>".to_owned())),
+            ..RequestCtxInput::default()
+        };
+        let ctx_raw = build_ctx_value(Some(&req_raw), &vars);
+        assert_eq!(ctx_raw["request"]["body"], json!("<ping/>"));
+        assert_eq!(ctx_raw["request"]["raw_body"], json!("<ping/>"));
+        assert_eq!(ctx_raw["request"]["client_ip"], json!(""));
+
+        // 4. Urlencoded body_rows (disabled rows excluded)
+        let req_form = RequestCtxInput {
+            body_format: Some("urlencoded".to_owned()),
+            body_rows: Some(vec![
+                BodyRowInput {
+                    key: "user".to_owned(),
+                    value: "alice".to_owned(),
+                    enabled: Some(true),
+                },
+                BodyRowInput {
+                    key: "skip".to_owned(),
+                    value: "ignored".to_owned(),
+                    enabled: Some(false),
+                },
+            ]),
+            ..RequestCtxInput::default()
+        };
+        let ctx_form = build_ctx_value(Some(&req_form), &vars);
+        assert_eq!(ctx_form["request"]["form"], json!({ "user": "alice" }));
+        assert_eq!(ctx_form["request"]["raw_body"], json!("user=alice"));
+        assert_eq!(ctx_form["request"]["body"], json!("user=alice"));
+
+        // 5. body_format = "none" clears stale body
+        let req_none = RequestCtxInput {
+            body_format: Some("none".to_owned()),
+            body: Some(Value::String(r#"{"stale":1}"#.to_owned())),
+            ..RequestCtxInput::default()
+        };
+        let ctx_none = build_ctx_value(Some(&req_none), &vars);
+        assert_eq!(ctx_none["request"]["body"], Value::Null);
+        assert_eq!(ctx_none["request"]["raw_body"], json!(""));
+    }
+
+    fn validate_template_static(
+        template: &str,
+        format: Option<&str>,
+        mode: Option<&str>,
+        is_json: Option<bool>,
+        response_headers: Option<&Value>,
+    ) -> (TemplateEvalMode, Vec<Value>) {
+        let eval_mode = resolve_template_eval_mode(format, mode, is_json, response_headers, template);
+        let outbound: Arc<dyn simmock_template::OutboundPolicy> =
+            Arc::new(crate::settings_registry::DynamicServerOutboundPolicy::new());
+        let mut issues = Vec::new();
+        match eval_mode {
+            TemplateEvalMode::Asset => {
+                if !template.trim().is_empty() && !is_valid_asset_ref(template) {
+                    let (msg_zh, msg_en) = invalid_asset_body_messages();
+                    issues.push(json!({
+                        "level": "error",
+                        "code": "invalid_asset_body",
+                        "message": msg_zh,
+                        "message_en": msg_en,
+                        "path": "$",
+                        "line": 1,
+                        "column": 1,
+                    }));
+                }
+            }
+            TemplateEvalMode::Text => {
+                if let Some((line, column)) = find_json_only_directive_pos(template) {
+                    let (msg_zh, msg_en) = directives_require_json_messages();
+                    issues.push(json!({
+                        "level": "error",
+                        "code": "directives_require_json_format",
+                        "message": msg_zh,
+                        "message_en": msg_en,
+                        "path": "$",
+                        "line": line,
+                        "column": column,
+                    }));
+                }
+                match scan_text_expressions_with_spans(template) {
+                    Err(scan_err) => {
+                        issues.push(json!({
+                            "level": "error",
+                            "code": scan_err.code,
+                            "message": scan_err.message,
+                            "message_en": scan_err.message_en,
+                            "path": null,
+                            "line": scan_err.line,
+                            "column": scan_err.column,
+                            "end_line": scan_err.end_line,
+                            "end_column": scan_err.end_column,
+                        }));
+                    }
+                    Ok(spans) => {
+                        if !spans.is_empty() {
+                            let dry_ctx = build_ctx_value(None, &BTreeMap::new());
+                            let mut engine = build_template_engine(None, outbound);
+                            for span in spans {
+                                let wrapped = format!("${{{}}}", span.expr);
+                                if let Err(err) = engine.render_text(&wrapped, &dry_ctx) {
+                                    if !is_undefined_runtime_var(&err) {
+                                        issues.push(json!({
+                                            "level": "error",
+                                            "code": err.code,
+                                            "message": err.zh,
+                                            "message_en": err.en,
+                                            "path": null,
+                                            "line": span.line,
+                                            "column": span.column,
+                                            "end_line": span.end_line,
+                                            "end_column": span.end_column,
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TemplateEvalMode::Json => {
+                if !template.trim().is_empty() {
+                    if let Err(err) = serde_json::from_str::<Value>(template) {
+                        issues.push(json!({
+                            "level": "error",
+                            "code": "template.invalid_json",
+                            "message": format!("JSON 语法错误：{err}"),
+                            "message_en": format!("Invalid JSON syntax: {err}"),
+                            "path": "$",
+                            "line": err.line(),
+                            "column": err.column(),
+                        }));
+                        return (eval_mode, issues);
+                    }
+                }
+                let dry_ctx = build_ctx_value(None, &BTreeMap::new());
+                let mut engine = build_template_engine(None, outbound);
+                let res = if let Ok(parsed) = serde_json::from_str::<Value>(template) {
+                    engine.render_json(&parsed, &dry_ctx).map(|_| ())
+                } else {
+                    engine.render_text(template, &dry_ctx).map(|_| ())
+                };
+                if let Err(err) = res {
+                    if !is_undefined_runtime_var(&err) {
+                        issues.push(json!({
+                            "level": "error",
+                            "code": err.code,
+                            "message": err.zh,
+                            "message_en": err.en,
+                            "path": null,
+                        }));
+                    }
+                }
+            }
+        }
+        (eval_mode, issues)
+    }
+
+    #[test]
+    fn resolve_template_eval_mode_respects_format_headers_and_sniffing() {
+        // Explicit non-JSON format overrides stale is_json=true
+        assert_eq!(
+            resolve_template_eval_mode(Some("text"), Some("auto"), Some(true), None, "{not json}"),
+            TemplateEvalMode::Text
+        );
+        assert_eq!(
+            resolve_template_eval_mode(Some("xml"), None, Some(true), None, "<ok/>"),
+            TemplateEvalMode::Text
+        );
+        assert_eq!(
+            resolve_template_eval_mode(Some("html"), None, Some(true), None, "<p>hi</p>"),
+            TemplateEvalMode::Text
+        );
+        assert_eq!(
+            resolve_template_eval_mode(Some("asset"), None, Some(true), None, "asset:123"),
+            TemplateEvalMode::Asset
+        );
+
+        // format=json respects enabled Content-Type header, ignores disabled or dynamic headers
+        let ct_text = json!({ "Content-Type": "text/plain; charset=utf-8" });
+        assert_eq!(
+            resolve_template_eval_mode(Some("json"), Some("auto"), Some(true), Some(&ct_text), "{}"),
+            TemplateEvalMode::Text
+        );
+        let ct_disabled = json!({ "Content-Type": { "value": "text/plain", "enabled": false } });
+        assert_eq!(
+            resolve_template_eval_mode(Some("json"), Some("auto"), None, Some(&ct_disabled), "{}"),
+            TemplateEvalMode::Json
+        );
+        let ct_dyn = json!({ "Content-Type": "${vars.global.ct}" });
+        assert_eq!(
+            resolve_template_eval_mode(Some("json"), Some("auto"), None, Some(&ct_dyn), "{}"),
+            TemplateEvalMode::Json
+        );
+        let ct_problem_json = json!({ "content-type": "application/problem+json" });
+        assert_eq!(
+            resolve_template_eval_mode(Some("json"), Some("auto"), None, Some(&ct_problem_json), "{}"),
+            TemplateEvalMode::Json
+        );
+
+        // Pure auto sniffing without format/mode/headers
+        assert_eq!(
+            resolve_template_eval_mode(None, Some("auto"), None, None, "  {\"a\":1}"),
+            TemplateEvalMode::Json
+        );
+        assert_eq!(
+            resolve_template_eval_mode(None, Some("auto"), None, None, "payment ok ${now_iso()}"),
+            TemplateEvalMode::Text
+        );
+    }
+
+    #[test]
+    fn non_json_validation_handles_text_xml_html_asset_and_directives() {
+        // 1. Plain text with expression and even braces does not trigger JSON syntax errors
+        let (mode, issues) = validate_template_static(
+            "payment ok ${now_iso()}",
+            Some("text"),
+            Some("auto"),
+            Some(true),
+            None,
+        );
+        assert_eq!(mode, TemplateEvalMode::Text);
+        assert!(issues.is_empty(), "expected no issues, got: {issues:?}");
+
+        let (_, brace_issues) =
+            validate_template_static("{not json}", Some("text"), None, None, None);
+        assert!(brace_issues.is_empty(), "got: {brace_issues:?}");
+
+        // 2. XML / HTML with CSS braces and expressions
+        let (_, xml_issues) = validate_template_static(
+            "<resp><at>${now_iso()}</at></resp>",
+            Some("xml"),
+            None,
+            None,
+            None,
+        );
+        assert!(xml_issues.is_empty(), "got: {xml_issues:?}");
+
+        let (_, html_issues) = validate_template_static(
+            "<style>body { color: red; }</style><p>${now_iso()}</p>",
+            Some("html"),
+            None,
+            None,
+            None,
+        );
+        assert!(html_issues.is_empty(), "got: {html_issues:?}");
+
+        // 3. Escaped $${...} is literal text
+        let (_, esc_issues) =
+            validate_template_static("$${unclosed", Some("text"), None, None, None);
+        assert!(esc_issues.is_empty(), "got: {esc_issues:?}");
+
+        // 4. Unclosed ${...} returns template.syntax_error with 1-based line/column
+        let (_, unclosed_issues) =
+            validate_template_static("payment ok ${now_iso(", Some("text"), None, None, None);
+        assert_eq!(unclosed_issues.len(), 1, "got: {unclosed_issues:?}");
+        assert_eq!(unclosed_issues[0]["code"], "template.syntax_error");
+        assert_eq!(unclosed_issues[0]["line"], 1);
+        assert_eq!(unclosed_issues[0]["column"], 12);
+
+        // 5. Runtime undefined variable does not short-circuit subsequent bad expression
+        //    Also verifies CJK column count uses char/UTF-16 positions, not UTF-8 byte length.
+        let (_, multi_issues) = validate_template_static(
+            "u=${request.query.name}\n支付 ${1 + }",
+            Some("text"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(multi_issues.len(), 1, "got: {multi_issues:?}");
+        assert_eq!(multi_issues[0]["line"], 2);
+        assert_eq!(multi_issues[0]["column"], 4);
+        assert_eq!(multi_issues[0]["end_line"], 2);
+        assert_eq!(multi_issues[0]["end_column"], 11);
+
+        // 6. JSON-only directives in text/xml/html trigger directives_require_json_format
+        for fmt in ["text", "xml", "html"] {
+            let (_, dir_issues) = validate_template_static(
+                "{\n  \"$if\": \"true\",\n  \"$then\": \"ok\"\n}",
+                Some(fmt),
+                None,
+                None,
+                None,
+            );
+            assert_eq!(dir_issues.len(), 1, "fmt={fmt} got: {dir_issues:?}");
+            assert_eq!(dir_issues[0]["code"], "directives_require_json_format");
+            assert_eq!(dir_issues[0]["line"], 2);
+            assert_eq!(dir_issues[0]["column"], 3);
+        }
+
+        // 7. JSON Schema $schema key in text mode does not false-positive
+        let (_, schema_issues) = validate_template_static(
+            "{\"$schema\":\"https://example.com\"}",
+            Some("text"),
+            None,
+            None,
+            None,
+        );
+        assert!(schema_issues.is_empty(), "got: {schema_issues:?}");
+
+        // 8. Asset validation
+        let (asset_mode_empty, asset_empty) =
+            validate_template_static("", Some("asset"), None, None, None);
+        assert_eq!(asset_mode_empty, TemplateEvalMode::Asset);
+        assert!(asset_empty.is_empty());
+
+        let (_, asset_ok) =
+            validate_template_static("  asset:logo-1  ", Some("asset"), None, None, None);
+        assert!(asset_ok.is_empty());
+
+        let (_, asset_bad) =
+            validate_template_static("not-an-asset", Some("asset"), None, None, None);
+        assert_eq!(asset_bad.len(), 1);
+        assert_eq!(asset_bad[0]["code"], "invalid_asset_body");
+
+        // 9. JSON mode still catches invalid JSON
+        let (json_mode, json_bad) =
+            validate_template_static("{\"a\": }", Some("json"), None, None, None);
+        assert_eq!(json_mode, TemplateEvalMode::Json);
+        assert_eq!(json_bad.len(), 1);
+        assert_eq!(json_bad[0]["code"], "template.invalid_json");
+    }
+}

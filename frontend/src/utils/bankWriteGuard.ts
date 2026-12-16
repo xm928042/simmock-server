@@ -352,9 +352,9 @@ export function draftWriteConfirmText(sql: string, countText: string, hasWhere: 
  * requestCtx 给了就带给 COUNT，红框里的行数才是"按这份参数"算出来的。
  */
 export async function confirmWriteRun(
-  projectId: number, row: BankOperation,
+  projectId: string, row: BankOperation,
   requestCtx?: Record<string, unknown>,
-  apiId?: number | null,
+  apiId?: string | null,
 ): Promise<boolean> {
   const sql = row.sql_text || ''
   const hasWhere = /\bwhere\b/i.test(sql)
@@ -406,8 +406,8 @@ export interface OperationRunApproval {
  * confirmWriteRun 一份实现。
  */
 export async function approveOperationRun(
-  projectId: number, row: BankOperation,
-  apiId?: number | null,
+  projectId: string, row: BankOperation,
+  apiId?: string | null,
 ): Promise<OperationRunApproval | null> {
   // 只有 db_query 才问上下文：http_request 分支根本不收 binds（后端走
   // run_http_request(op)），问出来的 ctx 会被原样丢弃——而脏数据里 http 操作

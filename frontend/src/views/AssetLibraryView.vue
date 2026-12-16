@@ -600,6 +600,7 @@ import { formatTime, utcTitle } from '@/utils/datetime'
 import { makeRowIndex } from '@/utils/rowIndex'
 import { detailToUserText } from '@/utils/errorText'
 import { downloadFilenameOf } from '@/utils/assetPreview'
+import { shortId } from '@/utils/shortId'
 import AssetRefCell from '@/components/workbench/AssetRefCell.vue'
 import AssetPreviewDialog from '@/components/workbench/AssetPreviewDialog.vue'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
@@ -624,7 +625,7 @@ function kindLabel(kind: string): string {
 }
 
 /** 项目 id 挂在父路由上；切项目时同一组件会复用，所以要跟着 route 走 */
-const projectId = computed(() => Number(route.params.id) || 0)
+const projectId = computed(() => String(route.params.id || ''))
 
 /** 写权限沿用工作台注入：viewer 与公开访客只读；后端写接口另有 403 兜底 */
 const canEdit = inject<Ref<boolean>>('canEditProject', ref(true))
@@ -651,6 +652,7 @@ useTableColumnResize(pageRef, tableRef)
 const total = ref(0)
 const usedBytes = ref(0)
 const quotaBytes = ref(0)
+const batchFilesLimit = ref(10)
 const loading = ref(false)
 const page = ref(1)
 
@@ -723,10 +725,10 @@ function onSizeChange(size: number) {
 /* 筛选---------- */
 /** 类型筛选。空串 = 不过滤（与 AssetPicker 同一口径与同一个选项表） */
 const kindFilter = ref<'' | 'upload' | 'url'>('')
-/** ID 输入框原始串；校验要针对用户实际敲的东西，所以不直接存 number */
+/** ID 输入框原始串；校验要针对用户实际敲的东西 */
 const assetIdRaw = ref('')
 /** 校验通过、真正发给后端的 id */
-const assetIdFilter = ref<number | null>(null)
+const assetIdFilter = ref<string | null>(null)
 const idError = ref('')
 
 /**
@@ -845,8 +847,7 @@ const queue: File[] = []
 /**
  * 选完文件后入队，**一次一个**地传。
  * 一次传一整批时，超限/超大小的错误文案说不清是哪个文件，拒了用户也不知道
- * 该换哪个；逐个传则只需拒绝这一个。
- * 批量条数由后端 check_batch_size 兜底，这里不重复实现。
+ * 该换哪个；逐个传则只需拒绝这一个，本地队列限制单次选择不超过 10 个文件。
  *
  * ⚠️ 但**「点名」只对部分文案成立**，别一概而论：
  * - 超单文件大小 → 后端文案已含净化后的文件名（页面不再前置，否则文案重复）
@@ -868,6 +869,10 @@ function onFilesPicked(e: Event) {
   const picked = Array.from(input.files ?? [])
   input.value = ''
   if (!picked.length) return
+  if (picked.length + queue.length > batchFilesLimit.value) {
+    ElMessage.warning(t('assets.batchFilesLimit', { n: batchFilesLimit.value }))
+    return
+  }
   picked.forEach((f) => queue.push(f))
   void drainQueue()
 }
@@ -1091,7 +1096,7 @@ async function onDeliveryChange(row: Asset, next: Delivery) {
 /** 隐藏的文件选择器（见 onAddCommand）：原生 input，display:none 也能被脚本 click() */
 const fileInput = useTemplateRef<HTMLInputElement>('fileInput')
 /** 当前勾选的资源 id */
-const selectedIds = ref<number[]>([])
+const selectedIds = ref<string[]>([])
 /** 批量删除进行中（与 uploading 分开，那是上传的 loading） */
 const batchDeleting = ref(false)
 
@@ -1107,7 +1112,7 @@ function onSelectionChange(sel: Asset[]) {
 
 /** 单条移除。⚠️ 必须调 toggleRowSelection：el-table 的 reserve-selection 靠
     row-key 跨页保留，只改我们自己的状态的话，翻页回来那行又变成选中态。 */
-function unselectAsset(id: number) {
+function unselectAsset(id: string) {
   selectedRows.value = selectedRows.value.filter((r) => r.id !== id)
   selectedIds.value = selectedIds.value.filter((x) => x !== id)
   tableRef.value?.toggleRowSelection?.(rows.value.find((r) => r.id === id), false)
@@ -1140,13 +1145,13 @@ async function onBatchDelete() {
     if (res.failed.length === 0) {
       ElMessage.success(t('assets.deletedCount', { n: res.deleted.length }))
     } else if (res.deleted.length === 0) {
-      ElMessage.error(t('assets.allFailed', { reasons: res.failed.map((f) => `#${f.id} ${f.reason}`).join(t('common.sep.semicolon')) }))
+      ElMessage.error(t('assets.allFailed', { reasons: res.failed.map((f) => `#${shortId(f.id)} ${f.reason}`).join(t('common.sep.semicolon')) }))
     } else {
       ElMessage.warning(
         t('assets.partialFailed', {
           deleted: res.deleted.length,
           failed: res.failed.length,
-          reasons: res.failed.map((f) => `#${f.id} ${f.reason}`).join(t('common.sep.semicolon')),
+          reasons: res.failed.map((f) => `#${shortId(f.id)} ${f.reason}`).join(t('common.sep.semicolon')),
         }),
       )
     }

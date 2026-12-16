@@ -28,7 +28,7 @@ import { Document, Link, Picture, Warning } from '@/components/icons'
 import { createObjectUrlHolder, isPreviewableImageMime, thumbLimiter } from '@/utils/assetLibrary'
 
 const props = defineProps<{
-  projectId: number
+  projectId: string
   asset: Asset | null
   size: 44 | 84
 }>()

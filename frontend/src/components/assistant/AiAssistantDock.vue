@@ -160,7 +160,7 @@
               <div v-for="item in group.items" :key="item.id" class="ai-history-entry" :class="{ selected: item.id === store.conversationId }">
                 <el-input v-if="editingConversationId === item.id" v-model="editingTitle" size="small" @keydown.enter.prevent="saveConversationTitle(item.id)" />
                 <button v-else type="button" class="ai-history-row" @click="onSelectConversation(item.id)">
-                  <span>{{ item.title || ('#' + item.id) }}</span>
+                  <span :title="item.title || item.id">{{ item.title || ('#' + shortId(item.id)) }}</span>
                   <small>{{ formatHistoryTime(item.updated_at) }}</small>
                 </button>
                 <span class="history-actions">
@@ -454,6 +454,7 @@ import {
 import { listMyAvailableAIConfigs, type AvailableAIConfig } from '@/api/aiProviders'
 import { ElMessage, ElMessageBox, type DropdownInstance } from 'element-plus'
 import { currentLocaleTag } from '@/locales'
+import { shortId } from '@/utils/shortId'
 import { deleteAssistantConversation, renameAssistantConversation, setAssistantConversationModel, uploadAssistantImages, type AssistantMessageImage } from '@/api/aiAssistant'
 import {
   buildReplayFallbackContext,
@@ -554,7 +555,7 @@ const draft = ref('')
 const planning = ref(false)
 /* 已上传、待随本条消息发送的图片。 */
 interface PendingImage {
-  id: number
+  id: string
   width: number
   height: number
   previewUrl: string
@@ -595,9 +596,9 @@ function abortInFlightPlan() {
     planAbortController = null
   }
 }
-const outlineBusyTaskId = ref<number | null>(null)
+const outlineBusyTaskId = ref<string | null>(null)
 const outlinePendingMessage = ref<ChatItem | null>(null)
-const authoritativeTasks = ref<Record<number, V2Task>>({})
+const authoritativeTasks = ref<Record<string, V2Task>>({})
 let outlineActionSeq = 0
 let outlineAbortController: AbortController | null = null
 function abortInFlightOutlineAction(): void {
@@ -627,7 +628,7 @@ let hintResolve: ((hint: string) => void) | null = null
  * store.messages 里的用户消息对象，历史卡不恢复），不写消息 / 会话 / 存储。
  */
 type ReplayOpts = {
-  selectedConfigId: number | null
+  selectedConfigId: string | null
   opts: NonNullable<Parameters<typeof store.send>[2]>
   /** P1-2（T3c）：首次发送时的上下文快照，授权后重放沿用同一轮项目/页面。 */
   turnContext: ReturnType<typeof currentContext>
@@ -669,13 +670,13 @@ const taskCards = ref<V2Task[]>([])
 /* 会话内多任务摘要条与共享轮询 ---------- */
 // 服务端任务列表是摘要条的事实源；taskCards 只做新规划首屏与卡片回写缓存。
 const taskList = ref<V2Task[]>([])
-const currentTaskId = ref<number | null>(null)
+const currentTaskId = ref<string | null>(null)
 const taskListLoading = ref(false)
 const taskListError = ref(false)
 /** 列表是否已就绪（成功或失败都算）：历史卡等它来补拉详情，避免恢复时 N 个请求。 */
 const taskListReady = ref(false)
 /** 只保存本地规划路径的 taskId → 参考图；历史恢复没有键，卡片提示不可用。 */
-const taskImages = ref<Map<number, AssistantMessageImage[]>>(new Map())
+const taskImages = ref<Map<string, AssistantMessageImage[]>>(new Map())
 /**
  * 0 步回答申报本地素材缺失时，聊天流末尾的附加行动卡。
  * text 保留原提问（回填输入框复用）；fileName 为空串表示未申报文件名。
@@ -825,7 +826,7 @@ function syncTaskListPolling(): void {
 }
 
 /** 摘要条/折叠卡定位：切当前任务后滚动到对应卡片（不卸载其它卡）。 */
-function selectTask(id: number): void {
+function selectTask(id: string): void {
   currentTaskId.value = id
   void nextTick(() => {
     document.getElementById('ai-task-card-' + id)?.scrollIntoView({ block: 'nearest' })
@@ -868,8 +869,9 @@ function focusComposer(): void {
 
 /** 去当前项目资源库上传本地文件；没有项目上下文时保留卡片并提示。 */
 function openMaterialAssets(): void {
-  const projectId = store.context?.project_id ?? Number(route.params.id)
-  if (Number.isFinite(projectId) && projectId > 0) {
+  const routeId = typeof route.params.id === 'string' ? route.params.id.trim() : ''
+  const projectId = store.context?.project_id || routeId
+  if (projectId) {
     void router.push({ name: 'workbench-assets', params: { id: projectId } })
     return
   }
@@ -877,8 +879,8 @@ function openMaterialAssets(): void {
 }
 
 /** 人工接力检查点跳转：数据源配置直达项目设置数据源页签，资源上传去资源库，其它去工作台首页。 */
-function openCheckpointTarget(projectId: number, actionKind: string): void {
-  if (!Number.isFinite(projectId) || projectId <= 0) return
+function openCheckpointTarget(projectId: string, actionKind: string): void {
+  if (!projectId) return
   if (actionKind === 'configure_datasource') {
     void router.push({
       name: 'project-settings',
@@ -914,7 +916,7 @@ const modelOptions = shallowRef<AvailableAIConfig[]>([])
 // 空列表与「还在加载」是两回事：加载完成前仍渲染下拉（显示当前默认），
 // 避免打开面板瞬间先闪一下「暂无启用模型」再跳回真实模型名。
 const modelOptionsLoaded = ref(false)
-const selectedModelId = ref<number | null>(null)
+const selectedModelId = ref<string | null>(null)
 const modelDropdownRef = ref<DropdownInstance>()
 // 触发按钮里优先显示模型 ID：配置名可能很长，`name · model` 在 420px 面板里
 // 会被截成「S...」，用户反而看不到自己选的是哪个模型。完整名称放 title。
@@ -976,7 +978,7 @@ function stopModelMarquee(event: Event): void {
   const row = event.currentTarget as HTMLElement | null
   row?.classList.remove('is-marquee')
 }
-const editingConversationId = ref<number | null>(null)
+const editingConversationId = ref<string | null>(null)
 const editingTitle = ref('')
 const filteredConversations = computed(() => store.conversations)
 const conversationGroups = computed(() => {
@@ -1025,19 +1027,20 @@ function nextClientId(): string {
 // 懒加载（getApi 一次缓存）——dock 不引视图层 store，避免耦合。
 const API_META_TTL_MS = 30_000
 const API_META_MAX_ENTRIES = 200
-const apiMetaCache = new Map<number, { method?: string; path?: string; ts: number }>()
-async function fetchApiMeta(apiId: number): Promise<{ method?: string; path?: string } | null> {
-  const hit = apiMetaCache.get(apiId)
+const apiMetaCache = new Map<string, { method?: string; path?: string; ts: number }>()
+async function fetchApiMeta(projectId: string, apiId: string): Promise<{ method?: string; path?: string } | null> {
+  const cacheKey = `${projectId}:${apiId}`
+  const hit = apiMetaCache.get(cacheKey)
   if (hit && Date.now() - hit.ts < API_META_TTL_MS) {
-    apiMetaCache.delete(apiId)
-    apiMetaCache.set(apiId, hit)
+    apiMetaCache.delete(cacheKey)
+    apiMetaCache.set(cacheKey, hit)
     return hit
   }
   try {
-    const { data } = await getApi(apiId, { silent: true })
+    const { data } = await getApi(projectId, apiId, { silent: true })
     const meta = { method: data.method, path: data.path, ts: Date.now() }
-    apiMetaCache.delete(apiId)
-    apiMetaCache.set(apiId, meta)
+    apiMetaCache.delete(cacheKey)
+    apiMetaCache.set(cacheKey, meta)
     if (apiMetaCache.size > API_META_MAX_ENTRIES) {
       const oldestKey = apiMetaCache.keys().next().value
       if (oldestKey !== undefined) apiMetaCache.delete(oldestKey)
@@ -1048,21 +1051,21 @@ async function fetchApiMeta(apiId: number): Promise<{ method?: string; path?: st
   }
 }
 
-const currentApiOption = ref<{ id: number; label: string } | null>(null)
+const currentApiOption = ref<{ id: string; label: string } | null>(null)
 watch(
-  () => [route.name, route.params.apiId] as const,
-  async ([name, apiId]) => {
-    if (name !== 'workbench-api' || !Number(apiId)) {
+  () => [route.name, route.params.id, route.params.apiId] as const,
+  async ([name, projectIdRaw, apiId]) => {
+    const pid = typeof projectIdRaw === 'string' ? projectIdRaw.trim() : ''
+    const id = typeof apiId === 'string' ? apiId.trim() : ''
+    if (name !== 'workbench-api' || !pid || !id) {
       currentApiOption.value = null
       return
     }
-    const id = Number(apiId)
-    const meta = await fetchApiMeta(id)
-    // 等待期间路由可能又变了：落库前再核对一次
-    if (route.name !== 'workbench-api' || Number(route.params.apiId) !== id) return
+    const meta = await fetchApiMeta(pid, id)
+    if (route.name !== 'workbench-api' || String(route.params.apiId ?? '').trim() !== id) return
     const tail = meta?.method && meta?.path
       ? `${meta.method.toUpperCase()} ${meta.path}`
-      : `#${id}`
+      : `#${shortId(id)}`
     currentApiOption.value = { id, label: tail }
   },
   { immediate: true },
@@ -1078,11 +1081,11 @@ const activeOverlayLabelKey = computed(() => (
 function isItemAdded(kind: 'page' | 'overlay', key: string): boolean {
   return contextItems.value.some((item) => item.kind === kind && item.key === key)
 }
-function isApiAdded(id: number): boolean {
+function isApiAdded(id: string): boolean {
   return contextItems.value.some((item) => item.kind === 'api' && item.id === id)
 }
 
-function addItem(kind: 'api' | 'page' | 'overlay', payload: { id?: number, key?: string, label: string }): void {
+function addItem(kind: 'api' | 'page' | 'overlay', payload: { id?: string; key?: string; label: string }): void {
   // 已存在则不加（幂等：菜单已禁用，防御直调）
   if (kind === 'api' && payload.id != null && isApiAdded(payload.id)) return
   if (kind !== 'api' && payload.key && isItemAdded(kind, payload.key)) return
@@ -1102,9 +1105,11 @@ function removeItem(clientId: string): void {
 }
 
 function onContextCommand(command: string): void {
-  const [kind, rawKey] = command.split(':')
+  const sepIdx = command.indexOf(':')
+  const kind = sepIdx >= 0 ? command.slice(0, sepIdx) : command
+  const rawKey = sepIdx >= 0 ? command.slice(sepIdx + 1) : ''
   if (kind === 'api') {
-    const apiId = Number(rawKey)
+    const apiId = rawKey.trim()
     if (!apiId) return
     const option = currentApiOption.value
     if (!option || option.id !== apiId) return
@@ -1149,11 +1154,13 @@ const canSend = computed(() => {
 /* 当前上下文：route/project_id 照旧发送；items 是显式托盘条目。 */
 function currentContext(): AssistantContext {
   const params = route.params as Record<string, string | string[] | undefined>
+  const pid = typeof params.id === 'string' ? params.id.trim() : ''
+  const aid = typeof params.apiId === 'string' ? params.apiId.trim() : ''
   return {
     route: route.path,
     items: contextItems.value.map((item) => ({ ...item })),
-    project_id: Number(params.id) || null,
-    api_id: Number(params.apiId) || null,
+    project_id: pid || null,
+    api_id: aid || null,
   }
 }
 
@@ -1338,7 +1345,7 @@ watch(
   () => {
     // 切项目 → 条目里的接口/页面属于旧项目，引用会全部 missing：清空并提示。
     const params = route.params as Record<string, string | string[] | undefined>
-    const nextProjectId = Number(params.id) || null
+    const nextProjectId = (typeof params.id === 'string' ? params.id.trim() : '') || null
     if (
       contextItems.value.length
       && (store.context?.project_id ?? null) !== nextProjectId
@@ -1433,7 +1440,7 @@ function onFilePicked(event: Event) {
   void ingestImages(files)
 }
 
-function removeImage(id: number) {
+function removeImage(id: string) {
   const target = pendingImages.value.find((img) => img.id === id)
   if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
   pendingImages.value = pendingImages.value.filter((img) => img.id !== id)
@@ -1811,8 +1818,8 @@ async function loadModelOptions() {
 }
 
 async function onModelSelect(command: string | number | object) {
-  const parsed = Number(command)
-  const selected = parsed > 0 ? parsed : null
+  const raw = typeof command === 'string' ? command.trim() : ''
+  const selected = raw && raw !== '__default__' ? raw : null
   try {
     if (store.conversationId != null) {
       await setAssistantConversationModel(store.conversationId, selected)
@@ -1820,7 +1827,6 @@ async function onModelSelect(command: string | number | object) {
     }
     selectedModelId.value = selected
     ElMessage.success(t('aiAssistant.settingsSaved'))
-    // pinned 配置变了：项目内可发状态/模型名要跟真实解析一致。
     await store.refreshConfig()
     await loadModelOptions()
   } catch { /* shared API interceptor */ }
@@ -1837,7 +1843,7 @@ async function searchHistory() {
   } catch { /* shared API interceptor */ }
 }
 
-function onSelectConversation(id: number) {
+function onSelectConversation(id: string) {
   // 每个会话有自己的模型选择（0074）；不跟随切换会让按钮显示上一个会话
   // 的模型，下一次发送还会把旧选择写进这个会话。
   selectedModelId.value = store.conversations.find(item => item.id === id)?.selected_config_id ?? null
@@ -1885,12 +1891,12 @@ function openModelDropdown() {
   modelDropdownRef.value?.handleOpen()
 }
 
-function beginRename(id: number, title: string) {
+function beginRename(id: string, title: string) {
   editingConversationId.value = id
   editingTitle.value = title
 }
 
-async function saveConversationTitle(id: number) {
+async function saveConversationTitle(id: string) {
   const title = editingTitle.value.trim()
   if (!title) return
   try {
@@ -1900,7 +1906,7 @@ async function saveConversationTitle(id: number) {
   } catch { /* shared API interceptor */ }
 }
 
-async function removeConversation(id: number) {
+async function removeConversation(id: string) {
   try {
     await ElMessageBox.confirm(t('aiAssistant.deleteConversationConfirm'), t('aiAssistant.deleteConversation'), { type: 'warning' })
     await deleteAssistantConversation(id)
@@ -1995,7 +2001,7 @@ async function onActionGrant(card: ActionCardState, msg: ChatItem): Promise<void
 
 async function runOutlineAction(
   mode: 'confirm' | 'revise',
-  payload: { taskId: number; revision: number; feedback?: string },
+  payload: { taskId: string; revision: number; feedback?: string },
 ): Promise<void> {
   if (outlineBusyTaskId.value !== null) return
   abortInFlightOutlineAction()
@@ -2080,11 +2086,11 @@ async function runOutlineAction(
   }
 }
 
-function onOutlineConfirm(payload: { taskId: number; revision: number; feedback?: string }): void {
+function onOutlineConfirm(payload: { taskId: string; revision: number; feedback?: string }): void {
   void runOutlineAction('confirm', payload)
 }
 
-function onOutlineRevise(payload: { taskId: number; revision: number; feedback: string }): void {
+function onOutlineRevise(payload: { taskId: string; revision: number; feedback: string }): void {
   void runOutlineAction('revise', payload)
 }
 

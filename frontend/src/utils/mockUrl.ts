@@ -53,3 +53,30 @@ export function buildMockBaseUrl(
   const origin = currentOrigin()
   return `${origin}/mock/${project.code}`
 }
+
+/** WebSocket 协议下把 http(s):// 换成 ws(s)://；无协议前缀（空 origin）保持原样。 */
+function protocolSchemeUrl(url: string, protocol?: string | null): string {
+  if (!url) return url
+  if ((protocol || '').toLowerCase() === 'websocket') {
+    if (url.startsWith('https://')) return `wss://${url.slice('https://'.length)}`
+    if (url.startsWith('http://')) return `ws://${url.slice('http://'.length)}`
+  }
+  return url
+}
+
+/** 按协议调整 mock URL：websocket 使用 ws:// / wss://，其余保持原样。 */
+export function buildProtocolMockUrl(
+  project: MockUrlProject | null | undefined,
+  apiPath: string | null | undefined,
+  protocol?: string | null,
+): string {
+  return protocolSchemeUrl(buildMockUrl(project, apiPath), protocol)
+}
+
+/** 按协议调整 mock 基础 URL：websocket 使用 ws:// / wss://，其余保持原样。 */
+export function buildProtocolBaseUrl(
+  project: MockUrlProject | null | undefined,
+  protocol?: string | null,
+): string {
+  return protocolSchemeUrl(buildMockBaseUrl(project), protocol)
+}

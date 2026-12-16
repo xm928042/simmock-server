@@ -7,19 +7,20 @@ pub mod assets;
 pub mod audit;
 pub mod auth;
 pub mod bank;
+pub mod comments;
 pub mod directories;
 pub mod environments;
 pub mod examples;
 pub mod health;
-pub mod load_plans;
-pub mod load_reports;
 pub mod logs;
 pub mod members;
+pub mod port;
 pub mod presets;
 pub mod projects;
-pub mod scenarios;
+pub mod search;
 pub mod settings;
 pub mod sync;
+pub mod template;
 pub mod tokens;
 pub mod users;
 
@@ -155,6 +156,82 @@ pub fn parse_uuid_param(raw: &str, label_zh: &str, label_en: &str) -> Result<Uui
     })
 }
 
+/// Filter representation supporting exact UUID match or case-insensitive UUID prefix match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UuidFilter {
+    Exact(Uuid),
+    Prefix(String),
+}
+
+/// Extracts an optional exact UUID or UUID prefix (`>= 4` hex chars, optional leading `#`) from free-text queries.
+#[must_use]
+pub fn extract_uuid_prefix_filter(raw: &str) -> Option<UuidFilter> {
+    let trimmed = raw.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(uuid) = Uuid::parse_str(trimmed) {
+        return Some(UuidFilter::Exact(uuid));
+    }
+    let len = trimmed.len();
+    if !(4..=36).contains(&len) {
+        return None;
+    }
+    if trimmed.starts_with('-') || trimmed.contains("--") {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return None;
+    }
+    let hex_count = trimmed.bytes().filter(u8::is_ascii_hexdigit).count();
+    if hex_count < 4 {
+        return None;
+    }
+    Some(UuidFilter::Prefix(format!(
+        "{}%",
+        trimmed.to_ascii_lowercase()
+    )))
+}
+
+/// Parses a query parameter that accepts either a full UUID or a UUID prefix (`>= 4` hex chars).
+pub fn parse_uuid_or_prefix_param(
+    raw: &str,
+    label_zh: &str,
+    label_en: &str,
+) -> Result<UuidFilter, ServerError> {
+    extract_uuid_prefix_filter(raw).ok_or_else(|| {
+        ServerError::validation_failed(
+            format!("{label_zh}格式无效（请填写完整 UUID 或至少 4 位十六进制前缀）"),
+            format!("Invalid {label_en} (must be a valid UUID or a >=4-char hex prefix)"),
+        )
+    })
+}
+
+/// Appends `{column} = $bind` or `{column}::text LIKE $bind` to a SQLx `QueryBuilder`.
+pub fn push_uuid_filter(
+    qb: &mut sqlx::QueryBuilder<'_, sqlx::Postgres>,
+    column: &str,
+    filter: &UuidFilter,
+) {
+    match filter {
+        UuidFilter::Exact(uuid) => {
+            qb.push(" ");
+            qb.push(column);
+            qb.push(" = ");
+            qb.push_bind(*uuid);
+        }
+        UuidFilter::Prefix(like_pattern) => {
+            qb.push(" ");
+            qb.push(column);
+            qb.push("::text LIKE ");
+            qb.push_bind(like_pattern.clone());
+        }
+    }
+}
+
 fn username_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,63}$").ok())
@@ -244,4 +321,54 @@ where
     D: Deserializer<'de>,
 {
     Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Acquires the parent `simmock_projects` row lock (`FOR UPDATE`) first inside a write
+/// transaction so child resource mutations follow the canonical `project -> child` lock order.
+pub(crate) async fn lock_project_for_update<'e, E>(
+    executor: E,
+    project_id: Uuid,
+) -> Result<(), ServerError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let found: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM simmock_projects WHERE id = $1 FOR UPDATE")
+            .bind(project_id)
+            .fetch_optional(executor)
+            .await?;
+    if found.is_none() {
+        return Err(ServerError::not_found("项目不存在", "Project not found"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_uuid_prefix_filter, parse_uuid_or_prefix_param, UuidFilter};
+    use uuid::Uuid;
+
+    #[test]
+    fn uuid_prefix_filter_handles_exact_prefix_hash_and_invalid() {
+        let sample = Uuid::parse_str("9A3495AD-B80F-4B5A-B21E-84D5569FB407").expect("uuid");
+        assert_eq!(
+            extract_uuid_prefix_filter("9a3495ad-b80f-4b5a-b21e-84d5569fb407"),
+            Some(UuidFilter::Exact(sample))
+        );
+        assert_eq!(
+            extract_uuid_prefix_filter("  #9A3495AD "),
+            Some(UuidFilter::Prefix("9a3495ad%".to_string()))
+        );
+        assert_eq!(
+            extract_uuid_prefix_filter("9a3495ad-b8"),
+            Some(UuidFilter::Prefix("9a3495ad-b8%".to_string()))
+        );
+        assert_eq!(extract_uuid_prefix_filter("9a3"), None);
+        assert_eq!(extract_uuid_prefix_filter("-9a34"), None);
+        assert_eq!(extract_uuid_prefix_filter("9a--34"), None);
+        assert_eq!(extract_uuid_prefix_filter("9a34_zz"), None);
+        assert_eq!(extract_uuid_prefix_filter("----"), None);
+        assert!(parse_uuid_or_prefix_param("9a34", "接口 ID", "api_id").is_ok());
+        assert!(parse_uuid_or_prefix_param("xyz", "接口 ID", "api_id").is_err());
+    }
 }

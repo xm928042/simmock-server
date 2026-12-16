@@ -934,15 +934,15 @@ console.log('\n== 4) 审计日志：窄档 3 个条件 / 宽档 4 个并隐藏�
   const logsTpl = logsRaw.slice(0, logsRaw.indexOf('<script'))
   const logsFlds = logsTpl.match(/<div class="mp-fld(?:\s[^"]*)?"[^>]*>/g) ?? []
   const logsHidden = logsFlds.filter((f) => /v-show="filterExpanded"/.test(f))
-  yes(logsFlds.length === 7, `（前提）调用日志共 7 个筛选项（实测 ${logsFlds.length}）`)
-  yes(logsHidden.length === 4, `（前提）调用日志收起 4 项（实测 ${logsHidden.length}）`)
+  yes(logsFlds.length === 8, `（前提）调用日志共 8 个筛选项（实测 ${logsFlds.length}）`)
+  yes(logsHidden.length === 5, `（前提）调用日志收起 5 项（实测 ${logsHidden.length}）`)
   yes(/lg-fld-extra/.test(logsHidden[0] ?? ''),
      '★调用日志宽档展开的是第一个收起项（状态）')
   yes(tplOpenTags('lg-fld-extra', logsTpl).length === 1,
      '★锚点 lg-fld-extra 在调用日志模板中恰好 1 个')
   yes(/lg-filter-toggle/.test(logsTpl), '调用日志保留展开开关')
   yes(tplOpenTags('lg-filter-toggle', logsTpl).every((tag) => !/mp-filter-toggle--all-fit/.test(tag)),
-     '★调用日志开关本体不挂 --all-fit（还有 3 项收起，开关必须保留）')
+     '★调用日志开关本体不挂 --all-fit（还有 4 项收起，开关必须保留）')
   yes(/class="au-filter-toggle mp-filter-toggle--all-fit"/.test(tpl),
      '★审计页开关挂 --all-fit（收起项已全部放下）')
 

@@ -163,7 +163,7 @@ import { onAssistantApplied, shouldReloadRequestLogs } from '@/utils/assistantAp
 
 const { t } = useI18n()
 const route = useRoute()
-const projectId = Number(route.params.id)
+const projectId = String(route.params.id ?? '').trim()
 const HOUR = 3600_000
 /** 选中的时间区间。默认最近 24 小时（与改动前的默认档一致）。 */
 const range = ref<[Date, Date]>([new Date(Date.now() - 24 * HOUR), new Date()])

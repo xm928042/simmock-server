@@ -1,12 +1,13 @@
 /* 项目协作评论。 */
+import type { AxiosResponse } from 'axios'
 import api from './client'
 
 export interface ProjectComment {
-  id: number
-  project_id: number
-  api_id: number | null
-  example_id: number | null
-  user_id: number | null
+  id: string
+  project_id: string
+  api_id: string | null
+  example_id: string | null
+  user_id: string | null
   username: string | null
   /** 作者当前昵称；为空（没设/已注销）时回退 username 显示 */
   display_name: string | null
@@ -16,48 +17,75 @@ export interface ProjectComment {
   created_at: string
   can_delete?: boolean
   /** 评论图片 id；读取走受成员校验的 commentImagePath()。 */
-  image_ids?: number[]
+  image_ids?: string[]
 }
 
-export function listComments(
-  projectId: number,
-  params: { api_id?: number; example_id?: number } = {},
-) {
-  return api.get<ProjectComment[]>(`/api/v1/projects/${projectId}/comments`, { params })
-}
-
-export function createComment(
-  projectId: number,
-  payload: { body: string; api_id?: number; example_id?: number },
-) {
-  return api.post<ProjectComment>(`/api/v1/projects/${projectId}/comments`, payload)
-}
-
-/** 带图片评论：图片与正文同一次 multipart 请求创建（无未绑定图片）。 */
-export function createCommentWithImages(
-  projectId: number,
-  payload: { body: string; api_id?: number; example_id?: number },
-  files: Blob[],
-) {
-  const form = new FormData()
-  form.append('body', payload.body)
-  if (payload.api_id != null) form.append('api_id', String(payload.api_id))
-  if (payload.example_id != null) form.append('example_id', String(payload.example_id))
-  files.forEach((blob, index) => {
-    form.append('files', blob, `comment-${index + 1}.webp`)
+export async function listComments(
+  projectId: string,
+  params: { api_id?: string; example_id?: string } = {},
+): Promise<AxiosResponse<ProjectComment[]>> {
+  const res = await api.get<{ items: ProjectComment[] }>(`/api/projects/${projectId}/comments`, {
+    params,
   })
-  return api.post<ProjectComment>(
-    `/api/v1/projects/${projectId}/comments/with-images`, form,
+  return { ...res, data: res.data?.items ?? [] }
+}
+
+export async function createComment(
+  projectId: string,
+  payload: { body: string; api_id?: string; example_id?: string },
+): Promise<AxiosResponse<ProjectComment>> {
+  const res = await api.post<{ comment: ProjectComment }>(
+    `/api/projects/${projectId}/comments`,
+    payload,
   )
+  return { ...res, data: res.data.comment }
+}
+
+/**
+ * 带图片评论：先创建评论文本，再逐张上传二进制图片到 `/images` 端点。
+ */
+export async function createCommentWithImages(
+  projectId: string,
+  payload: { body: string; api_id?: string; example_id?: string },
+  files: Blob[],
+): Promise<AxiosResponse<ProjectComment>> {
+  const created = await createComment(projectId, payload)
+  const comment = created.data
+  const imageIds: string[] = [...(comment.image_ids ?? [])]
+  for (const blob of files) {
+    const imgRes = await api.post<{ image: { id: string } }>(
+      `/api/projects/${projectId}/comments/${comment.id}/images`,
+      blob,
+      {
+        headers: {
+          'Content-Type': blob.type || 'image/webp',
+        },
+      },
+    )
+    if (imgRes.data?.image?.id) {
+      imageIds.push(imgRes.data.image.id)
+    }
+  }
+  return {
+    ...created,
+    data: {
+      ...comment,
+      image_ids: imageIds,
+    },
+  }
 }
 
 /** 评论图片读取地址（需要 Bearer；展示层用 axios 拉 Blob 转 objectURL）。 */
 export function commentImagePath(
-  projectId: number, imageId: number, thumb = false,
+  projectId: string,
+  imageId: string,
+  thumb = false,
 ): string {
-  return `/api/v1/projects/${projectId}/comment-images/${imageId}${thumb ? '?thumb=true' : ''}`
+  return `/api/projects/${projectId}/comment-images/${imageId}${thumb ? '?thumb=true' : ''}`
 }
 
-export function deleteComment(commentId: number) {
-  return api.delete(`/api/v1/comments/${commentId}`)
+export function deleteComment(projectId: string, commentId: string) {
+  return api.delete<{ deleted: boolean; id: string }>(
+    `/api/projects/${projectId}/comments/${commentId}`,
+  )
 }

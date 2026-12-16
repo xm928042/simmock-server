@@ -24,7 +24,7 @@ export interface BodyFormRow {
   /** 停用的行不进请求，但留在表里（Postman 的勾选同一语义） */
   enabled: boolean
   type?: 'text' | 'file'
-  assetId?: number | null
+  assetId?: string | null
   /** 选中资产的名字，只用于回显；不必回库（后端只要 id） */
   assetName?: string | null
 }
@@ -41,7 +41,7 @@ export interface BodyFormRowWire {
   value: string
   enabled: boolean
   type?: 'text' | 'file'
-  asset_id?: number | null
+  asset_id?: string | null
 }
 
 /** 线格式 → 表单行（读回时用）。缺省值兜住脏数据：enabled 缺失算启用，type 缺失算文本。 */

@@ -3,7 +3,7 @@
  *
  * ## 为什么单独抽一层
  * 显示名、搜索匹配、折叠态回显三处必须是同一条判据。后端
- * `/api/v1/template/faker/locales` 同时给中文 `label` 和英文 `label_en`，
+ * `/api/template/faker/locales` 同时给中文 `label` 和英文 `label_en`，
  * 英文界面必须取 `label_en`；缺失 / 空串 / 纯空白回落中文 —— 与
  * `utils/fnText.ts` 的函数说明完全同一条回落规则。
  *

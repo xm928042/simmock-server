@@ -36,14 +36,14 @@ import { taskProgress } from '@/components/assistant/taskFocus'
 
 defineProps<{
   tasks: V2Task[]
-  currentTaskId: number | null
+  currentTaskId: string | null
   loading: boolean
   error: boolean
   truncated: boolean
 }>()
 
 const emit = defineEmits<{
-  (e: 'select', id: number): void
+  (e: 'select', id: string): void
 }>()
 
 const { t, te } = useI18n()

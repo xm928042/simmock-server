@@ -88,6 +88,7 @@
                 <el-option label="API" value="api" />
                 <el-option :label="t('audit.resourceExample')" value="example" />
                 <el-option :label="t('audit.resourceDirectory')" value="directory" />
+                <el-option :label="t('audit.resourceEnvironment')" value="environment" />
                 <el-option :label="t('audit.resourceMember')" value="member" />
               </el-select>
             </div>
@@ -102,6 +103,8 @@
                 <el-option :label="t('audit.opCreate')" value="create" />
                 <el-option :label="t('audit.opUpdate')" value="update" />
                 <el-option :label="t('audit.opDelete')" value="delete" />
+                <el-option :label="t('audit.opRestore')" value="restore" />
+                <el-option :label="t('audit.opRollback')" value="rollback" />
                 <el-option :label="t('audit.opTakeover')" value="takeover" />
               </el-select>
             </div>
@@ -178,11 +181,13 @@
         :empty-text="t('audit.empty')"
         size="small"
         class="audit-table"
+        @expand-change="onExpandAudit"
       >
         <el-table-column type="expand" width="44" :resizable="false">
           <template #default="{ row }">
             <div class="audit-expand">
-              <audit-diff :before="row.snapshot_before" :after="row.snapshot_after" />
+              <div v-if="expandingIds[row.id]" v-loading="true" style="min-height: 48px" />
+              <audit-diff v-else :before="row.snapshot_before" :after="row.snapshot_after" />
             </div>
           </template>
         </el-table-column>
@@ -227,7 +232,10 @@
             <div class="audit-resource-cell">
               <span class="audit-resource">
                 <span class="audit-resource-type">{{ resourceTypeLabel(row.resource_type) }}</span>
-                <span class="audit-resource-name">{{ row.resource_name || '—' }}</span>
+                <span
+                  class="audit-resource-name"
+                  :title="row.resource_name || undefined"
+                >{{ isUuid(row.resource_name) ? formatHashId(row.resource_name) : (row.resource_name || '—') }}</span>
               </span>
               <span v-if="changeSummary(row)" class="audit-change-summary">
                 {{ changeSummary(row) }}
@@ -305,11 +313,13 @@ import {
 import AppShell from '@/components/AppShell.vue'
 import AuditDiff from '@/components/AuditDiff.vue'
 import { confirmAction } from '@/utils/confirm'
-import { fetchAllAuditLogs, exportAuditLogs, cleanExpiredAudits, restoreAuditLog, type AuditLogEntry } from '@/api/audit'
+import { fetchAllAuditLogs, getGlobalAuditLogDetail, exportAuditLogs, cleanExpiredAudits, restoreAuditLog, type AuditLogEntry } from '@/api/audit'
 import { listProjects, type Project } from '@/api/projects'
 import { snapshotPayloadEqual, summarizeAuditDiff } from '@/utils/auditDiff'
+import { canRestoreAuditEntry, normalizeActionKind } from '@/utils/auditHelpers'
 import { formatTime, utcTitle } from '@/utils/datetime'
 import { makeRowIndex } from '@/utils/rowIndex'
+import { formatHashId, isUuid } from '@/utils/shortId'
 
 const logs = ref<AuditLogEntry[]>([])
 /* 当前控件在 390px 下实测不溢出（scroll == client），但接入成本一行：
@@ -345,7 +355,7 @@ const rowIndex = makeRowIndex(
 const filters = reactive<{
   resource_type: string | undefined
   action: string | undefined
-  project_id: number | undefined
+  project_id: string | undefined
   since: string | undefined
   until: string | undefined
   keyword: string | undefined
@@ -360,9 +370,9 @@ const filters = reactive<{
 /** 时间区间（绑定 date-picker，查询时拆成 since/until） */
 const timeRange = ref<[string, string] | null>(null)
 
-const projectIdToName = new Map<number, string>()
+const projectIdToName = new Map<string, string>()
 
-function projectNameOf(id: number) {
+function projectNameOf(id: string) {
   return projectIdToName.get(id)
 }
 
@@ -458,7 +468,7 @@ async function onExport() {
   }
 }
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
 
@@ -505,18 +515,22 @@ function onSizeChange() {
 }
 
 function actionTagType(action: string) {
-  if (action === 'create') return 'success'
-  if (action === 'update') return 'primary'
-  if (action === 'delete') return 'danger'
-  if (action === 'takeover') return 'warning'
+  const kind = normalizeActionKind(action)
+  if (kind === 'create') return 'success'
+  if (kind === 'update') return 'primary'
+  if (kind === 'delete') return 'danger'
+  if (kind === 'restore' || kind === 'rollback' || kind === 'takeover') return 'warning'
   return 'info'
 }
 
 function actionLabel(action: string) {
-  if (action === 'create') return t('audit.opCreate')
-  if (action === 'update') return t('audit.opUpdate')
-  if (action === 'delete') return t('audit.opDelete')
-  if (action === 'takeover') return t('audit.opTakeover')
+  const kind = normalizeActionKind(action)
+  if (kind === 'create') return t('audit.opCreate')
+  if (kind === 'update') return t('audit.opUpdate')
+  if (kind === 'delete') return t('audit.opDelete')
+  if (kind === 'restore') return t('audit.opRestore')
+  if (kind === 'rollback') return t('audit.opRollback')
+  if (kind === 'takeover') return t('audit.opTakeover')
   return action
 }
 
@@ -526,6 +540,7 @@ function resourceTypeLabel(type: string) {
     api: 'API',
     example: t('audit.resourceExample'),
     directory: t('audit.resourceDirectory'),
+    environment: t('audit.resourceEnvironment'),
     member: t('audit.resourceMember'),
   }
   return map[type] || type
@@ -535,28 +550,31 @@ function changeSummary(row: AuditLogEntry): string {
   return summarizeAuditDiff(row.snapshot_before, row.snapshot_after)
 }
 
-const RESTORABLE_TYPES = new Set(['api', 'example', 'directory', 'project'])
-const restoringId = ref<number | null>(null)
+const expandingIds = ref<Record<string, boolean>>({})
 
-/** 只允许还原 update/delete；project 仅 admin 且仅 delete 可还（后端兜底）。
- *  AI 助手写入的删除/撤销留痕快照不显示还原按钮，与后端同口径：
- *  ai:+user_id 空+delete、marker、undone_action_id 三种情况。 */
+async function onExpandAudit(row: AuditLogEntry, expandedRows: AuditLogEntry[]) {
+  const isExpanded = expandedRows.some((r) => r.id === row.id)
+  if (!isExpanded || !row.has_snapshots || row.snapshot_before !== null || row.snapshot_after !== null) {
+    return
+  }
+  if (expandingIds.value[row.id]) return
+  expandingIds.value = { ...expandingIds.value, [row.id]: true }
+  try {
+    const detail = await getGlobalAuditLogDetail(row.id)
+    Object.assign(row, detail)
+  } catch {
+    /* 拦截器已提示 */
+  } finally {
+    const next = { ...expandingIds.value }
+    delete next[row.id]
+    expandingIds.value = next
+  }
+}
+
+const restoringId = ref<string | null>(null)
+
 function canRestore(row: AuditLogEntry) {
-  if (row.action === 'create') return false
-  if (row.action === 'delete' && row.user_id == null && row.username?.startsWith('ai:')) return false
-  const snap = row.snapshot_before
-  if (snap && (snap.undone_action_id !== undefined || snap.__restore_blocked__)) return false
-  // 旧 M-2 AI update：before/after 双双失真成新值，后端拒绝，前端同口径隐藏。
-  if (
-    row.action === 'update' &&
-    row.user_id == null &&
-    row.username?.startsWith('ai:') &&
-    snapshotPayloadEqual(row.snapshot_before, row.snapshot_after)
-  ) return false
-  if (row.resource_type === 'project' && row.action !== 'delete') return false
-  if (!RESTORABLE_TYPES.has(row.resource_type)) return false
-  if (!row.snapshot_before) return false
-  return true
+  return canRestoreAuditEntry(row, snapshotPayloadEqual)
 }
 
 async function onRestoreAsk(row: AuditLogEntry) {
@@ -566,8 +584,12 @@ async function onRestoreAsk(row: AuditLogEntry) {
 async function onRestore(row: AuditLogEntry) {
   restoringId.value = row.id
   try {
-    await restoreAuditLog(row.id)
+    const res = await restoreAuditLog(row.id)
     ElMessage.success(t('audit.restored'))
+    for (const w of res.data?.warnings ?? []) {
+      const text = locale.value === 'en' ? (w.message_en || w.message) : (w.message || w.message_en)
+      if (text) ElMessage.warning({ message: text, duration: 6000 })
+    }
     await load()
   } catch {
     /* 拦截器已提示 */
@@ -589,7 +611,7 @@ onMounted(async () => {
   const q = route.query as Record<string, string>
   let restored = false
   if (q.project_id) {
-    filters.project_id = Number(q.project_id) || undefined
+    filters.project_id = String(q.project_id).trim() || undefined
     restored = true
   }
   if (q.resource_type) {
@@ -659,8 +681,11 @@ onMounted(async () => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  min-width: 0;
 }
 .audit-resource-type {
+  flex-shrink: 0;
   font-size: 11px;
   color: var(--mp-color-text-secondary);
   background: var(--mp-color-bg-soft);
@@ -669,6 +694,10 @@ onMounted(async () => {
 }
 .audit-resource-name {
   color: var(--mp-color-text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .audit-change-summary {
   font-size: 12px;

@@ -86,6 +86,9 @@ export default {
   copy: {
     success: 'Mock 端点已复制',
     failed: '复制失败，请手动复制',
+    idCopied: '已复制 ID：{id}',
+    clickToCopyId: 'ID: {id}（点击复制完整 ID）',
+    clonedName: '{name}（副本）',
   },
   password: {
     ruleLength: '长度 8 - 128 位',

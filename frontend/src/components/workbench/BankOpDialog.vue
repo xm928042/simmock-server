@@ -849,7 +849,7 @@ const codeThemeStore = useCodeThemeStore()
 const props = defineProps<{
   /** 弹窗开关（v-model） */
   modelValue: boolean
-  projectId: number
+  projectId: string
   /** 要编辑的操作行；空 = 新建 */
   op?: BankOperation | null
   /**
@@ -876,7 +876,7 @@ const props = defineProps<{
    * 为什么是 prop 而不是从别处推：同一份「有没有接口上下文」既决定发不发 api_id、
    * 又决定这里渲染哪一版文案，两处各推一次必然漂。
    */
-  apiId?: number | null
+  apiId?: string | null
   /**
    * 一次性 AI 卡片 handoff。真类型是 assistantHandoff.ts 的
    * BankOpHandoffPayload，不是 bridge 内部用于卡片匹配的 BankOpDraftPayload。

@@ -11,7 +11,7 @@
  */
 
 export interface EffectiveDefaultCandidate {
-  id: number
+  id: string
   is_default: boolean
 }
 
@@ -23,7 +23,7 @@ export interface EffectiveDefaultCandidate {
  */
 export function effectiveDefaultId(
   examples: readonly EffectiveDefaultCandidate[],
-): number | null {
+): string | null {
   const explicit = examples.find((e) => e.is_default)
   if (explicit) return explicit.id
   if (examples.length === 0) return null
@@ -44,7 +44,7 @@ export function effectiveDefaultId(
  */
 export function clearOtherDefaults<T extends EffectiveDefaultCandidate>(
   examples: T[],
-  keepId: number,
+  keepId: string,
 ): void {
   for (const item of examples) {
     if (item.id !== keepId && item.is_default) item.is_default = false

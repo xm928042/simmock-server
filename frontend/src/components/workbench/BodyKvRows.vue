@@ -96,15 +96,10 @@ const props = defineProps<{
   modelValue: BodyFormRow[]
   /** params / urlencoded 只有文本列；form_data 多一列类型，文件行走资产库 */
   mode: 'params' | 'urlencoded' | 'form_data'
-  projectId: number
+  projectId: string
   readonly?: boolean
-  /**
-   * 文本值列是否换成 `VarInput plain`（支持 `${…}` 联想 / 悬浮预览）。
-   * 默认 false：数据银行等既有调用点保持逐字节不变的纯 input。
-   */
   varsEnabled?: boolean
-  /** 变量名册 / 悬浮预览的接口上下文（varsEnabled 时透传给 VarInput）。 */
-  apiId?: number | null
+  apiId?: string | null
   /**
    * 字段级变量错误，key 与 TryRunner 的 flattenItems 同口径：
    * params 行是 `query.<key>`，urlencoded/form-data 行是 `body_rows.<i>.value`。

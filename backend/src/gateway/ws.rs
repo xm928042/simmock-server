@@ -32,6 +32,7 @@ use super::{
     json_content_type_headers, match_protocol_table, merge_api_scoped_vars, merge_headers,
     non_empty_owned, render_text_async, scrub_bilingual_error, scrub_headers_map, BoxBody,
     GatewayApiEntry, GatewayExampleEntry, GatewayProjectData, MAX_GATEWAY_DELAY_MS,
+    TemplateRequestContext,
 };
 
 const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -172,16 +173,17 @@ pub async fn handle_ws_request(
     };
 
     let faker_locale = non_empty_owned(&data.project.faker_locale);
-    let pre_ctx = build_template_context(
-        &method,
-        &effective_path,
-        &headers,
-        &query,
-        &route_match.path_params,
-        &headers,
-        None,
-        &vars,
-    );
+    let pre_ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        path_params: route_match.path_params.clone(),
+        metadata: headers.clone(),
+        client_ip: client_ip.clone(),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
         match execute_pre_steps(
             &state,
@@ -191,6 +193,7 @@ pub async fn handle_ws_request(
             &mut vars,
             &pre_ctx,
             faker_locale.as_deref(),
+            Some(&headers),
         )
         .await
         {
@@ -259,22 +262,24 @@ pub async fn handle_ws_request(
         resp_headers.insert("sec-websocket-protocol".to_owned(), proto.clone());
     }
 
-    let template_ctx = build_template_context(
-        &method,
-        &effective_path,
-        &headers,
-        &query,
-        &route_match.path_params,
-        &headers,
-        None,
-        &vars,
-    );
+    let template_ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        path_params: route_match.path_params.clone(),
+        metadata: headers.clone(),
+        client_ip: client_ip.clone(),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     let ws_rules = stub.ws_rules.clone().unwrap_or(WsRulesSpec {
         on_connect: Vec::new(),
         on_message: Vec::new(),
         interval_push: None,
     });
     let outbound_policy = Arc::clone(&state.outbound_policy);
+    let render_semaphore = Arc::clone(&state.template_render_semaphore);
     let secret_values = data.secret_values.clone();
 
     tokio::spawn(async move {
@@ -294,6 +299,7 @@ pub async fn handle_ws_request(
                 &template_ctx,
                 faker_locale.as_deref(),
                 &outbound_policy,
+                &render_semaphore,
                 &secret_values,
             )
             .await;
@@ -312,7 +318,11 @@ pub async fn handle_ws_request(
                 let mut ticker =
                     tokio::time::interval_at(tokio::time::Instant::now() + period, period);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                (ticker, spec.payload.clone())
+                let frame_spec = WsFrameSpec {
+                    frame_type: spec.frame_type,
+                    payload: spec.payload.clone(),
+                };
+                (ticker, frame_spec)
             });
 
         loop {
@@ -324,27 +334,17 @@ pub async fn handle_ws_request(
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    if let Some((_, payload_tpl)) = interval_state.as_ref() {
-                        let rendered = match render_text_async(
-                            payload_tpl.clone(),
-                            template_ctx.clone(),
-                            faker_locale.clone(),
-                            Arc::clone(&outbound_policy),
+                    if let Some((_, frame_spec)) = interval_state.as_ref() {
+                        let msg = render_ws_frame(
+                            frame_spec,
+                            &template_ctx,
+                            faker_locale.as_deref(),
+                            &outbound_policy,
+                            &render_semaphore,
+                            &secret_values,
                         )
-                        .await
-                        {
-                            Ok(text) => text,
-                            Err(err) => {
-                                tracing::warn!(
-                                    error_code = %err.code,
-                                    "WebSocket interval_push template render failed"
-                                );
-                                let safe_err = scrub_bilingual_error(err, &secret_values);
-                                bilingual_error_json(&safe_err)
-                            }
-                        };
-                        let safe = scrub_text_with_secret_values(&rendered, &secret_values);
-                        if ws.send(Message::Text(safe.into())).await.is_err() {
+                        .await;
+                        if ws.send(msg).await.is_err() {
                             break;
                         }
                     }
@@ -363,6 +363,7 @@ pub async fn handle_ws_request(
                                 &template_ctx,
                                 faker_locale.as_deref(),
                                 &outbound_policy,
+                                &render_semaphore,
                                 &secret_values,
                             )
                             .await
@@ -382,6 +383,7 @@ pub async fn handle_ws_request(
                                 &template_ctx,
                                 faker_locale.as_deref(),
                                 &outbound_policy,
+                                &render_semaphore,
                                 &secret_values,
                             )
                             .await
@@ -439,6 +441,7 @@ pub async fn handle_ws_request(
     build_full_response(101, &resp_headers, Bytes::new())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_ws_inbound_replies<S>(
     ws: &mut WebSocketStream<S>,
     ws_rules: &WsRulesSpec,
@@ -446,6 +449,7 @@ async fn dispatch_ws_inbound_replies<S>(
     base_ctx: &Value,
     faker_locale: Option<&str>,
     outbound_policy: &Arc<dyn OutboundPolicy>,
+    render_semaphore: &Arc<tokio::sync::Semaphore>,
     secret_values: &[String],
 ) -> bool
 where
@@ -505,6 +509,7 @@ where
                 &msg_ctx,
                 faker_locale,
                 outbound_policy,
+                render_semaphore,
                 secret_values,
             )
             .await;
@@ -522,6 +527,7 @@ async fn render_ws_frame(
     ctx: &Value,
     faker_locale: Option<&str>,
     outbound_policy: &Arc<dyn OutboundPolicy>,
+    render_semaphore: &Arc<tokio::sync::Semaphore>,
     secret_values: &[String],
 ) -> Message {
     let rendered = match render_text_async(
@@ -529,6 +535,7 @@ async fn render_ws_frame(
         ctx.clone(),
         faker_locale.map(str::to_owned),
         Arc::clone(outbound_policy),
+        Arc::clone(render_semaphore),
     )
     .await
     {

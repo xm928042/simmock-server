@@ -10,10 +10,10 @@ use uuid::Uuid;
 
 use crate::ai::workflow::{
     check_step_permissions, compute_allowed_actions, compute_step_four_digests,
-    execute_workflow_tool_tx, is_delete_tool, random_token_hex, resolve_step_refs,
-    synthesize_default_plan_from_message, undo_workflow_effect_tx, validate_step_dag,
-    verify_approval_digest_match, workflow_scope_key, ClarificationItem, EffectScopeRow,
-    PlannedStepInput, WorkflowEffectRow, WorkflowStepRow, WorkflowTaskRow,
+    contains_unresolved_ref, execute_workflow_tool_tx, is_delete_tool, random_token_hex,
+    resolve_step_refs, synthesize_default_plan_from_message, undo_workflow_effect_tx,
+    validate_step_dag, verify_approval_digest_match, workflow_scope_key, ClarificationItem,
+    EffectScopeRow, PlannedStepInput, WorkflowEffectRow, WorkflowStepRow, WorkflowTaskRow,
 };
 use crate::ai::{require_user_principal, sha256_hex};
 use crate::auth::{authorize_project_access, resolve_project, AuthPrincipal, ProjectRole};
@@ -1234,20 +1234,34 @@ pub async fn approve_workflow_step(
         ));
     }
 
-    let mut step = sqlx::query_as::<_, WorkflowStepRow>(
+    let all_steps = sqlx::query_as::<_, WorkflowStepRow>(
         "SELECT id, task_id, step_key, tool_name, input_json, dependency_keys, status,
                 TRIM(approval_digest) AS approval_digest, approved_at, output_json,
                 error_code, error_detail, attempts, idempotency_key,
                 TRIM(impact_digest) AS impact_digest, body_text, started_at, finished_at,
                 created_at, updated_at
          FROM simmock_ai_workflow_steps
-         WHERE task_id = $1 AND step_key = $2 FOR UPDATE",
+         WHERE task_id = $1
+         ORDER BY created_at ASC, step_key ASC
+         FOR UPDATE",
     )
     .bind(task_id)
-    .bind(step_key_raw.trim())
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| ServerError::not_found("工作流步骤不存在", "Workflow step not found"))?;
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut outputs_by_key = HashMap::new();
+    for s in &all_steps {
+        if s.status == "succeeded" {
+            if let Some(ref out) = s.output_json {
+                outputs_by_key.insert(s.step_key.clone(), out.clone());
+            }
+        }
+    }
+
+    let mut step = all_steps
+        .into_iter()
+        .find(|s| s.step_key == step_key_raw.trim())
+        .ok_or_else(|| ServerError::not_found("工作流步骤不存在", "Workflow step not found"))?;
 
     if matches!(step.status.as_str(), "succeeded" | "running" | "ambiguous") {
         return Err(ServerError::conflict(
@@ -1281,12 +1295,22 @@ pub async fn approve_workflow_step(
         .await?;
     }
 
+    let resolved_input = match resolve_step_refs(&step.input_json, &outputs_by_key) {
+        Ok(val) if !contains_unresolved_ref(&val) => val,
+        _ => {
+            return Err(ServerError::conflict(
+                "步骤参数包含未解析的 $ref 引用，请先执行前置依赖步骤后再审批",
+                "Step input contains unresolved $ref placeholder; execute prerequisite steps before approving",
+            ));
+        }
+    };
+
     let digests = compute_step_four_digests(
         &ctx.state.pool,
         &principal,
         task.project_id,
         &step.tool_name,
-        &step.input_json,
+        &resolved_input,
         task.revision,
     )
     .await?;
@@ -1352,9 +1376,12 @@ pub async fn run_workflow_step(
     let principal = ctx.authenticate().await?;
     let user = require_user_principal(&principal)?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
-    let _ = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
+    let task_meta = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    if let Some(pid) = task_meta.project_id {
+        crate::routers::lock_project_for_update(&mut *tx, pid).await?;
+    }
     let task = sqlx::query_as::<_, WorkflowTaskRow>(
         "SELECT id, user_id, conversation_id, project_id, request_text, context_json,
                 goal, summary, plan_json, plan_version, status, cancel_requested,
@@ -1441,12 +1468,13 @@ pub async fn run_workflow_step(
         })?;
 
     let proj_id = check_step_permissions(&ctx.state.pool, &principal, task.project_id, &next_step.tool_name).await?;
+    let resolved_input = resolve_step_refs(&next_step.input_json, &outputs_by_key)?;
     let live_digests = compute_step_four_digests(
         &ctx.state.pool,
         &principal,
         task.project_id,
         &next_step.tool_name,
-        &next_step.input_json,
+        &resolved_input,
         task.revision,
     )
     .await?;
@@ -1574,8 +1602,6 @@ pub async fn run_workflow_step(
     .bind(effect_id)
     .execute(&mut *tx)
     .await?;
-
-    let resolved_input = resolve_step_refs(&next_step.input_json, &outputs_by_key)?;
 
     // Deterministic simulated ambiguous outcome hook for ambiguous -> reconcile -> advance_generation flow.
     if resolved_input
@@ -1724,6 +1750,7 @@ pub async fn run_workflow_step(
     };
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(proj_id).await;
     let full = assemble_task_payload(&ctx.state.pool, &updated).await?;
     Ok(json_response(StatusCode::OK, &full))
 }
@@ -1749,7 +1776,27 @@ pub async fn reconcile_workflow_task(
         ));
     }
 
+    // Canonical lock order: tasks -> steps -> effects -> scopes (P1-7).
     let mut tx = ctx.state.pool.begin().await?;
+    let locked_task_status: String = sqlx::query_scalar(
+        "SELECT status FROM simmock_ai_workflow_tasks WHERE id = $1 FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if locked_task_status != "awaiting_reconcile" {
+        return Err(ServerError::conflict(
+            "仅处于待核对 (awaiting_reconcile) 状态的任务可以执行 Reconcile",
+            "Task can only be reconciled when status is `awaiting_reconcile`",
+        ));
+    }
+
+    let _steps_locked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM simmock_ai_workflow_steps WHERE task_id = $1 ORDER BY created_at ASC, step_key ASC FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_all(&mut *tx)
+    .await?;
     let effect = if let Some(eid) = body.effect_id {
         sqlx::query_as::<_, WorkflowEffectRow>(
             "SELECT id, effect_identity, task_id, step_key, effect_ordinal, generation, tool_name,
@@ -1968,9 +2015,36 @@ pub async fn undo_workflow_effect(
     let user = require_user_principal(&principal)?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
     let effect_id = parse_uuid_param(effect_id_raw, "副作用 ID", "effect_id")?;
-    let _ = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
+    let task_meta = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
 
+    // Canonical lock order: projects -> tasks -> steps -> effects -> scopes (P1-7, P1-18).
     let mut tx = ctx.state.pool.begin().await?;
+    if let Some(pid) = task_meta.project_id {
+        crate::routers::lock_project_for_update(&mut *tx, pid).await?;
+    }
+    let locked_task_status: String = sqlx::query_scalar(
+        "SELECT status FROM simmock_ai_workflow_tasks WHERE id = $1 FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if matches!(
+        locked_task_status.as_str(),
+        "cancelled" | "awaiting_reconcile"
+    ) {
+        return Err(ServerError::conflict(
+            "已取消或待核对的任务状态不允许直接撤回副作用",
+            "Effect undo is blocked when task is `cancelled` or `awaiting_reconcile`",
+        ));
+    }
+
+    let _all_steps_locked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM simmock_ai_workflow_steps WHERE task_id = $1 ORDER BY created_at ASC, step_key ASC FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
     let effect = sqlx::query_as::<_, WorkflowEffectRow>(
         "SELECT id, effect_identity, task_id, step_key, effect_ordinal, generation, tool_name,
                 TRIM(input_digest) AS input_digest, state, attempt_no, scope_epoch,
@@ -2020,7 +2094,7 @@ pub async fn undo_workflow_effect(
     }
 
     let step_out: Option<(Option<Value>,)> = sqlx::query_as(
-        "SELECT output_json FROM simmock_ai_workflow_steps WHERE task_id = $1 AND step_key = $2 FOR UPDATE",
+        "SELECT output_json FROM simmock_ai_workflow_steps WHERE task_id = $1 AND step_key = $2",
     )
     .bind(task_id)
     .bind(&effect.step_key)
@@ -2104,6 +2178,9 @@ pub async fn undo_workflow_effect(
     .await?;
 
     tx.commit().await?;
+    if let Some(pid) = task_meta.project_id {
+        ctx.state.invalidate_gateway_cache(pid).await;
+    }
     let full = assemble_task_payload(&ctx.state.pool, &updated).await?;
     Ok(json_response(StatusCode::OK, &full))
 }
@@ -2555,9 +2632,17 @@ pub async fn pause_workflow_task(
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
-    let existing = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
+    let _ = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
+
+    let mut tx = ctx.state.pool.begin().await?;
+    let current_status: String = sqlx::query_scalar(
+        "SELECT status FROM simmock_ai_workflow_tasks WHERE id = $1 FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_one(&mut *tx)
+    .await?;
     if !matches!(
-        existing.status.as_str(),
+        current_status.as_str(),
         "awaiting_approval" | "running" | "failed"
     ) {
         return Err(ServerError::conflict(
@@ -2577,8 +2662,9 @@ pub async fn pause_workflow_task(
                    created_at, updated_at",
     )
     .bind(task_id)
-    .fetch_one(&ctx.state.pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let full = assemble_task_payload(&ctx.state.pool, &updated).await?;
     Ok(json_response(StatusCode::OK, &full))
@@ -2591,8 +2677,16 @@ pub async fn resume_workflow_task(
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
-    let existing = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
-    if existing.status != "paused" {
+    let _ = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
+
+    let mut tx = ctx.state.pool.begin().await?;
+    let current_status: String = sqlx::query_scalar(
+        "SELECT status FROM simmock_ai_workflow_tasks WHERE id = $1 FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if current_status != "paused" {
         return Err(ServerError::conflict(
             "仅已暂停 (paused) 的任务可以恢复执行",
             "Only paused tasks can be resumed",
@@ -2610,8 +2704,9 @@ pub async fn resume_workflow_task(
                    created_at, updated_at",
     )
     .bind(task_id)
-    .fetch_one(&ctx.state.pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let full = assemble_task_payload(&ctx.state.pool, &updated).await?;
     Ok(json_response(StatusCode::OK, &full))
@@ -2626,6 +2721,21 @@ pub async fn cancel_workflow_task(
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
     let _ = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
 
+    let mut tx = ctx.state.pool.begin().await?;
+    let current_status: String = sqlx::query_scalar(
+        "SELECT status FROM simmock_ai_workflow_tasks WHERE id = $1 FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if current_status == "awaiting_reconcile" {
+        return Err(ServerError::conflict(
+            "任务处于待核对 (awaiting_reconcile) 状态，禁止直接取消，请先完成 Reconcile",
+            "Task is awaiting reconcile and cannot be cancelled until reconciled",
+        ));
+    }
+
     let updated = sqlx::query_as::<_, WorkflowTaskRow>(
         "UPDATE simmock_ai_workflow_tasks
          SET cancel_requested = CASE WHEN status = 'completed' THEN cancel_requested ELSE TRUE END,
@@ -2639,8 +2749,10 @@ pub async fn cancel_workflow_task(
                    created_at, updated_at",
     )
     .bind(task_id)
-    .fetch_one(&ctx.state.pool)
+    .fetch_one(&mut *tx)
     .await?;
+
+    tx.commit().await?;
 
     let full = assemble_task_payload(&ctx.state.pool, &updated).await?;
     Ok(json_response(StatusCode::OK, &full))

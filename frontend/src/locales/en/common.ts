@@ -85,6 +85,9 @@ export default {
   copy: {
     success: 'Mock endpoint copied',
     failed: 'Copy failed — copy manually',
+    idCopied: 'Copied ID: {id}',
+    clickToCopyId: 'ID: {id} (click to copy full ID)',
+    clonedName: '{name} (copy)',
   },
   password: {
     ruleLength: '8–128 characters',

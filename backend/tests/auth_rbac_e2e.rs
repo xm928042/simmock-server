@@ -927,7 +927,7 @@ async fn full_http_e2e_and_adversarial_boundaries() {
         .await;
         assert_eq!(st, StatusCode::OK);
 
-        // `read` or `write` token CANNOT access proj-public (even though public!) -> 403
+        // `read` or `write` token CANNOT access another project (404 to prevent existence oracle)
         let (st, _, _) = send_req(
             &state,
             Method::GET,
@@ -937,7 +937,7 @@ async fn full_http_e2e_and_adversarial_boundaries() {
             None,
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::NOT_FOUND);
 
         // `write` token CANNOT perform governance or JWT-only operations -> 403
         for (method, path, payload) in [
@@ -1054,6 +1054,18 @@ async fn full_http_e2e_and_adversarial_boundaries() {
         )
         .expect("decrypt stored setting");
         assert_eq!(decrypted, "sk-live-super-secret-9999");
+
+        // Secret setting CANNOT be downgraded to plaintext without supplying a replacement value -> 400 (P2-12)
+        let (st, _, _) = send_req(
+            &state,
+            Method::PUT,
+            "/api/system/settings/ai.openai.api_key",
+            Some(&super_jwt),
+            None,
+            Some(json!({ "is_secret": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
 
         // Also store a non-secret setting
         let (st, _, _) = send_req(
@@ -1434,6 +1446,212 @@ async fn full_http_e2e_and_adversarial_boundaries() {
     let join_res = handle.await;
     db.cleanup().await;
 
+    if let Err(err) = join_res {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
+
+#[tokio::test]
+async fn rbac_visibility_email_masking_and_oracle_regressions_e2e() {
+    init_tracing();
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+
+    let handle = tokio::spawn(async move {
+        let (st, _, setup_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/auth/setup",
+            None,
+            None,
+            Some(json!({
+                "username": "superadmin",
+                "password": "SuperAdmin!2026"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let super_jwt = setup_res["access_token"].as_str().unwrap().to_string();
+
+        for (uname, pwd, email) in [
+            ("alice_owner", "AlicePass!2026", "alice@example.com"),
+            ("bob_admin", "BobPass!2026", "bob@example.com"),
+            ("dave_viewer", "DavePass!2026", "dave@example.com"),
+            ("frank_member", "FrankPass!2026", "frank@example.com"),
+            ("eve_outsider", "EvePass!2026", "eve@example.com"),
+        ] {
+            let (st, _, _) = send_req(
+                &state,
+                Method::POST,
+                "/api/users",
+                Some(&super_jwt),
+                None,
+                Some(json!({ "username": uname, "password": pwd, "email": email })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED);
+        }
+
+        let mut jwts = std::collections::HashMap::new();
+        for (uname, pwd) in [
+            ("alice_owner", "AlicePass!2026"),
+            ("bob_admin", "BobPass!2026"),
+            ("dave_viewer", "DavePass!2026"),
+            ("eve_outsider", "EvePass!2026"),
+        ] {
+            let (st, _, login_res) = send_req(
+                &state,
+                Method::POST,
+                "/api/auth/login",
+                None,
+                None,
+                Some(json!({ "username": uname, "password": pwd })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            jwts.insert(uname, login_res["access_token"].as_str().unwrap().to_string());
+        }
+        let alice_jwt = &jwts["alice_owner"];
+        let bob_jwt = &jwts["bob_admin"];
+        let dave_jwt = &jwts["dave_viewer"];
+        let eve_jwt = &jwts["eve_outsider"];
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects",
+            Some(alice_jwt),
+            None,
+            Some(json!({ "code": "priv-reg", "name": "Private Reg" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        for (uname, role) in [
+            ("bob_admin", "admin"),
+            ("dave_viewer", "viewer"),
+            ("frank_member", "member"),
+        ] {
+            let (st, _, _) = send_req(
+                &state,
+                Method::POST,
+                "/api/projects/priv-reg/members",
+                Some(alice_jwt),
+                None,
+                Some(json!({ "username": uname, "role": role })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED);
+        }
+
+        // P2-20: Non-member user accessing private project returns 404 (not 403)
+        let (st, _, _) = send_req(
+            &state,
+            Method::GET,
+            "/api/projects/priv-reg",
+            Some(eve_jwt),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // P1-12: Admin CANNOT toggle is_public or is_disabled (403); Owner CAN (200)
+        for payload in [json!({ "is_public": true }), json!({ "is_disabled": true })] {
+            let (st, _, _) = send_req(
+                &state,
+                Method::PATCH,
+                "/api/projects/priv-reg",
+                Some(bob_jwt),
+                None,
+                Some(payload),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+        }
+        // Admin CAN update non-privileged fields while echoing current is_public=false
+        let (st, _, _) = send_req(
+            &state,
+            Method::PATCH,
+            "/api/projects/priv-reg",
+            Some(bob_jwt),
+            None,
+            Some(json!({ "name": "Private Reg Updated", "is_public": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = send_req(
+            &state,
+            Method::PATCH,
+            "/api/projects/priv-reg",
+            Some(alice_jwt),
+            None,
+            Some(json!({ "is_public": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // P1-13: Admin sees all emails; Viewer sees own email and null for others
+        let (st, _, bob_members) = send_req(
+            &state,
+            Method::GET,
+            "/api/projects/priv-reg/members",
+            Some(bob_jwt),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let frank_as_admin = bob_members["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["username"] == "frank_member")
+            .unwrap();
+        assert_eq!(frank_as_admin["email"], json!("frank@example.com"));
+
+        let (st, _, dave_members) = send_req(
+            &state,
+            Method::GET,
+            "/api/projects/priv-reg/members",
+            Some(dave_jwt),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let frank_as_viewer = dave_members["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["username"] == "frank_member")
+            .unwrap();
+        assert!(frank_as_viewer["email"].is_null());
+        let dave_self = dave_members["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["username"] == "dave_viewer")
+            .unwrap();
+        assert_eq!(dave_self["email"], json!("dave@example.com"));
+
+        // P2-3: Manual endpoint serves English when ?lang=en is passed
+        let (st, _, manual_en) = send_req(
+            &state,
+            Method::GET,
+            "/api/template/manual?lang=en",
+            Some(dave_jwt),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(manual_en["lang"], json!("en"));
+        assert!(!manual_en["content"].as_str().unwrap().is_empty());
+    });
+
+    let join_res = handle.await;
+    db.cleanup().await;
     if let Err(err) = join_res {
         std::panic::resume_unwind(err.into_panic());
     }

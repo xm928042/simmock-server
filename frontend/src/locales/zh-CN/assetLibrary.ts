@@ -37,10 +37,10 @@ export default {
 
   // ---- 正文形态 ----
   assetBodyHint: '正文不是 asset:{\'<\'}资源ID> 形态，保存后取不到资源；可点卡片上的「从资源库选择」或「手动填写 ID」',
-  assetBodyBadIdHint: '资源 ID 必须是 1~2147483647 的整数，不能是 0 或带前导零；保存后取不到资源',
+  assetBodyBadIdHint: '资源 ID 格式无效（需为合法 UUID 或资源标识）；保存后取不到资源',
 
   // ---- 筛选 ----
-  idInvalid: '资源 ID 只能是正整数',
+  idInvalid: '资源 ID 格式无效（请输入完整 UUID、前缀或资源标识）',
   kindAll: '全部类型',
   kindUpload: '本地上传',
   kindUrl: '外部链接',

@@ -80,12 +80,18 @@
             </el-select>
           </div>
           <div class="mp-fld" v-show="filterExpanded">
+            <span class="mp-fld-l">{{ t('protocol.protocol') }}</span>
+            <el-select v-model="filter.protocol" :placeholder="t('protocol.allProtocols')" clearable class="page-filter-input">
+              <el-option v-for="p in PROTOCOL_OPTIONS" :key="p" :label="protocolOptionLabel(p)" :value="p" />
+            </el-select>
+          </div>
+          <div class="mp-fld" v-show="filterExpanded">
             <span class="mp-fld-l">{{ t('logs.apiId') }}</span>
-            <el-input-number v-model="filter.api_id" :min="1" :controls="false" class="page-filter-input" :placeholder="t('logs.numberPlaceholder')" />
+            <el-input v-model="filter.api_id" clearable class="page-filter-input" :placeholder="t('logs.uuidPrefixPlaceholder')" />
           </div>
           <div class="mp-fld" v-show="filterExpanded">
             <span class="mp-fld-l">{{ t('logs.templateId') }}</span>
-            <el-input-number v-model="filter.example_id" :min="1" :controls="false" class="page-filter-input" :placeholder="t('logs.numberPlaceholder')" />
+            <el-input v-model="filter.example_id" clearable class="page-filter-input" :placeholder="t('logs.uuidPrefixPlaceholder')" />
           </div>
           <!--
             ⚠️ 按钮是栅格的**最后一项**，不是 flex 行内的独立项 —— 只有这样才和
@@ -192,11 +198,9 @@
       <!-- 行号列：用 makeRowIndex 让服务端分页下的行号跨页连续（否则每页从 1 重来）。
            列宽 96px 理由见 UserManagementView 主表 # 列注释。 -->
       <el-table-column type="index" label="#" min-width="64" :index="rowIndex" :resizable="false" />
-      <el-table-column prop="request_method" :label="t('logs.method')" width="76" resizable>
+      <el-table-column prop="request_method" :label="t('logs.method')" width="84" resizable>
         <template #default="{ row }">
-          <span :class="['m-tag', `m-${row.request_method.toLowerCase()}`]">
-            {{ row.request_method }}
-          </span>
+          <protocol-badge :protocol="row.protocol" :method="row.request_method" :path="row.request_path" size="sm" />
         </template>
       </el-table-column>
       <el-table-column prop="request_path" :label="t('logs.path')" min-width="150" show-overflow-tooltip resizable>
@@ -226,7 +230,11 @@
       <el-table-column :label="t('logs.colTemplate')" min-width="150" show-overflow-tooltip resizable>
         <template #default="{ row }">
           <span v-if="row.example_id && row.api_id" class="lg-stub">
-            <span class="lg-stub-id">#{{ row.example_id }}</span>
+            <span
+              class="lg-stub-id"
+              :title="t('common.copy.clickToCopyId', { id: row.example_id })"
+              @click.stop="onCopyId(row.example_id)"
+            >#{{ shortId(row.example_id) }}</span>
             <span v-if="row.example_name" class="lg-stub-name">{{ row.example_name }}</span>
             <el-tooltip :content="t('logs.viewTemplate')" placement="top">
               <el-button
@@ -239,7 +247,11 @@
             </el-tooltip>
           </span>
           <span v-else-if="row.example_id" class="lg-stub">
-            <span class="lg-stub-id">#{{ row.example_id }}</span>
+            <span
+              class="lg-stub-id"
+              :title="t('common.copy.clickToCopyId', { id: row.example_id })"
+              @click.stop="onCopyId(row.example_id)"
+            >#{{ shortId(row.example_id) }}</span>
             <span v-if="row.example_name" class="lg-stub-name">{{ row.example_name }}</span>
           </span>
           <span v-else class="lg-stub-empty">—</span>
@@ -303,7 +315,11 @@
         <!-- 行号列：本表不分页，页内下标即全局行号，无需 :index。
              列宽 96px 理由见本文件上方主表。 -->
         <el-table-column type="index" label="#" width="96" />
-        <el-table-column prop="request_method" :label="t('logs.method')" width="76" />
+        <el-table-column prop="request_method" :label="t('logs.method')" width="84">
+          <template #default="{ row }">
+            <protocol-badge :protocol="row.protocol" :method="row.request_method" :path="row.request_path" size="sm" />
+          </template>
+        </el-table-column>
         <el-table-column prop="api_name" :label="t('logs.apiName')" min-width="110" show-overflow-tooltip>
           <template #default="{ row }">
             {{ row.api_name || '—' }}
@@ -358,14 +374,30 @@ import {
   type LogFilter,
 } from '@/api/logs'
 import LogDetailDrawer from '@/components/workbench/LogDetailDrawer.vue'
+import ProtocolBadge from '@/components/workbench/ProtocolBadge.vue'
+import type { ApiProtocol } from '@/api/apis'
+import { PROTOCOL_OPTIONS, normalizeProtocol } from '@/utils/protocolMeta'
 import { formatTime, utcTitle } from '@/utils/datetime'
+import { copyToClipboard } from '@/utils/clipboard'
 import { isCanceledError } from '@/utils/errorText'
 import { makeRowIndex } from '@/utils/rowIndex'
+import { shortId } from '@/utils/shortId'
 import { onAssistantApplied, shouldReloadRequestLogs } from '@/utils/assistantApplied'
 
 const METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS']
 
 const { t } = useI18n()
+
+function protocolOptionLabel(p: ApiProtocol): string {
+  switch (normalizeProtocol(p)) {
+    case 'graphql': return t('protocol.nameGraphql')
+    case 'sse': return t('protocol.nameSse')
+    case 'websocket': return t('protocol.nameWebsocket')
+    case 'grpc': return t('protocol.nameGrpc')
+    default: return t('protocol.nameHttp')
+  }
+}
+
 const hitStatus = ref<'matched' | 'unmatched' | ''>('')
 
 const route = useRoute()
@@ -373,10 +405,11 @@ const router = useRouter()
 // 项目 id 跟着路由参数走，切项目时 watch 会重新触发 load。
 // 之前直接 ``Number(route.params.id)`` 一次取值，路由变化时 projectId 不变，
 // 会出现进了 B 项目还在拉 A 项目日志的诡异问题。
-const projectId = computed(() => Number(route.params.id))
+const projectId = computed(() => String(route.params.id || ''))
 
 const filter = reactive<LogFilter>({
   method: undefined,
+  protocol: undefined,
   status: undefined,
   path: undefined,
   api_name: undefined,
@@ -423,11 +456,12 @@ const rowIndex = makeRowIndex(
 function restoreFromQuery() {
   const q = route.query as Record<string, string>
   if (q.method) filter.method = q.method
+  if (q.protocol) filter.protocol = q.protocol
   if (q.status) filter.status = Number(q.status) || undefined
   if (q.path) filter.path = q.path
   if (q.api_name) filter.api_name = q.api_name
-  if (q.api_id) filter.api_id = Number(q.api_id) || undefined
-  if (q.example_id) filter.example_id = Number(q.example_id) || undefined
+  if (q.api_id) filter.api_id = String(q.api_id).trim() || undefined
+  if (q.example_id) filter.example_id = String(q.example_id).trim() || undefined
   if (q.matched_rule) filter.matched_rule = q.matched_rule
   if (q.hit === 'matched' || q.hit === 'unmatched') {
     hitStatus.value = q.hit
@@ -439,7 +473,7 @@ function restoreFromQuery() {
 }
 
 /** 收在「展开」里的筛选字段：默认不可见 */
-const COLLAPSED_KEYS = ['status', 'method', 'api_id', 'example_id'] as const
+const COLLAPSED_KEYS = ['status', 'method', 'protocol', 'api_id', 'example_id'] as const
 
 /**
  * 折叠区带值时自动撑开「展开」。
@@ -577,6 +611,7 @@ function onSearch() {
 function onReset() {
   Object.assign(filter, {
     method: undefined,
+    protocol: undefined,
     status: undefined,
     path: undefined,
     api_name: undefined,
@@ -606,9 +641,10 @@ function onSize(s: number) {
 
 let detailSeq = 0
 async function onRowClick(row: LogBrief) {
+  if (!projectId.value) return
   const seq = ++detailSeq
   try {
-    const { data } = await getLogDetail(row.id)
+    const { data } = await getLogDetail(projectId.value, row.id)
     if (seq !== detailSeq) return
     detail.value = data
     detailOpen.value = true
@@ -627,8 +663,18 @@ function goExample(row: LogBrief) {
   })
 }
 
+async function onCopyId(id: string) {
+  if (!id) return
+  try {
+    await copyToClipboard(id)
+    ElMessage.success(t('common.copy.idCopied', { id }))
+  } catch {
+    ElMessage.error(t('common.copy.failed'))
+  }
+}
+
 /** 跨页勾选缓存（翻页/重查不丢），存整行以便已选清单展示 */
-const selectedMap = ref(new Map<number, LogBrief>())
+const selectedMap = ref(new Map<string, LogBrief>())
 const selectedCount = computed(() => selectedMap.value.size)
 
 /**
@@ -663,7 +709,7 @@ function clearSelection() {
   tableRef.value?.clearSelection?.()
 }
 /** 已选清单里逐个取消勾选 */
-function unselectLog(id: number) {
+function unselectLog(id: string) {
   selectedMap.value.delete(id)
   const row = rows.value.find((r) => r.id === id)
   if (row) tableRef.value?.toggleRowSelection(row, false)
@@ -850,11 +896,15 @@ async function onClearCommand(cmd: 'filtered' | 'all' | 'expired') {
   align-items: center;
   gap: 6px;
   font-size: 12px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
 /* 模板列查看按钮：紧凑，不撑行高 */
 .lg-stub-go {
   padding: 0;
   min-height: 0;
+  flex-shrink: 0;
 }
 .lg-stub-id {
   flex-shrink: 0;
@@ -864,9 +914,12 @@ async function onClearCommand(cmd: 'filtered' | 'all' | 'expired') {
   color: var(--mp-color-primary);
   font-family: var(--el-font-family-mono, monospace);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
 }
 .lg-stub-name {
   color: var(--mp-color-text-primary);
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

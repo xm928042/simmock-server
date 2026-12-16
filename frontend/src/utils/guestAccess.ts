@@ -1,67 +1,62 @@
 /**
- * 项目角色判定纯函数。
- *
- * 口径必须与后端 deps.py 对齐：
- * 访客判定用 `/projects/{id}/my-role`，平台管理员旁路；
- * 项目设置修改 = owner ∪ 项目管理员（ProjectMember.role='admin'）∪ 平台管理员
- * my-role 把 admin 折叠成 member，所以设置页必须用 members 名单判定；
- * 变更历史可读 = owner ∪ 非 viewer 成员 ∪ 平台管理员（require_member_strict）。
+ * 项目角色判定纯函数（UUID 字符串主键 + `is_super_admin` 旁路）。
  */
 
-export type ProjectRole = 'owner' | 'member' | 'viewer' | 'guest'
+export type ProjectRole = 'owner' | 'admin' | 'member' | 'viewer' | 'guest'
 
 export interface MyRoleInfo {
   role: ProjectRole
-  is_admin: boolean
+  is_super_admin?: boolean
+  is_admin?: boolean
 }
 
 /** 角色所属项目 id 一并带上：切项目窗口期的旧响应不得生效。 */
 export interface ProjectRoleState extends MyRoleInfo {
-  pid: number
+  pid: string
 }
 
 export interface ProjectMemberLike {
-  user_id: number
+  user_id: string
   role: string
 }
 
 export interface ProjectPermissionInput {
   isAdmin: boolean
-  userId: number | null | undefined
-  ownerId: number | null | undefined
+  userId: string | null | undefined
+  ownerId: string | null | undefined
   members: ProjectMemberLike[]
 }
 
-/** 只有「确实是 guest 且不是平台管理员」才算访客；未回/旧项目一律 fail-open。 */
+/** 只有「确实是 guest 且不是平台超级管理员」才算访客；未回/旧项目一律 fail-open。 */
 export function isProjectGuest(
   state: ProjectRoleState | null | undefined,
-  currentProjectId: number | null | undefined,
+  currentProjectId: string | null | undefined,
 ): boolean {
-  if (!state || currentProjectId == null || state.pid !== currentProjectId) return false
-  return state.role === 'guest' && !state.is_admin
+  if (!state || !currentProjectId || state.pid !== currentProjectId) return false
+  return state.role === 'guest' && !(state.is_super_admin ?? state.is_admin)
 }
 
-/** 真实成员（含 viewer）；平台管理员旁路。 */
+/** 真实成员（含 viewer）；平台超级管理员旁路。 */
 export function isProjectMember(p: ProjectPermissionInput): boolean {
   if (p.isAdmin) return true
-  if (p.userId == null) return false
-  if (p.ownerId != null && p.ownerId === p.userId) return true
+  if (!p.userId) return false
+  if (p.ownerId && p.ownerId === p.userId) return true
   return p.members.some((m) => m.user_id === p.userId)
 }
 
-/** 项目设置可改：平台管理员 ∪ owner ∪ 项目管理员（role=admin）。 */
+/** 项目设置可改：平台超级管理员 ∪ owner ∪ 项目管理员（role=admin）。 */
 export function canManageProjectSettings(p: ProjectPermissionInput): boolean {
   if (p.isAdmin) return true
-  if (p.userId == null) return false
-  if (p.ownerId != null && p.ownerId === p.userId) return true
+  if (!p.userId) return false
+  if (p.ownerId && p.ownerId === p.userId) return true
   return p.members.some((m) => m.user_id === p.userId && m.role === 'admin')
 }
 
-/** 变更历史可读：与后端 require_member_strict 同口径（owner ∪ 非 viewer 成员 ∪ 平台管理员）。 */
+/** 变更历史可读：owner ∪ 非 viewer 成员 ∪ 平台超级管理员。 */
 export function canViewProjectAudit(p: ProjectPermissionInput): boolean {
   if (p.isAdmin) return true
-  if (p.userId == null) return false
-  if (p.ownerId != null && p.ownerId === p.userId) return true
+  if (!p.userId) return false
+  if (p.ownerId && p.ownerId === p.userId) return true
   return p.members.some((m) => m.user_id === p.userId && m.role !== 'viewer')
 }
 

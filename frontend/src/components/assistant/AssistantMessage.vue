@@ -198,11 +198,11 @@ const tombstoneStatus = computed<'cancelled' | 'completed' | null>(() => {
 })
 
 /* 用户消息附图（GET 需要 Bearer，<img src> 带不了头，先拉 blob） ---- */
-const imageUrls = reactive<Record<number, string>>({})
-const loadingImages = new Set<number>()
+const imageUrls = reactive<Record<string, string>>({})
+const loadingImages = new Set<string>()
 let imagesDisposed = false
 
-async function loadThumb(id: number) {
+async function loadThumb(id: string) {
   if (imageUrls[id] || loadingImages.has(id) || imagesDisposed) return
   loadingImages.add(id)
   try {
@@ -241,7 +241,7 @@ function releasePreviewObjectUrl() {
   }
 }
 
-async function openPreview(id: number) {
+async function openPreview(id: string) {
   const thumb = imageUrls[id]
   if (!thumb) {
     ElMessage.error(t('aiAssistant.imageOpenFailed'))

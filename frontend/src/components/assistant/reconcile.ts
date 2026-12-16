@@ -6,7 +6,7 @@
  * 前端守卫都从这里取，禁止各写一份（两份手写状态表必然漂移）。
  */
 export interface ReconcileEffect {
-  id: number
+  id: string
   step_key: string
   effect_ordinal: number
   generation: number

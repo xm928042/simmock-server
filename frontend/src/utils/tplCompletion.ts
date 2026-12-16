@@ -77,13 +77,13 @@ export type VarsMatch =
  * 但它取的是某个对象的 vars 属性，不是 vars 命名空间。
  */
 function trailingTokenAt(inner: string): { token: string; start: number } {
-  const m = /([a-zA-Z_][a-zA-Z0-9_.]*)$/.exec(inner)
+  const m = /([\p{ID_Start}_][\p{ID_Continue}.]*)$/u.exec(inner)
   return m ? { token: m[1], start: m.index } : { token: '', start: -1 }
 }
 
 /** 标识符片段（可能为空串）。出现空格/引号/运算符即算「表达式已往下走」。 */
 function isIdentFragment(s: string): boolean {
-  return s === '' || /^[a-zA-Z0-9_]*$/.test(s)
+  return s === '' || /^[\p{ID_Continue}]*$/u.test(s)
 }
 
 /**
@@ -243,7 +243,7 @@ export function buildGlobalVarSeeds(vars: BankVarMeta[], typed: string): Complet
  * `faker..name`。
  */
 export function memberExprAt(inner: string): string {
-  const m = /([a-zA-Z_$][\w$]*(?:\.[\w$]*)*)$/.exec(inner)
+  const m = /([\p{ID_Start}_$][\p{ID_Continue}$]*(?:\.[\p{ID_Continue}$]*)*)$/u.exec(inner)
   return m ? m[1] : ''
 }
 

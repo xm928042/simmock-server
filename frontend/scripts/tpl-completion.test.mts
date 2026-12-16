@@ -16,6 +16,7 @@
 import { SOURCE_AUTO } from '../src/utils/varSource.ts'
 import {
   matchVarsPrefix,
+  memberExprAt,
   buildVarsNamespaceSeeds,
   buildGlobalVarSeeds,
   buildInterfaceVarSeeds,
@@ -196,6 +197,34 @@ function eq(actual: unknown, expected: unknown, label: string) {
   eq(buildInterfaceVarSeeds([], 'x'), [], "空名单 + 前缀 → 空种子")
 
   eq(INTERFACE_VAR_PREFIX, 'vars.interface.', "interface 前缀常量")
+}
+
+// ---- 中文 / Unicode 变量名补全 ----
+{
+  eq(
+    matchVarsPrefix('vars.global.阿萨'),
+    { level: 'members', ns: 'global', typed: '阿萨' },
+    "'vars.global.阿萨' → members(global) typed=阿萨",
+  )
+  eq(
+    matchVarsPrefix('vars.interface.中文'),
+    { level: 'members', ns: 'interface', typed: '中文' },
+    "'vars.interface.中文' → members(interface) typed=中文",
+  )
+  eq(
+    memberExprAt('vars.global.阿萨德阿萨德'),
+    'vars.global.阿萨德阿萨德',
+    "memberExprAt 支持中文成员路径",
+  )
+  const CN_VARS: BankVarMeta[] = [
+    { name: '阿萨德阿萨德', description: '中文全局变量', source: 'manual' },
+    { name: '用户_id1', description: null, source: 'manual' },
+  ]
+  eq(
+    buildGlobalVarSeeds(CN_VARS, '阿萨').map((s) => s.label),
+    ['阿萨德阿萨德'],
+    "buildGlobalVarSeeds 中文前缀过滤",
+  )
 }
 
 if (fails) {

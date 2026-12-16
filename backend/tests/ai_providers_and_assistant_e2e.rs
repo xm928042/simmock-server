@@ -927,7 +927,7 @@ async fn ai_providers_grants_budget_images_and_sse_chat_e2e() {
             None,
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::NOT_FOUND);
 
         let (st, _, _) = send_req(
             &local_state,

@@ -117,7 +117,7 @@ import type { UserBrief } from '@/api/auth'
 
 const props = defineProps<{
   modelValue: boolean
-  projectId: number
+  projectId: string
 }>()
 const emit = defineEmits<{
   (e: 'update:modelValue', v: boolean): void
@@ -133,7 +133,7 @@ const total = ref(0)
 const loading = ref(false)
 const submitting = ref(false)
 /** 唯一真源：id → 用户对象。换搜索词后已选的人仍可提交。 */
-const selected = ref(new Map<number, UserBrief>())
+const selected = ref(new Map<string, UserBrief>())
 const failures = ref<{ username: string; message: string; reason?: string | null }[]>([])
 
 // 后端只给中文 message 兜底；界面文案按 reason 走 i18n（未知原因用通用文案，

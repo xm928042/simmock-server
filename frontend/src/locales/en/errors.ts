@@ -382,7 +382,7 @@ export default {
     ownerOnly: "Only the project owner can do this",
     ownerOrAdmin: "Only the project owner or an administrator can do this",
     publicReadOnly: "A public project can only be edited by its members",
-    unsupportedFakerLocale: "Unsupported fake-data locale {p1}; see GET /api/v1/template/faker/locales for the {p2} supported values",
+    unsupportedFakerLocale: "Unsupported fake-data locale {p1}; see GET /api/template/faker/locales for the {p2} supported values",
     viewerReadOnly: "You have read-only access; ask the project owner or a project admin to change your permissions",
   },
   rateLimit: {
@@ -526,7 +526,7 @@ export default {
     json_not_json_object: "Cannot be parsed as a JSON object",
     json_property_name_unquoted: "Property names must be wrapped in double quotes",
     json_unterminated_string: "Unterminated string",
-    if_literal_value: "The value of `$if` is a **literal** (not an expression string), so the engine treats it as a truth value (`1`/`true` are true; `0`/`null`/`[]` are false). Write the condition as a string instead, e.g. `\"request.json.vip == true\"`",
+    if_literal_value: "The value of `$if` is a **literal** (not an expression string), so the engine treats it as a truth value (`1`/`true` are true; `0`/`null`/`[]` are false). Write the condition as a string instead, e.g. `\"request.body.vip == true\"`",
     json_too_deep: "The template JSON is nested too deeply and exceeds the recursion limit; reduce the nesting depth.",
     directives_require_json_format: "The response format is not JSON: JSON directives ($if / $switch / $set / $raw) are not interpreted and will be emitted as-is. Switch the response format back to JSON, or use a ${'{'}condition ? A : B{'}'} expression instead.",
     repeat_misplaced: "$repeat cannot be used as an object key; rewrite it as the first array element \"${'{'}repeat(...){'}'}\"",

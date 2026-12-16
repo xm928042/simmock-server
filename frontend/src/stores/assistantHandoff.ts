@@ -21,7 +21,7 @@ import type { CaptureSuggestion } from '../utils/bankOpFormApply.ts'
 /** 后端 prefill 的完整 bank_op 字段；capture_rules 保留 regex/scope 不降级。 */
 export interface BankOpPrefillFields {
   name: string
-  datasource_id: number
+  datasource_id: string
   sql_text: string
   timeout_ms: number
   max_rows: number
@@ -30,9 +30,9 @@ export interface BankOpPrefillFields {
 }
 
 export interface BankOpHandoffPayload {
-  project_id: number
-  datasource_id?: number | null
-  operation_id?: number | null
+  project_id: string
+  datasource_id?: string | null
+  operation_id?: string | null
   sql: string
   suggestions: CaptureSuggestion[]
   /* 完整 prefill；与旧的 sql/suggestions 二选一时优先。 */

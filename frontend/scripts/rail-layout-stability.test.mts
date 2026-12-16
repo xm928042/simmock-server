@@ -25,6 +25,11 @@ import { fileURLToPath } from 'node:url'
 import { parse } from 'vue/compiler-sfc'
 import { classOf, collectElements, directiveOf, normExpr, staticAttr } from './guard-sfc.mts'
 import { topRule } from './guard-css.mts'
+import {
+  readRailNavScrollTop,
+  resetRailRuntime,
+  writeRailNavScrollTop,
+} from '../src/utils/railRuntime.ts'
 
 let pass = 0
 let fails = 0
@@ -144,6 +149,64 @@ console.log('\n== 4) 项目详情同一次导航只请求一次 ==')
   yes(/loadProject\(true\)/.test(settings), 'owner 转让后强制刷新（不读变更前快照）')
   const ds = read('src/components/ProjectDatasourceTab.vue')
   yes(/reload\(true\)/.test(ds), '默认数据源变更后强制刷新')
+}
+
+console.log('\n== 5) 左侧菜单滚动位置跨挂载保留 ==')
+{
+  yes(/export function readRailNavScrollTop/.test(runtime) &&
+     /export function writeRailNavScrollTop/.test(runtime),
+    'railRuntime 导出 readRailNavScrollTop / writeRailNavScrollTop')
+  yes(/export function resetRailRuntime\([\s\S]*?railNavScrollTop = 0/.test(runtime),
+    'resetRailRuntime 会将 railNavScrollTop 清零')
+
+  const navEl = els.find(({ node }) =>
+    node.type === 1 &&
+    node.tag === 'nav' &&
+    classOf(node).includes('rail-nav'))
+  yes(!!navEl, 'AppShell 模板存在 <nav class="rail-nav">')
+  const navRefAttr = navEl ? staticAttr(navEl.node, 'ref') : ''
+  yes(navRefAttr === 'railNavRef', `<nav class="rail-nav"> 绑定 ref="railNavRef"（实得 ${navRefAttr || '无'}）`)
+  const scrollDir = (navEl?.node?.props || []).find((p: any) =>
+    p.type === 7 && p.name === 'on' && (p.arg?.content ?? p.arg) === 'scroll')
+  const scrollModifiers: string[] = scrollDir?.modifiers?.map((m: any) => m?.content ?? m) ?? []
+  const scrollHandler = normExpr(scrollDir?.exp?.content ?? '')
+  yes(
+    Boolean(scrollDir) && scrollModifiers.includes('passive') && scrollHandler === 'onRailNavScroll',
+    `<nav class="rail-nav"> 绑定 @scroll.passive="onRailNavScroll"（实得 ${scrollHandler || '无'}）`,
+  )
+
+  yes(
+    /readRailNavScrollTop/.test(script) &&
+    /writeRailNavScrollTop/.test(script) &&
+    /from '@\/utils\/railRuntime'/.test(script),
+    'AppShell 从 @/utils/railRuntime 引入 readRailNavScrollTop / writeRailNavScrollTop',
+  )
+  yes(
+    /onMounted\(\(\) => \{[\s\S]*?readRailNavScrollTop\(\)[\s\S]*?railNavRef\.value\.scrollTop\s*=/.test(script),
+    'AppShell 在 onMounted 中同步恢复 railNavRef.value.scrollTop',
+  )
+  yes(
+    /onBeforeUnmount\(\(\) => \{[\s\S]*?authStore\.token[\s\S]*?writeRailNavScrollTop\(railNavRef\.value\.scrollTop\)/.test(script),
+    'AppShell 在 onBeforeUnmount 中受 authStore.token 守卫后写回 scrollTop',
+  )
+  yes(
+    /function onRailNavScroll\(\) \{[\s\S]*?authStore\.token[\s\S]*?writeRailNavScrollTop\(railNavRef\.value\.scrollTop\)/.test(script),
+    'AppShell 在 onRailNavScroll 中受 authStore.token 守卫后记录 scrollTop',
+  )
+
+  resetRailRuntime()
+  yes(readRailNavScrollTop() === 0, 'resetRailRuntime 后 readRailNavScrollTop 为 0')
+  writeRailNavScrollTop(245.5)
+  yes(readRailNavScrollTop() === 245.5, 'writeRailNavScrollTop 保留高分屏小数像素')
+  writeRailNavScrollTop(-10)
+  yes(readRailNavScrollTop() === 0, 'writeRailNavScrollTop 负值安全归一为 0')
+  writeRailNavScrollTop(Number.NaN)
+  yes(readRailNavScrollTop() === 0, 'writeRailNavScrollTop NaN 安全归一为 0')
+  writeRailNavScrollTop(Number.POSITIVE_INFINITY)
+  yes(readRailNavScrollTop() === 0, 'writeRailNavScrollTop Infinity 安全归一为 0')
+  writeRailNavScrollTop(120)
+  resetRailRuntime()
+  yes(readRailNavScrollTop() === 0, '再次 resetRailRuntime 后清零为 0')
 }
 
 console.log(`\n${pass + fails} 条断言：${pass} 通过 / ${fails} 失败`)

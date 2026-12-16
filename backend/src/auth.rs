@@ -488,19 +488,16 @@ pub async fn authorize_project_access(
     project: &ProjectRecord,
     required_role: ProjectRole,
 ) -> Result<ProjectAccess, ServerError> {
-    if project.is_disabled && !principal.is_super_admin() {
-        return Err(ServerError::forbidden(
-            "该项目已被禁用，仅超级管理员可访问",
-            "Project is disabled; only super administrators may access it",
-        ));
-    }
-
     match principal {
         AuthPrincipal::ProjectToken(token) => {
             if token.project_id != project.id {
+                return Err(ServerError::not_found("项目不存在", "Project not found"));
+            }
+
+            if project.is_disabled {
                 return Err(ServerError::forbidden(
-                    "项目令牌无权跨项目访问",
-                    "Project token cannot access a different project",
+                    "该项目已被禁用，仅超级管理员可访问",
+                    "Project is disabled; only super administrators may access it",
                 ));
             }
 
@@ -544,6 +541,12 @@ pub async fn authorize_project_access(
             .await?;
 
             if let Some(raw_role) = role_str {
+                if project.is_disabled {
+                    return Err(ServerError::forbidden(
+                        "该项目已被禁用，仅超级管理员可访问",
+                        "Project is disabled; only super administrators may access it",
+                    ));
+                }
                 let member_role = ProjectRole::from_str(&raw_role)?;
                 if member_role.has_at_least(required_role) {
                     return Ok(ProjectAccess {
@@ -560,7 +563,18 @@ pub async fn authorize_project_access(
                 ));
             }
 
-            if project.is_public && required_role == ProjectRole::Viewer {
+            if !project.is_public {
+                return Err(ServerError::not_found("项目不存在", "Project not found"));
+            }
+
+            if project.is_disabled {
+                return Err(ServerError::forbidden(
+                    "该项目已被禁用，仅超级管理员可访问",
+                    "Project is disabled; only super administrators may access it",
+                ));
+            }
+
+            if required_role == ProjectRole::Viewer {
                 return Ok(ProjectAccess {
                     project: project.clone(),
                     principal: principal.clone(),

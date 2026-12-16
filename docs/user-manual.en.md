@@ -223,6 +223,8 @@ The project setting "upstream fallback" can forward requests that hit no mock to
 - **Version diff**: `GET /api/v1/examples/{id}/versions/{base}/diff/{target}` returns `changes[]` (field/base/target) listing only the fields that differ; each row in the version history dialog has a "Compare" button that shows the left/right field differences.
 - **Optimistic locking**: `PUT /api/v1/examples/{id}` supports `If-Match: "<version>"` (also accepts `W/"..."`). The version number is the `latest_version_no` counter on the example row (the single source of truth since 0072; normally equal to the latest `ExampleVersion.version_no`); a mismatch returns 409 and reports the current version. Successful responses carry `ETag: "<new version>"`. Without `If-Match` the old behavior (last-write-wins) is preserved for existing callers.
 
+For creating, matching and debugging multi-protocol APIs (GraphQL / SSE / WebSocket / gRPC), see Chapter 24 (multi-protocol).
+
 ---
 
 ## 5. Match conditions (match-conditions)
@@ -652,12 +654,12 @@ The response body is a "template" with two modes:
   - When the **`$else` branch of `$switch` is not last**, every branch after it can never take effect (the engine returns
     immediately on `$else`) — the editor shows a warning (`unreachable_switch_branch`)
   ⚠️ When the body starts with `{` / `[` but is not valid JSON: after falling back to text-mode interpolation it is **still invalid JSON** → error (no more silent pass-through);
-  if the fallback result **is valid JSON** (e.g. `{"a": ${request.json.n}}` with an unquoted value), it is output normally.
+  if the fallback result **is valid JSON** (e.g. `{"a": ${request.body.n}}` with an unquoted value), it is output normally.
   But when **the template contains a directive key** (`$if` / `$set` / `$switch` / `$raw`, including typos and keys written with unicode escapes),
   it always errors: the fallback path is text interpolation, where directives are just normal keys and would **output the branch guarded by `$if` as-is**
   (guard defeated + silent wrong value) — far worse than an error.
   ⚠️ The check looks at **the template source**, not the render result: carrying a `$set`-like key in **request data**
-  (e.g. `{"payload": ${request.json.body}}` where the caller's payload happens to contain `$set`) **does not count**,
+  (e.g. `{"payload": ${request.body.payload}}` where the caller's payload happens to contain `$set`) **does not count**,
   and it is output normally — the response body is not re-parsed as a template by the platform.
 - **Text mode** (any other Content-Type): only `${...}` string interpolation is supported.
 
@@ -689,12 +691,11 @@ A template can access all request information directly:
 | `request.path` | The matched path (without the `/mock/{project code}` prefix) |
 | `request.headers['X-Xxx']` | Request headers; the key is case-insensitive |
 | `request.query.foo` | The `foo` in the query parameter `?foo=1` |
-| `request.body` | The request body **raw string** |
-| `request.json` | The request body parsed as a JSON object; `null` if parsing fails |
-| `request.body_json` | Alias of `request.json` (the two are equivalent) |
+| `request.body` | Request body (parsed JSON object; raw text for non-JSON; `null` when empty) |
+| `request.raw_body` | The request body **raw string** (always raw text whether JSON or not; `""` when empty) |
 | `request.form.foo` | Form field (`application/x-www-form-urlencoded`) |
-| `path_params.id` | Path parameter (when the API path is `/orders/{id}`) |
-| `request.client_ip` | Caller IP |
+| `request.path_params.id` | Path parameter (when the API path is `/orders/{id}`, equivalent to `path_params.id`) |
+| `request.client_ip` | Caller IP (`""` if unknown) |
 
 **Referencing request body fields in the response** (the most common business logic):
 
@@ -708,10 +709,10 @@ Template:
 
 ```json
 {
-  "echo_id": "${request.json.user.id}",
-  "echo_vip": "${request.json.user.vip}",
-  "amount":  "${request.json['amount']}",
-  "body_len": "${len(request.body)}"
+  "echo_id": "${request.body.user.id}",
+  "echo_vip": "${request.body.user.vip}",
+  "amount":  "${request.body['amount']}",
+  "body_len": "${len(request.raw_body)}"
 }
 ```
 
@@ -723,13 +724,13 @@ Template:
 
 Key points:
 
-- The dotted form `${request.json.user.id}` and the index form `${request.json['user']['id']}` are equivalent. When a key contains `-`, spaces or other special characters,
+- The dotted form `${request.body.user.id}` and the index form `${request.body['user']['id']}` are equivalent. When a key contains `-`, spaces or other special characters,
   you must use indexing.
-- `request.json` is `null` when parsing fails. Taking a subfield of `null` reports "variable undefined". Use `default()` as a fallback for missing fields.
-- **Missing-field tolerance**: `${default(request.json.num, 3)}` returns 3 when num is missing
+- `request.body` is `null` when the request body is empty, and a raw string for non-JSON payloads. Taking a subfield of `null` or a string reports "variable undefined". Use `default()` as a fallback for missing fields.
+- **Missing-field tolerance**: `${default(request.body.num, 3)}` returns 3 when num is missing
   (`default()` works for "object exists but the field is missing")
 - ✅ **Field names that collide with dict methods (`items` / `keys` / `values` / `get` …)**: both the dot and index forms **read the field value**
-  (the field wins, since 2026-10-16): `request.json.items` and `request.json['items']` are equivalent.
+  (the field wins, since 2026-10-16): `request.body.items` and `request.body['items']` are equivalent.
   Only keys containing `-`, spaces or other special characters **must** use indexing.
   (This line used to say "the dotted form returns the method object… use brackets" — that described the pre-fix behavior and is outdated.)
 - ⚠️ **The boundary of `default()`: it covers "field missing", not "the namespace does not exist at all".**
@@ -802,13 +803,13 @@ Key points:
 
   ```json
   {"status": "paid", "pay_time": "${now_iso()}",
-   "$if": "request.json.invoice == true", "$then": {"invoice": {"url": "u"}}}
+   "$if": "request.body.invoice == true", "$then": {"invoice": {"url": "u"}}}
   ```
 
   To keep those fields, write them into both branches separately (`$if` must be the whole object):
 
   ```json
-  {"$if": "request.json.invoice == true",
+  {"$if": "request.body.invoice == true",
    "$then": {"status": "paid", "pay_time": "${now_iso()}", "invoice": {"url": "u"}},
    "$else": {"status": "paid", "pay_time": "${now_iso()}"}}
   ```
@@ -898,7 +899,7 @@ Inside `${...}` and in `$if` condition values you write **Python expressions**, 
 **Iterating an array** (`as` gives the element a variable name) — the request body is `{"skus": [{"name": "A"}, {"name": "B"}]}`:
 
 ```json
-{"items": ["${repeat(request.json.skus, as='s')}", {"name": "${s.name}", "seq": "${index1}"}]}
+{"items": ["${repeat(request.body.skus, as='s')}", {"name": "${s.name}", "seq": "${index1}"}]}
 ```
 
 **Output**:
@@ -1954,16 +1955,13 @@ not the platform UI. So "sometimes an image appears, sometimes only a link" depe
 
 | Item | Default | Adjustable range |
 |------|------|---------|
-| Single file size | 10MB | 1 ~ 11MB |
+| Single file size | 10MB | 1 ~ 32MB |
 | Project quota | 200MB | 1 ~ 10240MB |
 | Files per request | 10 | 1 ~ 50 |
 
-- **The single-file hard cap is 11MB, not 12**: content is stored base64 in MySQL's MEDIUMTEXT, and a single row is limited
-  to 16777215 bytes; a 12MB file encodes to exactly 16777216 bytes, one byte over and it cannot be inserted.
-  This limit is computed; changing it to "12 is tidier" would make uploads at the maximum size always fail.
-- **The quota counts raw bytes, deduplicated per physical object within the project**: uploading the exact same file content multiple times in the same project reuses one underlying storage object via SHA-256 and counts toward the project quota only once (different projects are still metered independently). When the asset backend is database (`db`), bytes are stored as base64, so actual DB usage is about ×1.33. Next to the
-  "used X / limit Y" line on the asset library page there is a ⓘ icon, and **hovering it** shows this note;
-  factor it into ×1.33 when planning database and backup capacity as well.
+- **Single-file ceiling up to 32MB**: backed by PostgreSQL `BYTEA` and the `32 MiB` upload body limit (supporting `db`, `local`, and `s3` backends).
+- **The quota counts raw bytes, deduplicated per physical object within the project**: uploading the exact same file content multiple times in the same project reuses one underlying storage object via SHA-256 and counts toward the project quota only once (different projects are still metered independently). Next to the
+  "used X / limit Y" line on the asset library page there is a ⓘ icon, and **hovering it** shows this note.
 - **Pre-check instant upload**: before transferring file bytes on the asset library page, the browser computes the file's SHA-256 hash and calls the pre-check endpoint; if an uploaded asset with the same content and size already exists in a project you are authorized to access, the server links the existing storage object directly and skips sending the file body.
 - **Files per request is an API-layer limit**: dropping several files on the asset library page uploads them one by one, serially, one file per request,
   so this item is usually not hit from the page.
@@ -2576,7 +2574,7 @@ Home-grown Chinese methods (the ones most used in templates, 34):
 | Function | Description | Example call | Example output |
 |------|------|---------|---------|
 | `json_dumps(obj, ensure_ascii=False)` | Object → JSON string | `${json_dumps({'a':1})}` | `'{"a":1}'` |
-| `json_parse(text)` | JSON string → object | `${json_parse(request.body).x}` | Reads a field from body |
+| `json_parse(text)` | JSON string → object | `${json_parse(request.raw_body).x}` | Reads a field from `raw_body` |
 | `default(value, fallback)` | Fallback for empty values | `${default(request.query.x, 'N/A')}` | `"N/A"` |
 | `len(x)` | Length | `${len([1,2,3])}` | `3` |
 | `range(start, stop, step=1)` | Integer sequence | `${range(1, 5)}` | `[1,2,3,4]` |
@@ -2589,7 +2587,7 @@ Home-grown Chinese methods (the ones most used in templates, 34):
 The panel has 15 entries, and they are all about **reading values**: the context the request itself carries. This chapter does not repeat each one;
 the full list is in the “Context variables” tab, and the semantics are in **§7.2 Request context**:
 
-- `request.*` (method / path / client_ip / headers / query / body / json / body_json / form)
+- `request.*` (method / path / client_ip / headers / query / path_params / body / raw_body / form)
 - `path.x` / `path_params.x` (path parameters)
 - `vars.interface.x` (API-level: variables of this API) / `vars.global.x` (project-level variables) / `vars.<custom>.x` (custom namespace, boundaries in the `default()` note in §7.2)
 - `upstream.api[<id>].body.x` / `upstream.example[<id>].body.x` (upstream response snapshot, see §7.9b)
@@ -2670,14 +2668,14 @@ When you click “Try It” to open the drawer, the platform **automatically pre
 - **body**: composed in two layers.
   1. **Match-condition fill**: `match_body` conditions are expanded along their nested paths, values are type-restored.
      A condition value `"true"` is filled back as boolean `true`, `"5"` as number `5`. Matching compares stringified values, so both forms match.
-  2. **Template-reference generation**: scans `request.json.*` references in the template and generates suggested values:
-     - `default(request.json.num, 3)` → use the default value `3` directly (most accurate)
-     - `${repeat(request.json.num)}` → generate the number `3` (repeat-count semantics)
-     - `${repeat(request.json.items, as='it')}` → generate the array `[1, 2, 3]`
+  2. **Template-reference generation**: scans `request.body.*` references in the template and generates suggested values:
+     - `default(request.body.num, 3)` → use the default value `3` directly (most accurate)
+     - `${repeat(request.body.num)}` → generate the number `3` (repeat-count semantics)
+     - `${repeat(request.body.items, as='it')}` → generate the array `[1, 2, 3]`
      - everything else is guessed from the field name: `page`→`1`, `num/count/total`→`3`,
        `size/limit`→`10`, `*id`→`"1"`, `name/user`→`"demo"`
 
-For example, if the template is `["${repeat(request.json.num)}", {"i": "${index}"}]` and the match conditions include header `num` equals 1.
+For example, if the template is `["${repeat(request.body.num)}", {"i": "${index}"}]` and the match conditions include header `num` equals 1.
 Opening Try It prefills: method and path ready, header carries `num=1`, body is `{"num": 3}`.
 Click “Send test request” to verify.
 
@@ -2720,6 +2718,8 @@ After “Send test request” returns, there are two icon buttons to the right o
 | Trash can | Clears this result |
 
 Previously “jump to the matched API” only reached the API and you had to find the template yourself; now it is one step.
+
+For multi-protocol debugging (GraphQL / SSE / WebSocket / gRPC), see Chapter 24 (multi-protocol).
 
 ---
 
@@ -2937,7 +2937,7 @@ Environment-variable fallback: `SIMMOCK_OUTBOUND_ALLOW_PRIVATE` / `SIMMOCK_OUTBO
 
 ### 13.2 SQLite local file path restriction (sqlite-local-path)
 
-A SQLite datasource’s `database_name` is a local file path on the server. To constrain it, set “SQLite data directory” under Settings → “Outbound security” (or `SIMMOCK_SQLITE_DATA_DIR`); SQLite files must reside inside that directory or execution is refused. **Empty means unrestricted** (logs a warning only).
+A SQLite datasource’s `database_name` is a local file path on the server. On the server, **leaving this empty disables file-backed SQLite by default** (only `:memory:` is permitted). To enable file-backed SQLite, set “SQLite data directory” under Settings → “Outbound security” to an existing absolute directory; SQLite files must resolve inside that directory (with symlink-escape rejection) or execution is refused.
 
 ### 13.3 Asset-library external links (asset-external-links)
 
@@ -3027,14 +3027,13 @@ Passers-by do not see “Project settings” in the sidebar; opening it via a di
 - **Global response headers**: project-level default response headers for every template; a template header of the same name overrides it, see §6.
   When an ordinary member imports a project package, these headers are not overwritten (the import summary shows a warning);
   only the project owner or a project administrator can change them.
-- **Upstream fallback**: when enabled, requests that match no API are forwarded to the upstream address, governed by the unified policy under Settings → “Outbound security”; configure the timeout in seconds. Whether misses are recorded is controlled by the “Record misses” toggle, see §4.5.
+- **Upstream fallback**: when enabled, requests that match no API are forwarded to the upstream address, governed by the unified policy under Settings → “Outbound security”; configure the timeout in seconds (1–30s). The proxy strips sensitive forwarding headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-Mock-Token`), disables auto-redirects, and enforces a 5-hop passthrough loop limit. Whether misses are recorded is controlled by the “Record misses” toggle, see §4.5.
 - **CORS origins**: one full origin per line (e.g. `https://app.example.com`, `http://localhost:3000`),
   applies only to public `/mock/*` endpoints; leave it empty to disable. Browser preflight (OPTIONS) is answered by the platform with 204,
   **is not written to the call log and does not take part in API matching**; normal responses automatically add `Access-Control-Allow-Origin` and
   `Access-Control-Expose-Headers` (exposing the X-Mock-* debug headers). `*` is not supported: mock endpoints are public and unauthenticated,
   so a wildcard origin would expose responses to any site. CORS affects browser reads only and does not change mock matching or authorization semantics.
-- **Enable / delete project**: the danger zone. A disabled project is inaccessible; deletion cascades to APIs, templates, tokens and more,
-  and a full snapshot goes to the audit log, from which an administrator can restore the project (see §18.4).
+- **Enable / public & delete project**: the danger zone. Changing `is_public` or `is_disabled` is restricted to the project Owner or a platform super administrator; disabled projects are inaccessible and non-member access to private projects consistently returns `404`. Deletion cascades to APIs, templates, tokens and cleans up associated asset/comment storage objects; an encrypted snapshot goes to the audit log, from which an administrator can restore the project (see §18.4).
 
 **Datasources**: the list shows two source kinds, **System** and **Project**. A system data source is created by an administrator
 as a system preset and granted to the project; it appears here automatically after the grant. Its connection settings and password
@@ -3164,34 +3163,35 @@ re-serializing the package's JSON, so CJK text and escapes are not undercounted)
 
 ### 18.2 What is recorded (audit-fields)
 
-Actions are `create`, `update` and `delete`. A rollback records one `rollback`; a restore records one `update`.
-Resources are `project`, `api`, `example`, `directory` and member. A member transfer records `project/update`.
+Actions include `create`, `update`, and `delete` (namespaced by resource such as `api.update`, `environment.delete`). A template rollback records `example.rollback`; an audit restore records `{resource}.restore`.
+Resources include `project`, `api`, `example`, `directory`, `environment`, and member. A member transfer records `project.update`.
 
-Write points: project create, update, delete. API create, update, delete. Response template create, update, delete, rollback. Directory create, update, delete. Member add, remove, transfer.
+Write points: project create, update, delete. API create, update, delete. Response template create, update, delete, rollback. Directory create, update, delete. Environment create, update, delete. Member add, remove, transfer.
 They commit in the same transaction as the business write — either both persist or neither does.
 
-Fields: a snapshot of the actor's username, which survives account deletion. A snapshot of the resource name. Before and after JSON snapshots — none before a create, none after a delete.
+Fields: a snapshot of the actor's username, which survives account deletion. A snapshot of the resource name. Before and after JSON snapshots (`snapshot_before` / `snapshot_after`) — none before a create, none after a delete.
+Environment snapshots store only sanitized non-secret variables and the list of secret variable names (`secret_keys`); **secret values and ciphertexts are never written into audit logs**.
 After a project is deleted the audit entry's project link is nulled but the record itself stays. After a user is deleted the actor link is nulled but the username remains.
 Expired records can be cleaned by administrators only; project-deletion and member-deletion records are kept forever.
 
 ### 18.3 Who can see it, and how to query (audit-access)
 
-- Per-project audit (project settings → Change history): requires a **writable membership** (viewers and public-project guests are refused). The only filters are resource type, action and the query box.
-- Global audit (left rail → Audit log): open to any signed-in user, but shows only projects **you created or joined as a writable member**;
-  public projects are not automatically visible (viewers and non-members see nothing, so the audit feed cannot bypass project-detail redaction).
-  Administrators see everything (including leftover records of deleted projects). There is one extra filter, a project dropdown; resource types include project, API, template, directory and member,
-  actions include create, update and delete, plus the query box.
+- Per-project audit (project settings → Change history): requires project **Admin+** access (viewers, regular members, and public-project guests are refused). The page filters support resource type (project, API, response template, directory, environment, member, etc.) and action (`create` / `update` / `delete` / `restore` / `rollback`); queries return lightweight metadata summaries by default and lazily fetch full snapshots on row expansion (`?include_snapshots=true` also supported), alongside exact action names (such as `api.update`), time range (`since`/`until`), and metadata keyword filtering.
+- Global audit (left rail → Audit log): platform super administrators see all projects (including leftover records of deleted projects). Expired audit logs are automatically purged in batches according to `audit_log_retention_days` (default 90 days) or manually purged via `DELETE /api/audit-logs/expired`.
 
 ### 18.4 Restore (audit-restore)
 
-Updates and deletions of APIs, templates and directories can be restored, and so can a **deleted project** (a snapshot is required). Restoring a project is administrator-only (the whole project is written back from the audit log); creates and members cannot be restored.
-The button sits next to each row's expanded diff view (AuditDiff) and requires member write permission. Restoring writes the snapshot back and records a new `update`.
-A mistaken restore can be restored back.
+Updates, deletions, rollbacks, and prior restores of APIs (`api`), response templates (`example`), directories (`directory`), environments (`environment`), and projects (`project`) can all be restored when an intact encrypted pre-change snapshot is present; creates (`*.create`), member entries, and legacy `[REDACTED]` rows without raw snapshots cannot be restored.
+
+- **Permissions**: restoring `api`, `example`, `directory`, `environment`, or `project.update` requires a signed-in user with project **Admin+** role (Owner or super administrator required when changing `is_public`/`is_disabled`; project tokens are rejected); global restore endpoints and restoring a deleted project (`project.delete`) are restricted to platform super administrators.
+- **Cascades and missing parents**: `api.delete` snapshots capture cascaded response templates so restoring a deleted API also restores its templates; if an API's or directory's original parent directory no longer exists, the resource is restored to the project root with a bilingual warning; restoring a deleted project recreates the base project configuration and emits a warning about cascaded child resources.
+- **Environment secret safety**: restoring `environment.update` preserves existing encrypted secret values for keys still declared as secret; restoring `environment.delete` or any secret key that is currently unset emits a bilingual warning reminding you to re-enter the missing secret values in environment settings.
+- **Undo a mistaken restore**: every restore writes back the snapshot and records a new `{resource}.restore` entry (with both before and after snapshots for updates), so a mistaken restore can be restored back.
 
 ⚠️ **Oversized content never enters snapshots, so that revision cannot be restored** (since 2026-10-08). When a single field exceeds
-**256 KiB**, the audit entry records only a "truncated" marker (stating the original size) and **stores no body** —
+**256 KiB**, the audit entry records only a "truncated" marker (stating the original size and recording `__truncated_fields__`) and **stores no body** —
 otherwise one giant response could blow up the audit table (we have seen a single 15.3 MB record take 96% of the whole table).
-Clicking restore in that case is refused explicitly and tells you which field was truncated; it **never** writes back half the content.
+Truncated entries cannot be restored; calling restore is refused explicitly with the truncated field names and **never** writes back half the content.
 Configuration fields (name, path, status code, match conditions, request headers and so on) are always kept in full and are unaffected.
 
 In the diff view, long before/after text and JSON are also code boxes with line numbers and folding, and the two columns line up by construction. See §7.10.
@@ -3667,3 +3667,112 @@ When the assistant generates or updates a data bank operation, the result is ech
 - **A blocked single create opens directly**: when a single new record is hidden behind pagination or filters (not on the current page), and the drawer is visible, the project is writable and there is no unsaved form, the record's edit dialog opens directly for you to confirm.
 - **Boundaries of batches and updates**: batch create/update only refreshes the list and highlights records hit on the current page; it never opens dialogs one by one. An update likewise only refreshes and highlights; nothing opens automatically when the project is read-only or an unsaved form exists; events from other projects never refresh the current project's list.
 - **Task copy is split under sub-headings**: the task summary and step notes are split into blocks under sub-headings, and multi-step numbered lists are rendered as separate paragraphs; single line breaks are shown as line breaks, so long SQL and notes do not squash into one lump.
+
+---
+
+## 24. Multi-protocol support (multi-protocol)
+
+Besides HTTP, the workbench also supports GraphQL, SSE, WebSocket and gRPC APIs. APIs, response templates and call logs are still organized per project; this chapter explains the configuration and differences of each protocol.
+
+### 24.1 Protocol types and creation (protocol-types)
+
+An API supports 5 protocols:
+
+| Protocol | Badge | Default method | Allowed methods | Path placeholder |
+|---|---|---|---|---|
+| HTTP | Method name (e.g. `GET`) | `GET` | GET / POST / PUT / DELETE / PATCH / HEAD / OPTIONS | `/api/path` |
+| GraphQL | `GQL` | `POST` | POST / GET | `/graphql` |
+| SSE | `SSE` | `GET` | GET / POST | `/events/stream` |
+| WebSocket | `WS` | `GET` | GET only (locked) | `/ws/chat` |
+| gRPC | `gRPC` | `POST` | POST only (locked) | `pkg.Service/Method` |
+
+- Click new API on the directory tree toolbar and choose the protocol, name and path in the dialog; the protocol dropdown also sits at the top of "API details", and switching prompts for confirmation (it resets the request method and keeps the existing response content).
+- The request method of WebSocket and gRPC is fixed by the protocol; the dropdown shows "The request method is fixed for this protocol".
+- Directory tree search supports `protocol:` filters: `protocol:graphql`, `protocol:sse`, `protocol:ws`, `protocol:grpc` (also `protocol:websocket`, `protocol:gql`, `protocol:http`); they can be combined with `method:` and plain keywords.
+- The call log list adds a protocol filter in the expanded filter area, and the method column uses the unified protocol badge so protocols such as `GQL`, `WS` and `gRPC` show their short names. The request line in the log detail drawer also shows the protocol badge; hover to see "protocol · method path".
+
+### 24.2 GraphQL matching and responses (graphql-mock)
+
+A GraphQL API is handled as an HTTP request, defaults to the path `/graphql`, and supports `POST` (JSON body with `query`, `operationName` and `variables`) and `GET` (the same `query`, `operationName` and `variables` query parameters, with `variables` as a JSON string).
+
+Match conditions can use:
+
+- `operationName`: fill in "operationName" in the match helper, or use `operationName` / `operation_name` / `$.operationName` / `jsonpath:$.operationName` directly as the condition key; besides equality it supports `exists` / `absent` operators.
+- `variables`: add a variable in the match helper to generate a `jsonpath:$.variables.<name>` condition (the `$.variables.<name>` and `variables.<name>` forms are also accepted); values support equality, contains, regex and other operators.
+- Example GraphQL request body:
+
+```json
+{
+  "query": "query GetUser($id: ID!) { user(id: $id) { id name } }",
+  "operationName": "GetUser",
+  "variables": { "id": "u-1" }
+}
+```
+
+- The default blank structure of a response template is `{"data":{},"errors":[]}`; GraphQL business errors still return HTTP 200 and are described in the response body's `errors` array, while HTTP status codes describe transport-level errors.
+- The response template format is fixed to JSON: the editor shows a read-only `JSON` format badge and does not offer XML / HTML / Text / asset format switching.
+- The "Try It" drawer provides a GraphQL request builder: enter Query, Variables (must be a valid JSON object) and Operation name separately; `POST` sends an `application/json` body, while `GET` writes Query, Operation name and variables into URL query parameters.
+
+### 24.3 SSE event streams (sse-mock)
+
+An SSE API uses `text/event-stream` and can configure a list of event frames (`sse_events`) in the response template:
+
+| Field | Description |
+|---|---|
+| `event` | Event name; defaults to `message` when empty |
+| `id` | Optional event ID |
+| `delay_ms` | Delay in milliseconds before sending the frame, range `0 ~ 30000 ms` |
+| `data` | Frame payload; template variables are supported, and multi-line text is split into multiple `data:` lines |
+
+- A frame's wire format looks like:
+
+```text
+id: 1
+event: message
+data: hello
+
+event: done
+data: [DONE]
+```
+
+- The editor provides "Add frame", "Add blank frame" and "Add done frame", and previews the wire format live below the response body; a `delay_ms` above `30000 ms` shows "Delay exceeds 30000 ms and may trigger a server timeout".
+- The SSE mode of the "Try It" drawer reads event frames incrementally with `Accept: text/event-stream` and displays them one by one; you can stop at any time. At most the latest 500 frames are kept, with a truncation notice beyond that.
+
+### 24.4 WebSocket bidirectional rules (websocket-mock)
+
+A WebSocket API always uses `GET` and handshakes with 101. The response template describes on-connect pushes, message replies and interval pushes through `ws_rules`:
+
+```json
+{
+  "on_connect": [{ "frame_type": "text", "payload": "welcome" }],
+  "on_message": [
+    {
+      "match_operator": "equalTo",
+      "match_value": "ping",
+      "reply_delay_ms": 0,
+      "replies": [{ "frame_type": "text", "payload": "pong" }]
+    }
+  ],
+  "interval_push": { "enabled": false, "interval_ms": 1000, "frame_type": "text", "payload": "tick" }
+}
+```
+
+- Handshake subprotocol: set `Sec-WebSocket-Protocol` in match conditions or handshake response headers (match condition keys are case-insensitive); when it matches, the server writes the selected subprotocol back in the handshake response.
+- The handshake status is fixed to `101 Switching Protocols`: the editor locks the status input to `101`, and template-level delay does not apply to the WebSocket handshake; frame-level delays are controlled only by `reply_delay_ms` and `interval_ms` inside the rules.
+- `on_connect`: frames pushed immediately after connecting; `on_message`: matches inbound messages by match operator and value and replies after `reply_delay_ms` (`0 ~ 30000 ms`); multiple rules and multiple reply frames are supported, and the move up / move down buttons in the rule card header reorder rule matching.
+- `interval_push`: once enabled, pushes periodically at `interval_ms` (`10 ~ 30000 ms`), supporting both text and `base64:` binary frames.
+- Frame types are text and binary; a binary frame's `payload` is validated live in the editor for the `base64:` prefix and valid Base64 content, and invalid content shows an error below the frame.
+- The "Try It" drawer can connect to `ws://` / `wss://` URLs, send text or `base64:` binary frames and show the send/receive log; because native browser WebSocket cannot set custom handshake headers, only the subprotocol input can set `Sec-WebSocket-Protocol`, and the UI shows a notice about this limit.
+
+### 24.5 gRPC configuration and command export (grpc-mock)
+
+- In "API details → gRPC configuration", choose a `.proto` asset of the project (upload the `.proto` file in the asset library first), fill in `service` (e.g. `chat.ChatService`), `method_name` (e.g. `StreamChat`) and `call_type` (`unary` / `server_streaming` / `client_streaming` / `bidi_streaming`). "Allow server reflection" currently only persists interface configuration; the gateway does not serve live gRPC Server Reflection yet, so pass a local `.proto` file with `-proto` when debugging. Clicking "Sync path" sets the API path to `service/method`.
+- Response templates control gRPC status through response headers: `grpc-status` (`0` means success) and `grpc-message`; the editor provides a "Quick add gRPC response headers" button.
+- The response template format is fixed to ProtoJSON (shown as a read-only `ProtoJSON` badge): the response body is encoded via the Proto3 JSON mapping into native Protobuf binary frames; use Base64 strings for `.proto` `bytes` fields, and JSON arrays for Server / Bidi streaming to send frame by frame.
+- Browsers cannot send native HTTP/2 gRPC frames directly; the "Try It" drawer shows a configuration summary and a copyable `grpcurl` command:
+
+```bash
+grpcurl -plaintext -H 'x-simmock-project: demo' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'
+```
+
+- "Copy grpcurl command" generates the command from the current `service` / `method_name` and API address, automatically adding the project routing header `-H 'x-simmock-project: <code>'` and `-d '{}'`; when no host can be parsed from the address it falls back to `127.0.0.1:8000`, and when no configuration is filled it falls back to `pkg.Service/Method`. The command routes through `x-simmock-project` only; live reflection is not enabled by the gateway yet, so specify a local `.proto` file with `-proto <file.proto>`.

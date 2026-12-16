@@ -96,7 +96,7 @@ let bankVars: BankVarMeta[] = []
  *  所以是独立入参见 setCompletionCaptureVars，不跟 bankVars 混。 */
 let interfaceCaps: string[] = []
 /** 补全要服务的项目 id。模块级：provider 拿不到实例 prop，项目上下文经这里进来。 */
-let currentProjectId = 0
+let currentProjectId = ''
 /** 请求序号：快速连切项目时，晚发先至的旧响应必须被丢弃（见 refreshCompletionVars）。 */
 let bankVarsSeq = 0
 /* 缓存失效版本：未挂载编辑器期间变量被改或期间失效时标记陈旧，重新挂载时必同步。 */
@@ -132,9 +132,10 @@ const REQUEST_PROPS = [
   { label: 'path', detailKey: 'tplProvider.propPath' },
   { label: 'headers', detailKey: 'tplProvider.propHeaders' },
   { label: 'query', detailKey: 'tplProvider.propQuery' },
+  { label: 'path_params', detailKey: 'tplProvider.propPathParams' },
   { label: 'body', detailKey: 'tplProvider.propBody' },
-  // ⚠️ **没有 `request.path_params`**：路径参数是**顶层**的 `path.x` / `path_params.x`
-  // （`_RequestNs` 上没有这个属性），补出来必然报变量未定义。
+  { label: 'raw_body', detailKey: 'tplProvider.propRawBody' },
+  { label: 'form', detailKey: 'tplProvider.propForm' },
   { label: 'client_ip', detailKey: 'tplProvider.propClientIp' },
 ]
 
@@ -218,8 +219,8 @@ function seedKindToMonaco(kind: SeedKind): MonacoType.languages.CompletionItemKi
  * 缓存恰恰是唯一能告诉你「这份数据是否还有人认」的东西；只看槽会让
  * 「CRUD 失效缓存 → 同项目重新挂载」拿不到新名单（F2 要修的那件事）。
  */
-export function setCompletionProject(projectId: number): void {
-  const pid = projectId || 0
+export function setCompletionProject(projectId: string): void {
+  const pid = projectId || ''
   const changed = pid !== currentProjectId
   currentProjectId = pid
   if (changed) {
@@ -255,7 +256,7 @@ export async function refreshCompletionVars(force = false): Promise<void> {
   // 93 的响应可能最后才到，不丢就会把 bankVars 长期停在错误项目上）。
   const seq = ++bankVarsSeq
   const invAtCall = bankVarsInvSeq
-  const pid = currentProjectId || 0
+  const pid = currentProjectId || ''
   if (!pid) {
     bankVars = []
     bankVarsStale = false
@@ -281,7 +282,7 @@ export function disposeTplCompletion(): void {
   _functionsPromise = null
   bankVars = []
   bankVarsStale = false
-  currentProjectId = 0
+  currentProjectId = ''
 }
 
 // ---------------------------------------------------------------------------

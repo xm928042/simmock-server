@@ -10,7 +10,9 @@ pub mod gateway;
 pub mod http_app;
 pub mod logging;
 pub mod routers;
+pub mod settings_registry;
 pub mod state;
+pub mod storage;
 
 pub use audit::{record_audit_log, AuditActorType, AuditLogEntry};
 pub use auth::{

@@ -16,14 +16,9 @@ export const PAGE_LABEL_KEYS: Readonly<Record<string, string>> = {
   'workbench-home': 'shell.nav.workbench',
   'workbench-api': 'aiAssistant.pageApiDetail',
   'workbench-vars': 'shell.nav.vars',
-  'workbench-environments': 'shell.nav.environments',
-  'workbench-scenarios': 'shell.nav.scenarios',
-  'workbench-load-reports': 'shell.nav.loadReports',
   'workbench-assets': 'shell.nav.assets',
   'workbench-logs': 'shell.nav.logs',
   'workbench-stats': 'shell.nav.stats',
-  'ai-workflow': 'shell.nav.aiWorkflow',
-  'workbench-ai-workflow': 'shell.nav.aiWorkflow',
 }
 
 /** 路由名 → i18n 键；未知路由返回 null（调用方据此隐藏页面标签）。 */

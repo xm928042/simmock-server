@@ -26,7 +26,7 @@ export function bankOpApplyFailureReason(
 
 export interface BankOpFormSnapshot {
   name?: string | null
-  datasource_id?: number | null
+  datasource_id?: string | null
   sql_text?: string | null
   timeout_ms?: number | null
   max_rows?: number | null
@@ -69,7 +69,7 @@ export interface BankOpDraftApplyPlan {
   focusCapture: boolean
   conflictNames: string[]
   invalidNames: string[]
-  datasourceId?: number
+  datasourceId?: string
 }
 
 const SCALAR_FIELDS = ['name', 'datasource_id', 'sql_text', 'timeout_ms', 'max_rows', 'description'] as const
@@ -103,7 +103,7 @@ export function bankOpPrefillPayload(value: unknown): BankOpPrefillFields {
   const rules = Array.isArray(f.capture_rules) ? f.capture_rules : []
   return {
     name: typeof f.name === 'string' ? f.name : '',
-    datasource_id: typeof f.datasource_id === 'number' ? f.datasource_id : 0,
+    datasource_id: typeof f.datasource_id === 'string' ? f.datasource_id : '',
     sql_text: typeof f.sql_text === 'string' ? f.sql_text : '',
     timeout_ms: typeof f.timeout_ms === 'number' ? f.timeout_ms : 0,
     max_rows: typeof f.max_rows === 'number' ? f.max_rows : 0,

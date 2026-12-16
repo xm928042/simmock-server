@@ -230,6 +230,8 @@ Headers 里只保留自定义头，预览仍会带上这些自动头（真跑时
 - **版本 diff**：`GET /api/v1/examples/{id}/versions/{base}/diff/{target}` 返回 `changes[]`（field/base/target），只列有差异字段；前端历史版本弹窗每行有「对比」按钮，展示左右字段差异。
 - **乐观锁**：`PUT /api/v1/examples/{id}` 支持 `If-Match: "<版本号>"`（也接受 `W/"..."`）。版本号取 example 行上的 `latest_version_no` 计数器（0072 起为唯一真源，正常与最新 `ExampleVersion.version_no` 相等）；不匹配返回 409 并提示当前版本。成功响应带 `ETag: "<新版本号>"`。不传 `If-Match` 时保持旧行为（last-write-wins），兼容存量调用。
 
+多协议接口（GraphQL / SSE / WebSocket / gRPC）的创建、匹配与调试见第 24 章（multi-protocol）。
+
 ---
 
 ## 5. 匹配条件（match-conditions）
@@ -654,12 +656,12 @@ username=alice&password=123
   - **`$switch` 的 `$else` 分支不是最后一个**时，它后面的分支永远不会生效（引擎遇到
     `$else` 立刻返回）—— 编辑器校验给 warning（`unreachable_switch_branch`）
   ⚠️ body 以 `{` / `[` 开头但不是合法 JSON 时：回退文本模式插值后**仍是非法 JSON** → 报错（不再静默原样发出）；
-  回退后是**合法 JSON**（如 `{"a": ${request.json.n}}` 这种值位置没引号的写法）→ 正常输出。
+  回退后是**合法 JSON**（如 `{"a": ${request.body.n}}` 这种值位置没引号的写法）→ 正常输出。
   但**模板里写了指令键**（`$if` / `$set` / `$switch` / `$raw`，含笔误写法，含用 unicode 转义
   写出来的键名）时一律报错：回退走的是文本插值，指令在那边只是普通键，会**把 `$if` 守着的分支
   原样输出**（守卫失效 + 静默错值）—— 这比报错坏得多。
   ⚠️ 判据看的是**模板原文**里有没有指令键，不是渲染结果：**请求数据**里带 `$set` 这类键
-  （例如 `{"payload": ${request.json.body}}` 而调用方 payload 里恰好有 `$set`）**不算**，
+  （例如 `{"payload": ${request.body.payload}}` 而调用方 payload 里恰好有 `$set`）**不算**，
   照常输出 —— 响应体不会被平台二次当模板解析。
 - **文本模式**（其它 Content-Type）：只支持 `${...}` 字符串插值。
 
@@ -700,12 +702,11 @@ username=alice&password=123
 | `request.path` | 命中的路径（不含 `/mock/{项目码}` 前缀） |
 | `request.headers['X-Xxx']` | 请求头；key 大小写不敏感 |
 | `request.query.foo` | 查询参数 `?foo=1` 里的 `foo` |
-| `request.body` | 请求体**原始字符串** |
-| `request.json` | 请求体解析成的 JSON 对象；解析失败为 `null` |
-| `request.body_json` | `request.json` 的别名（二者等价） |
+| `request.body` | 请求体（JSON 自动解析为对象，非 JSON 为原始文本，空为 `null`） |
+| `request.raw_body` | 请求体**原始字符串**（无论是否 JSON 始终保留原文，空为 `""`） |
 | `request.form.foo` | 表单字段（`application/x-www-form-urlencoded`） |
-| `path_params.id` | 路径参数（接口 path 为 `/orders/{id}` 时） |
-| `request.client_ip` | 调用方 IP |
+| `request.path_params.id` | 路径参数（接口 path 为 `/orders/{id}` 时，等价于 `path_params.id`） |
+| `request.client_ip` | 调用方 IP（未知时为空串 `""`） |
 
 **在响应里引用请求体字段**（业务逻辑最常用）：
 
@@ -719,10 +720,10 @@ username=alice&password=123
 
 ```json
 {
-  "echo_id": "${request.json.user.id}",
-  "echo_vip": "${request.json.user.vip}",
-  "amount":  "${request.json['amount']}",
-  "body_len": "${len(request.body)}"
+  "echo_id": "${request.body.user.id}",
+  "echo_vip": "${request.body.user.vip}",
+  "amount":  "${request.body['amount']}",
+  "body_len": "${len(request.raw_body)}"
 }
 ```
 
@@ -734,13 +735,13 @@ username=alice&password=123
 
 要点：
 
-- 点号写法 `${request.json.user.id}` 与下标写法 `${request.json['user']['id']}` 等价。key 含 `-`、空格等特殊字符时，
+- 点号写法 `${request.body.user.id}` 与下标写法 `${request.body['user']['id']}` 等价。key 含 `-`、空格等特殊字符时，
   必须用下标。
-- `request.json` 解析失败时为 `null`。对 `null` 取子字段会报“变量未定义”。缺字段时用 `default()` 兜底。
-- **字段缺失容错**：`${default(request.json.num, 3)}` 在 num 缺失时返回 3
+- `request.body` 在请求体为空时为 `null`，非 JSON 时为原始字符串。对 `null` 或字符串取子字段会报“变量未定义”。缺字段时用 `default()` 兜底。
+- **字段缺失容错**：`${default(request.body.num, 3)}` 在 num 缺失时返回 3
   （`default()` 对「对象存在但字段缺失」生效）
 - ✅ **字段名与字典方法同名（`items` / `keys` / `values` / `get` …）**：点号与下标**都能取到字段值**
-  （字段优先，2026-10-16 起）：`request.json.items` 与 `request.json['items']` 等价。
+  （字段优先，2026-10-16 起）：`request.body.items` 与 `request.body['items']` 等价。
   只有 key 含 `-`、空格等特殊字符时才**必须**用下标。
   （本行原写「点号写法会拿到方法对象…改用方括号」——那是修好之前的说法，已过时。）
 - ⚠️ **`default()` 的边界：兜得住「字段缺失」，兜不住「命名空间整体不存在」。**
@@ -819,13 +820,13 @@ username=alice&password=123
 
   ```json
   {"status": "paid", "pay_time": "${now_iso()}",
-   "$if": "request.json.invoice == true", "$then": {"invoice": {"url": "u"}}}
+   "$if": "request.body.invoice == true", "$then": {"invoice": {"url": "u"}}}
   ```
 
   要保留字段就把它分别写进两个分支（`$if` 必须是整个对象）：
 
   ```json
-  {"$if": "request.json.invoice == true",
+  {"$if": "request.body.invoice == true",
    "$then": {"status": "paid", "pay_time": "${now_iso()}", "invoice": {"url": "u"}},
    "$else": {"status": "paid", "pay_time": "${now_iso()}"}}
   ```
@@ -917,7 +918,7 @@ username=alice&password=123
 **遍历数组**（`as` 给元素起变量名）——请求 body 为 `{"skus": [{"name": "A"}, {"name": "B"}]}`：
 
 ```json
-{"items": ["${repeat(request.json.skus, as='s')}", {"name": "${s.name}", "seq": "${index1}"}]}
+{"items": ["${repeat(request.body.skus, as='s')}", {"name": "${s.name}", "seq": "${index1}"}]}
 ```
 
 **输出**：
@@ -1985,16 +1986,13 @@ AI 创建的 URL 型资源**只保存地址**，服务端**从不请求**它（�
 
 | 项 | 默认 | 可调范围 |
 |------|------|---------|
-| 单文件大小 | 10MB | 1 ~ 11MB |
+| 单文件大小 | 10MB | 1 ~ 32MB |
 | 项目配额 | 200MB | 1 ~ 10240MB |
 | 单次请求文件数 | 10 | 1 ~ 50 |
 
-- **单文件硬顶 11MB，不是 12**：内容以 base64 存进 MySQL 的 MEDIUMTEXT，单行上限
-  16777215 字节；12MB 文件编码后正好 16777216 字节，超 1 字节就插不进库。
-  这条上限是算出来的，改成「12 更整齐」会让最大体积的上传必然失败。
-- **配额按原始字节且同项目物理对象去重计费**：同项目内多次上传相同内容的文件，底层按 SHA-256 复用同一存储对象，配额只计一次（不同项目仍各自独立计费）。若资源库后端设为数据库（`db`），底层以 base64 存库，实际占用约为原始大小的 ×1.33；资源库页那行
-  「已用 X / 上限 Y」后面有个 ⓘ 图标，**鼠标移上去**即可看到该说明；
-  规划数据库与备份容量时也要按 ×1.33 算。
+- **单文件上限最高 32MB**：底层已基于 PostgreSQL `BYTEA` 与 `32 MiB` 上传载荷上限存储（支持 `db` / `local` / `s3` 三后端统一切换）。
+- **配额按原始字节且同项目物理对象去重计费**：同项目内多次上传相同内容的文件，底层按 SHA-256 复用同一存储对象，配额只计一次（不同项目仍各自独立计费）。资源库页那行
+  「已用 X / 上限 Y」后面有个 ⓘ 图标，**鼠标移上去**即可看到该说明。
 - **上传自动预检秒传**：在资源库页上传文件时，浏览器先本地计算文件 SHA-256 哈希并调用预检接口；若你当前有权限访问的资源库项目中已存在同内容同大小的上传资源，则直接关联已有存储对象，跳过文件体传输。
 - **单次请求文件数是接口层的限制**：资源库页拖多个文件时逐个串行上传，每请求只带
   一个文件，所以这一项在页面上通常碰不到。
@@ -2613,7 +2611,7 @@ signature、说明和示例调用。运行结果带行号与折叠，见 §7.10�
 | 函数 | 说明 | 示例调用 | 输出示例 |
 |------|------|---------|---------|
 | `json_dumps(obj, ensure_ascii=False)` | 对象→JSON 字符串 | `${json_dumps({'a':1})}` | `'{"a":1}'` |
-| `json_parse(text)` | JSON 字符串→对象 | `${json_parse(request.body).x}` | 从 body 取字段 |
+| `json_parse(text)` | JSON 字符串→对象 | `${json_parse(request.raw_body).x}` | 从 raw_body 取字段 |
 | `default(value, fallback)` | 空值兜底 | `${default(request.query.x, 'N/A')}` | `"N/A"` |
 | `len(x)` | 长度 | `${len([1,2,3])}` | `3` |
 | `range(start, stop, step=1)` | 整数序列 | `${range(1, 5)}` | `[1,2,3,4]` |
@@ -2626,7 +2624,7 @@ signature、说明和示例调用。运行结果带行号与折叠，见 §7.10�
 面板里 15 条，讲的都是**取值**：请求本身携带的上下文。这一章不复述每条，
 完整列表见面板「上下文变量」页签，语义见 **§7.2 请求上下文**：
 
-- `request.*`（method / path / client_ip / headers / query / body / json / body_json / form）
+- `request.*`（method / path / client_ip / headers / query / path_params / body / raw_body / form）
 - `path.x` / `path_params.x`（路径参数）
 - `vars.interface.x`（接口级：本接口的变量）/ `vars.global.x`（项目级变量）/ `vars.<自定义>.x`（自定义命名空间，边界见 §7.2 的 `default()` 说明）
 - `upstream.api[<id>].body.x` / `upstream.example[<id>].body.x`（上游响应快照，见 §7.9b）
@@ -2706,14 +2704,14 @@ signature、说明和示例调用。运行结果带行号与折叠，见 §7.10�
 - **body**：两层合成。
   1. **匹配条件回填**：`match_body` 条件按嵌套路径生成，值做类型还原。
      条件值 `"true"` 回填为布尔 `true`，`"5"` 回填为数字 `5`。命中判断按字符串化比较，两种写法都能命中。
-  2. **模板引用生成**：扫描模板里的 `request.json.*` 引用，自动生成建议值：
-     - `default(request.json.num, 3)` → 直接用默认值 `3`（最准）
-     - `${repeat(request.json.num)}` → 生成数字 `3`（重复次数语义）
-     - `${repeat(request.json.items, as='it')}` → 生成数组 `[1, 2, 3]`
+  2. **模板引用生成**：扫描模板里的 `request.body.*` 引用，自动生成建议值：
+     - `default(request.body.num, 3)` → 直接用默认值 `3`（最准）
+     - `${repeat(request.body.num)}` → 生成数字 `3`（重复次数语义）
+     - `${repeat(request.body.items, as='it')}` → 生成数组 `[1, 2, 3]`
      - 其余按字段名猜测：`page`→`1`、`num/count/total`→`3`、
        `size/limit`→`10`、`*id`→`"1"`、`name/user`→`"demo"`
 
-例如模板是 `["${repeat(request.json.num)}", {"i": "${index}"}]`，匹配条件带 header `num` 等于 1。
+例如模板是 `["${repeat(request.body.num)}", {"i": "${index}"}]`，匹配条件带 header `num` 等于 1。
 打开试一试即预填：method 和 path 就绪，header 带 `num=1`，body 为 `{"num": 3}`。
 直接点「测试发送」就能验证。
 
@@ -2756,6 +2754,8 @@ Body 完全相同：
 | 垃圾桶 | 清除本次结果 |
 
 此前「跳到命中接口」只跳到接口、还要自己再找模板，现在一步到位。
+
+多协议调试（GraphQL / SSE / WebSocket / gRPC）见第 24 章（multi-protocol）。
 
 ---
 
@@ -2968,7 +2968,7 @@ curl -H "Authorization: Bearer $SIMMOCK_METRICS_TOKEN" http://localhost:8000/met
 
 ### 13.2 SQLite 本地文件路径收敛（sqlite-local-path）
 
-SQLite 数据源的 `database_name` 是服务器上的本地文件路径，匿名流量理论上能借此读取任意文件。要收敛就填系统设置 →「出站安全」中的「sqlite 数据目录」（或环境变量 `SIMMOCK_SQLITE_DATA_DIR`），sqlite 数据源的文件必须落在该目录内，否则拒绝执行；**留空表示不限制**（仅记告警）。
+SQLite 数据源的 `database_name` 是服务器上的本地文件路径，匿名流量理论上能借此读取任意文件。因此服务端**留空时默认禁用文件型 SQLite**（仅放行 `:memory:`）；若需启用，请在系统设置 →「出站安全」中填写「sqlite 数据目录」为已存在的绝对目录，sqlite 数据源的文件必须落在该目录内（含符号链接逃逸拦截），否则拒绝执行。
 
 ### 13.3 资源库外部链接（asset-external-links）
 
@@ -3060,15 +3060,14 @@ SQLite 数据源的 `database_name` 是服务器上的本地文件路径，匿�
   整月删除会误删长保留期项目的数据）。
 - **全局响应头**：项目级默认响应头，对该项目所有模板生效；模板同名头覆盖它，见 §6。
   普通成员导入项目包时不会覆盖它（导入摘要里会给出警告），需由项目负责人/项目管理员修改。
-- **未命中透传**：开启后未命中接口的请求转发到上游地址，受「系统设置 → 出站安全」统一策略约束；可设超时秒数。
+- **未命中透传**：开启后未命中接口的请求转发到上游地址，受「系统设置 → 出站安全」统一策略约束；可设超时秒数（1–30s），强制剥离敏感头（`Authorization`/`Proxy-Authorization`/`Cookie`/`X-Mock-Token`）、禁止自动重定向，并施加最高 5 跳透传环路保护。
   未命中是否记录由「记录未命中」开关控制，见 §4.5。
 - **跨域来源**：每行填一个完整 origin（如 `https://app.example.com`、`http://localhost:3000`），
   仅对 `/mock/*` 公开端点生效，留空即关闭。浏览器预检（OPTIONS）由平台直接返回 204，
   **不写调用日志、不参与接口匹配**；普通响应会自动补 `Access-Control-Allow-Origin` 与
   `Access-Control-Expose-Headers`（暴露 X-Mock-* 调试头）。不支持 `*`：mock 端点是免认证公开的，
   通配来源会把响应暴露给任意站点。跨域只影响浏览器读取，不改变 mock 匹配/鉴权语义。
-- **启用 / 删除项目**：危险操作区。停用后项目不可访问；删除会级联删除接口、模板、令牌等，
-  全量快照进审计，管理员可在审计日志中还原（见 §18.4）。
+- **启用 / 公开与删除项目**：危险操作区。调整项目公开性（`is_public`）或启用/停用状态（`is_disabled`）仅限项目负责人（Owner）或平台超级管理员；停用后项目不可访问，非成员对私有项目的访问统一按 `404` 隔离。删除会级联删除接口、模板、令牌等并清理关联附件/评论图片对象；全量加密快照进审计，管理员可在审计日志中还原（见 §18.4）。
 
 **数据源**：列表按来源分「系统」与「项目」两类。系统数据源由管理员在系统设置新建预设并授权项目，
 授权后自动出现在这里；连接参数与密码都由预设托管，项目侧只读，只能启停、测试连接和设为默认。
@@ -3198,34 +3197,35 @@ UTF-8 字节计，中文/转义内容不会被少算）且单次最多 2000 个�
 
 ### 18.2 记什么（audit-fields）
 
-动作含 `create`、`update`、`delete`。回滚记一条 `rollback`，还原记一条 `update`。
-资源含 `project`、`api`、`example`、`directory`、成员。成员转让记 `project/update`。
+动作含 `create`、`update`、`delete`（带资源前缀如 `api.update`、`environment.delete`）。回滚记一条 `example.rollback`，还原记一条 `{resource}.restore`。
+资源含 `project`、`api`、`example`、`directory`、`environment`（环境变量）、成员。成员转让记 `project.update`。
 
-写入点：项目建、改、删。接口建、改、删。模板建、改、删、回滚。目录建、改、删。成员加、删、转让。
+写入点：项目建、改、删。接口建、改、删。模板建、改、删、回滚。目录建、改、删。环境变量建、改、删。成员加、删、转让。
 与业务同事务提交，要么一起保存成功，要么都不保存。
 
-字段：操作人用户名快照，删号后仍留名。资源名快照。改前和改后 JSON 快照，新建无改前，删除无改后。
+字段：操作人用户名快照，删号后仍留名。资源名快照。改前和改后 JSON 快照（`snapshot_before` / `snapshot_after`），新建无改前，删除无改后。
+环境变量快照仅保存脱敏后的非敏感变量值与敏感变量键名列表（`secret_keys`），**严禁落盘任何密钥明文或密文**。
 删项目后审计的项目关联置空，记录本身保留。删用户后操作人置空，用户名留痕。
 超期记录仅管理员可清，删项目/删成员记录永久保留。
 
 ### 18.3 谁能看、怎么查（audit-access）
 
-- 单项目审计（项目设置 → 变更历史）：需**可写成员**（访客与公开项目访客会被拒绝）。筛选只有资源类型、操作、查询。
-- 全局审计（左侧导航 → 审计日志）：登录即进，只能看**我创建的、我以可写成员身份加入的**项目；
-  公开项目不自动可见（访客与未加入者都看不到，避免借审计绕过项目详情脱敏）。
-  管理员能看全部（含已删项目的残留记录）。筛选多一个项目下拉，资源类型含项目、接口、模板、目录、成员，
-  操作含创建、更新、删除，另有查询。
+- 单项目审计（项目设置 → 变更历史）：需项目管理员（`Admin+`）权限（访客、普通成员与公开项目访客会被拒绝）。页面筛选支持资源类型（含项目、API、响应模板、目录、环境变量、成员等）与操作（支持 `create` / `update` / `delete` / `restore` / `rollback`）；后端查询接口默认返回轻量摘要并在展开行时惰性拉取完整快照详情（同时支持 `?include_snapshots=true`、精确动作名 `api.update`、时间区间 `since`/`until` 与元数据关键字过滤）。
+- 全局审计（左侧导航 → 审计日志）：平台超级管理员可查看全部项目（含已删项目的残留记录）。支持按系统设置 `audit_log_retention_days`（默认 90 天）分批自动清理或由超管调用 `DELETE /api/audit-logs/expired` 手动清理超期记录。
 
 ### 18.4 还原（audit-restore）
 
-接口、模板、目录的更新和删除，以及**项目的删除**，都可还原（需有对应快照）。项目还原仅管理员可操作（在审计日志里把整个项目写回）；新建与成员不可还原。
-按钮在每行展开的差异对比（AuditDiff）旁，需成员写权限。还原即把快照写回，并记一条新的 `update`。
-误还原可再还回去。
+接口（`api`）、响应模板（`example`）、目录（`directory`）、环境变量（`environment`）与项目（`project`）的修改、删除、回滚及还原记录，只要存在完整未损坏的加密改前快照，均支持一键还原；新建（`*.create`）、成员变更及缺少原始快照的早期脱敏（`[REDACTED]`）记录不可还原。
+
+- **权限要求**：所有项目内与全局审计还原操作均已统一收紧并校验：非超级管理员仅能在自己拥有 `Admin+` 权限的项目内还原 `api` / `example` / `directory` / `environment` / `project.update`；涉及 `is_public`/`is_disabled` 的项目还原需要 Owner 或超管权限；全局审计入口与已删除项目的还原（`project.delete`）仅平台超级管理员可操作。
+- **级联与依赖处理**：删除接口（`api.delete`）的快照会附带其被级联删除的响应模板，还原接口时自动一并恢复；若接口或目录的原父目录已删除，还原时自动降级移至项目根目录并给出双语警告；已删项目还原仅恢复项目基础配置并给出警告提示。
+- **环境变量密钥安全**：还原 `environment.update` 时会保留当前数据库中仍声明为敏感变量的已有密文；还原 `environment.delete` 或当改前快照中声明的敏感变量当前缺失密文时，系统会返回双语提醒，提示您在环境配置中重新填写缺失密钥。
+- **二次还原**：还原即把快照写回并记一条新的 `{resource}.restore`（对修改类还原同时记录还原前后快照），误还原可对新记录再次还原撤回。
 
 ⚠️ **超大内容不进快照，因此那一版不可还原**（2026-10-08 起）。单个字段超过
-**256 KiB** 时，审计里只记一个「已截断」标记（写着原始多大），**不存正文** ——
+**256 KiB** 时，审计里只记一个「已截断」标记（写着原始多大并记录 `__truncated_fields__`），**不存正文** ——
 否则一条巨型响应就能把审计表撑爆（实测见过一条 15.3 MB 的记录，占了整张表 96%）。
-这时点还原会明确拒绝并告诉你哪个字段被截断了，**不会**把半份内容写回去。
+被截断的记录不可一键还原，直接调用还原接口会被明确拒绝并告知哪个字段被截断，**不会**把半份内容写回去。
 配置类字段（名称、路径、状态码、匹配条件、请求头等）一律完整保留，不受影响。
 
 差异对比里改前/改后的长文本与 JSON 也是带行号与折叠的代码盒，两栏行号天然对齐，见 §7.10。
@@ -3400,6 +3400,7 @@ AI 配置分两级：**系统配置**（管理员维护，Key 由系统托管）
 | `SIMMOCK_MOCK_RATE_LIMIT` | `0/minute` | `/mock` 按 `项目+IP` 的滑动窗口限流（如 `600/minute`），超限返回 `429` + `Retry-After: 1`；`0/minute` 关闭。 |
 | `SIMMOCK_MOCK_MAX_INFLIGHT_PER_PROJECT` | `0` | `/mock` 单项目最大在飞并发上限，超限返回 `503` + `Retry-After: 1`；`0` 关闭。 |
 | `SIMMOCK_METRICS_TOKEN` | 空 | Prometheus `/metrics` 的 Bearer token；为空时端点返回 404（fail-closed）。 |
+| `SIMMOCK_TRUSTED_PROXIES` | 空 | 逗号分隔的可信反向代理 IP/CIDR（如 `10.0.0.0/8,127.0.0.1/32`）；仅当直连对端命中可信列表时才信任 `Forwarded` / `X-Forwarded-For` / `X-Real-IP`。 |
 | `SIMMOCK_MOCK_CACHE_TTL_MS` | `1000` | Mock 热路径配置缓存 TTL（毫秒）；`0` 关闭。缓存项目行/候选接口/响应模板/数据银行变量，写事务立即失效，多 worker 靠短 TTL 兜底。 |
 | `SIMMOCK_MOCK_CACHE_ENTRIES` | `256` | 配置缓存条数上限；`0` 关闭。 |
 | `SIMMOCK_MOCK_CACHE_BYTES` | `33554432` | 配置缓存总字节上限（约 32MB），超限按 LRU 淘汰；单条超过上限不缓存。 |
@@ -3701,3 +3702,112 @@ AI 生成或修改数据银行操作时，落地的结果会直接回显到你�
 - **单条新建被挡住时直接打开**：单条新建的记录如果被分页或筛选挡住（不在当前页），在抽屉可见、项目可写、没有未保存表单的前提下，会直接打开该记录的编辑弹窗让你确认。
 - **批量与更新的边界**：批量新建/更新只刷新列表并高亮当前页命中的记录，不会逐条弹窗；update 同样只刷新和高亮，不自动打开弹窗；项目只读或存在未保存表单时不自动打开；其它项目的事件不会刷新当前项目的列表。
 - **任务文案按小标题分块**：任务摘要与步骤说明按小标题分块、块内多步骤编号分段显示；单独换行也会显示为换行，长 SQL 与说明不会挤成一团。
+
+---
+
+## 24. 多协议支持（multi-protocol）
+
+工作台除 HTTP 外还支持 GraphQL、SSE、WebSocket 与 gRPC 四类接口；接口、响应模板与调用日志仍按项目组织，本章说明各协议的配置与差异。
+
+### 24.1 协议类型与创建（protocol-types）
+
+接口支持 5 种协议：
+
+| 协议 | 徽标 | 默认方法 | 可选方法 | 路径占位示例 |
+|---|---|---|---|---|
+| HTTP | 方法名（如 `GET`） | `GET` | GET / POST / PUT / DELETE / PATCH / HEAD / OPTIONS | `/api/path` |
+| GraphQL | `GQL` | `POST` | POST / GET | `/graphql` |
+| SSE | `SSE` | `GET` | GET / POST | `/events/stream` |
+| WebSocket | `WS` | `GET` | 仅 GET（锁定） | `/ws/chat` |
+| gRPC | `gRPC` | `POST` | 仅 POST（锁定） | `pkg.Service/Method` |
+
+- 在目录树工具栏点击新建接口，在弹窗里选择协议、名称与路径即可创建；协议下拉在「接口详情」顶部，切换时会弹出确认（会重置请求方法并保留现有响应内容）。
+- WebSocket 与 gRPC 的请求方法由协议固定，下拉会提示「该协议的请求方法由协议固定」。
+- 目录树搜索支持 `protocol:` 过滤：`protocol:graphql`、`protocol:sse`、`protocol:ws`、`protocol:grpc`（也接受 `protocol:websocket`、`protocol:gql`、`protocol:http`）；可与 `method:` 及普通关键字混用。
+- 调用日志列表在展开的筛选区提供协议筛选，表格的方法列改用统一协议徽标，命中 `GQL`、`WS`、`gRPC` 等协议时显示对应短名；日志详情抽屉的请求行同样显示协议徽标，悬停可看「协议 · 方法 路径」。
+
+### 24.2 GraphQL 匹配与响应（graphql-mock）
+
+GraphQL 接口按 HTTP 请求处理，默认路径 `/graphql`，支持 `POST`（JSON 请求体：`query`、`operationName`、`variables`）与 `GET`（同名查询参数 `query`、`operationName`、`variables`，其中 `variables` 为 JSON 字符串）。
+
+匹配条件里可以使用：
+
+- `operationName`：在匹配助手中填写「operationName」，或直接使用 `operationName` / `operation_name` / `$.operationName` / `jsonpath:$.operationName` 作为条件键；除等值外还支持 `exists` / `absent` 等算子。
+- `variables`：在匹配助手中添加变量，生成 `jsonpath:$.variables.<变量名>` 条件（也兼容 `$.variables.<变量名>` 与 `variables.<变量名>` 写法）；条件值支持等值、包含、正则等算子。
+- GraphQL 请求体示例：
+
+```json
+{
+  "query": "query GetUser($id: ID!) { user(id: $id) { id name } }",
+  "operationName": "GetUser",
+  "variables": { "id": "u-1" }
+}
+```
+
+- 响应模板的默认空白结构为 `{"data":{},"errors":[]}`；返回 GraphQL 业务错误时仍使用 HTTP 200，在响应体 `errors` 数组里描述，HTTP 状态码用于传输层错误。
+- 响应模板格式固定为 JSON：编辑器只显示只读的 `JSON` 格式徽标，不提供 XML / HTML / Text / 资源格式切换。
+- 「试一试」抽屉为 GraphQL 提供请求构建区：可分别填写 Query、Variables（必须是合法 JSON 对象）与 Operation name；`POST` 时以 `application/json` 的请求体发送，`GET` 时将 Query、Operation name 与 variables 写入 URL 查询参数。
+
+### 24.3 SSE 事件流（sse-mock）
+
+SSE 接口使用 `text/event-stream`，可在响应模板里配置一组事件帧（`sse_events`）：
+
+| 字段 | 说明 |
+|---|---|
+| `event` | 事件名，留空按默认 `message` |
+| `id` | 可选事件 ID |
+| `delay_ms` | 发送该帧前的延迟毫秒数，范围 `0 ~ 30000 ms` |
+| `data` | 帧载荷，支持模板变量；多行文本会拆成多条 `data:` 行 |
+
+- 一帧的 wire-format 形如：
+
+```text
+id: 1
+event: message
+data: hello
+
+event: done
+data: [DONE]
+```
+
+- 编辑器提供「添加帧」「添加空白帧」「添加完成帧」，并在响应体下方实时预览 wire-format；`delay_ms` 超过 `30000 ms` 会提示「延迟超过 30000 ms，可能触发服务端超时」。
+- 「试一试」抽屉的 SSE 模式使用 `Accept: text/event-stream` 增量读取事件帧并逐帧展示，可随时停止；最多保留最近 500 帧，超出时提示已截断。
+
+### 24.4 WebSocket 双向规则（websocket-mock）
+
+WebSocket 接口固定使用 `GET`，握手返回 101。响应模板通过 `ws_rules` 描述建连推送、消息回复与定时推送：
+
+```json
+{
+  "on_connect": [{ "frame_type": "text", "payload": "welcome" }],
+  "on_message": [
+    {
+      "match_operator": "equalTo",
+      "match_value": "ping",
+      "reply_delay_ms": 0,
+      "replies": [{ "frame_type": "text", "payload": "pong" }]
+    }
+  ],
+  "interval_push": { "enabled": false, "interval_ms": 1000, "frame_type": "text", "payload": "tick" }
+}
+```
+
+- 握手子协议：在匹配条件或握手响应头里设置 `Sec-WebSocket-Protocol`（匹配条件键大小写不敏感），命中后服务端在握手响应里回写选中的子协议。
+- 握手响应状态码固定为 `101 Switching Protocols`：编辑器状态码锁定显示 `101`，且握手层不应用模板级延时，帧级延迟仅由规则里的 `reply_delay_ms` 与 `interval_ms` 控制。
+- `on_connect`：建连后立即推送的帧；`on_message`：按匹配方式与匹配值筛选入站消息并按 `reply_delay_ms` 延迟回复（`0 ~ 30000 ms`），可配置多条规则与多个回复帧；规则卡片头部的上移 / 下移按钮可以调整规则匹配顺序。
+- `interval_push`：启用后按 `interval_ms` 周期推送（`10 ~ 30000 ms`），支持文本与 `base64:` 二进制帧。
+- 帧类型支持文本与二进制；二进制帧的 `payload` 必须在编辑器中实时通过 `base64:` 前缀与 Base64 合法性校验，非法内容会在帧下方给出错误提示。
+- 「试一试」抽屉可连接 `ws://` / `wss://` 地址、发送文本或 `base64:` 二进制帧并查看收发记录；受浏览器原生 WebSocket 限制，无法设置自定义握手 Header，只能通过子协议输入框设置 `Sec-WebSocket-Protocol`，界面会给出提示。
+
+### 24.5 gRPC 配置与命令导出（grpc-mock）
+
+- 在「接口详情 → gRPC 配置」中选择项目的 `.proto` 资产（先在资源库上传 `.proto` 文件），填写 `service`（如 `chat.ChatService`）、`method_name`（如 `StreamChat`）与 `call_type`（`unary` / `server_streaming` / `client_streaming` / `bidi_streaming`）。「允许服务端反射」当前仅持久化接口配置，网关暂未开启在线 gRPC Server Reflection，调试时请配合 `-proto` 指定本地 `.proto` 文件。点击「同步路径」会把接口路径写成 `service/method`。
+- 响应模板使用响应头控制 gRPC 状态：`grpc-status`（`0` 表示成功）与 `grpc-message`；编辑器提供「快速添加 gRPC 响应头」按钮。
+- 响应模板格式固定为 ProtoJSON（编辑器只读显示 `ProtoJSON` 徽标）：响应体按 Proto3 JSON 映射编码为原生 Protobuf 二进制帧；`.proto` 中的 `bytes` 字段请填 Base64 字符串；Server streaming / Bidi streaming 支持写 JSON 数组逐帧发送。
+- 浏览器无法直接发起 HTTP/2 gRPC 原生帧请求，「试一试」抽屉展示配置摘要并提供可复制的 `grpcurl` 命令：
+
+```bash
+grpcurl -plaintext -H 'x-simmock-project: demo' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'
+```
+
+- 「复制 grpcurl 命令」会按当前 `service` / `method_name` 与接口地址生成命令，自动附加当前项目路由头 `-H 'x-simmock-project: <code>'` 与 `-d '{}'`；地址解析不到 host 时回退 `127.0.0.1:8000`，未填写配置时回退 `pkg.Service/Method`。命令仅通过 `x-simmock-project` 路由，网关暂未开启在线反射，需要使用 `-proto <file.proto>` 指定本地 `.proto` 文件。

@@ -8,6 +8,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { countEnabledHeaders, headerEntryEnabled } from '../src/utils/httpBodyFormat.ts'
+import { resolveEffectiveIsJson } from '../src/utils/previewMarkers.ts'
 
 let pass = 0, fails = 0
 function eq(actual: unknown, expected: unknown, label: string) {
@@ -29,10 +30,22 @@ eq(countEnabledHeaders({ A: '1', B: '2' }), 2, '两个字符串头')
 eq(countEnabledHeaders({ A: '1', B: { value: '2', enabled: false } }), 1, '取消勾选后不计（用户实测缺陷）')
 eq(countEnabledHeaders({ A: { value: '1', enabled: false }, B: { value: '2', enabled: false } }), 0, '全部停用 = 0')
 
-// 3) ExampleEditor 复用同一判据（含 effectiveIsJson 的禁用头跳过），不再写第二套
+// 3) ExampleEditor 复用 resolveEffectiveIsJson，后者复用 headerEntryEnabled（不再写第二套）
 const editor = readFileSync(new URL('../src/components/workbench/ExampleEditor.vue', import.meta.url), 'utf8')
+const markers = readFileSync(new URL('../src/utils/previewMarkers.ts', import.meta.url), 'utf8')
 eq(/countEnabledHeaders\(/.test(editor), true, 'ExampleEditor 的响应头计数走 countEnabledHeaders')
-eq(/headerEntryEnabled\(/.test(editor), true, 'effectiveIsJson 复用 headerEntryEnabled 判据')
+eq(/resolveEffectiveIsJson\(/.test(editor), true, 'effectiveIsJson 复用 resolveEffectiveIsJson 判据')
+eq(/headerEntryEnabled\(/.test(markers), true, 'resolveEffectiveIsJson 复用 headerEntryEnabled 判据')
+eq(
+  resolveEffectiveIsJson('json', { 'Content-Type': { value: 'text/plain', enabled: false } }),
+  true,
+  'json 格式下停用的 Content-Type: text/plain 不影响有效格式判定（仍为 true）',
+)
+const watchEffectiveIdx = editor.indexOf('watch(effectiveIsJson')
+const respFmtDeclIdx = editor.indexOf('const responseFormat = ref(')
+const firstSyncIdx = editor.indexOf('syncFormatFromHeaders()')
+eq(watchEffectiveIdx > 0 && respFmtDeclIdx > 0 && firstSyncIdx > 0, true, '前置：找到 watch(effectiveIsJson)、responseFormat 与 syncFormatFromHeaders()')
+eq(watchEffectiveIdx > respFmtDeclIdx && watchEffectiveIdx > firstSyncIdx, true, 'watch(effectiveIsJson) 必须声明在 responseFormat 与首次 syncFormatFromHeaders() 之后（防 TDZ 崩溃）')
 
 if (fails > 0) {
   console.error(`\n${fails} 条断言失败`)

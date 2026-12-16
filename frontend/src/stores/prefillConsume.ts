@@ -19,24 +19,24 @@
 
 const consumed = new Set<string>()
 
-function keyOf(taskId: number, stepKey: string): string {
+function keyOf(taskId: string, stepKey: string): string {
   return `${taskId}:${stepKey}`
 }
 
-export function markPrefillConsumed(taskId: number, stepKey: string): void {
+export function markPrefillConsumed(taskId: string, stepKey: string): void {
   consumed.add(keyOf(taskId, stepKey))
 }
 
-export function isPrefillConsumed(taskId: number, stepKey: string): boolean {
+export function isPrefillConsumed(taskId: string, stepKey: string): boolean {
   return consumed.has(keyOf(taskId, stepKey))
 }
 
-export function resetPrefillConsumed(taskId: number, stepKey: string): void {
+export function resetPrefillConsumed(taskId: string, stepKey: string): void {
   consumed.delete(keyOf(taskId, stepKey))
 }
 
 /** 只给守卫构造「历史会话恢复时消费标记为空」的场景；不进生产调用链。 */
-export function __setPrefillConsumedForTest(taskId: number, stepKey: string, value: boolean): void {
+export function __setPrefillConsumedForTest(taskId: string, stepKey: string, value: boolean): void {
   if (value) markPrefillConsumed(taskId, stepKey)
   else resetPrefillConsumed(taskId, stepKey)
 }

@@ -306,6 +306,7 @@ pub async fn create_preset(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_all_gateway_caches().await;
 
     let dto = DatasourcePresetDto::from(row);
     Ok(json_response(
@@ -522,6 +523,7 @@ pub async fn patch_preset(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_all_gateway_caches().await;
 
     let dto = DatasourcePresetDto::from(updated);
     Ok(json_response(StatusCode::OK, &json!({ "preset": dto })))
@@ -584,6 +586,7 @@ pub async fn delete_preset(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_all_gateway_caches().await;
 
     Ok(json_response(
         StatusCode::OK,
@@ -1019,6 +1022,7 @@ pub async fn grant_preset_to_project(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_all_gateway_caches().await;
 
     let status = if existing_grant.is_some() {
         StatusCode::OK
@@ -1136,6 +1140,7 @@ pub async fn revoke_preset_grant(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_all_gateway_caches().await;
 
     Ok(json_response(
         StatusCode::OK,

@@ -70,7 +70,7 @@
       </div>
 
       <!-- 分组导航：收起态下悬停用 tooltip 显示菜单名（el-tooltip 挂载到 body，不会被 rail 的 overflow 裁剪） -->
-      <nav class="rail-nav">
+      <nav ref="railNavRef" class="rail-nav" @scroll.passive="onRailNavScroll">
         <div class="nav-group">{{ t('shell.nav.groupEntry') }}</div>
         <el-tooltip :content="t('shell.nav.projects')" placement="right" :show-after="150" :disabled="!railNarrow">
           <router-link to="/projects" class="nav-item" :class="{ active: isProjectsRoot && !manualVisible }" :aria-label="t('shell.nav.projects')">
@@ -140,62 +140,14 @@
             </router-link>
           </el-tooltip>
         </template>
-        <template v-if="navProjectRef">
-          <div v-if="!currentProjectId" class="nav-group">{{ t('shell.nav.groupCurrent') }}</div>
-          <el-tooltip v-if="!isProjectGuest" :content="t('shell.nav.environments')" placement="right" :show-after="150" :disabled="!railNarrow">
-            <router-link
-              :to="{ name: 'workbench-environments', params: { id: navProjectRef } }"
-              class="nav-item"
-              :class="{ active: route.name === 'workbench-environments' && !manualVisible }"
-              :aria-label="t('shell.nav.environments')"
-            >
-              <el-icon><Connection /></el-icon><span>{{ t('shell.nav.environments') }}</span>
-            </router-link>
-          </el-tooltip>
-          <el-tooltip v-if="!isProjectGuest" :content="t('shell.nav.scenarios')" placement="right" :show-after="150" :disabled="!railNarrow">
-            <router-link
-              :to="{ name: 'workbench-scenarios', params: { id: navProjectRef } }"
-              class="nav-item"
-              :class="{ active: route.name === 'workbench-scenarios' && !manualVisible }"
-              :aria-label="t('shell.nav.scenarios')"
-            >
-              <el-icon><Collection /></el-icon><span>{{ t('shell.nav.scenarios') }}</span>
-            </router-link>
-          </el-tooltip>
-          <el-tooltip v-if="!isProjectGuest" :content="t('shell.nav.loadReports')" placement="right" :show-after="150" :disabled="!railNarrow">
-            <router-link
-              :to="{ name: 'workbench-load-reports', params: { id: navProjectRef } }"
-              class="nav-item"
-              :class="{ active: route.name === 'workbench-load-reports' && !manualVisible }"
-              :aria-label="t('shell.nav.loadReports')"
-            >
-              <el-icon><DataLine /></el-icon><span>{{ t('shell.nav.loadReports') }}</span>
-            </router-link>
-          </el-tooltip>
-          <el-tooltip v-if="!isProjectGuest" :content="t('shell.nav.aiWorkflow')" placement="right" :show-after="150" :disabled="!railNarrow">
-            <router-link
-              :to="{ name: 'workbench-ai-workflow', params: { id: navProjectRef } }"
-              class="nav-item"
-              :class="{ active: route.name === 'workbench-ai-workflow' && !manualVisible }"
-              :aria-label="t('shell.nav.aiWorkflow')"
-            >
-              <el-icon><MagicStick /></el-icon><span>{{ t('shell.nav.aiWorkflow') }}</span>
-            </router-link>
-          </el-tooltip>
-        </template>
         <div class="nav-group">{{ t('shell.nav.groupGlobal') }}</div>
-        <el-tooltip :content="t('shell.nav.aiWorkflow')" placement="right" :show-after="150" :disabled="!railNarrow">
-          <router-link to="/ai-workflow" class="nav-item" :class="{ active: route.name === 'ai-workflow' && !manualVisible }" :aria-label="t('shell.nav.aiWorkflow')">
-            <el-icon><MagicStick /></el-icon><span>{{ t('shell.nav.aiWorkflow') }}</span>
-          </router-link>
-        </el-tooltip>
         <el-tooltip :content="t('shell.nav.audit')" placement="right" :show-after="150" :disabled="!railNarrow">
           <router-link to="/audit" class="nav-item" :class="{ active: activeMenu.startsWith('/audit') && !manualVisible }" :aria-label="t('shell.nav.audit')">
             <el-icon><Audit /></el-icon><span>{{ t('shell.nav.audit') }}</span>
           </router-link>
         </el-tooltip>
         <el-tooltip
-          v-if="authStore.user?.is_admin"
+          v-if="authStore.user?.is_super_admin ?? authStore.user?.is_admin"
           :content="t('shell.nav.users')"
           placement="right"
           :show-after="150"
@@ -211,7 +163,7 @@
           </router-link>
         </el-tooltip>
         <el-tooltip
-          v-if="authStore.user?.is_admin"
+          v-if="authStore.user?.is_super_admin ?? authStore.user?.is_admin"
           :content="t('shell.nav.system')"
           placement="right"
           :show-after="150"
@@ -274,7 +226,7 @@
             </span>
             <span class="user-meta">
               <span class="user-name">{{ userDisplayName }}</span>
-              <span class="user-role">{{ authStore.user?.is_admin ? t('shell.user.admin') : t('shell.user.member') }}</span>
+              <span class="user-role">{{ (authStore.user?.is_super_admin ?? authStore.user?.is_admin) ? t('shell.user.admin') : t('shell.user.member') }}</span>
             </span>
             <el-icon class="arrow-icon"><arrow-down /></el-icon>
           </span>
@@ -319,11 +271,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { Api, ArrowDown, Assets, Audit, BrandMark, Check, Close, Coin, Collection, Connection, CopyDocument, DataLine, Expand, Fold, Grid, Logs, MagicStick, Operation, Reading, Setting, SwitchButton, TrendCharts, User } from '@/components/icons'
+import { Api, ArrowDown, Assets, Audit, BrandMark, Check, Close, Coin, Connection, CopyDocument, Expand, Fold, Grid, Logs, Operation, Reading, Setting, SwitchButton, TrendCharts, User } from '@/components/icons'
 import PasswordChangeForm from '@/components/PasswordChangeForm.vue'
 import { useAvatarUrl } from '@/composables/useAvatarUrl'
 import { useAuthStore } from '@/stores/auth'
@@ -340,10 +292,12 @@ import {
   railPeekOpen,
   RAIL_PEEK_CLOSE_DELAY,
   RAIL_PEEK_OPEN_DELAY,
+  readRailNavScrollTop,
   readRailProjectCache,
   readRailRoleCache,
   resetRailRuntime,
   scheduleRailPeek,
+  writeRailNavScrollTop,
   writeRailProjectCache,
   writeRailRoleCache,
 } from '@/utils/railRuntime'
@@ -495,6 +449,30 @@ function onRailLeave() {
 /* 收回安全网：重挂后 mouseleave 不补发时的兜底（见 railRuntime 注释） */
 ensureRailPointerTracking()
 
+/**
+ * 左侧菜单滚动位置跨挂载保留：
+ * App.vue 的 router-view 在非工作台路由切换时会重建 AppShell，若不记录
+ * .rail-nav.scrollTop，点击滚动条下方菜单后会跳回顶部。
+ * 挂载时在浏览器首帧绘制前同步恢复，卸载前补记最新值；未登录（登出态）
+ * 不再回写，避免覆盖 resetRailRuntime() 的清零结果。
+ */
+const railNavRef = ref<HTMLElement | null>(null)
+function onRailNavScroll() {
+  if (!authStore.token || !railNavRef.value) return
+  writeRailNavScrollTop(railNavRef.value.scrollTop)
+}
+onMounted(() => {
+  const savedScrollTop = readRailNavScrollTop()
+  if (railNavRef.value && savedScrollTop > 0) {
+    railNavRef.value.scrollTop = savedScrollTop
+  }
+})
+onBeforeUnmount(() => {
+  if (authStore.token && railNavRef.value) {
+    writeRailNavScrollTop(railNavRef.value.scrollTop)
+  }
+})
+
 // 高亮当前菜单
 const activeMenu = computed(() => route.path)
 
@@ -512,19 +490,19 @@ const manualVisible = computed(() => manual.visible)
  * 点工作台/日志/设置可直接回去；只有选中别的项目才会替换记忆。
  */
 const LAST_PROJECT_KEY = 'simmock.rail.lastProject'
-const routeProjectId = computed(() => {
-  const id = Number(route.params.id)
-  return Number.isFinite(id) && id > 0 ? id : null
+const routeProjectId = computed<string | null>(() => {
+  const id = String(route.params.id ?? '').trim()
+  return id || null
 })
-function readLastProject(): number | null {
+function readLastProject(): string | null {
   try {
-    const id = Number(localStorage.getItem(LAST_PROJECT_KEY))
-    return Number.isFinite(id) && id > 0 ? id : null
+    const id = String(localStorage.getItem(LAST_PROJECT_KEY) ?? '').trim()
+    return id || null
   } catch {
     return null
   }
 }
-const rememberedProjectId = ref<number | null>(readLastProject())
+const rememberedProjectId = ref<string | null>(readLastProject())
 watch(
   routeProjectId,
   (id) => {
@@ -547,10 +525,6 @@ function clearLastProject() {
   }
 }
 const currentProjectId = computed(() => routeProjectId.value ?? rememberedProjectId.value)
-const navProjectRef = computed(() =>
-  String(route.params.id ?? '').trim() ||
-  (currentProjectId.value != null ? String(currentProjectId.value) : ''),
-)
 
 /**
  * 侧栏「工作台」的目标：**带上上次看的接口与响应模板**，而不是固定回空态。

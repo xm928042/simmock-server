@@ -58,8 +58,8 @@
     </div>
 
     <div v-else-if="!asset" class="arp-state arp-state--error"
-         role="alert" data-testid="asset-preview-missing">
-      <strong>{{ t('exampleEditor.assetPreviewMissingTitle', { id: refId ?? '' }) }}</strong>
+         role="alert" data-testid="asset-preview-missing" :title="refId ?? ''">
+      <strong>{{ t('exampleEditor.assetPreviewMissingTitle', { id: shortId(refId) }) }}</strong>
       <p>{{ t('exampleEditor.assetPreviewMissingHint') }}</p>
     </div>
 
@@ -232,14 +232,15 @@ import {
   type TextPreview,
 } from '@/utils/assetPreview'
 import { detailToUserText } from '@/utils/errorText'
+import { shortId } from '@/utils/shortId'
 
 type RefState = 'idle' | 'loading' | 'ready' | 'error' | 'restricted'
 
 /** 预览路由的唯一判据在这里；父组件传当前解析结果，避免两处各解析一遍。 */
 const props = withDefaults(defineProps<{
-  projectId: number
+  projectId: string
   body: string
-  refId: number | null
+  refId: string | null
   asset: Asset | null
   refState: RefState
   /** 放大浮层里用大尺寸（同一组件两处渲染，不再重复实现一套预览）。 */

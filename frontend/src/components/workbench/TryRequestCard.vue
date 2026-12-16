@@ -60,7 +60,7 @@
             :model-value="local.path || ''"
             plain
             placeholder="/api/xxx"
-            :project-id="projectId || 0"
+            :project-id="projectId || ''"
             :api-id="apiId ?? null"
             :invalid="!!pathVarError"
             @update:model-value="onPathInput"
@@ -158,7 +158,7 @@
              同一套深色样式。停用的行不进 ctx.query，但留在表里。 -->
         <div class="trc-pane-fill trc-pane-fill--boxed">
           <body-kv-rows
-            :model-value="queryRows" mode="params" :project-id="projectId || 0"
+            :model-value="queryRows" mode="params" :project-id="projectId || ''"
             vars-enabled :api-id="apiId ?? null" :var-errors="varErrors"
             @update:model-value="onQueryRows"
           />
@@ -176,7 +176,7 @@
           <var-text-area
             :model-value="headersText" class="trc-fill-ta"
             :class="{ 'is-invalid': !!headersErr }"
-            :project-id="projectId || 0" :api-id="apiId ?? null"
+            :project-id="projectId || ''" :api-id="apiId ?? null"
             :invalid="!!headersVarError"
             placeholder='{"Content-Type": "application/json"}'
             :aria-label="t('try.headersAria')"
@@ -222,7 +222,7 @@
               v-else-if="bodyFormat === 'raw'"
               :model-value="local.body || ''" class="trc-body-raw"
               :rows="6"
-              :project-id="projectId || 0" :api-id="apiId ?? null"
+              :project-id="projectId || ''" :api-id="apiId ?? null"
               :invalid="!!bodyVarError"
               :placeholder="t('try.rawBodyPlaceholder')"
               :aria-label="t('try.rawBodyAria')"
@@ -230,20 +230,20 @@
             />
             <body-kv-rows
               v-else-if="bodyFormat === 'urlencoded'"
-              :model-value="urlencRows" mode="urlencoded" :project-id="projectId ?? 0"
+              :model-value="urlencRows" mode="urlencoded" :project-id="projectId ?? ''"
               vars-enabled :api-id="apiId ?? null" :var-errors="varErrors"
               @update:model-value="onBodyRows"
             />
             <body-kv-rows
               v-else
-              :model-value="formDataRows" mode="form_data" :project-id="projectId ?? 0"
+              :model-value="formDataRows" mode="form_data" :project-id="projectId ?? ''"
               vars-enabled :api-id="apiId ?? null" :var-errors="varErrors"
               @update:model-value="onBodyRows"
             />
           </div>
           <p v-if="bodyFormat === 'raw'" class="trc-pane-note trc-pane-note--fixed">
             <i18n-t keypath="try.rawHint" tag="span">
-              <template #code><code>${json_parse(request.body).x}</code></template>
+              <template #code><code>${request.body.x}</code></template>
             </i18n-t>
           </p>
           <p v-else-if="bodyFormat === 'urlencoded'" class="trc-pane-note trc-pane-note--fixed">
@@ -324,9 +324,9 @@ const props = defineProps<{
   /** 所属 API 的匹配方式。只有 template 才在前端推导 path_params */
   apiMatchType?: MatchType
   mockBaseUrl?: string
-  projectId?: number
+  projectId?: string
   /** 所属接口 id：变量名册 / 接口级预览要读接口作用域；缺省只读项目级 */
-  apiId?: number | null
+  apiId?: string | null
   /**
    * 字段级变量错误（TryRunner 的 resolveCtx 产出）：key 与发送时的
    * flattenItems 同口径（path / headers.<k> / query.<k> / body /

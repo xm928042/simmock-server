@@ -56,10 +56,10 @@ pub async fn list_members(
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
     let project = resolve_project(&ctx.state.pool, project_ref).await?;
-    let _access =
+    let access =
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
 
-    let items = sqlx::query_as::<_, ProjectMemberItem>(
+    let mut items = sqlx::query_as::<_, ProjectMemberItem>(
         r#"
         SELECT
             m.id,
@@ -81,6 +81,16 @@ pub async fn list_members(
     .bind(project.id)
     .fetch_all(&ctx.state.pool)
     .await?;
+
+    let can_view_all_emails = access.effective_role.has_at_least(ProjectRole::Admin);
+    let viewer_user_id = principal.as_user().map(|u| u.user_id);
+    if !can_view_all_emails {
+        for item in &mut items {
+            if Some(item.user_id) != viewer_user_id {
+                item.email = None;
+            }
+        }
+    }
 
     Ok(json_response(StatusCode::OK, &json!({ "items": items })))
 }

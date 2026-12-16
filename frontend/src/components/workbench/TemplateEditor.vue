@@ -65,8 +65,8 @@ const props = defineProps<{
   readonly?: boolean
   /** 可选缓存键（如 p:<pid>:ex:<exId>）：传入时走 ITextModel LRU 池保活切换，不传走一次性匿名 model */
   modelKey?: string
-  /** 项目 id：补全据此拉「当前项目」的全局变量名（0 = 未选中项目，不拉） */
-  projectId?: number
+  /** 项目 id：补全据此拉「当前项目」的全局变量名（空串 = 未选中项目，不拉） */
+  projectId?: string
   /** 当前接口的接口级变量名（`vars.interface.` 的联想名单）。
    *  与 projectId 是**两个层级**：projectId 决定项目级 `vars.global.*` 的名单
    *  （读 bank_variables 表的项目级行），本 prop 决定接口级 `vars.interface.*` 的
@@ -185,7 +185,7 @@ if (!monaco.languages.getLanguages().some((l) => l.id === LANG_ID)) {
         [/\}/, { token: 'placeholder.bracket', next: '@pop' }],
         // 函数：标识符紧跟 (
         [/[a-zA-Z_][a-zA-Z0-9_]*(?=\()/, 'support.function'],
-        [/[a-zA-Z_][a-zA-Z0-9_]*/, 'variable'],
+        [/[a-zA-Z_\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]*/, 'variable'],
         [/'([^'\\]|\\.)*'/, 'string'],
         [/"([^"\\]|\\.)*"/, 'string'],
         [/-?\d+(\.\d+)?/, 'number'],
@@ -361,7 +361,7 @@ onMounted(async () => {
           .catch(() => []),
     })
     // 设定补全要服务的项目，并预热全局变量名册：首次输入 ${vars.global. 时名单已在手
-    setCompletionProject(props.projectId || 0)
+    setCompletionProject(props.projectId || '')
     // 接口级变量名（${vars.interface.} 的名单）：与项目级分开喂，两个层级
     setCompletionCaptureVars(props.captureVars || [])
     // ⚠️ 上面几次动态 import 期间组件可能已被卸载（切格式 / 切 example 时会
@@ -562,7 +562,7 @@ watch(
 // 再 force 重拉。少清槽就会出现「切换后到新请求 resolve 前仍联想旧项目变量名」。
 watch(
   () => props.projectId,
-  (pid) => setCompletionProject(pid || 0),
+  (pid) => setCompletionProject(pid || ''),
 )
 
 // 接口的前后置步骤变更 → 接口级变量名换一批。直接覆盖即可：名单本来就是

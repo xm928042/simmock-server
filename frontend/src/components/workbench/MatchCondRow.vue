@@ -140,9 +140,9 @@ const props = withDefaults(defineProps<{
   // 隐式索引签名，RequestCtx 不能赋值给 Record<string, any>，只标后者会报类型错。
   requestCtx?: RequestCtx | Record<string, any>
   /** 项目 id：hover 回显 ${vars.global.*} 的值要读变量表 */
-  projectId?: number | null
+  projectId?: string | null
   /** 接口 id：hover 回显 ${vars.interface.*} 的持久值要读变量表；缺省 = 不读接口级 */
-  apiId?: number | null
+  apiId?: string | null
 }>(), {
   readonly: false,
   keyMode: 'input',

@@ -2,14 +2,15 @@
  * AppShell 跨挂载运行时状态。
  *
  * 为什么需要它：`App.vue` 的 router-view 以 `route.path` 为 key，点任何左侧
- * 菜单都会把整棵页面组件（含 AppShell）重建。若项目信息、角色、悬停预览态
- * 只存在组件实例里，重挂后的第一帧就要么闪回「加载中 + 无端点行」（项目卡
- * 矮 24px，下方菜单上跳再落回），要么把悬停预览收起（rail 在鼠标下方变窄）。
+ * 菜单都会把整棵页面组件（含 AppShell）重建。若项目信息、角色、悬停预览态、
+ * 左侧菜单滚动位置只存在组件实例里，重挂后的第一帧就要么闪回「加载中 + 无端点行」
+ * （项目卡矮 24px，下方菜单上跳再落回），要么把悬停预览收起（rail 在鼠标下方变窄），
+ * 要么左侧菜单滚动条跳回顶部。
  *
  * 这里只放**展示用**快照与临时 UI 态：
  * 项目 / 角色缓存键都带项目 id，切换项目不会串数据；
  * 权限仍由后端判定，缓存不参与授权；
- * 登出必须调 `resetRailRuntime()`，避免下一个账号看到上一个账号的项目名。
+ * 登出必须调 `resetRailRuntime()`，避免下一个账号看到上一个账号的项目名或菜单滚动位置。
  */
 import { ref } from 'vue'
 
@@ -94,34 +95,43 @@ export function ensureRailPointerTracking(): void {
   )
 }
 
-let projectCache: { id: number; project: Project } | null = null
-let roleCache: { id: number; role: ProjectRoleState } | null = null
+let projectCache: { id: string; project: Project } | null = null
+let roleCache: { id: string; role: ProjectRoleState } | null = null
+let railNavScrollTop = 0
 
-export function readRailProjectCache(id: number | null): Project | null {
-  if (id == null || projectCache?.id !== id) return null
+export function readRailNavScrollTop(): number {
+  return railNavScrollTop
+}
+
+export function writeRailNavScrollTop(top: number): void {
+  railNavScrollTop = Number.isFinite(top) && top > 0 ? top : 0
+}
+
+export function readRailProjectCache(id: string | null | undefined): Project | null {
+  if (!id || projectCache?.id !== id) return null
   return projectCache.project
 }
 
-export function writeRailProjectCache(id: number, project: Project): void {
+export function writeRailProjectCache(id: string, project: Project): void {
   projectCache = { id, project }
 }
 
 /** 项目被 AI 删除或失效时清除侧栏项目展示快照。 */
-export function clearRailProjectCache(id: number): void {
+export function clearRailProjectCache(id: string): void {
   if (projectCache?.id === id) projectCache = null
 }
 
-export function readRailRoleCache(id: number | null): ProjectRoleState | null {
-  if (id == null || roleCache?.id !== id) return null
+export function readRailRoleCache(id: string | null | undefined): ProjectRoleState | null {
+  if (!id || roleCache?.id !== id) return null
   return roleCache.role
 }
 
-export function writeRailRoleCache(id: number, role: ProjectRoleState): void {
+export function writeRailRoleCache(id: string, role: ProjectRoleState): void {
   roleCache = { id, role }
 }
 
 /** 只清对应项目的角色快照：快速切项目时，旧项目的失败不能清掉新项目刚写入的缓存 */
-export function clearRailRoleCache(id: number): void {
+export function clearRailRoleCache(id: string): void {
   if (roleCache?.id === id) roleCache = null
 }
 
@@ -131,4 +141,5 @@ export function resetRailRuntime(): void {
   railPeekOpen.value = false
   projectCache = null
   roleCache = null
+  railNavScrollTop = 0
 }

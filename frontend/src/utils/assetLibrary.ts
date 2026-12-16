@@ -42,7 +42,7 @@
  */
 
 import { i18n } from '../locales/index.ts'
-import { appErrorText } from './errorText.ts'
+import { appErrorText, transportErrorText } from './errorText.ts'
 
 /** 目录取值：调用时取，切语言后立即生效。 */
 const tr = (key: string, named?: Record<string, unknown>): string =>
@@ -56,7 +56,7 @@ const tr = (key: string, named?: Record<string, unknown>): string =>
 export interface ThumbEntry {
   url: string
   bytes: number
-  id: number
+  id: string
 }
 
 /**
@@ -120,7 +120,7 @@ export function disposeThumbCache(cache: ThumbCache): ThumbEntry[] {
  * 已废弃时返回 `false`（`boolean`）而不是数字 —— 调用方据此知道「没登记」，
  * 可以直接 revoke 手里的 url 走人，不必再查一遍 cache。
  */
-export function putThumb(cache: ThumbCache, id: number, url: string, bytes: number): number | false {
+export function putThumb(cache: ThumbCache, id: string, url: string, bytes: number): number | false {
   if (cache.disposed) return false
   const prev = cache.entries.get(url)
   if (prev !== undefined) {
@@ -142,7 +142,7 @@ export function putThumb(cache: ThumbCache, id: number, url: string, bytes: numb
  * 靠手工戳内部 Map 才能成立的假断言，不如删掉。真正需要的短路在
  * `cacheThumbBytes()` 开头（那里 disposed 检查会顺带阻止发起请求）。
  */
-export function thumbUrlFor(cache: ThumbCache, id: number): string | undefined {
+export function thumbUrlFor(cache: ThumbCache, id: string): string | undefined {
   for (const entry of cache.entries.values()) {
     if (entry.id === id) return entry.url
   }
@@ -174,7 +174,7 @@ export function drainThumbs(cache: ThumbCache): ThumbEntry[] {
 export interface EvictOptions {
   budgetBytes: number
   countMax: number
-  keepIds?: Set<number>
+  keepIds?: Set<string>
 }
 
 /** objectURL 的创建/回收。注入是为了让这段流程在 node 下可测（node 无 createObjectURL）。 */
@@ -206,7 +206,7 @@ export interface CacheThumbOutcome {
  */
 export async function cacheThumbBytes(
   cache: ThumbCache,
-  id: number,
+  id: string,
   fetchBytes: () => Promise<Blob>,
   io: UrlIo,
   opts: EvictOptions,
@@ -707,8 +707,8 @@ export type LogPreviewGate =
   | { ok: false; reason: 'no-project' }
 
 export function logPreviewGate(
-  exampleId: number | null | undefined,
-  projectId: number | null | undefined,
+  exampleId: string | null | undefined,
+  projectId: string | null | undefined,
 ): LogPreviewGate {
   // 两个原因**分开报**：上一版合并成「该条日志没有关联响应模板」，
   // 于是缺 projectId 时也归因到模板 —— 排障方向直接被带偏。
@@ -1114,7 +1114,7 @@ export interface UploadResult {
  * 不直接依赖 errorText 的 `detail` 处理。
  *
  * 原来这里**只认 `message`**，`message_key` 与
- * `message_en` 都被跳过 —— `/api/v1/assets` 的重名错误明明带
+ * `message_en` 都被跳过 —— `/api/assets` 的重名错误明明带
  * `message_key: errors.asset.nameTaken`，英文界面仍显示中文原文。
  * 现在第一跳交给 `errorText.ts::appErrorText`（与全局同一条判据），
  * 注入的 `detailToText` 只处理它剩下的那条路。
@@ -1137,6 +1137,8 @@ export function errorTextOf(
     if (typeof obj.detail === 'string' && obj.detail) return obj.detail
   }
   if (typeof data === 'string' && data) return data
+  const transport = transportErrorText(e)
+  if (transport) return transport
   return fallback
 }
 
@@ -1284,36 +1286,15 @@ export function binaryShapeWarningFor(
  */
 export type AssetRefParse =
   | { kind: 'empty' }
-  | { kind: 'ok'; id: number }
+  | { kind: 'ok'; id: string }
   | { kind: 'bad-id' }
   | { kind: 'bad-shape' }
 
-/**
- * 与后端 `_MAX_ASSET_ID` 同一契约：`Asset.id` 是 MySQL INT，上界 2**31-1。
- * 只限位数不够 —— `2147483648`..`9999999999` 同样是 10 位，却永远匹配不到
- * 资源行；前端若判 ok，卡片会显示「有效引用」，保存时才被后端拒。
- */
-const MAX_ASSET_ID = 2_147_483_647
-// Python 的 `\d` 默认匹配 Unicode Nd，前端 JS 的 `\d` 只匹配 ASCII；这里显式写
-// `[0-9]`，与后端收紧后的 `[0-9]` 同一字符类，避免 `asset:1٢` 两端判定分叉。
-//
-// 空白同理，而且更隐蔽：JS 的 `trim()` / `\s` 与 Python 的 `\s` **不是同一个集合**
-// - U+FEFF：JS 当空白（`'\uFEFF'.trim() === ''`），Python 不认；
-// - U+0085、U+001C..U+001F：Python 当空白，JS 不认。
-// 若这里用 JS 口径判「合法」，正文 `asset:7\uFEFF` 在编辑器里全绿，而 `/mock`
-// 走后端 `_STRICT_RE` 每次都抛 `AssetError`（受控 500）。后端不改（存量正文
-// 按 Python 口径本来能跑），前端按下面这份**镜像集合**对齐。
 const ASSET_SPACE_CLASS =
   '\\t\\n\\v\\f\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'
-const STRICT_ASSET_REF_RE = /^asset:([1-9][0-9]{0,9})$/
-const LOOSE_ASSET_REF_RE = /^asset:([0-9]+)$/
+const STRICT_ASSET_REF_RE = /^asset:([A-Za-z0-9][A-Za-z0-9._:-]{0,127})$/
 const ASSET_SPACE_TRIM_RE = new RegExp(`^[${ASSET_SPACE_CLASS}]+|[${ASSET_SPACE_CLASS}]+$`, 'g')
 
-/**
- * 按后端 Python `\s` 的口径去掉首尾空白（集合见上）。**不要替换成
- * `String.trim()`**：那会把 U+FEFF 也吃掉，正好是 P1-1 的分叉点。
- * 只去首尾，不动中间 —— 后端 strict 正则也不允许 `asset: 7` 这种中间空白。
- */
 export function trimAssetSpace(raw: string | null | undefined): string {
   return (raw ?? '').replace(ASSET_SPACE_TRIM_RE, '')
 }
@@ -1323,10 +1304,9 @@ export function parseAssetRef(body: string | null | undefined): AssetRefParse {
   if (!b) return { kind: 'empty' }
   const strict = STRICT_ASSET_REF_RE.exec(b)
   if (strict) {
-    const id = Number(strict[1])
-    return id <= MAX_ASSET_ID ? { kind: 'ok', id } : { kind: 'bad-id' }
+    return { kind: 'ok', id: strict[1] }
   }
-  return LOOSE_ASSET_REF_RE.test(b) ? { kind: 'bad-id' } : { kind: 'bad-shape' }
+  return /^asset:/i.test(b) ? { kind: 'bad-id' } : { kind: 'bad-shape' }
 }
 
 /**
@@ -1409,7 +1389,7 @@ export function assetRefInputOf(raw: string | null | undefined): string {
 
 /** 校验结果。`value: null` 表示「空输入 = 不过滤」，不是错误。 */
 export type AssetIdFilterResult =
-  | { ok: true; value: number | null }
+  | { ok: true; value: string | null }
   | { ok: false; message: string }
 
 /** 资源 ID 非法时的统一话术。有意只此一句，UI 与测试都引用它。
@@ -1418,23 +1398,13 @@ export function assetIdInvalidMessage(): string {
   return tr('assetLibrary.idInvalid')
 }
 
-/**
- * 把输入框原始字符串判成「要查的 id」或「不给 id」。
- *
- * 判定口径刻意收紧到 **ASCII 数字**：`Number()` 那一套会把 `1e3` / `+12` /
- * 全角 `１２` 也收下，只认 `/^\d+$/` 时「用户到底输了什么」与「我们发了什么」
- * 永远一致，出错时能一眼看出来。
- *
- * 另外拒绝超过 `Number.MAX_SAFE_INTEGER` 的值：后端列是 INT（32 位），
- * 超出范围的 id 本来就不存在，早点在界面上说清比换一个后端 422 友好。
- */
 export function parseAssetIdFilter(raw: string | null | undefined): AssetIdFilterResult {
-  const s = (raw ?? '').trim()
+  let s = (raw ?? '').trim()
+  if (/^asset:/i.test(s)) s = s.slice(6).trim()
+  if (s.startsWith('#')) s = s.slice(1).trim()
   if (s === '') return { ok: true, value: null }
-  if (!/^\d+$/.test(s)) return { ok: false, message: assetIdInvalidMessage() }
-  const n = Number(s)
-  if (!Number.isSafeInteger(n) || n <= 0) return { ok: false, message: assetIdInvalidMessage() }
-  return { ok: true, value: n }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(s)) return { ok: false, message: assetIdInvalidMessage() }
+  return { ok: true, value: s }
 }
 
 /** 类型筛选下拉的三个选项。空串 = 不过滤（不是「什么都不返回」）。 */

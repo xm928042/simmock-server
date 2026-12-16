@@ -12,19 +12,64 @@
 <template>
   <el-drawer v-model="open" :title="t('try.drawerTitle')" direction="rtl" :size="drawerSize">
     <!-- 内容列：撑满抽屉高度，请求卡吃剩余空间（见 .try-body 注释） -->
-    <div class="try-body">
-    <div class="ctx-hint">
+    <div class="try-body" :class="{ 'try-body--graphql': currentProtocol === 'graphql' }">
+    <div v-if="httpLikeProtocol" class="ctx-hint">
       {{ t('try.sharedHint') }}
     </div>
 
+    <!-- GraphQL 请求构建区：把 Query / OperationName / Variables 同步进
+         模拟请求上下文，发送与预判仍走下方 TryRequestCard + onSend。 -->
+    <section v-if="currentProtocol === 'graphql'" class="gql-builder">
+      <div class="gql-head">
+        <span class="gql-title">{{ t('protocol.tryGraphqlTitle') }}</span>
+        <div class="gql-op-wrap">
+          <span class="gql-label">{{ t('protocol.tryGraphqlOperationName') }}</span>
+          <el-input
+            v-model="gqlOperationName"
+            size="small"
+            class="gql-op"
+            :placeholder="t('protocol.graphqlOperationNamePlaceholder')"
+            :aria-label="t('protocol.tryGraphqlOperationName')"
+            @input="onGraphqlFieldChange"
+          />
+        </div>
+      </div>
+      <div class="gql-row">
+        <div class="gql-field">
+          <span class="gql-label">{{ t('protocol.tryGraphqlQuery') }}</span>
+          <el-input
+            v-model="gqlQuery"
+            type="textarea"
+            :rows="3"
+            class="gql-query"
+            :aria-label="t('protocol.tryGraphqlQuery')"
+            @input="onGraphqlFieldChange"
+          />
+        </div>
+        <div class="gql-field">
+          <span class="gql-label">{{ t('protocol.tryGraphqlVariables') }}</span>
+          <el-input
+            v-model="gqlVariablesText"
+            type="textarea"
+            :rows="3"
+            class="gql-vars"
+            :aria-label="t('protocol.tryGraphqlVariables')"
+            @input="onGraphqlFieldChange"
+          />
+          <p v-if="gqlVarsError" class="gql-error" role="alert">{{ gqlVarsError }}</p>
+        </div>
+      </div>
+    </section>
+
     <try-request-card
+      v-if="httpLikeProtocol"
       ref="tryCardRef"
       v-model="localCtx"
       :pin-min-height="histPinnedHeight"
       :api-path="apiPath"
       :api-match-type="apiMatchType"
       :mock-base-url="mockBaseUrl"
-      :project-id="projectId || 0"
+      :project-id="projectId || ''"
       :api-id="apiId ?? null"
       :var-errors="varErrors"
       :blocked-title="varBlockMessage"
@@ -32,11 +77,39 @@
       :sending="sending"
       @send="onSend"
     />
+
+    <try-sse-timeline
+      v-if="currentProtocol === 'sse'"
+      :visible="open"
+      :mock-base-url="props.mockBaseUrl"
+      :api-path="props.apiPath"
+      :api-method="props.apiMethod"
+      :initial-query="localCtx.query"
+      :initial-headers="localCtx.headers"
+      :initial-body="localCtx.body"
+      @sent="emit('sent')"
+    />
+
+    <try-ws-console
+      v-if="currentProtocol === 'websocket'"
+      :visible="open"
+      :mock-base-url="props.mockBaseUrl"
+      :api-path="props.apiPath"
+      :initial-subprotocol="initialWsSubprotocol"
+    />
+
+    <try-grpc-card
+      v-if="currentProtocol === 'grpc'"
+      :mock-url="grpcMockUrl"
+      :api-path="props.apiPath"
+      :grpc-spec="props.apiGrpcSpec"
+      :project-code="props.projectCode || ''"
+    />
     <!-- 变量解析失败时发送/预判都在这里被拦下：字段级红框与页签 ! 由请求卡内
          各输入框展示，具体原因由请求卡底部的唯一错误回显位给（与 Headers JSON
          语法错误共用同一个位置，不再在抽屉里另起一条）。 -->
 
-    <div class="action-bar">
+    <div v-if="httpLikeProtocol" class="action-bar">
       <el-alert
         v-if="(risks || []).length > 0"
         type="warning"
@@ -47,10 +120,10 @@
         <template #title>{{ t('try.riskTitle', { dial: (risks || []).length > 1 ? t('try.riskDial') : '', list: (risks || []).join(t('common.sep.semicolon')) }) }}</template>
       </el-alert>
       <el-tooltip :content="t('try.pasteImportTip')" placement="top">
-        <el-button plain @click="openImport" :icon="DocumentAdd">{{ t('try.pasteImport') }}</el-button>
+        <el-button plain size="small" @click="openImport" :icon="DocumentAdd">{{ t('try.pasteImport') }}</el-button>
       </el-tooltip>
       <el-tooltip v-if="exampleId" :content="t('try.dryOnlyTip')" placement="top">
-        <el-button plain :loading="dryRunning" @click="onDryRun" :icon="VideoPlay">{{ t('try.dryOnly') }}</el-button>
+        <el-button plain size="small" :loading="dryRunning" @click="onDryRun" :icon="VideoPlay">{{ t('try.dryOnly') }}</el-button>
       </el-tooltip>
       <el-tooltip :content="t('try.refillMergeTip')" placement="top">
         <el-button plain size="small" class="nowrap-btn" @click="emit('refill', 'merge')" :icon="RefreshLeft">{{ t('try.refillMerge') }}</el-button>
@@ -82,7 +155,7 @@
       ③ 逐条判定：四列表格（判定 / 条件 / 期望 / 实际），值列等宽对齐
       颜色只做辅助（左侧 3px 色调 + 结论图标），不再整块染色。
     -->
-    <section v-if="dryResult" class="dry-result" :class="dryTone">
+    <section v-if="httpLikeProtocol && dryResult" class="dry-result" :class="dryTone">
       <!-- role="status" 只挂在结论行：整块都挂会把候选名、逐条值全念一遍。 -->
       <header class="dry-head" role="status">
         <el-icon class="dry-head-icon" aria-hidden="true"><component :is="dryIcon" /></el-icon>
@@ -162,7 +235,7 @@
       </p>
     </section>
 
-    <section v-if="sendResult" class="send-result">
+    <section v-if="httpLikeProtocol && sendResult" class="send-result">
       <div class="sr-head">
         <span class="sr-status" :class="`is-${statusBand(sendResult.status)}`">
           {{ sendResult.status || 'ERR' }}
@@ -333,7 +406,7 @@
       展开时用 inline min-height 钉住请求卡当前高度（见 toggleHistory）：
       否则卡片作为 flex 子项会被新内容挤压，点击「展开」的瞬间整页上跳。
     -->
-    <section v-if="history.length" class="try-history">
+    <section v-if="httpLikeProtocol && history.length" class="try-history">
       <div class="th-head">
         <span class="th-title">{{ t('try.historyTitle', { n: history.length }) }}</span>
         <button
@@ -428,13 +501,17 @@ import { Close, CircleCheckFilled, CopyDocument, Delete, Document, DocumentAdd, 
 import type { RequestCtx, ResolveVarsItem, ResolveVarsItemResult } from '@/api/template'
 import { resolveVars } from '@/api/template'
 import { useCodeThemeStore } from '@/stores/codeTheme'
-import type { MatchType } from '@/api/apis'
+import type { ApiProtocol, GrpcMethodSpec, MatchType } from '@/api/apis'
 import { matchTestExample } from '@/api/examples'
 import { useDrawerSize } from '@/composables/useDrawerSize'
 import TryRequestCard from './TryRequestCard.vue'
+import TrySseTimeline from './TrySseTimeline.vue'
+import TryWsConsole from './TryWsConsole.vue'
+import TryGrpcCard from './TryGrpcCard.vue'
 import BodyPreviewBox from '@/components/common/BodyPreviewBox.vue'
 import TextPreviewDialog from '@/components/common/TextPreviewDialog.vue'
 import { copyToClipboard } from '@/utils/clipboard'
+import { shortId } from '@/utils/shortId'
 import { importFormatLabel, parseImport } from '@/utils/importRequest'
 import { pathForParamExtraction } from '@/utils/tryRequestCard'
 import { ctxEquals } from '@/utils/requestCtxSync'
@@ -445,6 +522,7 @@ import type { BodyFormRow } from '@/utils/httpBodyFormat'
 import { mapConditionsToDryRows } from '@/utils/tryDryRows'
 import type { DryConditionRow as BackendConditionRow, DryRow as MappedDryRow } from '@/utils/tryDryRows'
 import { matchRuleLabel } from '@/utils/matchRuleLabel'
+import { normalizeProtocol } from '@/utils/protocolMeta'
 import { hasKeyInCurrentLocale } from '@/utils/errorText'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
 import {
@@ -467,19 +545,27 @@ const props = defineProps<{
   mockBaseUrl?: string
   /** 当前 API 的 path（如 /test），打开试一试时填进模拟请求的 path 默认值 */
   apiPath?: string
+  /** 当前 API 的 method（GET/POST/...），SSE / GraphQL 构建与请求方法对齐用 */
+  apiMethod?: string
   /** 当前 API 的匹配方式。只有 template 才在卡片里推导 path_params 回显 */
   apiMatchType?: MatchType
   /** 当前编辑的模板 id（dry-run 命中测试用；无 id 时隐藏该按钮） */
-  exampleId?: number | null
+  exampleId?: string | null
   /** 外呼风险提示（前置步骤/http_函数），非空则发送前二次确认 */
   risks?: string[]
   /** 所属项目 id（命中跳转用） */
-  projectId?: number | null
+  projectId?: string | null
+  /** 所属项目 code（gRPC grpcurl 路由头注入） */
+  projectCode?: string
   /** 所属接口 id（变量解析：`vars.interface.*` 的持久值与名册都按接口读）。
    *  缺省时不读接口作用域，任何 `vars.interface.*` 都会被后端判成未定义。 */
-  apiId?: number | null
+  apiId?: string | null
   /** 访客看不到调用日志入口（后端 member-only，点了必 403） */
   canViewLogs?: boolean
+  /** 当前 API 的协议类型（http / graphql / sse / websocket / grpc） */
+  apiProtocol?: ApiProtocol
+  /** 当前 API 的 gRPC 规范（仅 protocol === 'grpc' 时存在） */
+  apiGrpcSpec?: GrpcMethodSpec | null
 }>()
 const emit = defineEmits<{
   (e: 'update:visible', v: boolean): void
@@ -515,6 +601,146 @@ useAssistantOverlay(() => props.visible, 'try-runner')
 
 const localCtx = ref<RequestCtx>(cloneCtx(props.requestCtx))
 
+/** 当前协议（兼容 ws / gql 别名）与 HTTP 形态（http / graphql 共用请求卡） */
+const currentProtocol = computed(() => normalizeProtocol(props.apiProtocol))
+const httpLikeProtocol = computed(
+  () => currentProtocol.value === 'http' || currentProtocol.value === 'graphql',
+)
+
+/** WebSocket 子协议从模拟请求 headers 里大小写无关提取 */
+const initialWsSubprotocol = computed(() => {
+  const headers = localCtx.value.headers || {}
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'sec-websocket-protocol') return v == null ? '' : String(v)
+  }
+  return ''
+})
+
+/** gRPC 引导卡展示的 mock 端点（mockBaseUrl + apiPath） */
+const grpcMockUrl = computed(() => {
+  const base = (props.mockBaseUrl || '').replace(/\/+$/, '')
+  const p = (props.apiPath || '').trim()
+  if (!p) return base
+  return `${base}${p.startsWith('/') ? '' : '/'}${p}`
+})
+
+/* ===================== GraphQL 请求构建区 ===================== */
+const gqlQuery = ref('')
+const gqlOperationName = ref('')
+const gqlVariablesText = ref('{}')
+const gqlVarsError = ref('')
+
+function parseGqlVariables(raw = gqlVariablesText.value): {
+  ok: boolean
+  value: Record<string, unknown>
+} {
+  const text = raw.trim()
+  if (!text) return { ok: true, value: {} }
+  try {
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, value: {} }
+    }
+    return { ok: true, value: parsed as Record<string, unknown> }
+  } catch {
+    return { ok: false, value: {} }
+  }
+}
+
+function ensureJsonContentType(headers: Record<string, any>): Record<string, any> {
+  const next: Record<string, any> = { ...(headers || {}) }
+  let found = false
+  for (const key of Object.keys(next)) {
+    if (key.toLowerCase() === 'content-type') {
+      next[key] = 'application/json'
+      found = true
+    }
+  }
+  if (!found) next['Content-Type'] = 'application/json'
+  return next
+}
+
+function applyGraphqlToCtx() {
+  const vars = parseGqlVariables()
+  gqlVarsError.value = vars.ok ? '' : t('protocol.tryGraphqlInvalidVars')
+  const op = gqlOperationName.value.trim()
+  const effectiveMethod = (localCtx.value.method || props.apiMethod || 'POST').toUpperCase()
+  if (effectiveMethod === 'GET') {
+    const nextQuery: Record<string, string> = { ...(localCtx.value.query || {}) }
+    if (gqlQuery.value) nextQuery.query = gqlQuery.value
+    else delete nextQuery.query
+    if (op) nextQuery.operationName = op
+    else delete nextQuery.operationName
+    if (vars.ok && Object.keys(vars.value).length > 0) nextQuery.variables = JSON.stringify(vars.value)
+    else delete nextQuery.variables
+    localCtx.value = {
+      ...localCtx.value,
+      method: 'GET',
+      query: nextQuery,
+    }
+    return
+  }
+  const payload: Record<string, unknown> = { query: gqlQuery.value }
+  if (op) payload.operationName = op
+  if (vars.ok && Object.keys(vars.value).length > 0) payload.variables = vars.value
+  localCtx.value = {
+    ...localCtx.value,
+    method: 'POST',
+    body_format: 'raw',
+    body_sub_type: 'json',
+    body: JSON.stringify(payload, null, 2),
+    body_raw_type: 'json',
+    headers: ensureJsonContentType(localCtx.value.headers || {}),
+  } as RequestCtx
+}
+
+function onGraphqlFieldChange() {
+  applyGraphqlToCtx()
+}
+
+function syncGraphqlFromCtx(ctx: RequestCtx) {
+  const raw = ctx.body ?? ''
+  if (raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && typeof parsed.query === 'string') {
+        gqlQuery.value = parsed.query
+        gqlOperationName.value = typeof parsed.operationName === 'string' ? parsed.operationName : ''
+        const vars = parsed.variables
+        gqlVariablesText.value = vars && typeof vars === 'object' ? JSON.stringify(vars, null, 2) : '{}'
+        gqlVarsError.value = ''
+        return
+      }
+    } catch { /* 非 JSON 正文尝试按 GET query 参数回显 */ }
+  }
+  const effectiveMethod = (ctx.method || props.apiMethod || '').toUpperCase()
+  const queryObj = ctx.query || {}
+  const hasQueryParam = typeof queryObj.query === 'string'
+  if (effectiveMethod !== 'GET' && !hasQueryParam) return
+  gqlQuery.value = typeof ctx.query?.query === 'string' ? ctx.query.query : ''
+  gqlOperationName.value = typeof queryObj.operationName === 'string' ? queryObj.operationName : ''
+  const rawVars = typeof queryObj.variables === 'string' ? queryObj.variables : ''
+  if (rawVars.trim()) {
+    try {
+      const parsedVars = JSON.parse(rawVars)
+      gqlVariablesText.value = JSON.stringify(parsedVars, null, 2)
+    } catch {
+      gqlVariablesText.value = '{}'
+    }
+  } else {
+    gqlVariablesText.value = '{}'
+  }
+  gqlVarsError.value = ''
+}
+
+function resetGraphqlFields(ctx: RequestCtx) {
+  gqlQuery.value = ''
+  gqlOperationName.value = ''
+  gqlVariablesText.value = '{}'
+  gqlVarsError.value = ''
+  syncGraphqlFromCtx(ctx)
+}
+
 watch(
   () => props.visible,
   (v) => {
@@ -535,7 +761,14 @@ watch(
       // 历史折叠与卡片钉高都是一次会话内的临时状态：重开抽屉回到默认 3 条。
       histOpen.value = false
       histPinnedHeight.value = null
-      loadHistory()
+      if (httpLikeProtocol.value) {
+        loadHistory()
+      } else {
+        history.value = []
+      }
+      if (currentProtocol.value === 'graphql') {
+        resetGraphqlFields(localCtx.value)
+      }
     }
   },
 )
@@ -564,6 +797,7 @@ watch(
   (v) => {
     if (!v || ctxEquals(localCtx.value, v)) return
     localCtx.value = cloneCtx(v)
+    if (currentProtocol.value === 'graphql') syncGraphqlFromCtx(localCtx.value)
   },
   { deep: true },
 )
@@ -585,8 +819,8 @@ interface SendResp {
   format: 'json' | 'xml' | 'html' | 'text'
   error?: string
   /* 命中来源（后端 X-Mock-* 头） */
-  hitApiId?: number | null
-  hitExampleId?: number | null
+  hitApiId?: string | null
+  hitExampleId?: string | null
   hitRule?: string
   /**
    * 任务 11（B5）：响应体通道。判据在 `tryChannelOf`（utils/assetLibrary），
@@ -658,6 +892,7 @@ function loadHistory() {
   }
 }
 function pushHistory(item: TryHistoryItem) {
+  if (!httpLikeProtocol.value) return
   history.value.unshift(item)
   history.value = history.value.slice(0, 20)
   try {
@@ -779,9 +1014,9 @@ const previewMeta = computed(() => {
  */
 interface UpstreamRef {
   kind: 'api' | 'example'
-  id: number
+  id: string
   /** 快照 id；头里没带 `#` 时为 null（老后端/半截头） */
-  snapshotId: number | null
+  snapshotId: string | null
 }
 
 const upstreamKindLabel = (kind: UpstreamRef['kind']): string =>
@@ -792,17 +1027,17 @@ function parseUpstreamHeader(raw: string | null | undefined): UpstreamRef[] {
   if (typeof raw !== 'string' || !raw.trim()) return []
   const out: UpstreamRef[] = []
   for (const seg of raw.split(',')) {
-    // 只认 `kind:id` 与 `kind:id#snapshot`（`#` 后没数字也算认识 id、只是没快照）；
+    // 只认 `kind:id` 与 `kind:id#snapshot`（`#` 后没 id 也算认识 id、只是没快照）；
     // 空白容错，其余一律丢弃
-    const m = /^\s*(api|example)\s*:\s*(\d+)\s*(?:#\s*(\d*)\s*)?$/.exec(seg)
+    const m = /^\s*(api|example)\s*:\s*([A-Za-z0-9_-]+)\s*(?:#\s*([A-Za-z0-9_-]*)\s*)?$/.exec(seg)
     if (!m) continue
-    const id = Number(m[2])
-    if (!Number.isFinite(id)) continue
-    const snap = m[3] ? Number(m[3]) : null
+    const id = m[2]
+    if (!id) continue
+    const snap = m[3] ? m[3] : null
     out.push({
       kind: m[1] as UpstreamRef['kind'],
       id,
-      snapshotId: snap !== null && Number.isFinite(snap) ? snap : null,
+      snapshotId: snap,
     })
   }
   return out
@@ -815,8 +1050,8 @@ const upstreamRefs = computed<UpstreamRef[]>(() => parseUpstreamHeader(upstreamR
 const upstreamText = computed(() =>
   upstreamRefs.value
     .map((r) => {
-      const label = `${upstreamKindLabel(r.kind)} ${r.id}`
-      return r.snapshotId === null ? label : t('try.upstreamSnapshot', { label, id: r.snapshotId })
+      const label = `${upstreamKindLabel(r.kind)} ${shortId(r.id)}`
+      return r.snapshotId === null ? label : t('try.upstreamSnapshot', { label, id: shortId(r.snapshotId) })
     })
     .join('、'),
 )
@@ -1175,8 +1410,8 @@ async function onSend() {
         channel,
         redirected,
         finalUrl: redirected ? (resp.url || undefined) : undefined,
-        hitApiId: respHeaders['x-mock-api-id'] ? Number(respHeaders['x-mock-api-id']) : null,
-        hitExampleId: respHeaders['x-mock-example-id'] ? Number(respHeaders['x-mock-example-id']) : null,
+        hitApiId: respHeaders['x-mock-api-id'] || null,
+        hitExampleId: respHeaders['x-mock-example-id'] || null,
         hitRule: respHeaders['x-mock-matched-rule'] || '',
       }
       // ⚠️ 读法由 `readTryBody` 按通道决定（判据在 utils，可单测）：
@@ -1251,7 +1486,7 @@ const dryResult = ref<{
   matches: boolean
   would_be_selected: boolean
   reason: string
-  candidates: { example_id: number; example_name: string; is_default: boolean; score: number[] | null; selected: boolean }[]
+  candidates: { example_id: string; example_name: string; is_default: boolean; score: number[] | null; selected: boolean }[]
   candidates_truncated: boolean
 } | null>(null)
 
@@ -1336,7 +1571,7 @@ function scoreTip(score: number[] | null): string {
   return t('try.dryScoreTip', { cond: score[0], strong: score[1], len: score[2] })
 }
 async function onDryRun() {
-  if (!props.exampleId) return
+  if (!props.projectId || !props.apiId || !props.exampleId) return
   const eid = props.exampleId
   dryRunning.value = true
   dryResult.value = null
@@ -1360,7 +1595,7 @@ async function onDryRun() {
     // 后端匹配到的字段集与真跑不同 → 同一份输入两条路给相反结论。
     const method = (ctx.method || 'GET').toUpperCase()
     const sendsBody = !['GET', 'HEAD'].includes(method)
-    const { data } = await matchTestExample(eid, {
+    const { data } = await matchTestExample(props.projectId, props.apiId, eid, {
       method: ctx.method || 'GET',
       headers: { ...(ctx.headers || {}) },
       query: { ...(ctx.query || {}) },
@@ -1504,7 +1739,11 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 100%;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   box-sizing: border-box;
+  padding-bottom: 56px;
 }
 /* ⚠️ trc-card 是子组件（TryRequestCard）的根节点，不带本组件的 scoped 属性，
    裸 `.trc-card` 匹配不到（实测 computed flex 仍是 `0 1 auto`，卡片不涨、
@@ -1512,6 +1751,14 @@ onBeforeUnmount(() => {
 .try-body :deep(.trc-card) {
   flex: 1 1 auto;
   min-height: 420px;
+}
+.try-body :deep(.sse-timeline),
+.try-body :deep(.ws-console) {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.try-body--graphql :deep(.trc-card) {
+  min-height: 320px;
 }
 .ctx-hint,
 .action-bar,
@@ -1534,6 +1781,77 @@ onBeforeUnmount(() => {
   margin: 14px 0 8px;
   display: flex;
   justify-content: flex-end;
+}
+.gql-builder {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--mp-color-border);
+  border-radius: var(--mp-radius-md);
+  background: var(--mp-color-bg-soft);
+}
+.gql-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.gql-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mp-color-text-primary);
+}
+.gql-op-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.gql-op {
+  width: 170px;
+  max-width: 100%;
+}
+.gql-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.gql-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--mp-color-text-secondary);
+}
+.gql-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 8px;
+  align-items: stretch;
+}
+.gql-builder :deep(.el-input__inner),
+.gql-builder :deep(.el-textarea__inner) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+.gql-builder :deep(.el-textarea__inner) {
+  line-height: 18px;
+  padding: 5px 8px;
+}
+@media (max-width: 520px) {
+  .gql-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.gql-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--mp-color-danger);
 }
 .match-alert { margin-top: 8px; }
 /* 外呼风险提示与 dry-run 结果 */

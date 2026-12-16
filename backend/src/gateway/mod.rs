@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
@@ -35,10 +35,17 @@ use simmock_runner::{
     DynamicProtoRegistry, RunnerHttpClient, RunnerHttpTransport,
 };
 use simmock_template::{BilingualError, GuardedHttpClient, OutboundCaller, OutboundPolicy, TemplateEngine};
+pub use simmock_template::{
+    build_template_context, is_form_urlencoded_headers, parse_urlencoded_form,
+    TemplateRequestContext,
+};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use crate::auth::ProjectRecord;
+use crate::auth::{
+    authenticate_request, authorize_project_access, resolve_project, AuthPrincipal, ProjectRecord,
+    ProjectRole, TokenScope,
+};
 use crate::bank::{
     bank_variable_aad, decrypt_bank_secret, execute_http_bank_call, map_core_error,
     parse_capture_rules, scrub_text_with_secret_values, validate_and_normalize_connection_target,
@@ -106,13 +113,23 @@ impl CompiledProtocolTable {
                     Some(trimmed.to_owned())
                 }
             };
+            let trimmed_path = api.path.trim();
+            let pattern = if protocol != ProtocolKind::Grpc
+                && matches!(api.match_type, MatchType::Exact | MatchType::Template)
+                && !trimmed_path.is_empty()
+                && !trimmed_path.starts_with('/')
+            {
+                format!("/{trimmed_path}")
+            } else {
+                trimmed_path.to_owned()
+            };
             candidates.push(RouteCandidate {
                 api_key: route_key.clone(),
                 match_type: api.match_type,
                 priority: api.priority,
                 sort_order: api.sort_order,
                 method,
-                pattern: Some(api.path.clone()),
+                pattern: Some(pattern),
             });
             api_indices.insert(route_key.clone(), idx);
             display_keys.insert(route_key, base_key);
@@ -144,6 +161,7 @@ pub struct GatewayProjectData {
     pub normalized_base_path: String,
     pub global_headers: BTreeMap<String, String>,
     pub vars: BTreeMap<String, Value>,
+    pub global_vars: BTreeMap<String, Value>,
     pub api_vars: HashMap<Uuid, BTreeMap<String, Value>>,
     pub secret_values: Vec<String>,
     pub proto_sources: BTreeMap<String, String>,
@@ -163,7 +181,6 @@ struct GatewayBankVarRow {
     scope: String,
     api_id: Option<Uuid>,
     name: String,
-    key: String,
     value: Option<String>,
     secrets_ciphertext: Option<String>,
     is_secret: bool,
@@ -174,6 +191,8 @@ struct GatewayProtoAssetRow {
     asset_key: String,
     relative_path: String,
     filename: String,
+    source: Option<String>,
+    storage_key: Option<String>,
     content_bytes: Option<Vec<u8>>,
 }
 
@@ -360,7 +379,7 @@ pub async fn handle_gateway_request(
     let started_at = Instant::now();
     let raw_path = parts.uri.path().to_string();
     let raw_query = parts.uri.query().map(str::to_owned);
-    let client_ip = extract_client_ip(&parts.headers, peer_addr);
+    let client_ip = extract_client_ip(&parts.headers, peer_addr, &state.config.trusted_proxies);
     let headers_map = collect_headers_map(&parts.headers);
     let query_map = parse_query_params(raw_query.as_deref());
 
@@ -378,8 +397,8 @@ pub async fn handle_gateway_request(
                 &request_id,
             );
         };
-        let project = match load_active_project_by_code(&state, &project_code).await {
-            Ok(Some(p)) => p,
+        let entry = match load_cached_gateway_project(&state, &project_code).await {
+            Ok(Some(e)) => e,
             Ok(None) => {
                 return grpc::grpc_error_response(
                     5,
@@ -391,15 +410,9 @@ pub async fn handle_gateway_request(
                 return grpc::grpc_error_response(13, "Internal server error", &request_id);
             }
         };
-        let data = match load_gateway_project_data(&state, project).await {
-            Ok(d) => d,
-            Err(_) => {
-                return grpc::grpc_error_response(13, "Failed to load project data", &request_id);
-            }
-        };
         return grpc::handle_grpc_request(
             state,
-            Arc::new(data),
+            Arc::clone(&entry.data),
             parts.method.as_str().to_string(),
             raw_path,
             headers_map,
@@ -418,8 +431,8 @@ pub async fn handle_gateway_request(
         Err(err) => return gateway_server_error_response(err, &request_id, None),
     };
 
-    let project = match load_active_project_by_code(&state, &project_code).await {
-        Ok(Some(p)) => p,
+    let entry = match load_cached_gateway_project(&state, &project_code).await {
+        Ok(Some(e)) => e,
         Ok(None) => {
             return gateway_server_error_response(
                 ServerError::not_found(
@@ -433,7 +446,7 @@ pub async fn handle_gateway_request(
         Err(err) => return gateway_server_error_response(err, &request_id, None),
     };
 
-    let cors_origin = resolve_cors_origin(&parts.headers, project.cors_origins.as_ref());
+    let cors_origin = resolve_cors_origin(&parts.headers, entry.data.project.cors_origins.as_ref());
 
     if parts.method == Method::OPTIONS {
         let mut resp = Response::builder()
@@ -446,14 +459,7 @@ pub async fn handle_gateway_request(
     }
 
     if parts.method == Method::POST && is_grpc_headers(&parts.headers) && looks_like_grpc_path(&sub_path) {
-        let data = match load_gateway_project_data(&state, project).await {
-            Ok(d) => Arc::new(d),
-            Err(_) => {
-                let mut resp = grpc::grpc_error_response(13, "Failed to load project data", &request_id);
-                apply_cors_headers(resp.headers_mut(), cors_origin.as_deref());
-                return resp;
-            }
-        };
+        let data = Arc::clone(&entry.data);
         let stripped = strip_base_path(&data.normalized_base_path, &sub_path);
         let mut resp = match stripped {
             Some(effective_path) if looks_like_grpc_path(&effective_path) => {
@@ -481,12 +487,7 @@ pub async fn handle_gateway_request(
         return resp;
     }
 
-    let data = match load_gateway_project_data(&state, project).await {
-        Ok(d) => Arc::new(d),
-        Err(err) => {
-            return gateway_server_error_response(err, &request_id, cors_origin.as_deref());
-        }
-    };
+    let data = Arc::clone(&entry.data);
 
     let stripped_path = strip_base_path(&data.normalized_base_path, &sub_path);
     let method_str = parts.method.as_str().to_string();
@@ -568,6 +569,46 @@ async fn load_active_project_by_code(
     Ok(project)
 }
 
+pub async fn load_cached_gateway_project(
+    state: &AppState,
+    code: &str,
+) -> Result<Option<Arc<crate::state::CachedGatewayProject>>, ServerError> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Some(pid) = state.gateway_cache.get_project_id_by_code(trimmed).await {
+        if let Some(entry) = state.gateway_cache.get_by_id(pid).await {
+            if !entry.data.project.is_disabled && entry.data.project.code == trimmed {
+                return Ok(Some(entry));
+            }
+        }
+    }
+    let Some(project) = load_active_project_by_code(state, trimmed).await? else {
+        return Ok(None);
+    };
+    let data = Arc::new(load_gateway_project_data(state, project).await?);
+    let entry = state.gateway_cache.put(trimmed.to_owned(), data).await;
+    Ok(Some(entry))
+}
+
+pub async fn get_or_compile_proto_registry(
+    state: &AppState,
+    data: &GatewayProjectData,
+) -> Result<Option<Arc<DynamicProtoRegistry>>, BilingualError> {
+    if data.proto_sources.is_empty() {
+        return Ok(None);
+    }
+    if let Some(entry) = state.gateway_cache.get_by_id(data.project.id).await {
+        let cell = entry
+            .proto_registry
+            .get_or_try_init(|| compile_proto_registry(data.proto_sources.clone()))
+            .await?;
+        return Ok(cell.clone());
+    }
+    compile_proto_registry(data.proto_sources.clone()).await
+}
+
 pub async fn load_gateway_project_data(
     state: &AppState,
     project: ProjectRecord,
@@ -637,7 +678,7 @@ pub async fn load_gateway_project_data(
 
     let bank_vars = sqlx::query_as::<_, GatewayBankVarRow>(
         r#"
-        SELECT id, scope, api_id, name, key, value, secrets_ciphertext, is_secret
+        SELECT id, scope, api_id, name, value, secrets_ciphertext, is_secret
         FROM simmock_bank_variables
         WHERE project_id = $1
         ORDER BY created_at ASC, name ASC
@@ -648,6 +689,7 @@ pub async fn load_gateway_project_data(
     .await?;
 
     let mut vars = BTreeMap::new();
+    let mut global_vars = BTreeMap::new();
     let mut api_vars: HashMap<Uuid, BTreeMap<String, Value>> = HashMap::new();
     let mut secret_values = Vec::new();
 
@@ -668,18 +710,15 @@ pub async fn load_gateway_project_data(
         if let Some(val) = bv.value {
             match bv.scope.as_str() {
                 "global" => {
-                    vars.insert(bv.name.clone(), Value::String(val.clone()));
-                    if !bv.key.is_empty() && bv.key != bv.name {
-                        vars.insert(bv.key, Value::String(val));
+                    global_vars.insert(bv.name.clone(), Value::String(val.clone()));
+                    if bv.name != "global" && bv.name != "interface" {
+                        vars.insert(bv.name, Value::String(val));
                     }
                 }
                 "api" => {
                     if let Some(aid) = bv.api_id {
                         let map = api_vars.entry(aid).or_default();
-                        map.insert(bv.name.clone(), Value::String(val.clone()));
-                        if !bv.key.is_empty() && bv.key != bv.name {
-                            map.insert(bv.key, Value::String(val));
-                        }
+                        map.insert(bv.name, Value::String(val));
                     }
                 }
                 _ => {}
@@ -695,7 +734,7 @@ pub async fn load_gateway_project_data(
     // 3. Load `.proto` sources for gRPC dynamic descriptor compilation.
     let proto_rows = sqlx::query_as::<_, GatewayProtoAssetRow>(
         r#"
-        SELECT a.asset_key, a.relative_path, a.filename, o.content_bytes
+        SELECT a.asset_key, a.relative_path, a.filename, o.source, o.storage_key, o.content_bytes
         FROM simmock_assets a
         LEFT JOIN simmock_storage_objects o ON o.id = a.object_id
         WHERE a.project_id = $1 AND a.kind = 'proto'
@@ -708,7 +747,18 @@ pub async fn load_gateway_project_data(
 
     let mut proto_sources = BTreeMap::new();
     for prow in proto_rows {
-        if let Some(bytes) = prow.content_bytes {
+        let resolved_bytes = if let Some(ref src) = prow.source {
+            crate::storage::read_storage_object(
+                state,
+                src,
+                prow.storage_key.as_deref(),
+                prow.content_bytes,
+            )
+            .await?
+        } else {
+            prow.content_bytes
+        };
+        if let Some(bytes) = resolved_bytes {
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 let key = if !prow.relative_path.trim().is_empty() {
                     prow.relative_path.trim().to_string()
@@ -745,6 +795,7 @@ pub async fn load_gateway_project_data(
         normalized_base_path,
         global_headers,
         vars,
+        global_vars,
         api_vars,
         secret_values,
         proto_sources,
@@ -938,7 +989,99 @@ pub async fn compile_proto_registry(
     .map(Some)
 }
 
+async fn verify_mock_write_step_authorization(
+    state: &AppState,
+    project_id: Uuid,
+    request_headers: Option<&BTreeMap<String, String>>,
+) -> Result<(), BilingualError> {
+    if !state.settings_snapshot().mock_allow_write_steps {
+        return Err(BilingualError::new(
+            "server.gateway_write_bank_op_forbidden",
+            "公开 Mock 网关禁止执行写操作类型的数据银行步骤",
+            "Public Mock Gateway forbids executing write-mode data bank operations",
+        ));
+    }
+
+    let raw_cred = request_headers
+        .and_then(|h| {
+            lookup_case_insensitive(h, "x-mock-token")
+                .or_else(|| lookup_case_insensitive(h, "authorization"))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            BilingualError::new(
+                "server.gateway_write_bank_op_forbidden",
+                "执行写入型数据银行步骤需在 X-Mock-Token 或 Authorization 携带具备 write 权限的凭据",
+                "Write-mode data bank steps require a write-scoped X-Mock-Token or Authorization credential",
+            )
+        })?;
+
+    let mut auth_headers = HeaderMap::new();
+    let header_str = if raw_cred
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+    {
+        raw_cred.to_string()
+    } else {
+        format!("Bearer {raw_cred}")
+    };
+    let header_val = HeaderValue::from_str(&header_str).map_err(|_| {
+        BilingualError::new(
+            "server.gateway_write_bank_op_forbidden",
+            "Mock 写步骤授权头格式无效",
+            "Invalid authorization header for mock write step",
+        )
+    })?;
+    auth_headers.insert(http::header::AUTHORIZATION, header_val);
+
+    let principal = authenticate_request(&state.pool, &state.config.jwt_secret, &auth_headers)
+        .await
+        .map_err(|_| {
+            BilingualError::new(
+                "server.gateway_write_bank_op_forbidden",
+                "Mock 写步骤凭据无效或已过期",
+                "Invalid or expired credential for mock write step",
+            )
+        })?;
+
+    match principal {
+        AuthPrincipal::ProjectToken(tok) => {
+            if tok.project_id != project_id || tok.scope != TokenScope::Write {
+                return Err(BilingualError::new(
+                    "server.gateway_write_bank_op_forbidden",
+                    "项目 API Token 不属于当前项目或缺少 write 权限",
+                    "Project API token does not match this project or lacks write scope",
+                ));
+            }
+            Ok(())
+        }
+        AuthPrincipal::User(_) => {
+            let project = resolve_project(&state.pool, &project_id.to_string())
+                .await
+                .map_err(|_| {
+                    BilingualError::new(
+                        "server.gateway_write_bank_op_forbidden",
+                        "项目写权限校验失败",
+                        "Failed to verify project write permission",
+                    )
+                })?;
+            authorize_project_access(&state.pool, &principal, &project, ProjectRole::Member)
+                .await
+                .map_err(|_| {
+                    BilingualError::new(
+                        "server.gateway_write_bank_op_forbidden",
+                        "当前用户缺少执行数据银行写步骤的项目 Member+ 权限",
+                        "User lacks project Member+ permission for write-mode data bank step",
+                    )
+                })?;
+            Ok(())
+        }
+    }
+}
+
 /// Executes API and stub `pre_steps` (`set_var`, `bank_op`, `delay`) for a matched mock request.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_pre_steps(
     state: &AppState,
     project_id: Uuid,
@@ -947,6 +1090,7 @@ pub async fn execute_pre_steps(
     vars: &mut BTreeMap<String, Value>,
     base_request_ctx: &Value,
     faker_locale: Option<&str>,
+    request_headers: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<Value>, BilingualError> {
     let mut trace = Vec::new();
     let all_steps: Vec<&ScenarioStepSpec> = api_pre_steps
@@ -976,6 +1120,9 @@ pub async fn execute_pre_steps(
                 let tpl_val = step.value.clone().unwrap_or(Value::Null);
                 let locale_owned = faker_locale.map(str::to_owned);
                 let policy = Arc::clone(&state.outbound_policy);
+                let _permit = state.acquire_template_render_permit().await.map_err(|e| {
+                    BilingualError::new(e.code, e.message_zh, e.message_en)
+                })?;
                 let rendered = tokio::task::spawn_blocking(move || {
                     let mut engine = build_template_engine(locale_owned.as_deref(), policy);
                     engine.render_json(&tpl_val, &ctx)
@@ -989,7 +1136,12 @@ pub async fn execute_pre_steps(
                     )
                 })??;
 
-                vars.insert(var_name.to_string(), rendered);
+                if let Some(Value::Object(iface)) = vars.get_mut("interface") {
+                    iface.insert(var_name.to_string(), rendered.clone());
+                }
+                if var_name != "global" && var_name != "interface" {
+                    vars.insert(var_name.to_string(), rendered);
+                }
                 trace.push(json!({
                     "step_id": step.id,
                     "kind": "set_var",
@@ -1053,11 +1205,8 @@ pub async fn execute_pre_steps(
                 })?;
 
                 if op.is_write {
-                    return Err(BilingualError::new(
-                        "server.gateway_write_bank_op_forbidden",
-                        "公开 Mock 网关禁止执行写操作类型的数据银行步骤",
-                        "Public Mock Gateway forbids executing write-mode data bank operations",
-                    ));
+                    verify_mock_write_step_authorization(state, project_id, request_headers)
+                        .await?;
                 }
 
                 let capture_rules = parse_capture_rules(&op.capture_rules).map_err(|e| {
@@ -1091,7 +1240,12 @@ pub async fn execute_pre_steps(
                         .map_err(|e| BilingualError::new(e.code, e.message_zh, e.message_en))?;
                         if let Some(captured) = res.get("captured_vars").and_then(Value::as_object) {
                             for (k, v) in captured {
-                                vars.insert(k.clone(), v.clone());
+                                if let Some(Value::Object(iface)) = vars.get_mut("interface") {
+                                    iface.insert(k.clone(), v.clone());
+                                }
+                                if k != "global" && k != "interface" {
+                                    vars.insert(k.clone(), v.clone());
+                                }
                             }
                         }
                     }
@@ -1202,7 +1356,7 @@ pub async fn execute_pre_steps(
                             redis_args,
                             timeout_ms: u64::try_from(op.timeout_ms).unwrap_or(5_000),
                             max_rows: u32::try_from(op.max_rows).ok(),
-                            is_write: false,
+                            is_write: op.is_write,
                             capture_rules,
                         };
                         let res = state
@@ -1214,7 +1368,12 @@ pub async fn execute_pre_steps(
                                 BilingualError::new(mapped.code, mapped.message_zh, mapped.message_en)
                             })?;
                         for (k, v) in res.captured_vars {
-                            vars.insert(k, v);
+                            if let Some(Value::Object(iface)) = vars.get_mut("interface") {
+                                iface.insert(k.clone(), v.clone());
+                            }
+                            if k != "global" && k != "interface" {
+                                vars.insert(k, v);
+                            }
                         }
                     }
                     other => {
@@ -1377,6 +1536,21 @@ pub fn bilingual_error_json(err: &BilingualError) -> String {
     })
 }
 
+fn should_strip_gateway_response_header(status_code: u16, name: &str) -> bool {
+    if name.eq_ignore_ascii_case("content-length") {
+        return true;
+    }
+    if !is_hop_by_hop_header(name) {
+        return false;
+    }
+    if status_code == 101
+        && (name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade"))
+    {
+        return false;
+    }
+    true
+}
+
 #[must_use]
 pub fn build_full_response(
     status_code: u16,
@@ -1386,6 +1560,9 @@ pub fn build_full_response(
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
     let mut builder = Response::builder().status(status);
     for (k, v) in headers {
+        if should_strip_gateway_response_header(status_code, k) {
+            continue;
+        }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(v),
@@ -1407,6 +1584,9 @@ pub fn build_streaming_response(
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
     let mut builder = Response::builder().status(status);
     for (k, v) in headers {
+        if should_strip_gateway_response_header(status_code, k) {
+            continue;
+        }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(v),
@@ -1646,40 +1826,6 @@ pub fn extract_string_operator_and_value(spec: &Value) -> (MatchOperator, Option
     (operator, val)
 }
 
-#[allow(clippy::too_many_arguments)]
-#[must_use]
-pub fn build_template_context(
-    method: &str,
-    path: &str,
-    headers: &BTreeMap<String, String>,
-    query: &BTreeMap<String, String>,
-    path_params: &BTreeMap<String, String>,
-    metadata: &BTreeMap<String, String>,
-    body: Option<Value>,
-    vars: &BTreeMap<String, Value>,
-) -> Value {
-    let body_val = body.unwrap_or(Value::Null);
-    let req_obj = json!({
-        "method": method,
-        "path": path,
-        "headers": headers,
-        "query": query,
-        "path_params": path_params,
-        "metadata": metadata,
-        "body": body_val,
-    });
-    json!({
-        "request": req_obj,
-        "req": req_obj,
-        "headers": headers,
-        "query": query,
-        "path_params": path_params,
-        "metadata": metadata,
-        "body": body_val,
-        "vars": vars,
-    })
-}
-
 pub fn build_template_engine(
     faker_locale: Option<&str>,
     outbound_policy: Arc<dyn OutboundPolicy>,
@@ -1697,27 +1843,54 @@ pub fn build_template_engine(
         .with_http_client(guarded_http)
 }
 
-pub async fn render_text_async(
-    template: String,
-    ctx: Value,
-    faker_locale: Option<String>,
-    outbound_policy: Arc<dyn OutboundPolicy>,
-) -> Result<String, BilingualError> {
-    if !template.contains("${") {
-        return Ok(template);
-    }
-    tokio::task::spawn_blocking(move || {
-        let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy);
-        engine.render_text(&template, &ctx)
-    })
-    .await
-    .map_err(|e| {
+async fn run_blocking_template<F, R>(
+    render_semaphore: Arc<tokio::sync::Semaphore>,
+    f: F,
+) -> Result<R, BilingualError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let _permit = tokio::time::timeout(Duration::from_secs(5), render_semaphore.acquire_owned())
+        .await
+        .map_err(|_| {
+            BilingualError::new(
+                "gateway.template_busy",
+                "模板渲染并发槽位已满，请稍后重试",
+                "Template rendering concurrency limit reached; retry later",
+            )
+        })?
+        .map_err(|_| {
+            BilingualError::new(
+                "gateway.template_failed",
+                "模板渲染信号量已关闭",
+                "Template rendering semaphore closed",
+            )
+        })?;
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
         BilingualError::new(
             "gateway.template_failed",
             format!("模板渲染任务异常: {e}"),
             format!("Template rendering task failed: {e}"),
         )
-    })?
+    })
+}
+
+pub async fn render_text_async(
+    template: String,
+    ctx: Value,
+    faker_locale: Option<String>,
+    outbound_policy: Arc<dyn OutboundPolicy>,
+    render_semaphore: Arc<tokio::sync::Semaphore>,
+) -> Result<String, BilingualError> {
+    if !template.contains("${") {
+        return Ok(template);
+    }
+    run_blocking_template(render_semaphore, move || {
+        let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy);
+        engine.render_text(&template, &ctx)
+    })
+    .await?
 }
 
 pub async fn render_json_value_async(
@@ -1725,8 +1898,9 @@ pub async fn render_json_value_async(
     ctx: Value,
     faker_locale: Option<String>,
     outbound_policy: Arc<dyn OutboundPolicy>,
+    render_semaphore: Arc<tokio::sync::Semaphore>,
 ) -> Result<Value, BilingualError> {
-    tokio::task::spawn_blocking(move || {
+    run_blocking_template(render_semaphore, move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy);
         if let Ok(parsed) = serde_json::from_str::<Value>(&template) {
             engine.render_json(&parsed, &ctx)
@@ -1741,14 +1915,7 @@ pub async fn render_json_value_async(
             })
         }
     })
-    .await
-    .map_err(|e| {
-        BilingualError::new(
-            "gateway.template_failed",
-            format!("模板渲染任务异常: {e}"),
-            format!("Template rendering task failed: {e}"),
-        )
-    })?
+    .await?
 }
 
 pub async fn render_stub_body_async(
@@ -1757,11 +1924,12 @@ pub async fn render_stub_body_async(
     ctx: Value,
     faker_locale: Option<String>,
     outbound_policy: Arc<dyn OutboundPolicy>,
+    render_semaphore: Arc<tokio::sync::Semaphore>,
 ) -> Result<String, BilingualError> {
     if response_body.is_empty() {
         return Ok(String::new());
     }
-    tokio::task::spawn_blocking(move || {
+    run_blocking_template(render_semaphore, move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy);
         let prefer_json =
             response_format.is_empty() || response_format.eq_ignore_ascii_case("json");
@@ -1783,14 +1951,7 @@ pub async fn render_stub_body_async(
         }
         engine.render_text(&response_body, &ctx)
     })
-    .await
-    .map_err(|e| {
-        BilingualError::new(
-            "gateway.template_failed",
-            format!("模板渲染任务异常: {e}"),
-            format!("Template rendering task failed: {e}"),
-        )
-    })?
+    .await?
 }
 
 pub async fn render_response_headers_async(
@@ -1798,15 +1959,20 @@ pub async fn render_response_headers_async(
     ctx: Value,
     faker_locale: Option<String>,
     outbound_policy: Arc<dyn OutboundPolicy>,
+    render_semaphore: Arc<tokio::sync::Semaphore>,
 ) -> BTreeMap<String, String> {
-    let has_templates = headers.values().any(|v| v.contains("${"));
+    let filtered: BTreeMap<String, String> = headers
+        .into_iter()
+        .filter(|(k, _)| !is_hop_by_hop_header(k) && !k.eq_ignore_ascii_case("content-length"))
+        .collect();
+    let has_templates = filtered.values().any(|v| v.contains("${"));
     if !has_templates {
-        return headers;
+        return filtered;
     }
-    tokio::task::spawn_blocking(move || {
+    run_blocking_template(render_semaphore, move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy);
         let mut out = BTreeMap::new();
-        for (k, v) in headers {
+        for (k, v) in filtered {
             let rendered = if v.contains("${") {
                 engine.render_text(&v, &ctx).unwrap_or(v)
             } else {
@@ -1836,11 +2002,21 @@ pub fn merge_api_scoped_vars(
     api_id: Uuid,
 ) -> BTreeMap<String, Value> {
     let mut vars = data.vars.clone();
+    let mut global_map = serde_json::Map::new();
+    for (k, v) in &data.global_vars {
+        global_map.insert(k.clone(), v.clone());
+    }
+    let mut iface_map = serde_json::Map::new();
     if let Some(scoped) = data.api_vars.get(&api_id) {
         for (k, v) in scoped {
-            vars.insert(k.clone(), v.clone());
+            iface_map.insert(k.clone(), v.clone());
+            if k != "global" && k != "interface" {
+                vars.insert(k.clone(), v.clone());
+            }
         }
     }
+    vars.insert("global".to_string(), Value::Object(global_map));
+    vars.insert("interface".to_string(), Value::Object(iface_map));
     vars
 }
 
@@ -1872,4 +2048,192 @@ pub fn is_hop_by_hop_header(name: &str) -> bool {
             | "transfer-encoding"
             | "upgrade"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_entry(method: &str, path: &str, match_type: MatchType) -> GatewayApiEntry {
+        GatewayApiEntry {
+            id: Uuid::new_v4(),
+            spec: ApiSpec {
+                protocol: ProtocolKind::Http,
+                directory_path: String::new(),
+                method: method.to_owned(),
+                path: path.to_owned(),
+                match_type,
+                priority: 0,
+                name: path.to_owned(),
+                description: String::new(),
+                sort_order: 0,
+                pre_steps: Vec::new(),
+                post_steps: Vec::new(),
+                grpc: None,
+                assertions: Vec::new(),
+                examples: Vec::new(),
+            },
+            examples: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn protocol_table_normalizes_missing_leading_slash_for_exact_and_template() {
+        let apis = vec![
+            make_entry("GET", "a", MatchType::Exact),
+            make_entry("GET", "/b", MatchType::Exact),
+            make_entry("GET", "users/{id}", MatchType::Template),
+            make_entry("GET", "users", MatchType::Contains),
+            make_entry("GET", "^/orders/[0-9]+$", MatchType::Regex),
+        ];
+        let table = CompiledProtocolTable::from_apis(&apis, ProtocolKind::Http);
+
+        let hit_a = match_protocol_table(&table, "GET", Some("/a")).expect("exact without slash");
+        assert_eq!(hit_a.1.api_index, 0);
+
+        let hit_b = match_protocol_table(&table, "GET", Some("/b")).expect("exact with slash");
+        assert_eq!(hit_b.1.api_index, 1);
+
+        let hit_tpl =
+            match_protocol_table(&table, "GET", Some("/users/42")).expect("template without slash");
+        assert_eq!(hit_tpl.1.api_index, 2);
+        assert_eq!(hit_tpl.1.path_params.get("id").map(String::as_str), Some("42"));
+
+        let hit_contains =
+            match_protocol_table(&table, "GET", Some("/api/users/42")).expect("contains route");
+        assert_eq!(hit_contains.1.api_index, 3);
+
+        let hit_regex =
+            match_protocol_table(&table, "GET", Some("/orders/123")).expect("regex route");
+        assert_eq!(hit_regex.1.api_index, 4);
+    }
+
+    #[test]
+    fn merge_api_scoped_vars_exposes_flat_and_namespaced_chinese_vars() {
+        let now = chrono::Utc::now();
+        let api_id = Uuid::new_v4();
+        let mut flat_vars = BTreeMap::new();
+        flat_vars.insert("阿萨德阿萨德".to_string(), json!("全局中文值"));
+        let mut global_vars = BTreeMap::new();
+        global_vars.insert("阿萨德阿萨德".to_string(), json!("全局中文值"));
+        let mut api_vars = HashMap::new();
+        let mut scoped = BTreeMap::new();
+        scoped.insert("接口中文变量".to_string(), json!("接口中文值"));
+        api_vars.insert(api_id, scoped);
+
+        let data = GatewayProjectData {
+            project: ProjectRecord {
+                id: Uuid::new_v4(),
+                code: "demo".to_string(),
+                name: "Demo".to_string(),
+                description: String::new(),
+                faker_locale: "zh_CN".to_string(),
+                base_path: String::new(),
+                default_port: 80,
+                global_headers: json!({}),
+                cors_origins: None,
+                upstream_proxy: None,
+                default_datasource_id: None,
+                owner_id: Uuid::new_v4(),
+                is_public: false,
+                is_disabled: false,
+                record_misses: false,
+                log_retention_days: None,
+                created_at: now,
+                updated_at: now,
+            },
+            apis: Vec::new(),
+            http_table: CompiledProtocolTable::from_apis(&[], ProtocolKind::Http),
+            graphql_table: CompiledProtocolTable::from_apis(&[], ProtocolKind::Graphql),
+            sse_table: CompiledProtocolTable::from_apis(&[], ProtocolKind::Sse),
+            ws_table: CompiledProtocolTable::from_apis(&[], ProtocolKind::Websocket),
+            grpc_apis: Vec::new(),
+            normalized_base_path: String::new(),
+            global_headers: BTreeMap::new(),
+            vars: flat_vars,
+            global_vars,
+            api_vars,
+            secret_values: Vec::new(),
+            proto_sources: BTreeMap::new(),
+            environments: Vec::new(),
+        };
+
+        let merged = merge_api_scoped_vars(&data, api_id);
+        let ctx = build_template_context(&TemplateRequestContext {
+            method: "GET".to_owned(),
+            path: "/".to_owned(),
+            vars: merged.clone(),
+            ..TemplateRequestContext::default()
+        });
+        let mut engine = simmock_template::TemplateEngine::new();
+        let rendered = engine
+            .render_json(
+                &json!({
+                    "g": "${vars.global.阿萨德阿萨德}",
+                    "i": "${vars.interface.接口中文变量}",
+                    "flat": "${vars.阿萨德阿萨德}"
+                }),
+                &ctx,
+            )
+            .expect("merged gateway vars must render both namespaced and flat Chinese variables");
+        assert_eq!(
+            rendered,
+            json!({
+                "g": "全局中文值",
+                "i": "接口中文值",
+                "flat": "全局中文值"
+            })
+        );
+
+        let ns_json_err = engine
+            .render_json(&json!({ "ok": "${vars.global}" }), &ctx)
+            .expect_err("rendering vars.global namespace directly must fail");
+        assert_eq!(ns_json_err.code, "template.namespace_not_renderable");
+
+        let ns_iface_err = engine
+            .render_text("${vars.interface}", &ctx)
+            .expect_err("rendering vars.interface namespace directly must fail");
+        assert_eq!(ns_iface_err.code, "template.namespace_not_renderable");
+
+        let ns_root_err = engine
+            .render_text("${vars}", &ctx)
+            .expect_err("rendering vars namespace directly must fail");
+        assert_eq!(ns_root_err.code, "template.namespace_not_renderable");
+
+        // Verify unified request.body / request.raw_body / request.form / request.client_ip fields.
+        let mut form_headers = BTreeMap::new();
+        form_headers.insert(
+            "Content-Type".to_owned(),
+            "application/x-www-form-urlencoded".to_owned(),
+        );
+        let form_ctx = build_template_context(&TemplateRequestContext {
+            method: "POST".to_owned(),
+            path: "/submit".to_owned(),
+            headers: form_headers,
+            raw_body: Some("sku=S1&qty=2".to_owned()),
+            client_ip: Some("203.0.113.9".to_owned()),
+            vars: merged.clone(),
+            ..TemplateRequestContext::default()
+        });
+        let rendered_form = engine
+            .render_json(
+                &json!({
+                    "body": "${request.body}",
+                    "raw": "${request.raw_body}",
+                    "sku": "${request.form.sku}",
+                    "ip": "${request.client_ip}"
+                }),
+                &form_ctx,
+            )
+            .expect("gateway unified context renders non-json body, raw_body, form, and client_ip");
+        assert_eq!(
+            rendered_form,
+            json!({
+                "body": "sku=S1&qty=2",
+                "raw": "sku=S1&qty=2",
+                "sku": "S1",
+                "ip": "203.0.113.9"
+            })
+        );
+    }
 }

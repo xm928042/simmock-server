@@ -60,7 +60,7 @@ yes(/v-if="showSettingRow\(it\)"/.test(view),
 
 // ---- 4) 凭据入口：API + 对话框 + 仅 s3 时展示 ----
 yes(/export function fetchStorageCredentials\(\)/.test(api)
-  && /\/api\/v1\/admin\/storage-credentials/.test(api),
+  && /\/api\/admin\/storage-credentials/.test(api),
   `${API} 有凭据查询函数且指向独立端点`)
 yes(/export function updateStorageCredentials\(access_key: string, secret_key: string\)/.test(api),
   `${API} 有凭据写入函数（access/secret 双参数）`)
@@ -77,13 +77,13 @@ yes(/g\.name === '存储' && s3Active/.test(view),
 yes(/credentialsPairRequired/.test(view),
   '前端先拦「只填一项」（与后端双填/双清契约同口径）')
 
-// ---- 5) 后端分组：资源限制三项并入存储组 ----
-const settingDefs = readRaw('../../backend/app/services/system_settings.py')
-for (const key of ['asset_quota_mb', 'asset_max_file_mb', 'asset_batch_files']) {
-  const m = settingDefs.match(new RegExp(`"${key}": \\{[\\s\\S]*?\\n    \\},`))
-  yes(!!m && /"group": "存储"/.test(m[0]), `${key} 的 group 是「存储」`)
+// ---- 5) 后端分组：资源限制两项并入存储组 ----
+const settingDefs = readRaw('../../backend/src/settings_registry.rs')
+for (const key of ['asset_quota_mb', 'asset_max_file_mb']) {
+  const m = settingDefs.match(new RegExp(`SettingDef\\s*\\{[\\s\\S]*?key:\\s*"${key}"[\\s\\S]*?\\n\\s*\\},`))
+  yes(!!m && /group:\s*"存储"/.test(m[0]), `${key} 的 group 是「存储」`)
 }
-yes(!/"group": "资源限制"/.test(settingDefs),
+yes(!/group:\s*"资源限制"/.test(settingDefs),
   '后端不再有「资源限制」分组（Tab 撤销，避免空组残留）')
 
 // ---- 6) 文案双语 ----

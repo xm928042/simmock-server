@@ -1152,6 +1152,9 @@ fn is_safe_metadata_key(lower_key: &str) -> bool {
             | "tokenversion"
             | "tokentype"
             | "is_secret"
+            | "has_secret"
+            | "secret_keys"
+            | "dropped_secret_keys"
             | "has_value"
             | "secret_slot"
             | "must_change_password"
@@ -1489,6 +1492,8 @@ mod tests {
             "token_prefix": generated.prefix,
             "token_version": 2,
             "is_secret": true,
+            "has_secret": true,
+            "secret_keys": ["API_TOKEN", format!("Bearer {}", generated.plaintext)],
             "nested": {
                 "auth_header": format!("Bearer {}", generated.plaintext),
                 "ciphertext": "smenc:abc.xyz",
@@ -1508,6 +1513,14 @@ mod tests {
         assert_eq!(scrubbed_json["token_prefix"], generated.prefix);
         assert_eq!(scrubbed_json["token_version"], 2);
         assert_eq!(scrubbed_json["is_secret"], true);
+        assert_eq!(scrubbed_json["has_secret"], true);
+        assert_eq!(scrubbed_json["secret_keys"][0], "API_TOKEN");
+        assert!(
+            !scrubbed_json["secret_keys"][1]
+                .as_str()
+                .expect("string")
+                .contains(&generated.plaintext)
+        );
         assert_eq!(scrubbed_json["nested"]["ciphertext"], "[REDACTED]");
         assert_eq!(scrubbed_json["nested"]["token_prefix"], "smp_[REDACTED]");
         assert!(

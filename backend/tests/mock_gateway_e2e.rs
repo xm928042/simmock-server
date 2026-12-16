@@ -330,7 +330,7 @@ async fn bootstrap_admin_and_project(
 }
 
 #[tokio::test]
-async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
+async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     init_tracing();
     let db = TempPgDb::create().await;
     let strict_state = build_strict_state(&db);
@@ -455,7 +455,7 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
             "response_delay": 25,
             "delay_strategy": "fixed",
             "response_format": "json",
-            "response_body": r#"{"$set":{"tier":{"$if":"${req.body.vip}","$then":"gold","$else":"silver"}},"order_id":"${request.path_params.id}","tag":"${vars.computed_tag}","customer":"${faker.name()}","tier":"${tier}"}"#
+            "response_body": r#"{"$set":{"tier":{"$if":"${req.body.vip}","$then":"gold","$else":"silver"}},"order_id":"${request.path_params.id}","tag":"${vars.computed_tag}","customer":"${faker.name()}","tier":"${tier}","raw_len":"${len(request.raw_body)}","ip":"${request.client_ip}"}"#
         })),
     )
     .await;
@@ -489,7 +489,65 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
     assert_eq!(ord_json["order_id"], json!("ord-88"));
     assert_eq!(ord_json["tag"], json!("tag-ord-88"));
     assert_eq!(ord_json["tier"], json!("gold"));
+    assert_eq!(ord_json["raw_len"], json!(br#"{"vip":true,"echo":"super-secret-bank-val-999"}"#.len()));
+    assert!(!ord_json["ip"].as_str().unwrap_or_default().is_empty());
     assert!(!ord_json["customer"].as_str().unwrap_or_default().is_empty());
+
+    // Non-JSON text body & application/x-www-form-urlencoded form context checks
+    let (st, echo_ctx_api) = api_call(
+        &strict_state,
+        Method::POST,
+        &format!("/api/projects/{project_code}/apis"),
+        Some(&jwt),
+        Some(json!({
+            "protocol": "http",
+            "method": "POST",
+            "path": "/ctx-echo",
+            "match_type": "exact",
+            "name": "Echo Context"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create ctx-echo api: {echo_ctx_api}");
+    let echo_ctx_id = echo_ctx_api["api"]["id"].as_str().expect("echo ctx id");
+    let (st, _) = api_call(
+        &strict_state,
+        Method::POST,
+        &format!("/api/projects/{project_code}/apis/{echo_ctx_id}/examples"),
+        Some(&jwt),
+        Some(json!({
+            "name": "echo-ctx",
+            "is_default": true,
+            "status_code": 200,
+            "response_format": "json",
+            "response_body": r#"{"body":"${request.body}","raw":"${request.raw_body}","form_a":"${default(request.form.a, '')}","ip":"${request.client_ip}"}"#
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, form_bytes) = http1_call(
+        strict_addr,
+        Method::POST,
+        "/mock/gw-demo/v1/ctx-echo",
+        &[
+            (CONTENT_TYPE.as_str(), "application/x-www-form-urlencoded"),
+            ("x-forwarded-for", "198.51.100.77, 10.0.0.2"),
+        ],
+        Some(b"a=hello+simmock"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let form_json: Value = serde_json::from_slice(&form_bytes).expect("parse form echo");
+    assert_eq!(
+        form_json,
+        json!({
+            "body": "a=hello+simmock",
+            "raw": "a=hello+simmock",
+            "form_a": "hello simmock",
+            "ip": "127.0.0.1"
+        })
+    );
 
     // ------------------------------------------------------------------------
     // 3. GraphQL Mock (`operationName` + `variables` matching)
@@ -541,6 +599,55 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
     let gql_json: Value = serde_json::from_slice(&gql_bytes).expect("gql json");
     assert_eq!(gql_json["data"]["user"]["id"], json!("42"));
     assert_eq!(gql_json["data"]["user"]["op"], json!("GetUser"));
+
+    // 3b. GraphQL over GET (`query`, `operationName`, JSON-encoded `variables` in query string)
+    let (st, gql_get_api_res) = api_call(
+        &strict_state,
+        Method::POST,
+        &format!("/api/projects/{project_code}/apis"),
+        Some(&jwt),
+        Some(json!({
+            "protocol": "graphql",
+            "method": "GET",
+            "path": "/graphql-get",
+            "match_type": "exact",
+            "name": "GraphQL GET Endpoint"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create gql get api: {gql_get_api_res}");
+    let gql_get_api_id = gql_get_api_res["api"]["id"].as_str().expect("gql get api id");
+
+    let (st, _) = api_call(
+        &strict_state,
+        Method::POST,
+        &format!("/api/projects/{project_code}/apis/{gql_get_api_id}/examples"),
+        Some(&jwt),
+        Some(json!({
+            "name": "get-user-query-param",
+            "match_body": {
+                "operationName": "GetUser",
+                "jsonpath:$.variables.id": "88"
+            },
+            "status_code": 200,
+            "response_body": r#"{"data":{"user":{"id":"${graphql.variables.id}","op":"${graphql.operationName}"}}}"#
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, gql_get_bytes) = http1_call(
+        strict_addr,
+        Method::GET,
+        "/mock/gw-demo/v1/graphql-get?operationName=GetUser&query=query%20GetUser(%24id%3AID!)%7Buser(id%3A%24id)%7Bid%7D%7D&variables=%7B%22id%22%3A%2288%22%7D",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "graphql GET should match stub");
+    let gql_get_json: Value = serde_json::from_slice(&gql_get_bytes).expect("gql get json");
+    assert_eq!(gql_get_json["data"]["user"]["id"], json!("88"));
+    assert_eq!(gql_get_json["data"]["user"]["op"], json!("GetUser"));
 
     // ------------------------------------------------------------------------
     // 4. SSE Mock (real streaming multiple event/data chunks)
@@ -672,6 +779,67 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
         .expect("ws ok");
     assert_eq!(reply_frame.into_text().unwrap(), "pong:ping-123");
     let _ = ws_stream.close(None).await;
+
+    let (st, ws_bin_api_res) = api_call(
+        &strict_state,
+        Method::POST,
+        &format!("/api/projects/{project_code}/apis"),
+        Some(&jwt),
+        Some(json!({
+            "protocol": "websocket",
+            "method": "GET",
+            "path": "/ws/bin-interval",
+            "match_type": "exact",
+            "name": "WS Binary Interval"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ws_bin_api_id = ws_bin_api_res["api"]["id"].as_str().expect("ws bin api id");
+
+    let (st, _) = api_call(
+        &strict_state,
+        Method::POST,
+        &format!("/api/projects/{project_code}/apis/{ws_bin_api_id}/examples"),
+        Some(&jwt),
+        Some(json!({
+            "name": "ws-bin-interval-default",
+            "is_default": true,
+            "status_code": 101,
+            "ws_rules": {
+                "on_connect": [],
+                "on_message": [],
+                "interval_push": {
+                    "enabled": true,
+                    "interval_ms": 40,
+                    "frame_type": "binary",
+                    "payload": "base64:AQID"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let ws_bin_url = format!("ws://{strict_addr}/mock/gw-demo/v1/ws/bin-interval");
+    let (mut ws_bin_stream, ws_bin_resp) = tokio_tungstenite::connect_async(&ws_bin_url)
+        .await
+        .expect("connect binary interval websocket");
+    assert_eq!(ws_bin_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    let hb_frame = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        ws_bin_stream.next(),
+    )
+    .await
+    .expect("receive binary interval push within 800ms")
+    .expect("binary interval frame")
+    .expect("ws ok");
+    match hb_frame {
+        Message::Binary(bytes) => assert_eq!(bytes.as_ref(), &[1, 2, 3]),
+        other => panic!("expected binary interval_push frame, got {other:?}"),
+    }
+    let _ = ws_bin_stream.close(None).await;
 
     // ------------------------------------------------------------------------
     // 6. gRPC HTTP/2 Mock (`.proto` upload + unary + server streaming + metadata + Authority)
@@ -973,13 +1141,19 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
         while let Ok((mut sock, _)) = upstream_listener.accept().await {
             let hits = Arc::clone(&upstream_hits_clone);
             tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw_req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let had_sensitive_hdrs = raw_req.contains("\nauthorization:")
+                    || raw_req.contains("\ncookie:")
+                    || raw_req.contains("\nx-mock-token:")
+                    || raw_req.contains("\nproxy-authorization:");
                 let count = hits.fetch_add(1, Ordering::SeqCst) + 1;
                 let payload = json!({
                     "upstream": "real-backend",
                     "hit_count": count,
-                    "token": "secret-upstream-token"
+                    "token": "secret-upstream-token",
+                    "had_sensitive_hdrs": had_sensitive_hdrs
                 })
                 .to_string();
                 let resp = format!(
@@ -1023,6 +1197,12 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        first_proxy_hdrs
+            .get("x-mock-fallback")
+            .and_then(|v| v.to_str().ok()),
+        Some("upstream")
+    );
     assert!(
         !first_proxy_hdrs.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN),
         "upstream Access-Control-Allow-Origin: * must be stripped when Origin is not allowlisted"
@@ -1479,9 +1659,9 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
     );
 
     // ------------------------------------------------------------------------
-    // 10. Scenarios & LoadPlans CRUD + detect_main_bank_ops + validate_sla_rules + cross-project check
+    // 10. Decommissioned Scenarios, LoadPlans & LoadReports endpoints return 404
     // ------------------------------------------------------------------------
-    // Re-enable project for scenario/load_plan tests
+    // Re-enable project for remaining gateway regression tests
     let (st, _) = api_call(
         &strict_state,
         Method::PATCH,
@@ -1492,275 +1672,20 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, scn_res) = api_call(
-        &strict_state,
-        Method::POST,
-        &format!("/api/projects/{project_code}/scenarios"),
-        Some(&jwt),
-        Some(json!({
-            "scenario_key": "checkout-load",
-            "name": "Checkout Load Scenario",
-            "variables": { "qty": 1 },
-            "setup_steps": [
-                { "id": "init-var", "kind": "set_var", "var_name": "session", "value": "s1" }
-            ],
-            "main_steps": [
-                { "id": "db-in-main", "kind": "bank_op", "operation_key": "query_inventory" }
-            ],
-            "teardown_steps": []
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "create scenario: {scn_res}");
-    assert_eq!(
-        scn_res["main_bank_ops_warning"],
-        json!(["query_inventory"])
-    );
-    assert_eq!(
-        scn_res["scenario"]["canonical_hash"].as_str().unwrap_or_default().len(),
-        64
-    );
-    let scn_id = scn_res["scenario"]["id"].as_str().expect("scn id").to_string();
-
-    // Duplicate scenario_key -> 409
-    let (st, _) = api_call(
-        &strict_state,
-        Method::POST,
-        &format!("/api/projects/{project_code}/scenarios"),
-        Some(&jwt),
-        Some(json!({
-            "scenario_key": "checkout-load",
-            "name": "Duplicate",
-            "main_steps": []
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-
-    let (st, scn_list) = api_call(
-        &strict_state,
-        Method::GET,
-        &format!("/api/projects/{project_code}/scenarios?q=checkout"),
-        Some(&jwt),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(scn_list["total"], json!(1));
-
-    let (st, scn_patch) = api_call(
-        &strict_state,
-        Method::PATCH,
-        &format!("/api/projects/{project_code}/scenarios/{scn_id}"),
-        Some(&jwt),
-        Some(json!({ "name": "Checkout Load Updated" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(scn_patch["scenario"]["name"], json!("Checkout Load Updated"));
-
-    // Invalid SLA metric -> 400
-    let (st, bad_sla_res) = api_call(
-        &strict_state,
-        Method::POST,
-        &format!("/api/projects/{project_code}/load-plans"),
-        Some(&jwt),
-        Some(json!({
-            "plan_key": "bad-sla-plan",
-            "name": "Bad SLA",
-            "scenario_id": scn_id,
-            "target_env_slug": "staging",
-            "profile": { "mode": "fixed_vu", "max_vus": 10, "duration_sec": 30 },
-            "sla_rules": [
-                { "metric": "nonexistent_metric", "operator": "lt", "threshold": 100.0 }
-            ]
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "invalid SLA must be rejected: {bad_sla_res}");
-
-    // Cross-project scenario_id -> 404
-    let (st, other_proj_res) = api_call(
-        &strict_state,
-        Method::POST,
-        "/api/projects",
-        Some(&jwt),
-        Some(json!({ "code": "other-proj", "name": "Other Proj" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "create other proj: {other_proj_res}");
-
-    let (st, _) = api_call(
-        &strict_state,
-        Method::POST,
-        "/api/projects/other-proj/load-plans",
-        Some(&jwt),
-        Some(json!({
-            "plan_key": "cross-proj-plan",
-            "name": "Cross Proj Plan",
-            "scenario_id": scn_id,
-            "target_env_slug": "staging",
-            "profile": { "mode": "fixed_vu", "max_vus": 5, "duration_sec": 10 }
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-
-    // Valid LoadPlan CRUD
-    let (st, lp_res) = api_call(
-        &strict_state,
-        Method::POST,
-        &format!("/api/projects/{project_code}/load-plans"),
-        Some(&jwt),
-        Some(json!({
-            "plan_key": "peak-100vu",
-            "name": "Peak 100 VU",
-            "scenario_id": scn_id,
-            "target_env_slug": "staging",
-            "profile": { "mode": "fixed_vu", "max_vus": 100, "duration_sec": 60 },
-            "datasets": [],
-            "sla_rules": [
-                { "metric": "p99_ms", "operator": "lt", "threshold": 250.0, "abort_on_breach": true }
-            ],
-            "push_report_to_server": true
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "create load plan: {lp_res}");
-    assert_eq!(
-        lp_res["load_plan"]["canonical_hash"].as_str().unwrap_or_default().len(),
-        64
-    );
-    let lp_id = lp_res["load_plan"]["id"].as_str().expect("lp id").to_string();
-
-    let (st, lp_list) = api_call(
-        &strict_state,
-        Method::GET,
-        &format!("/api/projects/{project_code}/load-plans?scenario_id={scn_id}&q=peak"),
-        Some(&jwt),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(lp_list["total"], json!(1));
-
-    let (st, lp_patch) = api_call(
-        &strict_state,
-        Method::PATCH,
-        &format!("/api/projects/{project_code}/load-plans/{lp_id}"),
-        Some(&jwt),
-        Some(json!({ "name": "Peak 200 VU", "profile": { "mode": "fixed_vu", "max_vus": 200, "duration_sec": 60 } })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(lp_patch["load_plan"]["name"], json!("Peak 200 VU"));
-
-    // Viewer RBAC checks on Scenarios & LoadPlans: GET allowed, POST/PATCH/DELETE -> 403
-    let (st, _) = api_call(
-        &strict_state,
-        Method::GET,
-        &format!("/api/projects/{project_code}/scenarios/{scn_id}"),
-        Some(&viewer_jwt),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, _) = api_call(
-        &strict_state,
-        Method::POST,
-        &format!("/api/projects/{project_code}/scenarios"),
-        Some(&viewer_jwt),
-        Some(json!({ "scenario_key": "viewer-scn", "name": "No", "main_steps": [] })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    let (st, _) = api_call(
-        &strict_state,
-        Method::PATCH,
-        &format!("/api/projects/{project_code}/scenarios/{scn_id}"),
-        Some(&viewer_jwt),
-        Some(json!({ "name": "No" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    let (st, _) = api_call(
-        &strict_state,
-        Method::DELETE,
-        &format!("/api/projects/{project_code}/scenarios/{scn_id}"),
-        Some(&viewer_jwt),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    let (st, _) = api_call(
-        &strict_state,
-        Method::GET,
-        &format!("/api/projects/{project_code}/load-plans/{lp_id}"),
-        Some(&viewer_jwt),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, _) = api_call(
-        &strict_state,
-        Method::POST,
-        &format!("/api/projects/{project_code}/load-plans"),
-        Some(&viewer_jwt),
-        Some(json!({
-            "plan_key": "viewer-lp",
-            "name": "No",
-            "scenario_id": scn_id,
-            "target_env_slug": "staging",
-            "profile": { "mode": "fixed_vu", "max_vus": 10, "duration_sec": 10 }
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    let (st, _) = api_call(
-        &strict_state,
-        Method::PATCH,
-        &format!("/api/projects/{project_code}/load-plans/{lp_id}"),
-        Some(&viewer_jwt),
-        Some(json!({ "name": "No" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    let (st, _) = api_call(
-        &strict_state,
-        Method::DELETE,
-        &format!("/api/projects/{project_code}/load-plans/{lp_id}"),
-        Some(&viewer_jwt),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    let (st, _) = api_call(
-        &strict_state,
-        Method::DELETE,
-        &format!("/api/projects/{project_code}/load-plans/{lp_id}"),
-        Some(&jwt),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, _) = api_call(
-        &strict_state,
-        Method::DELETE,
-        &format!("/api/projects/{project_code}/scenarios/{scn_id}"),
-        Some(&jwt),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
+    for (method, path) in [
+        (Method::GET, format!("/api/projects/{project_code}/scenarios")),
+        (Method::POST, format!("/api/projects/{project_code}/scenarios")),
+        (Method::GET, format!("/api/projects/{project_code}/load-plans")),
+        (Method::POST, format!("/api/projects/{project_code}/load-plans")),
+        (Method::GET, format!("/api/projects/{project_code}/load-reports")),
+        (Method::POST, format!("/api/projects/{project_code}/load-reports")),
+        (Method::GET, format!("/api/projects/{project_code}/load-reports/trends")),
+    ] {
+        let (st, _) = api_call(&strict_state, method.clone(), &path, Some(&jwt), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "expected 404 for {path}");
+        let (st_v, _) = api_call(&strict_state, method, &path, Some(&viewer_jwt), None).await;
+        assert_eq!(st_v, StatusCode::NOT_FOUND, "expected 404 for viewer on {path}");
+    }
 
     // T2 Regression: gRPC trailer/body secret scrubbing & long path log/recording truncation
     let (st, grpc_scrub_ex) = api_call(
@@ -1848,6 +1773,100 @@ async fn e2e_full_protocol_gateway_cors_ssrf_and_scenarios_load_plans() {
     .await
     .expect("long missed route should be recorded with truncated api_name");
     assert!(rec_api_name.chars().count() <= 120);
+
+    // Batch 7 regressions: P1-14 hop >= 5 block (502), P1-24 sensitive header strip, P2-31 framing header strip
+    let (st, _, hop_err_bytes) = http1_call(
+        lb_addr,
+        Method::GET,
+        "/mock/gw-demo/v1/hop-limit-check",
+        &[("x-simmock-hop", "5")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    let hop_err_json: Value = serde_json::from_slice(&hop_err_bytes).expect("hop err json");
+    assert_eq!(
+        hop_err_json["error"]["code"],
+        json!("server.proxy_hop_limit_exceeded")
+    );
+
+    let (st, strip_hdrs, strip_bytes) = http1_call(
+        lb_addr,
+        Method::GET,
+        "/mock/gw-demo/v1/strip-sensitive-headers",
+        &[
+            ("authorization", "Bearer leak-me-not"),
+            ("cookie", "sid=secret-cookie"),
+            ("x-mock-token", "secret-mock-tok"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        strip_hdrs.get("x-mock-fallback").and_then(|v| v.to_str().ok()),
+        Some("upstream")
+    );
+    let strip_json: Value = serde_json::from_slice(&strip_bytes).expect("strip upstream json");
+    assert_eq!(strip_json["had_sensitive_hdrs"], json!(false));
+
+    // P2-31: Framing & hop-by-hop headers configured on stub response must be stripped cleanly
+    let (st, framing_api_res) = api_call(
+        &strict_state,
+        Method::POST,
+        &format!("/api/projects/{project_code}/apis"),
+        Some(&jwt),
+        Some(json!({
+            "protocol": "http",
+            "method": "GET",
+            "path": "/framing-safe",
+            "match_type": "exact",
+            "name": "Framing Header Safe"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let framing_api_id = framing_api_res["api"]["id"].as_str().unwrap();
+    let (st, _) = api_call(
+        &strict_state,
+        Method::POST,
+        &format!("/api/projects/{project_code}/apis/{framing_api_id}/examples"),
+        Some(&jwt),
+        Some(json!({
+            "name": "framing-default",
+            "is_default": true,
+            "status_code": 200,
+            "response_headers": {
+                "transfer-encoding": "chunked",
+                "content-length": "99999",
+                "connection": "close",
+                "x-safe-custom": "kept"
+            },
+            "response_body": r#"{"ok":true}"#
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, framing_hdrs, framing_bytes) = http1_call(
+        strict_addr,
+        Method::GET,
+        "/mock/gw-demo/v1/framing-safe",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        framing_hdrs.get("x-safe-custom").and_then(|v| v.to_str().ok()),
+        Some("kept")
+    );
+    assert!(!framing_hdrs.contains_key("transfer-encoding"));
+    assert_eq!(
+        framing_hdrs.get("content-length").and_then(|v| v.to_str().ok()),
+        Some("11")
+    );
+    assert_eq!(framing_bytes.as_ref(), br#"{"ok":true}"#);
 
     strict_handle.abort();
     lb_handle.abort();

@@ -49,14 +49,14 @@ import preferences from './zh-CN/preferences.ts'
 import tryRequestCard from './zh-CN/tryRequestCard.ts'
 import notFound from './zh-CN/notFound.ts'
 import varSource from './zh-CN/varSource.ts'
+import protocol from './zh-CN/protocol.ts'
 
 import aiAssistant from './zh-CN/aiAssistant.ts'
-import teamConsole from './zh-CN/teamConsole.ts'
-import aiWorkflow from './zh-CN/aiWorkflow.ts'
 
 const zhCN = {
   notFound,
   varSource,
+  protocol,
   common,
   auth,
   shell,
@@ -101,8 +101,6 @@ const zhCN = {
   preferences,
   tryRequestCard,
   aiAssistant,
-  teamConsole,
-  aiWorkflow,
 }
 
 export type MessageSchema = typeof zhCN

@@ -14,7 +14,10 @@ export default {
   propPath: '请求路径（不含 query）',
   propHeaders: '请求头 dict（key 大小写敏感）',
   propQuery: '查询参数 dict',
-  propBody: '原始 body 字符串',
+  propPathParams: '路径参数 dict',
+  propBody: '请求体（JSON 自动解析为对象，非 JSON 为原始文本，空为 null）',
+  propRawBody: '原始 body 字符串',
+  propForm: '表单字段 dict（application/x-www-form-urlencoded）',
   propClientIp: '客户端 IP 字符串',
 
   directiveIf: "**仅 JSON 模式**：XML/HTML/文本不解析本指令，条件请改用 ${'{'}条件 ? A : B{'}'}。条件分支：表达式为真取 $then，否则取 $else；缺 $else 时该节点被移除。",

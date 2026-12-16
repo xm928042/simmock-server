@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use http::{Response, StatusCode};
 use http_body_util::Full;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -60,7 +60,7 @@ struct DirectoryCanonicalPayload<'a> {
     sort_order: i32,
 }
 
-fn validate_directory_name(raw: &str) -> Result<String, ServerError> {
+pub(crate) fn validate_directory_name(raw: &str) -> Result<String, ServerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ServerError::validation_failed(
@@ -80,7 +80,7 @@ fn validate_directory_name(raw: &str) -> Result<String, ServerError> {
 
 /// Normalizes a directory path: starts with `/`, collapses `//`, strips trailing `/`,
 /// and rejects `.`, `..`, backslashes, and null bytes.
-fn normalize_directory_path(raw: &str) -> Result<String, ServerError> {
+pub(crate) fn normalize_directory_path(raw: &str) -> Result<String, ServerError> {
     if raw.contains('\0') || raw.contains('\\') {
         return Err(ServerError::validation_failed(
             "目录路径包含非法字符（不允许 \\ 或空字符）",
@@ -145,7 +145,7 @@ fn derive_directory_path(parent_path: Option<&str>, name: &str) -> Result<String
     normalize_directory_path(&candidate)
 }
 
-fn compute_directory_hash(
+pub(crate) fn compute_directory_hash(
     parent_id: Option<Uuid>,
     path: &str,
     name: &str,
@@ -160,7 +160,18 @@ fn compute_directory_hash(
     simmock_protocol::canonical_sha256(&payload).map_err(|_| ServerError::internal_error())
 }
 
-async fn acquire_directory_tree_lock(
+pub(crate) fn directory_audit_snapshot(rec: &DirectoryRecord) -> Value {
+    json!({
+        "id": rec.id,
+        "project_id": rec.project_id,
+        "parent_id": rec.parent_id,
+        "path": rec.path,
+        "name": rec.name,
+        "sort_order": rec.sort_order
+    })
+}
+
+pub(crate) async fn acquire_directory_tree_lock(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     project_id: Uuid,
 ) -> Result<(), ServerError> {
@@ -211,6 +222,7 @@ pub async fn create_directory(
     let sort_order = body.sort_order.unwrap_or(0);
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     acquire_directory_tree_lock(&mut tx, project.id).await?;
 
     let parent_path: Option<String> = if let Some(pid) = body.parent_id {
@@ -284,12 +296,15 @@ pub async fn create_directory(
                 "name": directory.name,
                 "parent_id": directory.parent_id
             }))
+            .with_snapshot_after(Some(directory_audit_snapshot(&directory)))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::CREATED,
@@ -315,6 +330,7 @@ pub async fn patch_directory(
     let body: PatchDirectoryRequest = ctx.parse_json()?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     acquire_directory_tree_lock(&mut tx, project.id).await?;
 
     let current = sqlx::query_as::<_, DirectoryRecord>(
@@ -458,12 +474,18 @@ pub async fn patch_directory(
                 "name": updated.name,
                 "parent_id": updated.parent_id
             }))
+            .with_snapshots(
+                Some(directory_audit_snapshot(&current)),
+                Some(directory_audit_snapshot(&updated)),
+            )
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::OK,
@@ -484,13 +506,15 @@ pub async fn delete_directory(
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     acquire_directory_tree_lock(&mut tx, project.id).await?;
 
-    let deleted = sqlx::query_as::<_, (Uuid, String, String)>(
+    let before_dir = sqlx::query_as::<_, DirectoryRecord>(
         r#"
-        DELETE FROM simmock_directories
+        SELECT id, project_id, parent_id, path, name, sort_order, canonical_hash, created_at, updated_at
+        FROM simmock_directories
         WHERE id = $1 AND project_id = $2
-        RETURNING id, path, name
+        FOR UPDATE
         "#,
     )
     .bind(dir_id)
@@ -499,24 +523,82 @@ pub async fn delete_directory(
     .await?
     .ok_or_else(|| ServerError::not_found("目录不存在", "Directory not found"))?;
 
+    let cascade_dir_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        WITH RECURSIVE tree AS (
+            SELECT id
+            FROM simmock_directories
+            WHERE id = $1 AND project_id = $2
+            UNION ALL
+            SELECT d.id
+            FROM simmock_directories d
+            INNER JOIN tree t ON d.parent_id = t.id
+            WHERE d.project_id = $2
+        )
+        SELECT id FROM tree ORDER BY id
+        "#,
+    )
+    .bind(dir_id)
+    .bind(project.id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let affected_api_ids: Vec<Uuid> = if cascade_dir_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            "SELECT id FROM simmock_apis WHERE project_id = $1 AND directory_id = ANY($2) ORDER BY id",
+        )
+        .bind(project.id)
+        .bind(&cascade_dir_ids)
+        .fetch_all(&mut *tx)
+        .await?
+    };
+
+    let affected_example_count: i64 = if affected_api_ids.is_empty() {
+        0
+    } else {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM simmock_api_examples WHERE api_id = ANY($1)",
+        )
+        .bind(&affected_api_ids)
+        .fetch_one(&mut *tx)
+        .await?
+    };
+
+    sqlx::query("DELETE FROM simmock_directories WHERE id = $1 AND project_id = $2")
+        .bind(dir_id)
+        .bind(project.id)
+        .execute(&mut *tx)
+        .await?;
+
     record_audit_log(
         &mut *tx,
         AuditLogEntry::from_principal(&principal, "directory.delete", "directory")
             .with_project_id(Some(project.id))
-            .with_target_id(deleted.0.to_string())
+            .with_target_id(before_dir.id.to_string())
             .with_detail(json!({
-                "path": deleted.1,
-                "name": deleted.2
+                "path": before_dir.path,
+                "name": before_dir.name,
+                "cascade_directory_ids": cascade_dir_ids,
+                "cascade_directory_count": cascade_dir_ids.len(),
+                "affected_api_ids": affected_api_ids,
+                "affected_api_count": affected_api_ids.len(),
+                "affected_example_count": affected_example_count,
+                "api_disposition": "directory_id_set_null"
             }))
+            .with_snapshot_before(Some(directory_audit_snapshot(&before_dir)))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::OK,
-        &json!({ "deleted": true, "id": deleted.0 }),
+        &json!({ "deleted": true, "id": before_dir.id }),
     ))
 }

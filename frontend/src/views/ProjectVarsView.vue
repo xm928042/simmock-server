@@ -379,11 +379,12 @@ import { makeRowIndex } from '@/utils/rowIndex'
 import { sourceLabel, sourceOptions as sourceOptionList } from '@/utils/varSource'
 import CodeExpandDialog from '@/components/common/CodeExpandDialog.vue'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
+import { shortId } from '@/utils/shortId'
 
 const { t } = useI18n()
 
 const route = useRoute()
-const projectId = ref(Number(route.params.id))
+const projectId = ref(String(route.params.id ?? '').trim())
 /** 写权限沿用工作台注入：viewer 与公开访客只读，后端写接口另有 403 兜底 */
 const canEdit = inject<Ref<boolean>>('canEditProject', ref(true))
 
@@ -560,7 +561,7 @@ function openExpand(row: BankVariable, field: 'value' | 'description' = 'value')
 // ---- 新建/编辑 ----
 const dialogVisible = ref(false)
 const formRef = ref<FormInstance>()
-const form = ref<{ id?: number; name: string; value: string; description: string }>({
+const form = ref<{ id?: string; name: string; value: string; description: string }>({
   name: '',
   value: '',
   description: '',
@@ -627,13 +628,9 @@ async function onDelete(row: BankVariable) {
 
 // 批量删除----
 /** 当前勾选的变量 id。el-table 的 selection-change 给的是行对象，这里只留 id */
-const selectedIds = ref<number[]>([])
-/** 批量删除进行中：与 saving 分开，避免和单条编辑弹窗的 loading 互相抢占 */
+const selectedIds = ref<string[]>([])
 const batchDeleting = ref(false)
-
-/** 已选弹窗显隐 */
 const selectedVisible = ref(false)
-/** 已选行快照。必须另存：翻页后上一页的选中不在 rows 里，只存 id 取不到行数据。 */
 const selectedRows = ref<BankVariable[]>([])
 
 function onSelectionChange(sel: BankVariable[]) {
@@ -641,9 +638,7 @@ function onSelectionChange(sel: BankVariable[]) {
   selectedIds.value = sel.map((r) => r.id)
 }
 
-/** 单条移除。⚠️ 必须调 toggleRowSelection：el-table 的 reserve-selection 靠
-    row-key 跨页保留，只改我们自己的状态的话，翻页回来那行又变成选中态。 */
-function unselectVariable(id: number) {
+function unselectVariable(id: string) {
   selectedRows.value = selectedRows.value.filter((r) => r.id !== id)
   selectedIds.value = selectedIds.value.filter((x) => x !== id)
   tableRef.value?.toggleRowSelection?.(rows.value.find((r) => r.id === id), false)
@@ -676,13 +671,13 @@ async function onBatchDelete() {
     if (res.failed.length === 0) {
       ElMessage.success(t('projectVars.batchDeleted', { n: res.deleted.length }))
     } else if (res.deleted.length === 0) {
-      ElMessage.error(t('projectVars.batchNoneDeleted', { list: res.failed.map((f) => `#${f.id} ${f.reason_key ? t(f.reason_key) : f.reason}`).join(t('common.sep.semicolon')) }))
+      ElMessage.error(t('projectVars.batchNoneDeleted', { list: res.failed.map((f) => `#${shortId(f.id)} ${f.reason_key ? t(f.reason_key) : f.reason}`).join(t('common.sep.semicolon')) }))
     } else {
       ElMessage.warning(
         t('projectVars.batchPartial', {
           del: res.deleted.length,
           fail: res.failed.length,
-          list: res.failed.map((f) => `#${f.id} ${f.reason_key ? t(f.reason_key) : f.reason}`).join(t('common.sep.semicolon')),
+          list: res.failed.map((f) => `#${shortId(f.id)} ${f.reason_key ? t(f.reason_key) : f.reason}`).join(t('common.sep.semicolon')),
         }),
       )
     }
@@ -729,7 +724,7 @@ watch(
     varsEpoch += 1
     varsLoadSeq += 1
     varsReloadQueued = false
-    projectId.value = Number(id)
+    projectId.value = String(id ?? '').trim()
     // ⚠️ 换项目必须清：明文缓存是**按 id 存**的，两个项目的变量 id 会撞车，
     // 不清就会出现「在新项目里看到上一个项目的变量明文」。
     keyword.value = ''

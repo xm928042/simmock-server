@@ -20,8 +20,8 @@
   而这一格本来就窄，塞不下 tooltip 的定位层还容易挡住隔壁列。
 -->
 <template>
-  <button type="button" class="ar-ref" :title="refHint" @click.stop="onCopy">
-    {{ refText }}
+  <button type="button" class="ar-ref" :title="fullHint" @click.stop="onCopy">
+    {{ displayText }}
   </button>
 </template>
 
@@ -30,42 +30,20 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { copyToClipboard } from '@/utils/clipboard'
+import { shortId } from '@/utils/shortId'
 
 const { t } = useI18n()
 
-const props = defineProps<{ id: number }>()
+const props = defineProps<{ id: string | number }>()
 
 /**
  * 用 computed 而非模块级常量：切语言时提示要跟着变
  */
 const refHint = computed(() => t('assets.refHint'))
+const fullHint = computed(() => `${refText.value} · ${refHint.value}`)
 
-/**
- * ⚠️ 必须是 `computed`，不能是 `const refText = \`asset:${props.id}\``
- *
- * ## 缺陷本体：筛选列表后显示与复制都停在**上一行**的 id
- *
- * `const` 的一次性求值是**快照**。`props` 是响应式的，但从这个快照派生出来的
- * 常量不会跟着更新 —— 模板里 `{{ refText }}` 渲染的永远是**实例创建那一刻**的 id。
- *
- * 而 `el-table` 的行默认按**下标**复用（没配 `row-key`）：筛选后行数变、
- * 但位置 0 上的组件实例是被 **patch**（props 更新）而不是重建的。于是
- *
- * 1. 先打开列表，第一行是 `asset:8`
- * 2. 在「资源 ID」框输入 `4` 筛选，后端正确返回 `asset:4`（名字 `180aaf…`）
- * 3. 界面上**名字变成 `180aaf…`（那是 `prop="name"`，响应式，所以对），
- * 而「资源 ID」那一格仍是 `asset:8`** —— 错位的行
- *
- * ## 为什么这不只是显示问题
- *
- * `onCopy` 复制的也是 `refText`。所以**点复制会拿到另一个资源的引用串**，
- * 粘进响应模板就返回了错的图 —— 比显示错更坏，且更难察觉（用户不会怀疑
- * 复制框里的内容）。这是本组件存在的**全部理由**被推翻。
- *
- * 实测（B 的资源库页 + 「选择资源」弹窗都走这一个组件）：
- * 名字 `180aaf8c03c96ec97cc268589026befa` 的资源后端 id 是 4，界面显示 `asset:8`。
- */
 const refText = computed(() => `asset:${props.id}`)
+const displayText = computed(() => `asset:${shortId(props.id)}`)
 
 async function onCopy() {
   try {
@@ -85,6 +63,8 @@ async function onCopy() {
    所以按各组件既有口径就地写一条（与 TemplateEditor/MatchCondRow 同一份
    font-family）；原生 button 的边框/背景全抹掉。 */
 .ar-ref {
+  display: inline-block;
+  max-width: 100%;
   padding: 0;
   border: none;
   background: none;
@@ -92,6 +72,10 @@ async function onCopy() {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--mp-color-primary);
 }
 .ar-ref:hover {

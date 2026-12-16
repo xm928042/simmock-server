@@ -44,7 +44,7 @@
             :placeholder="t('apiSteps.pickOp')"
             class="ad-steps-op"
             :disabled="!canEdit"
-            @change="(id: number) => { step.op_id = id }"
+            @change="(id: string) => { step.op_id = id }"
           >
             <el-option v-for="op in bankOps" :key="op.id" :value="op.id"
               :label="opLabel(op)" />
@@ -59,12 +59,13 @@
             <span
               class="ad-steps-opname ad-steps-opname--plain"
               :class="{ 'ad-steps-opname--missing': opsMode === 'ready' }"
+              :title="step.op_id"
             >
-              #{{ step.op_id }}<template v-if="opsMode === 'ready'"> {{ t('apiSteps.opDeleted') }}</template>
+              #{{ shortId(step.op_id) }}<template v-if="opsMode === 'ready'"> {{ t('apiSteps.opDeleted') }}</template>
             </span>
           </el-tooltip>
-          <span v-else-if="!opById(step.op_id)" class="ad-steps-opname ad-steps-opname--plain">
-            #{{ step.op_id }}
+          <span v-else-if="!opById(step.op_id)" class="ad-steps-opname ad-steps-opname--plain" :title="step.op_id">
+            #{{ shortId(step.op_id) }}
           </span>
           <div class="ad-steps-tail">
             <div class="ad-steps-timeout">
@@ -242,6 +243,7 @@ const MAX_TIMEOUT_S = 30
 import type { StepTestResult } from '@/utils/stepTestFormat'
 import BodyPreviewBox from '@/components/common/BodyPreviewBox.vue'
 import TextPreviewDialog from '@/components/common/TextPreviewDialog.vue'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{
   kind: 'pre' | 'post'
@@ -261,8 +263,8 @@ const props = defineProps<{
  *  test-step：试运行第 idx 步引用的操作（真实执行由父组件做，它有 projectId） */
 const emit = defineEmits<{
   (e: 'manage-bank'): void
-  (e: 'edit-op', opId: number): void
-  (e: 'test-step', opId: number, stepIdx: number): void
+  (e: 'edit-op', opId: string): void
+  (e: 'test-step', opId: string, stepIdx: number): void
 }>()
 
 /** 已有操作不存在时，「已删除」只在 opsState=ready 时出现（访客/加载中不谎报） */
@@ -317,7 +319,7 @@ const desc = computed(() => t(isPre.value ? 'apiSteps.descPre' : 'apiSteps.descP
 const helpTip = computed(() => t(isPre.value ? 'apiSteps.helpTipPre' : 'apiSteps.helpTipPost'))
 const emptyText = computed(() => t(isPre.value ? 'apiSteps.emptyPre' : 'apiSteps.emptyPost'))
 
-const opById = (id: number | undefined) =>
+const opById = (id: string | undefined) =>
   (props.bankOps || []).find((o) => o.id === id)
 
 /** 只读态下禁用按钮的说明（工作台会按成员名单加载中/失败注入更准确的原因；
@@ -332,7 +334,7 @@ const readonlyTip = computed(
 /** 下拉里的一项：`#12 名字 · 接口请求` */
 function opLabel(op: BankOperation): string {
   return t('apiSteps.opOption', {
-    id: op.id,
+    id: shortId(op.id),
     name: op.name,
     type: t(op.op_type === 'db_query' ? 'apiSteps.typeDbQuery' : 'apiSteps.typeHttp'),
   })
@@ -423,8 +425,8 @@ function addStep() {
   if (!props.canEdit || !Array.isArray(list)) return
   if ((props.bankOps || []).length === 0 || list.length >= MAX_API_STEPS) return
   const id = props.bankOps[0]?.id
-  if (!Number.isInteger(id) || (id as number) <= 0) return
-  list.push({ op_id: id as number, timeout_ms: DEFAULT_TIMEOUT_S * 1000 })
+  if (!id) return
+  list.push({ op_id: id, timeout_ms: DEFAULT_TIMEOUT_S * 1000 })
 }
 
 /** fallback 双向已移到 FallbackKvList（列表式 key/value 编辑） */

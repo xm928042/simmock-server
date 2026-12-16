@@ -118,7 +118,7 @@ export function previewTemplate(
      * 让预览能渲染出 `${vars.global.*}`。
      * 缺省 = 不读，`${vars.global.X}` 在预览里判未定义。
      */
-    project_id?: number | null
+    project_id?: string | null
     /**
      * 接口 id。**只用来读该接口的接口级持久值**，
      * 喂进 `${vars.interface.*}` —— 与 `project_id` 并列在顶层，故意**不放进
@@ -126,7 +126,7 @@ export function previewTemplate(
      * 「读哪一批持久值」的维度（后端 `PreviewRequest.api_id` 有完整理由）。
      * 缺省 = 不读接口级，`${vars.interface.X}` 在预览里判未定义。
      */
-    api_id?: number | null
+    api_id?: string | null
     /**
      * 该示例**真实**走不走 JSON 渲染（后端 `PreviewRequest.is_json`）。
      * 真跑按 Content-Type 决定，预览原来按内容嗅探 —— 两者不同会让
@@ -148,7 +148,7 @@ export function previewTemplate(
   },
   config?: AxiosRequestConfig,
 ) {
-  return api.post<PreviewResult>('/api/v1/template/preview', payload, config)
+  return api.post<PreviewResult>('/api/template/preview', payload, config)
 }
 
 export function validateTemplate(
@@ -162,10 +162,12 @@ export function validateTemplate(
     /** 真跑是否走 JSON 渲染（含响应头显式 Content-Type 的覆盖结果）。
      *  显式值优先于 format；两端都不传时后端保持旧行为。 */
     is_json?: boolean | null
+    /** 该示例的响应头原始值（用于与 preview 同源推算 Content-Type → is_json）。 */
+    response_headers?: Record<string, unknown> | null
   },
   config?: AxiosRequestConfig,
 ) {
-  return api.post<ValidateResult>('/api/v1/template/validate', payload, config)
+  return api.post<ValidateResult>('/api/template/validate', payload, config)
 }
 
 /** 一段纯 JSON 原文里重复出现的键（后端解析前检测，含最后一次出现的位置）。 */
@@ -190,7 +192,7 @@ export function checkJsonDuplicates(
   config?: AxiosRequestConfig,
 ) {
   return api.post<{ valid: boolean; duplicates: JsonDuplicateKey[] }>(
-    '/api/v1/template/json-duplicates',
+    '/api/template/json-duplicates',
     { text },
     config,
   )
@@ -203,14 +205,14 @@ export function tryExpression(payload: {
    * 项目 id：传了才会读该项目的项目级持久变量喂 vars.global，
    * hover 回显 `${vars.global.X}` 才有值可言。
    */
-  projectId?: number | null
+  projectId?: string | null
   /**
    * 接口 id：同 `previewTemplate` 的 `api_id`，取该接口的接口级持久值喂
    * `${vars.interface.X}`（hover 回显那条路）。
    */
-  apiId?: number | null
+  apiId?: string | null
 }) {
-  return api.post<TryResult>('/api/v1/template/try', {
+  return api.post<TryResult>('/api/template/try', {
     ...payload,
     project_id: payload.projectId ?? undefined,
     api_id: payload.apiId ?? undefined,
@@ -264,13 +266,13 @@ export interface ResolveVarsResult {
  */
 export function resolveVars(
   payload: {
-    project_id?: number | null
-    api_id?: number | null
+    project_id?: string | null
+    api_id?: string | null
     items: ResolveVarsItem[]
   },
   config?: AxiosRequestConfig,
 ) {
-  return api.post<ResolveVarsResult>('/api/v1/template/resolve-vars', payload, config)
+  return api.post<ResolveVarsResult>('/api/template/resolve-vars', payload, config)
 }
 
 /**
@@ -313,7 +315,7 @@ export interface FakerLocalesResp {
  * Faker 升降级后与实际可用集合脱节。
  */
 export function listFakerLocales() {
-  return api.get<FakerLocalesResp>('/api/v1/template/faker/locales')
+  return api.get<FakerLocalesResp>('/api/template/faker/locales')
 }
 
 const _functionsCache = new Map<string, Promise<AxiosResponse<FunctionsResp>>>()
@@ -322,7 +324,7 @@ export function listFunctions(category?: string) {
   const key = category ?? ''
   const cached = _functionsCache.get(key)
   if (cached) return cached
-  const pending = api.get<FunctionsResp>('/api/v1/template/functions', {
+  const pending = api.get<FunctionsResp>('/api/template/functions', {
     params: category ? { category } : undefined,
   }).catch((err) => {
     _functionsCache.delete(key)
@@ -332,8 +334,9 @@ export function listFunctions(category?: string) {
   return pending
 }
 
-export function getManual() {
-  return api.get<{ format: string; content: string }>(
-    '/api/v1/template/manual',
+export function getManual(lang?: string) {
+  return api.get<{ format: string; lang?: string; content: string }>(
+    '/api/template/manual',
+    { params: lang ? { lang } : undefined },
   )
 }

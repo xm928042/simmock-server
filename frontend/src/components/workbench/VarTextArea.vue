@@ -78,8 +78,8 @@ const props = defineProps<{
   globalNames?: string[]
   /** 接口级变量名（`${vars.interface.*}` 候选）。 */
   interfaceNames?: string[]
-  projectId?: number | null
-  apiId?: number | null
+  projectId?: string | null
+  apiId?: string | null
   requestCtx?: RequestCtx | Record<string, any>
   /** 字段级变量错误（如「变量 vars.global.nope 未定义」）：只标红框。
    *  文案不在这里渲染——「试一试」用一条聚合提示统一说明原因，避免同一句

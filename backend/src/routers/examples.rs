@@ -1,10 +1,15 @@
+use std::collections::BTreeMap;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use http::header::{ETAG, IF_MATCH};
-use http::{HeaderMap, HeaderValue, Response, StatusCode};
+use http::header::{CONTENT_TYPE, ETAG, IF_MATCH};
+use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use http_body_util::Full;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use simmock_matcher::{match_stub, MatchMode, MatchRequest, StubCandidate};
 use sqlx::{Executor, FromRow, Postgres};
 use uuid::Uuid;
 
@@ -60,50 +65,50 @@ pub struct ExampleVersionRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ExampleSnapshot {
-    name: String,
+pub(crate) struct ExampleSnapshot {
+    pub(crate) name: String,
     #[serde(default = "default_json_object")]
-    match_headers: Value,
+    pub(crate) match_headers: Value,
     #[serde(default = "default_json_object")]
-    match_query: Value,
+    pub(crate) match_query: Value,
     #[serde(default = "default_json_object")]
-    match_body: Value,
+    pub(crate) match_body: Value,
     #[serde(default = "default_match_mode")]
-    match_mode: String,
+    pub(crate) match_mode: String,
     #[serde(default = "default_json_object")]
-    match_path_params: Value,
+    pub(crate) match_path_params: Value,
     #[serde(default = "default_json_array")]
-    pre_steps: Value,
+    pub(crate) pre_steps: Value,
     #[serde(default = "default_status_code")]
-    status_code: i32,
+    pub(crate) status_code: i32,
     #[serde(default = "default_json_object")]
-    response_headers: Value,
+    pub(crate) response_headers: Value,
     #[serde(default)]
-    response_body: String,
+    pub(crate) response_body: String,
     #[serde(default = "default_response_format")]
-    response_format: String,
+    pub(crate) response_format: String,
     #[serde(default = "default_json_array")]
-    asset_refs: Value,
+    pub(crate) asset_refs: Value,
     #[serde(default)]
-    response_delay: i32,
+    pub(crate) response_delay: i32,
     #[serde(default = "default_delay_strategy")]
-    delay_strategy: String,
+    pub(crate) delay_strategy: String,
     #[serde(default)]
-    delay_min: Option<i32>,
+    pub(crate) delay_min: Option<i32>,
     #[serde(default)]
-    delay_max: Option<i32>,
+    pub(crate) delay_max: Option<i32>,
     #[serde(default)]
-    asset_delivery: Option<String>,
+    pub(crate) asset_delivery: Option<String>,
     #[serde(default)]
-    is_recorded: bool,
+    pub(crate) is_recorded: bool,
     #[serde(default)]
-    is_default: bool,
+    pub(crate) is_default: bool,
     #[serde(default)]
-    sort_order: i32,
+    pub(crate) sort_order: i32,
     #[serde(default)]
-    sse_events: Option<Value>,
+    pub(crate) sse_events: Option<Value>,
     #[serde(default)]
-    ws_rules: Option<Value>,
+    pub(crate) ws_rules: Option<Value>,
 }
 
 fn default_json_object() -> Value {
@@ -157,6 +162,15 @@ impl From<&ExampleRecord> for ExampleSnapshot {
             ws_rules: rec.ws_rules.clone(),
         }
     }
+}
+
+pub(crate) fn example_audit_snapshot(rec: &ExampleRecord) -> Value {
+    let mut val = serde_json::to_value(ExampleSnapshot::from(rec)).unwrap_or_else(|_| json!({}));
+    if let Value::Object(ref mut map) = val {
+        map.insert("id".to_string(), json!(rec.id));
+        map.insert("api_id".to_string(), json!(rec.api_id));
+    }
+    val
 }
 
 #[derive(Debug, Deserialize)]
@@ -286,7 +300,7 @@ where
 
 /// Locks the parent API row (`simmock_apis` -> `simmock_api_examples` lock order)
 /// to serialize `is_default` transitions and prevent concurrent parent deletion TOCTOU.
-async fn lock_api_in_project<'e, E>(
+pub(crate) async fn lock_api_in_project<'e, E>(
     executor: E,
     project_id: Uuid,
     api_id: Uuid,
@@ -307,7 +321,7 @@ where
     Ok(())
 }
 
-fn next_version_number(current: i32) -> Result<i32, ServerError> {
+pub(crate) fn next_version_number(current: i32) -> Result<i32, ServerError> {
     current.checked_add(1).ok_or_else(|| {
         ServerError::conflict(
             "示例版本号已达上限，无法继续递增",
@@ -541,7 +555,7 @@ fn validate_sse_and_ws(
     Ok(())
 }
 
-async fn trim_example_versions(
+pub(crate) async fn trim_example_versions(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     example_id: Uuid,
 ) -> Result<(), ServerError> {
@@ -662,6 +676,7 @@ pub async fn create_example(
     let ws_rules = body.ws_rules.filter(|v| !v.is_null());
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     lock_api_in_project(&mut *tx, project.id, api_id).await?;
 
     if is_default {
@@ -772,12 +787,15 @@ pub async fn create_example(
                 "name": example.name,
                 "version_no": example.latest_version_no
             }))
+            .with_snapshot_after(Some(example_audit_snapshot(&example)))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     let mut resp = json_response(StatusCode::CREATED, &json!({ "example": example }));
     attach_etag(&mut resp, example.latest_version_no);
@@ -841,6 +859,7 @@ pub async fn patch_example(
     let body: PatchExampleRequest = ctx.parse_json()?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     lock_api_in_project(&mut *tx, project.id, api_id).await?;
 
     let current = sqlx::query_as::<_, ExampleRecord>(
@@ -867,6 +886,8 @@ pub async fn patch_example(
         body.expected_version_no,
         current.latest_version_no,
     )?;
+
+    let before_snapshot = example_audit_snapshot(&current);
 
     let next_name = match body.name.as_deref() {
         Some(raw) => validate_example_name(raw)?,
@@ -1118,12 +1139,15 @@ pub async fn patch_example(
                 "name": updated.name,
                 "version_no": new_version
             }))
+            .with_snapshots(Some(before_snapshot), Some(example_audit_snapshot(&updated)))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     let mut resp = json_response(StatusCode::OK, &json!({ "example": updated }));
     attach_etag(&mut resp, updated.latest_version_no);
@@ -1145,10 +1169,21 @@ pub async fn delete_example(
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     lock_api_in_project(&mut *tx, project.id, api_id).await?;
 
-    let deleted = sqlx::query_as::<_, (Uuid, String)>(
-        "DELETE FROM simmock_api_examples WHERE id = $1 AND api_id = $2 RETURNING id, name",
+    let before_example = sqlx::query_as::<_, ExampleRecord>(
+        r#"
+        SELECT
+            id, api_id, name, match_headers, match_query, match_body, match_mode,
+            match_path_params, pre_steps, status_code, response_headers, response_body,
+            response_format, asset_refs, response_delay, delay_strategy, delay_min,
+            delay_max, asset_delivery, is_recorded, is_default, sort_order,
+            sse_events, ws_rules, latest_version_no, created_at, updated_at
+        FROM simmock_api_examples
+        WHERE id = $1 AND api_id = $2
+        FOR UPDATE
+        "#,
     )
     .bind(example_id)
     .bind(api_id)
@@ -1156,25 +1191,49 @@ pub async fn delete_example(
     .await?
     .ok_or_else(|| ServerError::not_found("示例不存在", "Example not found"))?;
 
+    let comment_image_oids =
+        crate::storage::collect_comment_image_objects_for_examples(&mut tx, &[example_id]).await?;
+
+    sqlx::query("DELETE FROM simmock_api_examples WHERE id = $1 AND api_id = $2")
+        .bind(example_id)
+        .bind(api_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let pending_storage_cleanups =
+        crate::storage::reclaim_storage_objects_in_tx(&mut tx, &comment_image_oids).await?;
+
     record_audit_log(
         &mut *tx,
         AuditLogEntry::from_principal(&principal, "example.delete", "example")
             .with_project_id(Some(project.id))
-            .with_target_id(deleted.0.to_string())
+            .with_target_id(before_example.id.to_string())
             .with_detail(json!({
                 "api_id": api_id,
-                "name": deleted.1
+                "name": before_example.name
             }))
+            .with_snapshot_before(Some(example_audit_snapshot(&before_example)))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
+
+    for (source, storage_key) in pending_storage_cleanups {
+        crate::storage::delete_physical_object_best_effort(
+            &ctx.state,
+            &source,
+            storage_key.as_deref(),
+        )
+        .await;
+    }
 
     Ok(json_response(
         StatusCode::OK,
-        &json!({ "deleted": true, "id": deleted.0 }),
+        &json!({ "deleted": true, "id": before_example.id }),
     ))
 }
 
@@ -1257,6 +1316,7 @@ pub async fn rollback_example_version(
     };
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     lock_api_in_project(&mut *tx, project.id, api_id).await?;
 
     let current = sqlx::query_as::<_, ExampleRecord>(
@@ -1426,17 +1486,389 @@ pub async fn rollback_example_version(
             .with_target_id(updated.id.to_string())
             .with_detail(json!({
                 "api_id": api_id,
+                "name": updated.name,
                 "rolled_back_to": target_version_no,
                 "new_version_no": new_version
             }))
+            .with_snapshots(
+                Some(example_audit_snapshot(&current)),
+                Some(example_audit_snapshot(&updated)),
+            )
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     let mut resp = json_response(StatusCode::OK, &json!({ "example": updated }));
     attach_etag(&mut resp, updated.latest_version_no);
     Ok(resp)
+}
+
+fn json_object_to_btreemap(val: &Value) -> BTreeMap<String, Value> {
+    val.as_object()
+        .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+fn json_to_string_map(val: Option<&Value>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(Value::Object(obj)) = val {
+        for (k, v) in obj {
+            let s = match v {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            out.insert(k.clone(), s);
+        }
+    }
+    out
+}
+
+/// `GET /api/projects/{project_ref}/apis/{api_id}/example-hits` — aggregates hit counts per example (`Viewer+`).
+pub async fn get_example_hits(
+    ctx: &RequestContext,
+    project_ref: &str,
+    api_id_raw: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let api_id = parse_uuid_param(api_id_raw, "接口 ID", "API ID")?;
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
+
+    ensure_api_in_project(&ctx.state.pool, project.id, api_id).await?;
+
+    let days: i32 = match ctx.query_param("days") {
+        Some(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| {
+                ServerError::validation_failed(
+                    "参数 days 必须为整数",
+                    "Query parameter `days` must be an integer",
+                )
+            })?
+            .clamp(1, 90),
+        _ => 7,
+    };
+
+    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+        r#"
+        SELECT example_id, COUNT(*)::bigint AS cnt
+        FROM simmock_request_logs
+        WHERE project_id = $1
+          AND api_id = $2
+          AND example_id IS NOT NULL
+          AND created_at >= NOW() - make_interval(days => $3)
+        GROUP BY example_id
+        "#,
+    )
+    .bind(project.id)
+    .bind(api_id)
+    .bind(days)
+    .fetch_all(&ctx.state.pool)
+    .await?;
+
+    let mut hits = serde_json::Map::new();
+    for (ex_id, cnt) in rows {
+        hits.insert(ex_id.to_string(), json!(cnt));
+    }
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({ "hits": Value::Object(hits) }),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MatchTestBody {
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    headers: Option<Value>,
+    #[serde(default)]
+    query: Option<Value>,
+    #[serde(default)]
+    path_params: Option<Value>,
+    #[serde(default)]
+    body: Option<Value>,
+}
+
+/// `POST /api/projects/{project_ref}/apis/{api_id}/examples/{example_id}/match-test` — tests stub matching (`Viewer+`).
+pub async fn match_test(
+    ctx: &RequestContext,
+    project_ref: &str,
+    api_id_raw: &str,
+    example_id_raw: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let api_id = parse_uuid_param(api_id_raw, "接口 ID", "API ID")?;
+    let example_id = parse_uuid_param(example_id_raw, "示例 ID", "example ID")?;
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
+
+    ensure_api_in_project(&ctx.state.pool, project.id, api_id).await?;
+
+    let examples = sqlx::query_as::<_, ExampleRecord>(
+        r#"
+        SELECT
+            id, api_id, name, match_headers, match_query, match_body, match_mode,
+            match_path_params, pre_steps, status_code, response_headers, response_body,
+            response_format, asset_refs, response_delay, delay_strategy, delay_min,
+            delay_max, asset_delivery, is_recorded, is_default, sort_order,
+            sse_events, ws_rules, latest_version_no, created_at, updated_at
+        FROM simmock_api_examples
+        WHERE api_id = $1
+        ORDER BY sort_order ASC, created_at ASC
+        "#,
+    )
+    .bind(api_id)
+    .fetch_all(&ctx.state.pool)
+    .await?;
+
+    let target = examples
+        .iter()
+        .find(|ex| ex.id == example_id)
+        .ok_or_else(|| ServerError::not_found("示例不存在", "Example not found"))?;
+
+    let body: MatchTestBody = if ctx.body.is_empty() {
+        MatchTestBody::default()
+    } else {
+        ctx.parse_json()?
+    };
+
+    let parsed_body = match body.body {
+        Some(Value::String(ref s)) => {
+            serde_json::from_str::<Value>(s).ok().or_else(|| Some(Value::String(s.clone())))
+        }
+        other => other,
+    };
+
+    let match_req = MatchRequest {
+        method: body.method.unwrap_or_else(|| "GET".to_string()),
+        path: body.path.unwrap_or_else(|| "/".to_string()),
+        headers: json_to_string_map(body.headers.as_ref()),
+        query: json_to_string_map(body.query.as_ref()),
+        path_params: json_to_string_map(body.path_params.as_ref()),
+        body: parsed_body,
+        ..MatchRequest::default()
+    };
+
+    let build_candidate = |ex: &ExampleRecord| {
+        let mode = if ex.match_mode.eq_ignore_ascii_case("any") {
+            MatchMode::Any
+        } else {
+            MatchMode::All
+        };
+        let mh = json_object_to_btreemap(&ex.match_headers);
+        let mq = json_object_to_btreemap(&ex.match_query);
+        let mpp = json_object_to_btreemap(&ex.match_path_params);
+        let mb = json_object_to_btreemap(&ex.match_body);
+        StubCandidate::from_maps(
+            ex.id.to_string(),
+            mode,
+            ex.is_default,
+            ex.sort_order,
+            (!mh.is_empty()).then_some(&mh),
+            (!mq.is_empty()).then_some(&mq),
+            (!mpp.is_empty()).then_some(&mpp),
+            (!mb.is_empty()).then_some(&mb),
+        )
+    };
+
+    let single_res = match_stub(&[build_candidate(target)], &match_req);
+    let all_candidates: Vec<StubCandidate> = examples.iter().map(build_candidate).collect();
+    let winner_res = match_stub(&all_candidates, &match_req);
+    let winner_id = winner_res
+        .stub_name
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let winner_name = winner_id
+        .and_then(|wid| examples.iter().find(|ex| ex.id == wid))
+        .map(|ex| ex.name.clone());
+
+    let would_be_selected = winner_id == Some(example_id);
+    let candidates_json: Vec<Value> = examples
+        .iter()
+        .map(|ex| {
+            let single = match_stub(&[build_candidate(ex)], &match_req);
+            json!({
+                "example_id": ex.id,
+                "example_name": ex.name,
+                "is_default": ex.is_default,
+                "score": single.matched.then_some(vec![single.diagnostics.score]),
+                "selected": winner_id == Some(ex.id)
+            })
+        })
+        .collect();
+
+    let reason = if single_res.matched {
+        if would_be_selected {
+            "Matched and selected".to_string()
+        } else {
+            format!(
+                "Matched, but overridden by {}",
+                winner_name.as_deref().unwrap_or("higher priority example")
+            )
+        }
+    } else {
+        single_res
+            .diagnostics
+            .reasons
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Conditions did not match".to_string())
+    };
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "matched": single_res.matched,
+            "matches": single_res.matched,
+            "would_be_selected": would_be_selected,
+            "selected_example_id": winner_id,
+            "selected_example_name": winner_name,
+            "reason": reason,
+            "reasons": single_res.diagnostics.reasons,
+            "candidates": candidates_json,
+            "candidates_truncated": false,
+            "conditions": []
+        }),
+    ))
+}
+
+#[derive(Debug, FromRow)]
+struct ExampleImageAssetRow {
+    kind: String,
+    url: Option<String>,
+    mime_type: String,
+    object_id: Option<Uuid>,
+}
+
+/// `GET /api/projects/{project_ref}/examples/{example_id}/image` — resolves an `asset:<ref>` or `data:image/...;base64,...` example body (`Viewer+`).
+pub async fn get_example_image(
+    ctx: &RequestContext,
+    project_ref: &str,
+    example_id_raw: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let example_id = parse_uuid_param(example_id_raw, "响应模板 ID", "example ID")?;
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
+
+    let response_body: String = sqlx::query_scalar(
+        r#"
+        SELECT e.response_body
+        FROM simmock_api_examples e
+        INNER JOIN simmock_apis a ON e.api_id = a.id
+        WHERE a.project_id = $1 AND e.id = $2
+        "#,
+    )
+    .bind(project.id)
+    .bind(example_id)
+    .fetch_optional(&ctx.state.pool)
+    .await?
+    .ok_or_else(|| ServerError::not_found("响应模板不存在", "Example not found"))?;
+
+    let body_trimmed = response_body.trim();
+    if body_trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("asset:"))
+    {
+        let ref_key = body_trimmed[6..].trim();
+        if ref_key.is_empty() {
+            return Err(ServerError::not_found(
+                "引用的资源不存在",
+                "Referenced asset not found",
+            ));
+        }
+
+        let asset = sqlx::query_as::<_, ExampleImageAssetRow>(
+            r#"
+            SELECT kind, url, mime_type, object_id
+            FROM simmock_assets
+            WHERE project_id = $1 AND (id::text = $2 OR asset_key = $2)
+            LIMIT 1
+            "#,
+        )
+        .bind(project.id)
+        .bind(ref_key)
+        .fetch_optional(&ctx.state.pool)
+        .await?
+        .ok_or_else(|| ServerError::not_found("引用的资源不存在", "Referenced asset not found"))?;
+
+        if asset.kind == "url" {
+            return Ok(json_response(
+                StatusCode::OK,
+                &json!({
+                    "kind": "url",
+                    "url": asset.url.unwrap_or_default()
+                }),
+            ));
+        }
+
+        let Some(object_id) = asset.object_id else {
+            return Err(ServerError::not_found(
+                "该资源没有可预览的二进制内容",
+                "Asset has no stored binary content to preview",
+            ));
+        };
+
+        let bytes = crate::storage::load_object_bytes_by_id(&ctx.state, object_id)
+            .await?
+            .ok_or_else(|| {
+                ServerError::not_found("底层存储对象内容不存在", "Stored object content not found")
+            })?;
+
+        let mut resp = Response::new(Full::new(Bytes::from(bytes)));
+        *resp.status_mut() = StatusCode::OK;
+        let content_type_val = HeaderValue::from_str(&asset.mime_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+        resp.headers_mut().insert(CONTENT_TYPE, content_type_val);
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        );
+        return Ok(resp);
+    }
+
+    if body_trimmed.starts_with("data:") {
+        if let Some((meta, b64)) = body_trimmed.split_once(";base64,") {
+            let mime = meta.trim_start_matches("data:").trim();
+            if mime.starts_with("image/") && mime != "image/svg+xml" {
+                let decoded = BASE64_STANDARD
+                    .decode(b64.trim())
+                    .map_err(|_| {
+                        ServerError::validation_failed(
+                            "图片 Base64 数据无效",
+                            "Invalid base64 image data",
+                        )
+                    })?;
+                let mut resp = Response::new(Full::new(Bytes::from(decoded)));
+                *resp.status_mut() = StatusCode::OK;
+                let content_type_val = HeaderValue::from_str(mime)
+                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+                resp.headers_mut().insert(CONTENT_TYPE, content_type_val);
+                resp.headers_mut().insert(
+                    HeaderName::from_static("x-content-type-options"),
+                    HeaderValue::from_static("nosniff"),
+                );
+                return Ok(resp);
+            }
+        }
+    }
+
+    Err(ServerError::not_found(
+        "该响应模板不含可预览图片",
+        "Example does not contain a previewable image",
+    ))
 }

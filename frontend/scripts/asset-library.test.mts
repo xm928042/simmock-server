@@ -574,6 +574,33 @@ console.log('\n== 6) 错误文案取值链（12，★含 422 detail 分支） ==
   eq(errorTextOf({ response: { data: { detail: [] } } }, fb, detailStub), fb, 'detail 空数组用 fallback')
   eq(errorTextOf(undefined, fb, detailStub), fb, 'undefined 错误不炸')
   eq(errorTextOf(null, fb, detailStub), fb, 'null 错误不炸')
+
+  // Rust { error: { code, message_zh, message_en } } 信封
+  eq(
+    errorTextOf(
+      {
+        response: {
+          data: {
+            error: {
+              code: 'server.payload_too_large',
+              message_zh: '请求体大小超出限制（最大 33554432 字节）',
+              message_en: 'Request payload exceeds maximum allowed size (33554432 bytes)',
+            },
+          },
+        },
+      },
+      fb,
+      detailStub,
+    ),
+    '请求体大小超出限制（最大 33554432 字节）',
+    'Rust error 信封直取 message_zh',
+  )
+
+  // Axios 传输层错误（无 response）不退回通用 fallback
+  const netErrText = errorTextOf({ code: 'ERR_NETWORK' }, fb, detailStub)
+  yes(netErrText.length > 0 && netErrText !== fb, 'ERR_NETWORK 走传输层明确文案而非泛化 fallback')
+  const timeoutErrText = errorTextOf({ code: 'ECONNABORTED' }, fb, detailStub)
+  yes(timeoutErrText.length > 0 && timeoutErrText !== fb, 'ECONNABORTED 走超时明确文案而非泛化 fallback')
 }
 
 console.log('\n== 7) 上传汇总文案（22，★含「后端已点名时不重复」） ==')

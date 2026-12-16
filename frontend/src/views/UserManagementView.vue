@@ -167,7 +167,9 @@
           8 位只剩 1.7px 余量，属于「能显示但别指望」，真到那个量级再调。
           ID 只增不减，宽度一次给够，免得灌数据后又要返工。
         -->
-        <el-table-column prop="id" label="ID" width="96" resizable />
+        <el-table-column prop="id" label="ID" width="116" resizable>
+          <template #default="{ row }"><ShortId :id="row.id" /></template>
+        </el-table-column>
         <!--
           用户名 / 姓名：用户名最长 50 字符（后端 String(50) 约束），实测 13 字符的拼音账号
           就要 114px 列宽，50 字符的账号列宽根本不可能容下，因此一律 ellipsis + 悬浮
@@ -388,7 +390,9 @@
       <p>{{ t('users.batchResultSummary', { ok: batchResult.success, failed: batchResult.failed.length }) }}</p>
       <el-table :data="batchResult.failed" :empty-text="t('users.none')" max-height="300">
         <el-table-column :label="t('users.colUser')" min-width="140">
-          <template #default="{ row }">{{ row.username || row.user_id }}</template>
+          <template #default="{ row }">
+            <span :title="row.username || row.user_id">{{ row.username || shortId(row.user_id) }}</span>
+          </template>
         </el-table-column>
         <el-table-column prop="message" :label="t('users.colReason')" min-width="200" />
       </el-table>
@@ -513,7 +517,9 @@ import { Check, CircleCheck, Close, Delete, Edit, Key, Lock, Plus, RefreshLeft, 
 
 import AppShell from '@/components/AppShell.vue'
 import PasswordStrength from '@/components/PasswordStrength.vue'
+import ShortId from '@/components/common/ShortId.vue'
 import { confirmAction } from '@/utils/confirm'
+import { shortId } from '@/utils/shortId'
 import { validatePassword } from '@/utils/passwordRules'
 import { displayNameError } from '@/utils/profileRules'
 import { formatTime } from '@/utils/datetime'
@@ -660,7 +666,7 @@ async function onToggleDisable(row: UserBrief) {
 
 /* ---------- 选择（跨页缓存：翻页/筛选后仍保留勾选；自己不可勾选） ---------- */
 /** 全选集缓存（翻页/筛选后仍保留），key 为用户 id */
-const selectedMap = ref(new Map<number, UserBrief>())
+const selectedMap = ref(new Map<string, UserBrief>())
 const selectedCount = computed(() => selectedMap.value.size)
 const selectedList = computed(() => [...selectedMap.value.values()])
 /** 勾选中含管理员时整组禁用批量删/禁（须先降级；重置密码不受影响） */
@@ -711,7 +717,7 @@ function syncCheckedFromCache() {
   }
 }
 /** 已选列表里逐个取消勾选 */
-function unselectUser(id: number) {
+function unselectUser(id: string) {
   selectedMap.value.delete(id)
   const row = rows.value.find(r => r.id === id)
   if (row) tableRef.value?.toggleRowSelection(row, false)
@@ -735,7 +741,7 @@ function toastBatchResult(verb: keyof typeof BATCH_DONE_KEY, res: UserBatchResul
 }
 /** 批量结果明细（成功数 + 逐条失败原因） */
 const batchResultVisible = ref(false)
-const batchResult = ref<{ verb: string; success: number; failed: { user_id?: number; username?: string | null; message: string }[] }>({
+const batchResult = ref<{ verb: string; success: number; failed: { user_id?: string; username?: string | null; message: string }[] }>({
   verb: '',
   success: 0,
   failed: [],

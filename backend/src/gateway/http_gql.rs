@@ -24,13 +24,15 @@ use super::{
     json_content_type_headers, looks_like_graphql_payload, match_protocol_table,
     merge_api_scoped_vars, merge_headers, non_empty_owned, render_response_headers_async,
     render_stub_body_async, scrub_bilingual_error, scrub_headers_map, select_stub_example, BoxBody,
-    GatewayApiEntry, GatewayExampleEntry, GatewayProjectData,
+    GatewayApiEntry, GatewayExampleEntry, GatewayProjectData, TemplateRequestContext,
 };
 
 #[derive(Debug, FromRow)]
 struct GatewayStaticAssetRow {
     mime_type: String,
     filename: String,
+    source: Option<String>,
+    storage_key: Option<String>,
     content_bytes: Option<Vec<u8>>,
 }
 
@@ -202,16 +204,19 @@ async fn execute_http_stub(
     let stub = &ex_entry.stub;
     let faker_locale = non_empty_owned(&data.project.faker_locale);
 
-    let pre_ctx = build_template_context(
-        &method,
-        &effective_path,
-        &headers,
-        &query,
-        &path_params,
-        &headers,
-        body_json.clone(),
-        vars,
-    );
+    let pre_ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        path_params: path_params.clone(),
+        metadata: headers.clone(),
+        body_json: body_json.clone(),
+        raw_body: Some(request_text.clone()),
+        client_ip: client_ip.clone(),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
 
     let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
         match execute_pre_steps(
@@ -222,6 +227,7 @@ async fn execute_http_stub(
             vars,
             &pre_ctx,
             faker_locale.as_deref(),
+            Some(&headers),
         )
         .await
         {
@@ -284,22 +290,26 @@ async fn execute_http_stub(
         stub.status_code
     };
 
-    let render_ctx = build_template_context(
-        &method,
-        &effective_path,
-        &headers,
-        &query,
-        &path_params,
-        &headers,
+    let render_ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        path_params: path_params.clone(),
+        metadata: headers.clone(),
         body_json,
-        vars,
-    );
+        raw_body: Some(request_text.clone()),
+        client_ip: client_ip.clone(),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
 
     let mut resp_headers = render_response_headers_async(
         merge_headers(&data.global_headers, &stub.response_headers),
         render_ctx.clone(),
         faker_locale.clone(),
         Arc::clone(&state.outbound_policy),
+        Arc::clone(&state.template_render_semaphore),
     )
     .await;
 
@@ -340,7 +350,20 @@ async fn execute_http_stub(
                         .entry("x-content-type-options".to_string())
                         .or_insert_with(|| "nosniff".to_string());
                     scrub_headers_map(&mut resp_headers, &data.secret_values);
-                    let bytes = asset.content_bytes.unwrap_or_default();
+                    let bytes = if let Some(ref src) = asset.source {
+                        crate::storage::read_storage_object(
+                            &state,
+                            src,
+                            asset.storage_key.as_deref(),
+                            asset.content_bytes,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                    } else {
+                        asset.content_bytes.unwrap_or_default()
+                    };
                     let preview = String::from_utf8_lossy(&bytes).into_owned();
                     let total_ms = elapsed_ms_i32(started_at);
                     let delay_i32 = i32::try_from(delay_ms).unwrap_or(i32::MAX);
@@ -391,6 +414,7 @@ async fn execute_http_stub(
         render_ctx,
         faker_locale,
         Arc::clone(&state.outbound_policy),
+        Arc::clone(&state.template_render_semaphore),
     )
     .await
     {
@@ -443,7 +467,14 @@ async fn execute_http_stub(
     scrub_headers_map(&mut resp_headers, &data.secret_values);
 
     if !resp_headers.contains_key("content-type") {
-        let default_ct = if stub.response_format.eq_ignore_ascii_case("json")
+        let fmt = stub.response_format.trim();
+        let default_ct = if fmt.eq_ignore_ascii_case("xml") {
+            "application/xml; charset=utf-8"
+        } else if fmt.eq_ignore_ascii_case("html") {
+            "text/html; charset=utf-8"
+        } else if fmt.eq_ignore_ascii_case("text") {
+            "text/plain; charset=utf-8"
+        } else if fmt.eq_ignore_ascii_case("json")
             || safe_rendered.trim_start().starts_with('{')
             || safe_rendered.trim_start().starts_with('[')
         {
@@ -496,7 +527,7 @@ async fn load_project_static_asset(
 ) -> Result<Option<GatewayStaticAssetRow>, BilingualError> {
     sqlx::query_as::<_, GatewayStaticAssetRow>(
         r#"
-        SELECT a.mime_type, a.filename, o.content_bytes
+        SELECT a.mime_type, a.filename, o.source, o.storage_key, o.content_bytes
         FROM simmock_assets a
         LEFT JOIN simmock_storage_objects o ON o.id = a.object_id
         WHERE a.project_id = $1 AND (a.asset_key = $2 OR a.relative_path = $2)
@@ -535,23 +566,13 @@ async fn handle_graphql(
     let api_entry = &data.apis[api_index];
     let mut vars = merge_api_scoped_vars(&data, api_entry.id);
 
-    let gql_req = GraphQlRequest {
-        method: method.clone(),
-        path: effective_path.clone(),
-        headers: headers.clone(),
-        operation_name: body_json
-            .as_ref()
-            .and_then(|b| b.get("operationName").or_else(|| b.get("operation_name")))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        query: body_json
-            .as_ref()
-            .and_then(|b| b.get("query"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        variables: body_json.as_ref().and_then(|b| b.get("variables")).cloned(),
-        body: body_json.clone(),
-    };
+    let gql_req = GraphQlRequest::from_http_parts(
+        method.clone(),
+        effective_path.clone(),
+        headers.clone(),
+        &query,
+        body_json.clone(),
+    );
 
     let Some((ex_entry, resolved_operation_name)) =
         select_graphql_stub(api_entry, &gql_req, &query, &path_params, &vars)
@@ -598,16 +619,19 @@ async fn handle_graphql(
     let stub = &ex_entry.stub;
     let faker_locale = non_empty_owned(&data.project.faker_locale);
 
-    let mut pre_ctx = build_template_context(
-        &method,
-        &effective_path,
-        &headers,
-        &query,
-        &path_params,
-        &headers,
-        body_json.clone(),
-        &vars,
-    );
+    let mut pre_ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        path_params: path_params.clone(),
+        metadata: headers.clone(),
+        body_json: body_json.clone(),
+        raw_body: Some(request_text.clone()),
+        client_ip: client_ip.clone(),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     if let Value::Object(map) = &mut pre_ctx {
         map.insert(
             "graphql".to_owned(),
@@ -629,6 +653,7 @@ async fn handle_graphql(
             &mut vars,
             &pre_ctx,
             faker_locale.as_deref(),
+            Some(&headers),
         )
         .await
         {
@@ -685,16 +710,19 @@ async fn handle_graphql(
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
     }
 
-    let mut render_ctx = build_template_context(
-        &method,
-        &effective_path,
-        &headers,
-        &query,
-        &path_params,
-        &headers,
+    let mut render_ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        path_params: path_params.clone(),
+        metadata: headers.clone(),
         body_json,
-        &vars,
-    );
+        raw_body: Some(request_text.clone()),
+        client_ip: client_ip.clone(),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     if let Value::Object(map) = &mut render_ctx {
         map.insert(
             "graphql".to_owned(),
@@ -713,6 +741,7 @@ async fn handle_graphql(
         render_ctx.clone(),
         faker_locale.clone(),
         Arc::clone(&state.outbound_policy),
+        Arc::clone(&state.template_render_semaphore),
     )
     .await
     {
@@ -771,6 +800,7 @@ async fn handle_graphql(
         render_ctx,
         faker_locale,
         Arc::clone(&state.outbound_policy),
+        Arc::clone(&state.template_render_semaphore),
     )
     .await;
     scrub_headers_map(&mut resp_headers, &data.secret_values);

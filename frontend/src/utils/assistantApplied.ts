@@ -11,18 +11,18 @@ export interface AssistantAppliedDetail {
   /** 能力名（response_template / pre_steps / sql …），仅用于日志与调试。 */
   capability: string
   /** 动作所属项目；跨项目页面收到时直接忽略。 */
-  project_id: number | null
+  project_id: string | null
   /** 受影响的示例 id；C8 新建操作时是挂载的目标示例。 */
-  example_id: number | null
+  example_id: string | null
   /**
    * 受影响资源的类别。旧事件没有这个字段 —— 消费者必须把
    * 「缺省」当作旧语义（例如工作台目录树照旧刷新、数据银行不刷新）。
    */
   resource_kind?: string
-  /** 受影响资源 id（bank_op 时是操作 id）；非 number 一律按 null 处理。 */
-  resource_id?: number | null
+  /** 受影响资源 id（bank_op 时是操作 id）；非非空 string 一律按 null 处理。 */
+  resource_id?: string | null
   /** 批量删除时携带全部已删 id；单条时省略，与 resource_id 兼容。 */
-  resource_ids?: number[]
+  resource_ids?: string[]
   /** 动作类型（create / update / delete / restore / prefill / noop …）。 */
   action?: string
   /** 资源名（toast / 日志展示用）；拿不到时为 null。 */
@@ -31,7 +31,7 @@ export interface AssistantAppliedDetail {
    * 响应模板所属接口 id。详情页在「模板还不在当前列表里」时
    * 用它判断这个新建模板是否属于当前接口；其它消费者可忽略。
    */
-  api_id?: number | null
+  api_id?: string | null
 }
 
 /**
@@ -43,7 +43,7 @@ export interface AssistantAppliedDetail {
  */
 export function shouldReloadBankOps(
   detail: AssistantAppliedDetail,
-  projectId: number,
+  projectId: string,
 ): boolean {
   return detail.project_id === projectId
     && detail.resource_kind === 'bank_op'
@@ -58,7 +58,7 @@ export function shouldReloadBankOps(
  */
 export function shouldReloadBankVariables(
   detail: AssistantAppliedDetail,
-  projectId: number,
+  projectId: string,
 ): boolean {
   return detail.project_id === projectId
     && detail.resource_kind === 'bank_variable'
@@ -80,7 +80,7 @@ export interface AssistantAppliedStepLike {
  */
 export function bankOpAppliedDetail(
   step: AssistantAppliedStepLike,
-  projectId: number | null,
+  projectId: string | null,
 ): AssistantAppliedDetail | null {
   const toolName = step.tool_name
   if (toolName === 'bank_operation.delete') {
@@ -89,7 +89,7 @@ export function bankOpAppliedDetail(
     if (ids.length === 0) return null
     return {
       capability: 'v2_task',
-      project_id: positiveIntId(step.output?.project_id) ?? projectId,
+      project_id: nonEmptyId(step.output?.project_id) ?? projectId,
       example_id: null,
       resource_kind: 'bank_op',
       resource_id: ids[0],
@@ -105,57 +105,48 @@ export function bankOpAppliedDetail(
   const rawName = step.output?.name
   return {
     capability: 'v2_task',
-    project_id: positiveIntId(step.output?.project_id) ?? projectId,
+    project_id: nonEmptyId(step.output?.project_id) ?? projectId,
     example_id: null,
     resource_kind: 'bank_op',
-    resource_id: typeof rawId === 'number' && Number.isFinite(rawId) ? rawId : null,
+    resource_id: nonEmptyId(rawId),
     action: toolName === 'bank_operation.create' ? 'create' : 'update',
     name: typeof rawName === 'string' ? rawName : null,
   }
 }
 
-/** 正整数 id 才可用于拼 URL / 定位资源；字符串、0、负数、小数、NaN 一律拒绝。 */
-function positiveIntId(value: unknown): number | null {
-  return typeof value === 'number'
-    && Number.isFinite(value)
-    && Number.isInteger(value)
-    && value > 0
-    ? value
-    : null
+/** 非空字符串 id 才可用于拼 URL / 定位资源；空串、空白或非字符串一律拒绝。 */
+function nonEmptyId(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed ? trimmed : null
 }
 
-/**
- * 提取删除步骤的实际删除 id 列表（优先读 own property `deleted_ids`，缺失时回落 `target_ids`）。
- *
- * 若后端显式返回 `deleted_ids: []`（零删除），必须返回空数组而非回落 `target_ids`，
- * 否则页面会把未删除的资源当成已删除。
- */
-function extractDeleteIds(output: Record<string, unknown> | null | undefined): number[] {
+function extractDeleteIds(output: Record<string, unknown> | null | undefined): string[] {
   if (!output) return []
   const rawList = Object.prototype.hasOwnProperty.call(output, 'deleted_ids')
     && Array.isArray(output.deleted_ids)
     ? output.deleted_ids
     : output.target_ids
   if (!Array.isArray(rawList)) return []
-  const seen = new Set<number>()
+  const seen = new Set<string>()
   for (const item of rawList) {
-    const id = positiveIntId(item)
+    const id = nonEmptyId(item)
     if (id != null) seen.add(id)
   }
   return [...seen]
 }
 
-/** 从资源事件读取全部受影响的正整数 id（支持批量 `resource_ids` 与单条 `resource_id`）。 */
-export function deletedResourceIds(detail: AssistantAppliedDetail): number[] {
+/** 从资源事件读取全部受影响的 id（支持批量 `resource_ids` 与单条 `resource_id`）。 */
+export function deletedResourceIds(detail: AssistantAppliedDetail): string[] {
   if (Array.isArray(detail.resource_ids) && detail.resource_ids.length > 0) {
-    const seen = new Set<number>()
+    const seen = new Set<string>()
     for (const item of detail.resource_ids) {
-      const id = positiveIntId(item)
+      const id = nonEmptyId(item)
       if (id != null) seen.add(id)
     }
     if (seen.size > 0) return [...seen]
   }
-  const single = positiveIntId(detail.resource_id ?? detail.example_id)
+  const single = nonEmptyId(detail.resource_id ?? detail.example_id)
   return single != null ? [single] : []
 }
 
@@ -175,7 +166,7 @@ export function deletedResourceIds(detail: AssistantAppliedDetail): number[] {
  */
 export function exampleAppliedDetail(
   step: AssistantAppliedStepLike,
-  projectId: number | null,
+  projectId: string | null,
 ): AssistantAppliedDetail | null {
   const toolName = step.tool_name
   if (toolName === 'api_example.delete') {
@@ -183,9 +174,9 @@ export function exampleAppliedDetail(
     if (ids.length === 0) return null
     return {
       capability: 'response_template',
-      project_id: positiveIntId(step.output?.project_id) ?? projectId,
+      project_id: nonEmptyId(step.output?.project_id) ?? projectId,
       example_id: ids[0],
-      api_id: positiveIntId(step.output?.api_id),
+      api_id: nonEmptyId(step.output?.api_id),
       resource_kind: 'example',
       resource_id: ids[0],
       ...(ids.length > 1 ? { resource_ids: ids } : {}),
@@ -194,13 +185,13 @@ export function exampleAppliedDetail(
     }
   }
   if (toolName !== 'api_example.create' && toolName !== 'api_example.update') return null
-  const exampleId = positiveIntId(step.output?.id)
+  const exampleId = nonEmptyId(step.output?.id)
   if (exampleId == null) return null
   return {
     capability: 'response_template',
-    project_id: positiveIntId(step.output?.project_id) ?? projectId,
+    project_id: nonEmptyId(step.output?.project_id) ?? projectId,
     example_id: exampleId,
-    api_id: positiveIntId(step.output?.api_id),
+    api_id: nonEmptyId(step.output?.api_id),
     resource_kind: 'example',
     resource_id: exampleId,
     action: toolName === 'api_example.create' ? 'create' : 'update',
@@ -214,19 +205,19 @@ export function exampleAppliedDetail(
  */
 export function bankVariableAppliedDetail(
   step: AssistantAppliedStepLike,
-  projectId: number | null,
+  projectId: string | null,
 ): AssistantAppliedDetail | null {
   const toolName = step.tool_name
   if (toolName !== 'bank_variable.create'
     && toolName !== 'bank_variable.update'
     && toolName !== 'bank_variable.delete') return null
-  const varId = positiveIntId(step.output?.id)
+  const varId = nonEmptyId(step.output?.id)
   if (varId == null) return null
   return {
     capability: 'variables',
-    project_id: positiveIntId(step.output?.project_id) ?? projectId,
+    project_id: nonEmptyId(step.output?.project_id) ?? projectId,
     example_id: null,
-    api_id: positiveIntId(step.output?.api_id),
+    api_id: nonEmptyId(step.output?.api_id),
     resource_kind: 'bank_variable',
     resource_id: varId,
     action: toolName.endsWith('.create') ? 'create'
@@ -235,26 +226,17 @@ export function bankVariableAppliedDetail(
   }
 }
 
-/**
- * 前置/后置步骤（api_steps.update）。
- *
- * - target=example_pre：影响的是示例本身（示例级 pre_steps），复用一个 example
- *   事件，详情页按 example_id 重拉，编辑器会一并更新；
- * - target=api_pre/api_post：只影响接口级 pre/post 列表，发 api_steps 事件
- *   （example_id 为 null），详情页只更新 form.pre_steps/post_steps 两个字段，
- *   不动其它表单内容与示例编辑器草稿。
- */
 export function apiStepsAppliedDetail(
   step: AssistantAppliedStepLike,
-  projectId: number | null,
+  projectId: string | null,
 ): AssistantAppliedDetail | null {
   if (step.tool_name !== 'api_steps.update') return null
-  const apiId = positiveIntId(step.output?.api_id)
+  const apiId = nonEmptyId(step.output?.api_id)
   if (apiId == null) return null
-  const resolvedProjectId = positiveIntId(step.output?.project_id) ?? projectId
+  const resolvedProjectId = nonEmptyId(step.output?.project_id) ?? projectId
   const target = step.output?.target
   if (target === 'example_pre') {
-    const exampleId = positiveIntId(step.output?.example_id)
+    const exampleId = nonEmptyId(step.output?.example_id)
     if (exampleId == null) return null
     return {
       capability: 'pre_steps',
@@ -280,16 +262,9 @@ export function apiStepsAppliedDetail(
   }
 }
 
-/**
- * 接口（api.create / api.update / api.delete）。
- *
- * update 由 ApiDetailView 用 applyApiToForm 整表写回（保留草稿门）；
- * delete 由当前接口页导航回工作台首页、DataBankDrawer 清下拉/接口变量筛选；
- * 全部动作同时刷新工作台目录树。
- */
 export function apiAppliedDetail(
   step: AssistantAppliedStepLike,
-  projectId: number | null,
+  projectId: string | null,
 ): AssistantAppliedDetail | null {
   const toolName = step.tool_name
   if (toolName === 'api.delete') {
@@ -297,7 +272,7 @@ export function apiAppliedDetail(
     if (ids.length === 0) return null
     return {
       capability: 'project',
-      project_id: positiveIntId(step.output?.project_id) ?? projectId,
+      project_id: nonEmptyId(step.output?.project_id) ?? projectId,
       example_id: null,
       api_id: ids[0],
       resource_kind: 'api',
@@ -308,11 +283,11 @@ export function apiAppliedDetail(
     }
   }
   if (toolName !== 'api.create' && toolName !== 'api.update') return null
-  const apiId = positiveIntId(step.output?.id)
+  const apiId = nonEmptyId(step.output?.id)
   if (apiId == null) return null
   return {
     capability: 'project',
-    project_id: positiveIntId(step.output?.project_id) ?? projectId,
+    project_id: nonEmptyId(step.output?.project_id) ?? projectId,
     example_id: null,
     api_id: apiId,
     resource_kind: 'api',
@@ -322,14 +297,9 @@ export function apiAppliedDetail(
   }
 }
 
-/**
- * 目录（directory.create / directory.update / directory.delete）。
- *
- * delete 会级联删除目录下所有接口与接口级变量，详情页与数据银行抽屉据此自查并退避/重拉。
- */
 export function directoryAppliedDetail(
   step: AssistantAppliedStepLike,
-  projectId: number | null,
+  projectId: string | null,
 ): AssistantAppliedDetail | null {
   const toolName = step.tool_name
   if (toolName === 'directory.delete') {
@@ -337,7 +307,7 @@ export function directoryAppliedDetail(
     if (ids.length === 0) return null
     return {
       capability: 'project',
-      project_id: positiveIntId(step.output?.project_id) ?? projectId,
+      project_id: nonEmptyId(step.output?.project_id) ?? projectId,
       example_id: null,
       resource_kind: 'directory',
       resource_id: ids[0],
@@ -347,11 +317,11 @@ export function directoryAppliedDetail(
     }
   }
   if (toolName !== 'directory.create' && toolName !== 'directory.update') return null
-  const dirId = positiveIntId(step.output?.id)
+  const dirId = nonEmptyId(step.output?.id)
   if (dirId == null) return null
   return {
     capability: 'project',
-    project_id: positiveIntId(step.output?.project_id) ?? projectId,
+    project_id: nonEmptyId(step.output?.project_id) ?? projectId,
     example_id: null,
     resource_kind: 'directory',
     resource_id: dirId,
@@ -360,15 +330,9 @@ export function directoryAppliedDetail(
   }
 }
 
-/**
- * 项目（project.create / project.update / project.delete / project.undo_delete）。
- *
- * ⚠️ project_id 必须取自被操作项目本身的 id（而非调用方任务上下文 projectId）：
- * 用户停留在项目 A 或项目列表页时操作项目 B，绝不能把事件错派给项目 A。
- */
 export function projectAppliedDetail(
   step: AssistantAppliedStepLike,
-  _projectId: number | null = null,
+  _projectId: string | null = null,
 ): AssistantAppliedDetail | null {
   const toolName = step.tool_name
   if (toolName === 'project.delete') {
@@ -392,7 +356,7 @@ export function projectAppliedDetail(
   ) {
     return null
   }
-  const targetProjectId = positiveIntId(step.output?.id)
+  const targetProjectId = nonEmptyId(step.output?.id)
   if (targetProjectId == null) return null
   const action = toolName === 'project.create'
     ? 'create'
@@ -413,17 +377,17 @@ export function projectAppliedDetail(
 /** 资源库资源（asset.create / asset.update / asset.delete）。 */
 export function assetAppliedDetail(
   step: AssistantAppliedStepLike,
-  projectId: number | null,
+  projectId: string | null,
 ): AssistantAppliedDetail | null {
   const toolName = step.tool_name
   if (toolName !== 'asset.create' && toolName !== 'asset.update' && toolName !== 'asset.delete') {
     return null
   }
-  const assetId = positiveIntId(step.output?.id)
+  const assetId = nonEmptyId(step.output?.id)
   if (assetId == null) return null
   return {
     capability: 'assets',
-    project_id: positiveIntId(step.output?.project_id) ?? projectId,
+    project_id: nonEmptyId(step.output?.project_id) ?? projectId,
     example_id: null,
     resource_kind: 'asset',
     resource_id: assetId,
@@ -435,11 +399,11 @@ export function assetAppliedDetail(
 /** AI 试发模拟请求（api.try_send）：写一条调用日志，不改目录树。 */
 export function requestLogAppliedDetail(
   step: AssistantAppliedStepLike,
-  projectId: number | null,
+  projectId: string | null,
 ): AssistantAppliedDetail | null {
   if (step.tool_name !== 'api.try_send') return null
-  const apiId = positiveIntId(step.output?.api_id)
-  const resolvedProjectId = positiveIntId(step.output?.project_id) ?? projectId
+  const apiId = nonEmptyId(step.output?.api_id)
+  const resolvedProjectId = nonEmptyId(step.output?.project_id) ?? projectId
   if (apiId == null && resolvedProjectId == null) return null
   return {
     capability: 'project',
@@ -456,12 +420,12 @@ export function requestLogAppliedDetail(
 /** 人工检查点（workflow.manual_checkpoint）：零写库，不刷新目录树或页面数据。 */
 export function checkpointAppliedDetail(
   step: AssistantAppliedStepLike,
-  projectId: number | null,
+  projectId: string | null,
 ): AssistantAppliedDetail | null {
   if (step.tool_name !== 'workflow.manual_checkpoint') return null
   return {
     capability: 'manual_checkpoint',
-    project_id: positiveIntId(step.output?.project_id) ?? projectId,
+    project_id: nonEmptyId(step.output?.project_id) ?? projectId,
     example_id: null,
     resource_kind: 'checkpoint',
     resource_id: null,
@@ -470,15 +434,9 @@ export function checkpointAppliedDetail(
   }
 }
 
-/**
- * 单一步骤 → 页面刷新事件（v2 完成广播的唯一派生入口）。
- *
- * 十个派生函数工具名互不相交，覆盖全部 25 个 V2 工具；
- * 返回 null 的步骤仍由调用方补旧形态事件（目录树等旧消费者靠它刷新）。
- */
 export function appliedDetailForStep(
   step: AssistantAppliedStepLike,
-  projectId: number | null,
+  projectId: string | null,
 ): AssistantAppliedDetail | null {
   return bankOpAppliedDetail(step, projectId)
     ?? exampleAppliedDetail(step, projectId)
@@ -516,7 +474,7 @@ export function shouldReloadWorkbenchTree(detail: AssistantAppliedDetail): boole
 /** 资源库列表 / 选择器 / 引用提示是否该因这条事件刷新。 */
 export function shouldReloadAssets(
   detail: AssistantAppliedDetail,
-  projectId: number,
+  projectId: string,
 ): boolean {
   return detail.project_id === projectId
     && detail.resource_kind === 'asset'
@@ -527,7 +485,7 @@ export function shouldReloadAssets(
 /** 调用日志 / 统计 / 模板命中数是否该因这条事件刷新。 */
 export function shouldReloadRequestLogs(
   detail: AssistantAppliedDetail,
-  projectId: number,
+  projectId: string,
 ): boolean {
   return detail.project_id === projectId
     && detail.resource_kind === 'request_log'
@@ -544,7 +502,7 @@ export function shouldReloadProjectList(detail: AssistantAppliedDetail): boolean
 /** 当前项目详情（侧栏卡 / 工作台头 / 设置表单）是否该重拉。 */
 export function shouldRefreshProjectDetail(
   detail: AssistantAppliedDetail,
-  projectId: number,
+  projectId: string,
 ): boolean {
   return detail.project_id === projectId
     && detail.resource_kind === 'project'
@@ -556,29 +514,31 @@ export function shouldRefreshProjectDetail(
 /** 当前项目是否被 AI 删除（支持单条与批量 id）。 */
 export function isProjectDeletedEvent(
   detail: AssistantAppliedDetail,
-  projectId: number | null | undefined,
+  projectId: string | null | undefined,
 ): boolean {
-  if (!projectId || !Number.isInteger(projectId) || projectId <= 0) return false
+  const pid = nonEmptyId(projectId)
+  if (!pid) return false
   return detail.resource_kind === 'project'
     && detail.action === 'delete'
-    && deletedResourceIds(detail).includes(projectId)
+    && deletedResourceIds(detail).includes(pid)
 }
 
 /** 当前接口是否被 AI 删除（支持单条与批量 id）。 */
 export function isApiDeletedEvent(
   detail: AssistantAppliedDetail,
-  apiId: number | null | undefined,
+  apiId: string | null | undefined,
 ): boolean {
-  if (!apiId || !Number.isInteger(apiId) || apiId <= 0) return false
+  const aid = nonEmptyId(apiId)
+  if (!aid) return false
   return detail.resource_kind === 'api'
     && detail.action === 'delete'
-    && deletedResourceIds(detail).includes(apiId)
+    && deletedResourceIds(detail).includes(aid)
 }
 
 /** 数据银行「接口变量」页签的接口下拉与列表是否受接口/目录删改影响。 */
 export function shouldRefreshBankApiOptions(
   detail: AssistantAppliedDetail,
-  projectId: number,
+  projectId: string,
 ): boolean {
   if (detail.project_id !== projectId) return false
   if (detail.action === 'prefill' || detail.action === 'noop') return false
@@ -588,7 +548,7 @@ export function shouldRefreshBankApiOptions(
 
 /** `shouldAutoOpenBankOp` 的运行时上下文（全部由抽屉在刷新后求值）。 */
 export interface BankOpAutoOpenContext {
-  projectId: number
+  projectId: string
   visible: boolean
   readonly: boolean
   dirty: boolean
@@ -596,17 +556,10 @@ export interface BankOpAutoOpenContext {
   batchSize: number
 }
 
-/**
- * 从一批资源 id 里取「当前页命中」的最后一条；没有命中返回 null。
- *
- * 批量事件可能同时包含 update（在当前页）与 create（不在当前页）：
- * 必须先求命中集合再取最后一条，否则「最后一条事件恰好不在当前页」
- * 会让当前页上确实存在的更新漏掉高亮。
- */
 export function lastResourceIdInPage(
-  resourceIds: readonly number[],
-  pageIds: readonly number[],
-): number | null {
+  resourceIds: readonly string[],
+  pageIds: readonly string[],
+): string | null {
   const page = new Set(pageIds)
   for (let i = resourceIds.length - 1; i >= 0; i--) {
     if (page.has(resourceIds[i])) return resourceIds[i]
@@ -614,27 +567,13 @@ export function lastResourceIdInPage(
   return null
 }
 
-/**
- * 刷新后是否自动打开刚建的操作编辑弹窗。
- *
- * 只对「单条 create」成立：update 只刷新/高亮，批量只汇总
- * 不逐条弹窗；隐藏实例、只读项目、表单有未保存修改、新记录已在当前页
- * （已在眼前就只高亮）都不打开 —— 这些门缺一个就会覆盖用户输入或
- * 在错误的项目里弹窗。
- *
- * `resource_id` 必须是**有限正整数**：导出的契约函数可能被外部 producer
- * 调用，NaN/Infinity/负数/小数会拼出非法 URL。
- */
 export function shouldAutoOpenBankOp(
   detail: AssistantAppliedDetail,
   ctx: BankOpAutoOpenContext,
 ): boolean {
   return shouldReloadBankOps(detail, ctx.projectId)
     && detail.action === 'create'
-    && typeof detail.resource_id === 'number'
-    && Number.isFinite(detail.resource_id)
-    && Number.isInteger(detail.resource_id)
-    && detail.resource_id > 0
+    && nonEmptyId(detail.resource_id) !== null
     && ctx.visible
     && !ctx.readonly
     && !ctx.dirty

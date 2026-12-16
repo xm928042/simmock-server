@@ -335,7 +335,11 @@
             <div class="db-table-scroll db-scroll-iface">
               <el-table class="db-iface-table" :data="interfaceVars" size="small" border>
               <el-table-column :label="t('dataBank.colApi')" min-width="140" show-overflow-tooltip>
-                <template #default="{ row }">{{ row.api_name || (row.api_id != null ? `#${row.api_id}` : '—') }}</template>
+                <template #default="{ row }">
+                  <span :title="row.api_name || row.api_id || undefined">
+                    {{ row.api_name || (row.api_id != null ? `#${shortId(row.api_id)}` : '—') }}
+                  </span>
+                </template>
               </el-table-column>
               <el-table-column prop="name" :label="t('dataBank.colVarName')" min-width="140" />
               <!--
@@ -504,6 +508,7 @@ import {
 import { listApis } from '@/api/apis'
 import { formatTime, utcTitle } from '@/utils/datetime'
 import { sourceLabel, sourceOptions } from '@/utils/varSource'
+import { shortId } from '@/utils/shortId'
 import BankOpDialog from './BankOpDialog.vue'
 import CodeExpandDialog from '@/components/common/CodeExpandDialog.vue'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
@@ -524,7 +529,7 @@ const { t } = useI18n()
 
 const props = defineProps<{
   visible: boolean
-  projectId: number
+  projectId: string
   /** 只读（公开项目访客）：隐藏新建/编辑/删除/激活，测试连接与试运行照常用 */
   readonly?: boolean
   /**
@@ -540,7 +545,7 @@ const props = defineProps<{
    * ② 下面挂的 BankOpDialog（写入按钮的落库层级与文案）；
    * ③ 接口变量 Tab 的默认筛选（打开即查当前接口的接口级变量）。
    */
-  apiId?: number | null
+  apiId?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -569,8 +574,8 @@ useTableColumnResize(tabsRef, tableRef)
 const operations = ref<BankOperation[]>([])
 const variables = ref<BankVariable[]>([])
 const saving = ref(false)
-const testingId = ref<number | null>(null)
-const runningId = ref<number | null>(null)
+const testingId = ref<string | null>(null)
+const runningId = ref<string | null>(null)
 /**
  * 引用计数（操作被哪些模板引用 / 变量被引用次数）。**必须在 reload 之前声明**
  * reload 读 usage.value，const 晚声明会 TDZ（目前无同步路径才没炸，属潜在雷）。
@@ -713,7 +718,7 @@ const ifaceKeyword = ref('')
 // 带着当前接口（ExampleEditor 传 `modelValue.api_id`），接口变量 Tab 的
 // 「默认查询」就是它 —— 不预置的话用户切到本 Tab 看到的是空列表 + "先选接口"，
 // 明明当前就在某个接口的上下文里。工作台全局入口不传 apiId → 仍为 ''（必须手选）。
-const ifaceApiFilter = ref<number | '' | undefined>(props.apiId ?? '')
+const ifaceApiFilter = ref<string | undefined>(props.apiId ?? '')
 const ifacePage = ref(1)
 const ifacePageSize = ref(PAGE_SIZE)
 /** 筛选后总数，驱动分页器（与 varTotal/opTotal 同口径） */
@@ -721,7 +726,7 @@ const ifaceTotal = ref(0)
 /** 当前页的接口变量（行的形状就是 BankVariable，它本就有 api_id/api_name）。 */
 const interfaceVars = ref<BankVariable[]>([])
 /** 接口下拉数据源：项目下的接口列表（既有端点 listApis，不新开接口）。 */
-const apiOptions = ref<{ id: number; label: string }[]>([])
+const apiOptions = ref<{ id: string; label: string }[]>([])
 function apiLabel(a: { name?: string | null; method: string; path: string }) {
   // 与后端 `_api_label_of` / bank_usage 同口径（name or path），再带上方法
   // 消歧义（同名不同方法的两个接口在下拉里必须分得出来）。
@@ -816,7 +821,7 @@ function onOpen() {
 // N 次列表/引用看板请求。多实例（WorkbenchView 与 ExampleEditor 各挂一个
 // 抽屉）只有 visible 且项目匹配的实例处理，隐藏实例零处理。
 const pageBridge = useAssistantPageBridgeStore()
-const highlightOpId = ref<number | null>(null)
+const highlightOpId = ref<string | null>(null)
 let highlightTimer: ReturnType<typeof setTimeout> | null = null
 let appliedQueue: AssistantAppliedDetail[] = []
 let appliedFlushScheduled = false
@@ -855,7 +860,7 @@ function resetAppliedState(): void {
  * 不回拉；AI 删掉末页最后一条后会出现「表格空但 total>0」。这里补一次
  * 重拉，每次 await 后复检独立 varsEpoch 与上下文。
  */
-async function reloadVariablesAfterAssistant(projectId: number, epoch: number): Promise<void> {
+async function reloadVariablesAfterAssistant(projectId: string, epoch: number): Promise<void> {
   await loadVariables()
   if (epoch !== varsEpoch || !props.visible || props.projectId !== projectId) return
   if (variables.value.length === 0 && varTotal.value > 0) {
@@ -890,7 +895,7 @@ let apiOptionsReloadIfaceVars = false
 function scheduleBankApiOptionsReload(detail: AssistantAppliedDetail): void {
   if (detail.action === 'delete') {
     apiOptionsReloadIfaceVars = true
-    if (detail.resource_kind === 'api' && typeof ifaceApiFilter.value === 'number') {
+    if (detail.resource_kind === 'api' && typeof ifaceApiFilter.value === 'string' && ifaceApiFilter.value !== '') {
       if (deletedResourceIds(detail).includes(ifaceApiFilter.value)) {
         ifaceApiFilter.value = ''
       }
@@ -911,7 +916,7 @@ function scheduleBankApiOptionsReload(detail: AssistantAppliedDetail): void {
 }
 
 async function reloadBankApiOptionsAfterAssistant(
-  projectId: number,
+  projectId: string,
   epoch: number,
   needIfaceVars: boolean,
 ): Promise<void> {
@@ -921,7 +926,8 @@ async function reloadBankApiOptionsAfterAssistant(
     apiOptions.value = (r.data.items ?? []).map((a) => ({ id: a.id, label: apiLabel(a) }))
     if (
       needIfaceVars
-      && typeof ifaceApiFilter.value === 'number'
+      && typeof ifaceApiFilter.value === 'string'
+      && ifaceApiFilter.value !== ''
       && r.data.total <= (r.data.items ?? []).length
       && !apiOptions.value.some((a) => a.id === ifaceApiFilter.value)
     ) {
@@ -979,7 +985,7 @@ async function flushAppliedBatch(): Promise<void> {
   if (epoch !== appliedEpoch || !props.visible || props.projectId !== projectId) return
   const ids = batch
     .map((item) => item.resource_id)
-    .filter((id): id is number => typeof id === 'number')
+    .filter((id): id is string => typeof id === 'string' && id.length > 0)
   // P2-1：先求「命中当前页」的集合，再取其中最后一条。不能只看最后一条
   // 事件——批量里 update（在当前页）后面跟一个 create（不在当前页）时，
   // 前者会被漏掉高亮。
@@ -1006,10 +1012,10 @@ async function flushAppliedBatch(): Promise<void> {
     inCurrentPage: false,
     batchSize: batch.length,
   })) return
-  await openAppliedBankOp(detail.resource_id as number, projectId, epoch)
+  await openAppliedBankOp(detail.resource_id as string, projectId, epoch)
 }
 
-async function openAppliedBankOp(id: number, projectId: number, epoch: number): Promise<void> {
+async function openAppliedBankOp(id: string, projectId: string, epoch: number): Promise<void> {
   try {
     const { data } = await getOperation(projectId, id)
     if (epoch !== appliedEpoch || !props.visible || props.projectId !== projectId) return
@@ -1275,7 +1281,7 @@ async function onRunOp(row: BankOperation) {
 
 // ---- 变量 ----
 const varDialogVisible = ref(false)
-const varForm = ref<Partial<BankVariable> & { id?: number }>({})
+const varForm = ref<Partial<BankVariable> & { id?: string }>({})
 
 function openVarDialog(row?: BankVariable) {
   // scope/api_id 一并带上：编辑接口变量时后端要按 (scope, api_id) 复核一致性，

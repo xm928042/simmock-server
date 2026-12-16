@@ -27,7 +27,7 @@
     <div class="arc-field">
       <div class="arc-field-top">
         <label class="arc-label" for="arc-asset-id">{{ t('exampleEditor.assetIdLabel') }}</label>
-        <span class="arc-counter" aria-hidden="true">{{ draft.length }} / 10</span>
+        <span class="arc-counter" aria-hidden="true">{{ draft.length }} / 128</span>
       </div>
       <div class="arc-row">
         <div class="arc-input-wrap" :class="{ 'is-invalid': showInvalid, 'is-readonly': readonly }">
@@ -38,7 +38,6 @@
             class="arc-input"
             data-testid="tpl-asset-ref-input"
             type="text"
-            inputmode="numeric"
             autocomplete="off"
             spellcheck="false"
             :value="draft"

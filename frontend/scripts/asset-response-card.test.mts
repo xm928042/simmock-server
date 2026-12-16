@@ -70,7 +70,7 @@ console.log('\n== 2) 资源卡只留输入（2026-11-17 版式）==')
   yes(/t\('exampleEditor\.assetIdLabel'\)/.test(card), '输入框有可见 label')
   yes(/data-testid="tpl-asset-ref-input"/.test(card), '输入框 testid 存在')
   yes(/class="arc-prefix"[^>]*>asset:</.test(card), '输入框内固定 asset: 前缀')
-  yes(/\{\{\s*draft\.length\s*\}\}\s*\/\s*10/.test(card), '右侧显示 n / 10 计数')
+  yes(/\{\{\s*draft\.length\s*\}\}\s*\/\s*128/.test(card), '右侧显示 n / 128 计数')
   yes(/data-testid="tpl-asset-clear"/.test(card) && /emit\('remove'\)/.test(card),
     '清除 × 在输入框内并 emit remove')
   yes(/v-if="!readonly && draft"/.test(card), '清除只在可编辑且非空时出现')

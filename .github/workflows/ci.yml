@@ -85,5 +85,7 @@ jobs:
         working-directory: frontend
         run: |
           node --experimental-strip-types --import ./scripts/register-guard-hook.mjs scripts/iter4a3-console.test.mts
-          node --experimental-strip-types scripts/iter4b-ai-workflow.test.mts
+          node --experimental-strip-types scripts/audit-restore.test.mts
+          node --experimental-strip-types scripts/smart-request.test.mts
+          node --experimental-strip-types scripts/multi-protocol-core.test.mts
           node --experimental-strip-types scripts/simmock-naming.test.mts

@@ -49,7 +49,7 @@ export type ApplyMode = 'buffer' | 'save' | 'trial' | 'fill' | 'fill_run'
 export interface PageState extends PageIdentity {
   kind: PageKind
   page_token: string
-  project_id: number
+  project_id: string
   current_body?: string
   current_sql?: string
   response_format?: 'json' | 'text'
@@ -98,7 +98,7 @@ export interface ApplyPayload extends PageIdentity {
 }
 
 export interface BankOpDraftPayload extends PageIdentity {
-  project_id: number
+  project_id: string
   sql: string
   suggestions: CaptureSuggestion[]
   fields?: BankOpPrefillFields
@@ -140,7 +140,7 @@ interface RegisteredPage {
  * aborted(4)/false/throw 才是真正的失败信号。
  */
 export interface WorkbenchNavigationResult {
-  project_id: number
+  project_id: string
   path: string
   outcome: 'ok' | 'blocked' | 'failed'
   reason?: string
@@ -165,42 +165,31 @@ function navigationFailureType(value: unknown): number | null {
  */
 export function navigationNeedsRecovery(
   result: WorkbenchNavigationResult | null,
-  cardProjectId: number | null | undefined,
+  cardProjectId: string | null | undefined,
 ): boolean {
   if (!result) return false
   if (result.outcome !== 'ok') return true
-  return cardProjectId != null && result.project_id !== cardProjectId
+  return Boolean(cardProjectId) && result.project_id !== cardProjectId
 }
 
 /** 单一跳转 seam：push + 最终落点项目读取（后者只在 push resolve 之后调用）。 */
-const workbenchNavigation: { push: (path: string) => Promise<unknown>; currentProjectId: () => Promise<number | null> } = {
+const workbenchNavigation: { push: (path: string) => Promise<unknown>; currentProjectId: () => Promise<string | null> } = {
   push: async (path) => {
     const { default: router } = await import('@/router')
     return router.push(path)
   },
   currentProjectId: async () => {
     const { default: router } = await import('@/router')
-    // R50：必须读 push resolve 后的最终路由；tick 0 的 params 快照在
-    // 懒加载/守卫重定向期间仍是旧项目，会把成功跳转误报成失败。
     const raw = router.currentRoute.value.params.id
     const value = Array.isArray(raw) ? raw[0] : raw
-    const id = Number(value)
-    return Number.isFinite(id) ? id : null
+    const id = typeof value === 'string' ? value.trim() : ''
+    return id || null
   },
 }
 const defaultWorkbenchPush = workbenchNavigation.push
 const defaultCurrentProjectId = workbenchNavigation.currentProjectId
 
-/**
- * R50：一次性导航结果。navigateToWorkbench 在 push resolve（或抛错）后写入，
- * ActionCard 在 await addCaptureSuggestions/openBankOpSettings 之后立即消费。
- * 成功路径绝不提示、绝不清 handoff（由工作台消费方处理）。
- */
 let pendingNavigationResult: WorkbenchNavigationResult | null = null
-/**
- * R19-b：单调导航序号。快速双击时旧调用（type=8 cancelled）不得覆盖赢家
- * 写入的结果；每次 navigate 开始自增，await 返回后序号不一致就静默退出。
- */
 let navigationSeq = 0
 
 export function consumeNavigationResult(): WorkbenchNavigationResult | null {
@@ -209,10 +198,9 @@ export function consumeNavigationResult(): WorkbenchNavigationResult | null {
   return value
 }
 
-/** 仅守卫用：替换注入对象的 push / 最终项目读取。传 null 恢复默认实现。 */
 export function setWorkbenchNavigatorForTest(
   fn: ((path: string) => Promise<unknown>) | null,
-  currentProjectId?: (() => Promise<number | null>) | null,
+  currentProjectId?: (() => Promise<string | null>) | null,
 ): void {
   workbenchNavigation.push = fn ?? defaultWorkbenchPush
   workbenchNavigation.currentProjectId = currentProjectId ?? defaultCurrentProjectId
@@ -226,7 +214,7 @@ export function resetWorkbenchNavigatorForTest(): void {
   navigationSeq = 0
 }
 
-async function navigateToWorkbench(projectId: number): Promise<void> {
+async function navigateToWorkbench(projectId: string): Promise<void> {
   const mySeq = ++navigationSeq
   const path = `/projects/${projectId}/workbench`
   let outcome: WorkbenchNavigationResult['outcome'] = 'ok'

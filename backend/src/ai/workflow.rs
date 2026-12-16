@@ -15,7 +15,7 @@ use crate::auth::{authorize_project_access, resolve_project, AuthPrincipal, Proj
 use crate::bank::validate_bank_key;
 use crate::error::ServerError;
 use crate::routers::ai_assistant::load_user_ai_permissions;
-use crate::routers::validate_max_chars;
+use crate::routers::{unique_violation_constraint, validate_max_chars};
 
 pub const VALID_WORKFLOW_TOOLS: &[&str] = &[
     "create_directory",
@@ -324,7 +324,6 @@ pub fn compute_allowed_actions(
         }
         "awaiting_reconcile" => {
             actions.push("reconcile".to_string());
-            actions.push("cancel".to_string());
         }
         "paused" => {
             actions.push("resume".to_string());
@@ -560,6 +559,17 @@ pub async fn check_step_permissions(
     Ok(pid)
 }
 
+/// Returns `true` if `value` recursively contains any unresolved `$ref:` placeholder string.
+#[must_use]
+pub fn contains_unresolved_ref(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.starts_with("$ref:"),
+        Value::Array(items) => items.iter().any(contains_unresolved_ref),
+        Value::Object(map) => map.values().any(contains_unresolved_ref),
+        _ => false,
+    }
+}
+
 /// Resolves `$ref:<step_key>.output.<field>` placeholders recursively using prior step outputs.
 pub fn resolve_step_refs(
     val: &Value,
@@ -641,10 +651,10 @@ pub async fn execute_workflow_tool_tx(
                 .unwrap_or_else(|| clean_path.rsplit('/').next().unwrap_or("dir"))
                 .to_string();
             validate_max_chars(&name, 120, "目录名称", "name")?;
-            let dir_id: Uuid = sqlx::query_scalar(
+            let (dir_id, dir_updated_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
                 "INSERT INTO simmock_directories (project_id, path, name)
                  VALUES ($1, $2, $3)
-                 RETURNING id",
+                 RETURNING id, updated_at",
             )
             .bind(project_id)
             .bind(&clean_path)
@@ -656,7 +666,12 @@ pub async fn execute_workflow_tool_tx(
                 Some(dir_id),
                 json!({ "directory_id": dir_id, "path": clean_path, "name": name }),
                 Value::Null,
-                json!({ "kind": "create_directory", "directory_id": dir_id, "project_id": project_id }),
+                json!({
+                    "kind": "create_directory",
+                    "directory_id": dir_id,
+                    "project_id": project_id,
+                    "updated_at": dir_updated_at.to_rfc3339()
+                }),
             ))
         }
         "create_api" => {
@@ -686,14 +701,46 @@ pub async fn execute_workflow_tool_tx(
                 .unwrap_or(&path)
                 .to_string();
             validate_max_chars(&name, 120, "接口名称", "name")?;
-            let dir_id = input
-                .get("directory_id")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok());
-            let api_id: Uuid = sqlx::query_scalar(
+            let dir_id = match input.get("directory_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        let parsed = Uuid::parse_str(trimmed).map_err(|_| {
+                            ServerError::validation_failed(
+                                "directory_id 必须为有效 UUID",
+                                "`directory_id` must be a valid UUID",
+                            )
+                        })?;
+                        let owned: Option<Uuid> = sqlx::query_scalar(
+                            "SELECT id FROM simmock_directories WHERE id = $1 AND project_id = $2",
+                        )
+                        .bind(parsed)
+                        .bind(project_id)
+                        .fetch_optional(&mut **tx)
+                        .await?;
+                        if owned.is_none() {
+                            return Err(ServerError::not_found(
+                                "指定目录不存在或不属于当前项目",
+                                "Directory not found in project",
+                            ));
+                        }
+                        Some(parsed)
+                    }
+                }
+                Some(_) => {
+                    return Err(ServerError::validation_failed(
+                        "directory_id 必须为 UUID 字符串",
+                        "`directory_id` must be a UUID string",
+                    ));
+                }
+            };
+            let (api_id, api_updated_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
                 "INSERT INTO simmock_apis (project_id, directory_id, protocol, method, path, name)
                  VALUES ($1, $2, $3, $4, $5, $6)
-                 RETURNING id",
+                 RETURNING id, updated_at",
             )
             .bind(project_id)
             .bind(dir_id)
@@ -708,7 +755,12 @@ pub async fn execute_workflow_tool_tx(
                 Some(api_id),
                 json!({ "api_id": api_id, "protocol": protocol, "method": method, "path": path }),
                 Value::Null,
-                json!({ "kind": "create_api", "api_id": api_id, "project_id": project_id }),
+                json!({
+                    "kind": "create_api",
+                    "api_id": api_id,
+                    "project_id": project_id,
+                    "updated_at": api_updated_at.to_rfc3339()
+                }),
             ))
         }
         "create_example" => {
@@ -758,10 +810,10 @@ pub async fn execute_workflow_tool_tx(
                 .get("is_default")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let ex_id: Uuid = sqlx::query_scalar(
+            let (ex_id, ex_updated_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
                 "INSERT INTO simmock_api_examples (api_id, name, status_code, response_body, is_default)
                  VALUES ($1, $2, $3, $4, $5)
-                 RETURNING id",
+                 RETURNING id, updated_at",
             )
             .bind(api_id)
             .bind(&name)
@@ -775,7 +827,12 @@ pub async fn execute_workflow_tool_tx(
                 Some(ex_id),
                 json!({ "example_id": ex_id, "api_id": api_id, "name": name }),
                 Value::Null,
-                json!({ "kind": "create_example", "example_id": ex_id, "api_id": api_id }),
+                json!({
+                    "kind": "create_example",
+                    "example_id": ex_id,
+                    "api_id": api_id,
+                    "updated_at": ex_updated_at.to_rfc3339()
+                }),
             ))
         }
         "update_example" => {
@@ -900,10 +957,10 @@ pub async fn execute_workflow_tool_tx(
                 "操作 key",
                 "key",
             )?;
-            let op_id: Uuid = sqlx::query_scalar(
+            let (op_id, op_updated_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
                 "INSERT INTO simmock_bank_operations (project_id, key, name, op_type, datasource_id, sql_text, is_write)
                  VALUES ($1, $2, $3, 'db_query', $4, $5, FALSE)
-                 RETURNING id",
+                 RETURNING id, updated_at",
             )
             .bind(project_id)
             .bind(&key)
@@ -917,7 +974,12 @@ pub async fn execute_workflow_tool_tx(
                 Some(op_id),
                 json!({ "operation_id": op_id, "key": key, "name": name }),
                 Value::Null,
-                json!({ "kind": "create_bank_operation", "operation_id": op_id, "project_id": project_id }),
+                json!({
+                    "kind": "create_bank_operation",
+                    "operation_id": op_id,
+                    "project_id": project_id,
+                    "updated_at": op_updated_at.to_rfc3339()
+                }),
             ))
         }
         "delete_example" => {
@@ -930,8 +992,8 @@ pub async fn execute_workflow_tool_tx(
             let ex_id = Uuid::parse_str(ex_id_str).map_err(|_| {
                 ServerError::validation_failed("example_id 格式无效", "Invalid `example_id`")
             })?;
-            let snap: Option<(Uuid, String, i32, String, bool)> = sqlx::query_as(
-                "SELECT ex.api_id, ex.name, ex.status_code, ex.response_body, ex.is_default
+            let snap_row: Option<Value> = sqlx::query_scalar(
+                "SELECT row_to_json(ex)
                  FROM simmock_api_examples ex
                  JOIN simmock_apis a ON a.id = ex.api_id
                  WHERE ex.id = $1 AND a.project_id = $2
@@ -941,7 +1003,7 @@ pub async fn execute_workflow_tool_tx(
             .bind(project_id)
             .fetch_optional(&mut **tx)
             .await?;
-            let Some((api_id, name, status_code, response_body, is_default)) = snap else {
+            let Some(row_json) = snap_row else {
                 return Err(ServerError::not_found(
                     "待删除示例不存在",
                     "Example to delete not found",
@@ -958,11 +1020,12 @@ pub async fn execute_workflow_tool_tx(
                 json!({
                     "kind": "delete_example",
                     "example_id": ex_id,
-                    "api_id": api_id,
-                    "name": name,
-                    "status_code": status_code,
-                    "response_body": response_body,
-                    "is_default": is_default
+                    "api_id": row_json.get("api_id").and_then(Value::as_str).unwrap_or(""),
+                    "name": row_json.get("name").and_then(Value::as_str).unwrap_or("Restored Stub"),
+                    "status_code": row_json.get("status_code").and_then(Value::as_i64).unwrap_or(200),
+                    "response_body": row_json.get("response_body").and_then(Value::as_str).unwrap_or("{}"),
+                    "is_default": row_json.get("is_default").and_then(Value::as_bool).unwrap_or(false),
+                    "row": row_json
                 }),
                 json!({ "kind": "delete_example", "deleted_example_id": ex_id }),
             ))
@@ -977,14 +1040,14 @@ pub async fn execute_workflow_tool_tx(
             let api_id = Uuid::parse_str(api_id_str).map_err(|_| {
                 ServerError::validation_failed("api_id 格式无效", "Invalid `api_id`")
             })?;
-            let snap: Option<(String, String, String, String)> = sqlx::query_as(
-                "SELECT protocol, method, path, name FROM simmock_apis WHERE id = $1 AND project_id = $2 FOR UPDATE",
+            let snap_row: Option<Value> = sqlx::query_scalar(
+                "SELECT row_to_json(a) FROM simmock_apis a WHERE a.id = $1 AND a.project_id = $2 FOR UPDATE",
             )
             .bind(api_id)
             .bind(project_id)
             .fetch_optional(&mut **tx)
             .await?;
-            let Some((protocol, method, path, name)) = snap else {
+            let Some(row_json) = snap_row else {
                 return Err(ServerError::not_found(
                     "待删除接口不存在",
                     "API to delete not found",
@@ -1002,10 +1065,11 @@ pub async fn execute_workflow_tool_tx(
                     "kind": "delete_api",
                     "api_id": api_id,
                     "project_id": project_id,
-                    "protocol": protocol,
-                    "method": method,
-                    "path": path,
-                    "name": name
+                    "protocol": row_json.get("protocol").and_then(Value::as_str).unwrap_or("http"),
+                    "method": row_json.get("method").and_then(Value::as_str).unwrap_or("GET"),
+                    "path": row_json.get("path").and_then(Value::as_str).unwrap_or("/"),
+                    "name": row_json.get("name").and_then(Value::as_str).unwrap_or("Restored API"),
+                    "row": row_json
                 }),
                 json!({ "kind": "delete_api", "deleted_api_id": api_id }),
             ))
@@ -1036,6 +1100,28 @@ pub async fn undo_workflow_effect_tx(
         "create_directory" => {
             let dir_id = Uuid::parse_str(snapshot_after["directory_id"].as_str().unwrap_or(""))
                 .map_err(|_| ServerError::internal_error())?;
+            let expected_ts = snapshot_after
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cur_ts: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "SELECT updated_at FROM simmock_directories WHERE id = $1 FOR UPDATE",
+            )
+            .bind(dir_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(ts) = cur_ts else {
+                return Err(ServerError::conflict(
+                    "目标目录已不存在，无法撤回创建",
+                    "Target directory no longer exists; cannot undo creation",
+                ));
+            };
+            if !expected_ts.is_empty() && ts.to_rfc3339() != expected_ts {
+                return Err(ServerError::conflict(
+                    "目标目录在创建后已被外部修改，禁止覆盖撤回",
+                    "Target directory was modified after creation; cannot undo",
+                ));
+            }
             sqlx::query("DELETE FROM simmock_directories WHERE id = $1")
                 .bind(dir_id)
                 .execute(&mut **tx)
@@ -1044,6 +1130,28 @@ pub async fn undo_workflow_effect_tx(
         "create_api" => {
             let api_id = Uuid::parse_str(snapshot_after["api_id"].as_str().unwrap_or(""))
                 .map_err(|_| ServerError::internal_error())?;
+            let expected_ts = snapshot_after
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cur_ts: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "SELECT updated_at FROM simmock_apis WHERE id = $1 FOR UPDATE",
+            )
+            .bind(api_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(ts) = cur_ts else {
+                return Err(ServerError::conflict(
+                    "目标接口已不存在，无法撤回创建",
+                    "Target API no longer exists; cannot undo creation",
+                ));
+            };
+            if !expected_ts.is_empty() && ts.to_rfc3339() != expected_ts {
+                return Err(ServerError::conflict(
+                    "目标接口在创建后已被外部修改，禁止覆盖撤回",
+                    "Target API was modified after creation; cannot undo",
+                ));
+            }
             sqlx::query("DELETE FROM simmock_apis WHERE id = $1")
                 .bind(api_id)
                 .execute(&mut **tx)
@@ -1052,6 +1160,28 @@ pub async fn undo_workflow_effect_tx(
         "create_example" => {
             let ex_id = Uuid::parse_str(snapshot_after["example_id"].as_str().unwrap_or(""))
                 .map_err(|_| ServerError::internal_error())?;
+            let expected_ts = snapshot_after
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cur_ts: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "SELECT updated_at FROM simmock_api_examples WHERE id = $1 FOR UPDATE",
+            )
+            .bind(ex_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(ts) = cur_ts else {
+                return Err(ServerError::conflict(
+                    "目标示例已不存在，无法撤回创建",
+                    "Target example no longer exists; cannot undo creation",
+                ));
+            };
+            if !expected_ts.is_empty() && ts.to_rfc3339() != expected_ts {
+                return Err(ServerError::conflict(
+                    "目标示例在创建后已被外部修改，禁止覆盖撤回",
+                    "Target example was modified after creation; cannot undo",
+                ));
+            }
             sqlx::query("DELETE FROM simmock_api_examples WHERE id = $1")
                 .bind(ex_id)
                 .execute(&mut **tx)
@@ -1060,6 +1190,28 @@ pub async fn undo_workflow_effect_tx(
         "create_bank_operation" => {
             let op_id = Uuid::parse_str(snapshot_after["operation_id"].as_str().unwrap_or(""))
                 .map_err(|_| ServerError::internal_error())?;
+            let expected_ts = snapshot_after
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cur_ts: Option<DateTime<Utc>> = sqlx::query_scalar(
+                "SELECT updated_at FROM simmock_bank_operations WHERE id = $1 FOR UPDATE",
+            )
+            .bind(op_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(ts) = cur_ts else {
+                return Err(ServerError::conflict(
+                    "目标操作已不存在，无法撤回创建",
+                    "Target bank operation no longer exists; cannot undo creation",
+                ));
+            };
+            if !expected_ts.is_empty() && ts.to_rfc3339() != expected_ts {
+                return Err(ServerError::conflict(
+                    "目标操作在创建后已被外部修改，禁止覆盖撤回",
+                    "Target bank operation was modified after creation; cannot undo",
+                ));
+            }
             sqlx::query("DELETE FROM simmock_bank_operations WHERE id = $1")
                 .bind(op_id)
                 .execute(&mut **tx)
@@ -1109,53 +1261,248 @@ pub async fn undo_workflow_effect_tx(
             .await?;
         }
         "delete_example" => {
-            let ex_id = Uuid::parse_str(snapshot_before["example_id"].as_str().unwrap_or(""))
-                .map_err(|_| ServerError::internal_error())?;
-            let api_id = Uuid::parse_str(snapshot_before["api_id"].as_str().unwrap_or(""))
-                .map_err(|_| ServerError::internal_error())?;
-            let name = snapshot_before["name"].as_str().unwrap_or("Restored Stub");
+            let row = snapshot_before.get("row").unwrap_or(snapshot_before);
+            let ex_id = Uuid::parse_str(
+                row.get("id")
+                    .or_else(|| snapshot_before.get("example_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+            .map_err(|_| ServerError::internal_error())?;
+            let api_id = Uuid::parse_str(
+                row.get("api_id")
+                    .or_else(|| snapshot_before.get("api_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+            .map_err(|_| ServerError::internal_error())?;
+            let name = row
+                .get("name")
+                .or_else(|| snapshot_before.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("Restored Stub");
+            let match_headers = row.get("match_headers").cloned().unwrap_or_else(|| json!({}));
+            let match_query = row.get("match_query").cloned().unwrap_or_else(|| json!({}));
+            let match_body = row.get("match_body").cloned().unwrap_or_else(|| json!({}));
+            let match_mode = row.get("match_mode").and_then(Value::as_str).unwrap_or("all");
+            let match_path_params = row.get("match_path_params").cloned().unwrap_or_else(|| json!({}));
+            let pre_steps = row.get("pre_steps").cloned().unwrap_or_else(|| json!([]));
             let status_code = i32::try_from(
-                snapshot_before["status_code"].as_i64().unwrap_or(200),
+                row.get("status_code")
+                    .or_else(|| snapshot_before.get("status_code"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(200),
             )
             .unwrap_or(200);
-            let response_body = snapshot_before["response_body"].as_str().unwrap_or("{}");
-            let is_default = snapshot_before["is_default"].as_bool().unwrap_or(false);
+            let response_headers = row.get("response_headers").cloned().unwrap_or_else(|| json!({}));
+            let response_body = row
+                .get("response_body")
+                .or_else(|| snapshot_before.get("response_body"))
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let response_format = row
+                .get("response_format")
+                .and_then(Value::as_str)
+                .unwrap_or("json");
+            let asset_refs = row.get("asset_refs").cloned().unwrap_or_else(|| json!([]));
+            let response_delay = row
+                .get("response_delay")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            let delay_strategy = row
+                .get("delay_strategy")
+                .and_then(Value::as_str)
+                .unwrap_or("none");
+            let delay_min = row
+                .get("delay_min")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok());
+            let delay_max = row
+                .get("delay_max")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok());
+            let asset_delivery = row.get("asset_delivery").and_then(Value::as_str);
+            let is_recorded = row.get("is_recorded").and_then(Value::as_bool).unwrap_or(false);
+            let is_default = row
+                .get("is_default")
+                .or_else(|| snapshot_before.get("is_default"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let sort_order = row
+                .get("sort_order")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            let sse_events = row.get("sse_events").cloned().filter(|v| !v.is_null());
+            let ws_rules = row.get("ws_rules").cloned().filter(|v| !v.is_null());
+            let latest_version_no = row
+                .get("latest_version_no")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+
             sqlx::query(
-                "INSERT INTO simmock_api_examples (id, api_id, name, status_code, response_body, is_default)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (id) DO NOTHING",
+                r#"
+                INSERT INTO simmock_api_examples (
+                    id, api_id, name, match_headers, match_query, match_body, match_mode,
+                    match_path_params, pre_steps, status_code, response_headers, response_body,
+                    response_format, asset_refs, response_delay, delay_strategy, delay_min,
+                    delay_max, asset_delivery, is_recorded, is_default, sort_order,
+                    sse_events, ws_rules, latest_version_no
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5, $6, $7,
+                    $8, $9, $10, $11, $12,
+                    $13, $14, $15, $16, $17,
+                    $18, $19, $20, $21, $22,
+                    $23, $24, $25
+                )
+                "#,
             )
             .bind(ex_id)
             .bind(api_id)
             .bind(name)
+            .bind(&match_headers)
+            .bind(&match_query)
+            .bind(&match_body)
+            .bind(match_mode)
+            .bind(&match_path_params)
+            .bind(&pre_steps)
             .bind(status_code)
+            .bind(&response_headers)
             .bind(response_body)
+            .bind(response_format)
+            .bind(&asset_refs)
+            .bind(response_delay)
+            .bind(delay_strategy)
+            .bind(delay_min)
+            .bind(delay_max)
+            .bind(asset_delivery)
+            .bind(is_recorded)
             .bind(is_default)
+            .bind(sort_order)
+            .bind(&sse_events)
+            .bind(&ws_rules)
+            .bind(latest_version_no)
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(|err| {
+                if unique_violation_constraint(&err).is_some() {
+                    ServerError::conflict(
+                        "目标接口下已存在同名、同 ID 或默认示例，无法撤回删除",
+                        "Conflicting example (duplicate id, name, or default flag) already exists; cannot undo deletion",
+                    )
+                } else {
+                    ServerError::from(err)
+                }
+            })?;
         }
         "delete_api" => {
-            let api_id = Uuid::parse_str(snapshot_before["api_id"].as_str().unwrap_or(""))
-                .map_err(|_| ServerError::internal_error())?;
-            let project_id = Uuid::parse_str(snapshot_before["project_id"].as_str().unwrap_or(""))
-                .map_err(|_| ServerError::internal_error())?;
-            let protocol = snapshot_before["protocol"].as_str().unwrap_or("http");
-            let method = snapshot_before["method"].as_str().unwrap_or("GET");
-            let path = snapshot_before["path"].as_str().unwrap_or("/");
-            let name = snapshot_before["name"].as_str().unwrap_or("Restored API");
+            let row = snapshot_before.get("row").unwrap_or(snapshot_before);
+            let api_id = Uuid::parse_str(
+                row.get("id")
+                    .or_else(|| snapshot_before.get("api_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+            .map_err(|_| ServerError::internal_error())?;
+            let project_id = Uuid::parse_str(
+                row.get("project_id")
+                    .or_else(|| snapshot_before.get("project_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+            .map_err(|_| ServerError::internal_error())?;
+            let directory_id = row
+                .get("directory_id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let protocol = row
+                .get("protocol")
+                .or_else(|| snapshot_before.get("protocol"))
+                .and_then(Value::as_str)
+                .unwrap_or("http");
+            let method = row
+                .get("method")
+                .or_else(|| snapshot_before.get("method"))
+                .and_then(Value::as_str)
+                .unwrap_or("GET");
+            let path = row
+                .get("path")
+                .or_else(|| snapshot_before.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("/");
+            let match_type = row
+                .get("match_type")
+                .and_then(Value::as_str)
+                .unwrap_or("exact");
+            let priority = row
+                .get("priority")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            let sort_order = row
+                .get("sort_order")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            let name = row
+                .get("name")
+                .or_else(|| snapshot_before.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("Restored API");
+            let description = row
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let pre_steps = row.get("pre_steps").cloned().unwrap_or_else(|| json!([]));
+            let post_steps = row.get("post_steps").cloned().unwrap_or_else(|| json!([]));
+            let grpc_spec = row.get("grpc_spec").cloned().filter(|v| !v.is_null());
+            let assertions = row.get("assertions").cloned().unwrap_or_else(|| json!([]));
+            let canonical_hash = row
+                .get("canonical_hash")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
             sqlx::query(
-                "INSERT INTO simmock_apis (id, project_id, protocol, method, path, name)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (id) DO NOTHING",
+                r#"
+                INSERT INTO simmock_apis (
+                    id, project_id, directory_id, protocol, method, path, match_type,
+                    priority, sort_order, name, description, pre_steps, post_steps,
+                    grpc_spec, assertions, canonical_hash
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                "#,
             )
             .bind(api_id)
             .bind(project_id)
+            .bind(directory_id)
             .bind(protocol)
             .bind(method)
             .bind(path)
+            .bind(match_type)
+            .bind(priority)
+            .bind(sort_order)
             .bind(name)
+            .bind(description)
+            .bind(&pre_steps)
+            .bind(&post_steps)
+            .bind(&grpc_spec)
+            .bind(&assertions)
+            .bind(canonical_hash)
             .execute(&mut **tx)
-            .await?;
+            .await
+            .map_err(|err| {
+                if unique_violation_constraint(&err).is_some() {
+                    ServerError::conflict(
+                        "目标项目下已存在同路由或同 ID 接口，无法撤回删除",
+                        "Conflicting API route or ID already exists; cannot undo deletion",
+                    )
+                } else {
+                    ServerError::from(err)
+                }
+            })?;
         }
         _ => {
             return Err(ServerError::conflict(

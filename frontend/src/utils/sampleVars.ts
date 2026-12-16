@@ -20,7 +20,7 @@ function accepted(
   item: BankVariable,
   names: Set<string>,
   scope: SampleScope,
-  apiId: number | undefined,
+  apiId: string | undefined,
 ): boolean {
   if (!names.has(item.name) || item.value == null) return false
   if (item.scope !== scope) return false
@@ -28,20 +28,16 @@ function accepted(
   return true
 }
 
-/**
- * 读取一个命名空间的示例真值。names 为空、projectId 无效或接口级缺 apiId 时不发请求。
- * masked 保持 listVariables 默认 false；silent 关闭统一 toast，失败由本函数降级。
- */
 export async function loadSampleVarValues(
-  projectId: number,
+  projectId: string,
   names: string[],
   scope: SampleScope,
-  apiId?: number,
+  apiId?: string,
 ): Promise<Record<string, string>> {
   const allow = new Set(names)
   const result: Record<string, string> = {}
-  if (!Number.isFinite(projectId) || projectId <= 0 || allow.size === 0) return result
-  if (scope === 'interface' && !Number.isFinite(apiId)) return result
+  if (!projectId || allow.size === 0) return result
+  if (scope === 'interface' && !apiId) return result
 
   for (let page = 1; page <= MAX_PAGES; page++) {
     let items: BankVariable[] = []

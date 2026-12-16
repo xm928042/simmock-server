@@ -26,6 +26,7 @@ use super::{
     json_content_type_headers, match_protocol_table, merge_api_scoped_vars, merge_headers,
     non_empty_owned, render_response_headers_async, render_text_async, scrub_bilingual_error,
     scrub_headers_map, select_stub_example, BoxBody, GatewayProjectData, MAX_GATEWAY_DELAY_MS,
+    TemplateRequestContext,
 };
 
 struct ReceiverStream<T>(mpsc::Receiver<T>);
@@ -147,16 +148,19 @@ pub async fn handle_sse_request(
     let stub = &ex_entry.stub;
     let faker_locale = non_empty_owned(&data.project.faker_locale);
 
-    let pre_ctx = build_template_context(
-        &method,
-        &effective_path,
-        &headers,
-        &query,
-        &route_match.path_params,
-        &headers,
-        body_json.clone(),
-        &vars,
-    );
+    let pre_ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        path_params: route_match.path_params.clone(),
+        metadata: headers.clone(),
+        body_json: body_json.clone(),
+        raw_body: Some(request_text.clone()),
+        client_ip: client_ip.clone(),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
         match execute_pre_steps(
             &state,
@@ -166,6 +170,7 @@ pub async fn handle_sse_request(
             &mut vars,
             &pre_ctx,
             faker_locale.as_deref(),
+            Some(&headers),
         )
         .await
         {
@@ -238,21 +243,25 @@ pub async fn handle_sse_request(
     } else {
         stub.status_code
     };
-    let template_ctx = build_template_context(
-        &method,
-        &effective_path,
-        &headers,
-        &query,
-        &route_match.path_params,
-        &headers,
+    let template_ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: effective_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        path_params: route_match.path_params.clone(),
+        metadata: headers.clone(),
         body_json,
-        &vars,
-    );
+        raw_body: Some(request_text.clone()),
+        client_ip: client_ip.clone(),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     let mut resp_headers = render_response_headers_async(
         merge_headers(&data.global_headers, &stub.response_headers),
         template_ctx.clone(),
         faker_locale.clone(),
         Arc::clone(&state.outbound_policy),
+        Arc::clone(&state.template_render_semaphore),
     )
     .await;
     scrub_headers_map(&mut resp_headers, &data.secret_values);
@@ -263,6 +272,7 @@ pub async fn handle_sse_request(
     resp_headers.insert("cache-control".to_owned(), "no-cache".to_owned());
 
     let outbound_policy = Arc::clone(&state.outbound_policy);
+    let render_semaphore = Arc::clone(&state.template_render_semaphore);
     let secret_values = data.secret_values.clone();
     let event_count = events.len();
 
@@ -287,6 +297,7 @@ pub async fn handle_sse_request(
                 template_ctx.clone(),
                 faker_locale.clone(),
                 Arc::clone(&outbound_policy),
+                Arc::clone(&render_semaphore),
             )
             .await
             {

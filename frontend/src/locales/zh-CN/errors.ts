@@ -385,7 +385,7 @@ export default {
     ownerOnly: "仅项目 owner 可执行该操作",
     ownerOrAdmin: "仅项目 owner 或管理员可执行此操作",
     publicReadOnly: "公开项目仅项目成员可编辑",
-    unsupportedFakerLocale: "不支持的假数据语言 {p1}；可用值见 GET /api/v1/template/faker/locales（共 {p2} 个）",
+    unsupportedFakerLocale: "不支持的假数据语言 {p1}；可用值见 GET /api/template/faker/locales（共 {p2} 个）",
     viewerReadOnly: "你当前是只读访客，无权执行该操作；请联系项目负责人或项目管理员调整你的权限",
   },
   rateLimit: {
@@ -533,7 +533,7 @@ export default {
     json_not_json_object: "无法解析为 JSON 对象",
     json_property_name_unquoted: "属性名必须用双引号包裹",
     json_unterminated_string: "字符串未闭合",
-    if_literal_value: "`$if` 的值是**字面量**（不是表达式字符串）：引擎按真值处理（`1`/`true` 为真，`0`/`null`/`[]` 为假）。要写条件请用字符串，如 `\"request.json.vip == true\"`",
+    if_literal_value: "`$if` 的值是**字面量**（不是表达式字符串）：引擎按真值处理（`1`/`true` 为真，`0`/`null`/`[]` 为假）。要写条件请用字符串，如 `\"request.body.vip == true\"`",
     json_too_deep: "模板 JSON 嵌套过深，解析超出递归上限；请减少嵌套层数。",
     directives_require_json_format: "当前响应格式不是 JSON：JSON 指令（$if / $switch / $set / $raw）不会被解析，会原样输出。请把响应格式改回 JSON，或改用 ${'{'}条件 ? A : B{'}'} 表达式。",
     repeat_misplaced: "$repeat 不能作为对象 key 使用；请改写为数组首元素 \"${'{'}repeat(...){'}'}\"",

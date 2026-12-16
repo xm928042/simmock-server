@@ -14,6 +14,7 @@
 import { PREVIEW_HIGHLIGHT_MAX } from './highlight'
 import type { BankOperation } from '@/api/bank'
 import { i18n } from '../locales/index.ts'
+import { shortId } from './shortId.ts'
 
 /** 取译文。**调用时**取：模块级常量在 import 时求值，会把语言冻住。 */
 const tr = (key: string, named?: Record<string, unknown>): string =>
@@ -128,7 +129,7 @@ export function buildStepTestResult(
   data: { op_type?: string; result?: unknown;
           interface_written_vars?: Record<string, unknown> | null } | null,
 ): StepTestResult {
-  const opName = op.name || `#${op.id}`
+  const opName = op.name || `#${shortId(op.id)}`
   const result = (data?.result ?? {}) as Record<string, unknown>
   const isHttp = (data?.op_type || op.op_type) === 'http_request'
 
@@ -163,7 +164,7 @@ export function buildStepTestFailure(
 ): StepTestResult {
   return {
     stepIdx,
-    opName: op.name || `#${op.id}`,
+    opName: op.name || `#${shortId(op.id)}`,
     ok: false,
     ms,
     status: tr('stepTestFormat.statusFailed'),

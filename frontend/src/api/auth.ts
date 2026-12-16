@@ -1,15 +1,48 @@
 /**
- * 鉴权相关接口封装
+ * 鉴权与平台用户管理接口封装（对齐 Rust 后端 `/api/auth/*` 与 `/api/users/*`）。
  */
 import api from './client'
-import { encryptField, withFreshPubkey } from './crypto'
+import { i18n } from '../locales/index.ts'
 
 export interface LoginPayload {
   username: string
   password: string
 }
 
+export interface UserBrief {
+  id: string
+  username: string
+  display_name?: string | null
+  email?: string | null
+  avatar_object_id?: string | null
+  avatar_url?: string | null
+  locale?: string | null
+  is_super_admin: boolean
+  /** 兼容别名（由 normalizeUser 自动镜像 is_super_admin） */
+  is_admin?: boolean
+  is_disabled?: boolean
+  must_change_password?: boolean
+  token_version?: number
+  created_at: string
+  updated_at?: string
+}
+
+export function normalizeUser(raw: any): UserBrief {
+  const isSuperAdmin = Boolean(raw?.is_super_admin ?? raw?.is_admin)
+  const id = String(raw?.id ?? '')
+  const avatarUrl = raw?.avatar_url
+    ?? (raw?.avatar_object_id && id ? `/api/users/${encodeURIComponent(id)}/avatar` : null)
+  return {
+    ...raw,
+    id,
+    is_super_admin: isSuperAdmin,
+    is_admin: isSuperAdmin,
+    avatar_url: avatarUrl,
+  }
+}
+
 export interface LoginResponse {
+  user?: UserBrief
   access_token: string
   token_type: string
   expires_in?: number
@@ -17,88 +50,55 @@ export interface LoginResponse {
   locale?: string | null
 }
 
-/**
- * 用户登录。
- * 这里显式开 silent，让登录失败的 401 不走全局拦截器的默认 toast，
- * 由 LoginView 自己 owner 错误提示——避免「全局 + 视图」两条路径
- * 都触发 toast、或互相吃掉。
- */
+/** 用户登录（直传 password JSON，经 HTTPS 传输）。 */
 export async function login(payload: LoginPayload) {
-  return withFreshPubkey(async () => {
-    const enc = await encryptField(payload.password)
-    return api.post<LoginResponse>(
-      '/api/v1/auth/login',
-      { username: payload.username, password_cipher: enc?.cipher, key_id: enc?.key_id },
-      { silent: true },
-    )
-  })
+  const res = await api.post<LoginResponse>(
+    '/api/auth/login',
+    { username: payload.username, password: payload.password },
+    { silent: true },
+  )
+  if (res.data?.user) {
+    res.data.user = normalizeUser(res.data.user)
+  }
+  return res
+}
+
+/** 主动登出（吊销当前会话 token_version）。 */
+export function logoutApi() {
+  return api.post('/api/auth/logout', undefined, { silent: true, skipAuthRedirect: true })
 }
 
 export interface PasswordChangeResponse {
+  ok: boolean
   access_token: string
   token_type: string
 }
 
 /** 修改当前用户密码 */
 export async function changePassword(old_password: string, new_password: string) {
-  // 旧密码错误时后端返回 401，但那是业务错误而非 token 失效；
-  // 用 skipAuthRedirect 避免被全局拦截器误判成“登录过期”而登出跳转。
-  return withFreshPubkey(async () => {
-    const [oldEnc, newEnc] = await Promise.all([
-      encryptField(old_password),
-      encryptField(new_password),
-    ])
-    return api.put<PasswordChangeResponse>(
-      '/api/v1/users/me/password',
-      {
-        old_password_cipher: oldEnc?.cipher,
-        new_password_cipher: newEnc?.cipher,
-        key_id: oldEnc?.key_id ?? newEnc?.key_id,
-      },
-      { skipAuthRedirect: true },
-    )
-  })
+  return api.post<PasswordChangeResponse>(
+    '/api/auth/change-password',
+    { old_password, new_password },
+    { skipAuthRedirect: true },
+  )
 }
 
-/**
- * 创建新用户。仅 admin 可调（后端 require_admin）。
- *
- * @param username     新账号用户名
- * @param password     初始密码（前端强度校验 + 后端强度校验）
- * @param display_name 昵称（必填，1-100 字符；会显示在评论、操作日志等位置）
- * @param is_admin     是否为管理员（默认 false）
- */
+/** 创建新用户（仅 super_admin）。 */
 export async function createUser(
   username: string,
   password: string,
   display_name?: string | null,
-  is_admin = false,
+  is_super_admin = false,
 ) {
-  return withFreshPubkey(async () => {
-    const enc = await encryptField(password)
-    return api.post('/api/v1/users', {
-      username,
-      password_cipher: enc?.cipher,
-      key_id: enc?.key_id,
-      display_name: display_name ?? null,
-      is_admin,
-    })
+  const res = await api.post<{ user: UserBrief }>('/api/users', {
+    username,
+    password,
+    display_name: display_name ?? null,
+    is_super_admin,
   })
+  return { ...res, data: normalizeUser(res.data?.user ?? res.data) }
 }
 
-/* ---------- 用户管理（admin 视图用） ---------- */
-
-/** 用户基础信息 */
-export interface UserBrief {
-  id: number
-  username: string
-  display_name?: string | null
-  is_admin?: boolean
-  is_disabled?: boolean
-  created_at: string
-}
-
-/** 用户列表分页响应（对齐后端 PaginatedResponse） */
 export interface UserListResponse {
   items: UserBrief[]
   total: number
@@ -106,62 +106,86 @@ export interface UserListResponse {
   page_size: number
 }
 
-/** 列出用户（admin）。支持 q（用户名/姓名模糊）+ is_admin（角色）服务端筛选 + 分页。 */
-export function listUsers(params?: { q?: string; is_admin?: boolean; is_disabled?: boolean; page?: number; page_size?: number }) {
-  return api.get<UserListResponse>('/api/v1/users', { params })
+/** 列出用户（super_admin）。 */
+export async function listUsers(params?: {
+  q?: string
+  is_super_admin?: boolean
+  is_admin?: boolean
+  is_disabled?: boolean
+  page?: number
+  page_size?: number
+}) {
+  const isSuperAdmin = params?.is_super_admin ?? params?.is_admin
+  const query: Record<string, unknown> = {
+    q: params?.q,
+    page: params?.page,
+    page_size: params?.page_size,
+  }
+  if (isSuperAdmin !== undefined) query.is_super_admin = isSuperAdmin
+  if (params?.is_disabled !== undefined) query.is_disabled = params.is_disabled
+  const res = await api.get<UserListResponse>('/api/users', { params: query })
+  return {
+    ...res,
+    data: {
+      ...res.data,
+      items: (res.data?.items ?? []).map(normalizeUser),
+    },
+  }
 }
 
-/**
- * 用户搜索 - 项目设置「添加成员」等场景里给输入框做自动联想用
- *
- * - 不要求 admin（路由层只挂 get_current_user）
- * - q 留空时返回前 N 条，便于一聚焦就有候选
- */
-export function searchUsers(q: string, limit = 10) {
-  return api.get<UserBrief[]>('/api/v1/users/search', {
+/** 搜索活跃用户（所有登录用户可用）。 */
+export async function searchUsers(q: string, limit = 10) {
+  const res = await api.get<{ items: UserBrief[] }>('/api/users/search', {
     params: { q, limit },
   })
+  const raw = res.data as unknown as { items?: UserBrief[] } | UserBrief[]
+  const list = Array.isArray(raw) ? raw : (raw?.items ?? [])
+  return { ...res, data: list.map(normalizeUser) }
 }
 
-/** 管理员重置任意用户密码（不需要旧密码） */
-export async function adminResetPassword(userId: number, new_password: string) {
-  return withFreshPubkey(async () => {
-    const enc = await encryptField(new_password)
-    return api.put(`/api/v1/users/${userId}/password`, {
-      new_password_cipher: enc?.cipher,
-      key_id: enc?.key_id,
-    })
-  })
+/** 管理员重置任意用户密码（不需要旧密码）。 */
+export async function adminResetPassword(userId: string, new_password: string) {
+  const res = await api.patch<{ user: UserBrief }>(
+    `/api/users/${encodeURIComponent(userId)}`,
+    { password: new_password },
+  )
+  return { ...res, data: normalizeUser(res.data?.user ?? res.data) }
 }
 
-/**
- * 管理员编辑用户基础信息（昵称 / 角色）
- *
- * 字段语义：
- * display_name: 传字符串（1-100 字符）→ 改为该值；传空字符串 "" → 400；
- * 传 null/undefined → 不修改
- * is_admin: 传布尔值 → 修改角色；传 null/undefined → 不修改
- * is_disabled: 传布尔值 → 禁用/启用；传 null/undefined → 不修改
- */
-export function adminUpdateUser(
-  userId: number,
-  patch: { display_name?: string | null; is_admin?: boolean | null; is_disabled?: boolean | null },
+/** 管理员编辑用户基础信息（昵称 / 角色 / 禁用状态）。 */
+export async function adminUpdateUser(
+  userId: string,
+  patch: {
+    display_name?: string | null
+    is_super_admin?: boolean | null
+    is_admin?: boolean | null
+    is_disabled?: boolean | null
+  },
   options?: { silent?: boolean },
 ) {
-  return api.patch<UserBrief>(`/api/v1/users/${userId}`, patch, { silent: options?.silent })
+  const body: Record<string, unknown> = {}
+  if ('display_name' in patch) body.display_name = patch.display_name
+  if ('is_super_admin' in patch || 'is_admin' in patch) {
+    body.is_super_admin = patch.is_super_admin ?? patch.is_admin
+  }
+  if ('is_disabled' in patch) body.is_disabled = patch.is_disabled
+  const res = await api.patch<{ user: UserBrief }>(
+    `/api/users/${encodeURIComponent(userId)}`,
+    body,
+    { silent: options?.silent },
+  )
+  return { ...res, data: normalizeUser(res.data?.user ?? res.data) }
 }
 
-/** 删除用户 */
-export function deleteUser(userId: number, options?: { silent?: boolean }) {
-  return api.delete(`/api/v1/users/${userId}`, { silent: options?.silent })
+/** 删除用户（仅 super_admin）。 */
+export function deleteUser(userId: string, options?: { silent?: boolean }) {
+  return api.delete(`/api/users/${encodeURIComponent(userId)}`, { silent: options?.silent })
 }
-
-/* ---------- 统一批量操作（一次请求处理多个用户） ---------- */
 
 export type UserBatchAction = 'reset_password' | 'disable' | 'delete'
 
 export interface UserBatchFailure {
-  user_id: number
+  user_id: string
   username?: string | null
   message: string
 }
@@ -172,21 +196,44 @@ export interface UserBatchResult {
   failed: UserBatchFailure[]
 }
 
-/**
- * 统一批量接口：reset_password（需新密码）/ disable / delete。
- * 成功计数 + 逐条失败原因都在一次响应里返回，不再按选中数调 N 次接口。
- */
+/** 批量操作：组合调用 PATCH / DELETE `/api/users/{id}` 并聚合结果。 */
 export async function batchUsers(
   action: UserBatchAction,
-  userIds: number[],
+  userIds: string[],
   newPassword?: string,
 ) {
-  return withFreshPubkey(async () => {
-    const enc = newPassword ? await encryptField(newPassword) : null
-    return api.post<UserBatchResult>('/api/v1/users/batch', {
-      action,
-      user_ids: userIds,
-      ...(enc ? { new_password_cipher: enc.cipher, key_id: enc.key_id } : {}),
-    })
-  })
+  let success = 0
+  const failed: UserBatchFailure[] = []
+  for (const uid of userIds) {
+    try {
+      if (action === 'reset_password') {
+        await api.patch(
+          `/api/users/${encodeURIComponent(uid)}`,
+          { password: newPassword ?? '' },
+          { silent: true },
+        )
+      } else if (action === 'disable') {
+        await api.patch(
+          `/api/users/${encodeURIComponent(uid)}`,
+          { is_disabled: true },
+          { silent: true },
+        )
+      } else if (action === 'delete') {
+        await api.delete(`/api/users/${encodeURIComponent(uid)}`, { silent: true })
+      }
+      success += 1
+    } catch (err: any) {
+      const msg = err?.response?.data?.error?.message_zh
+        || err?.response?.data?.error?.message_en
+        || i18n.global.t('errors.request.failed')
+      failed.push({ user_id: uid, message: msg })
+    }
+  }
+  return {
+    data: {
+      total: userIds.length,
+      success,
+      failed,
+    } satisfies UserBatchResult,
+  }
 }

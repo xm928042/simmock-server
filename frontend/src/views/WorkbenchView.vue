@@ -168,7 +168,7 @@
     <data-bank-drawer
       v-if="bankVisible"
       v-model:visible="bankVisible"
-      :project-id="projectId || 0"
+      :project-id="projectId || ''"
       :readonly="!canEditProject"
       @changed="invalidateBankVars"
     />
@@ -282,7 +282,7 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 
-const projectId = computed(() => Number(route.params.id))
+const projectId = computed(() => String(route.params.id ?? ''))
 const routeProjectRef = computed(() => String(route.params.id ?? '').trim())
 const effectiveProjectRef = computed(() =>
   project.value?.code ||
@@ -296,13 +296,13 @@ const workbenchChildKey = computed(() => {
   return route.path
 })
 
-function invalidateWorkbenchCaches(pid: number) {
+function invalidateWorkbenchCaches(pid: string) {
   invalidateProjectApiDetailCache(pid)
   invalidateProjectPreviewCache(pid)
 }
 
 const stopBankVarsInvalidated = onBankVarsInvalidated((pid) => {
-  invalidateWorkbenchCaches(pid ?? (projectId.value || 0))
+  invalidateWorkbenchCaches(pid ?? (projectId.value || ''))
 })
 onBeforeUnmount(stopBankVarsInvalidated)
 const project = ref<Project | null>(null)
@@ -319,7 +319,7 @@ function isUserSuperAdmin(user: { is_admin?: boolean; is_super_admin?: boolean }
 
 function matchesCurrentProject(proj: Project | null): boolean {
   if (!proj) return false
-  if (Number.isFinite(projectId.value) && projectId.value > 0 && proj.id === projectId.value) {
+  if (projectId.value && proj.id === projectId.value) {
     return true
   }
   if (routeProjectRef.value) {
@@ -424,7 +424,7 @@ const isResizing = ref(false)
 const SIDEBAR_MIN = 300
 const SIDEBAR_MAX = 600
 function sideWidthKey(): string {
-  return `simmock:side-width:${projectId.value || 0}`
+  return `simmock:side-width:${projectId.value || ''}`
 }
 function loadSideWidth() {
   try {
@@ -578,7 +578,7 @@ watch(projectId, () => {
  * - autoCollapseOnSelect：选中接口后自动收起（默认关）
  */
 function sideCollapsedKey(): string {
-  return `simmock:side-collapsed:${projectId.value || 0}`
+  return `simmock:side-collapsed:${projectId.value || ''}`
 }
 function readSideCollapsed(): boolean {
   try {
@@ -623,7 +623,7 @@ function onDirHandleLeave() {
 
 const autoCollapseOnSelect = ref(false)
 function autoCollapseKey(): string {
-  return `simmock:side-auto-collapse:${projectId.value || 0}`
+  return `simmock:side-auto-collapse:${projectId.value || ''}`
 }
 function loadAutoCollapse() {
   try {
@@ -726,12 +726,12 @@ const stopAssistantApplied = onAssistantApplied((detail) => {
     (detail.resource_kind === 'api_steps' || detail.resource_kind === 'bank_variable' || detail.resource_kind === 'asset')
     && (detail.project_id == null || detail.project_id === projectId.value)
   ) {
-    invalidateWorkbenchCaches(projectId.value || 0)
+    invalidateWorkbenchCaches(projectId.value || '')
   }
   if (!shouldReloadWorkbenchTree(detail)) return
   // project_id 为空 = 非项目级动作（如新建项目），同样刷新当前目录；微任务合并同轮多步变更。
   if (detail.project_id == null || detail.project_id === projectId.value) {
-    invalidateWorkbenchCaches(projectId.value || 0)
+    invalidateWorkbenchCaches(projectId.value || '')
     if (workbenchUnmounted || treeReloadQueued) return
     treeReloadQueued = true
     const pid = projectId.value
@@ -752,7 +752,7 @@ provide('workbenchProject', project)
 provide('workbenchProjectRef', effectiveProjectRef)
 /** 内容可编辑态：详情/树/银行等只读模式共用 */
 provide('canEditProject', canEditProject)
-/** 管理员可编辑态：压测报告删除等 Admin+ 动作共用 */
+/** 管理员可编辑态：Admin+ 治理动作共用 */
 provide('canManageAdmin', canManageAdmin)
 /** 真实成员三态（undefined 判定中）：下游据此决定发不发成员受限请求 */
 provide('isStrictMember', isStrictMember)
@@ -761,7 +761,7 @@ provide('workbenchReadonlyTip', readonlyTip)
 
 // 当前选中的接口 id（用来高亮树节点）；从路由参数读
 const selectedApiId = computed(() =>
-  route.params.apiId ? Number(route.params.apiId) : null,
+  route.params.apiId ? String(route.params.apiId) : null,
 )
 /**
  * 「不针对某个接口」的四个页面走全屏：调用日志 / 全局变量 / 资源库 / 调用统计。
@@ -773,12 +773,8 @@ const selectedApiId = computed(() =>
 const FULL_WIDTH_ROUTES = new Set([
   'workbench-logs',
   'workbench-vars',
-  'workbench-environments',
-  'workbench-scenarios',
-  'workbench-load-reports',
   'workbench-assets',
   'workbench-stats',
-  'workbench-ai-workflow',
 ])
 const isFullWidthRoute = computed(() => FULL_WIDTH_ROUTES.has(route.name as string))
 /*
@@ -821,7 +817,7 @@ onBeforeUnmount(() => {
   idlePreloadCancel = null
 })
 
-async function onSelectApi(apiId: number) {
+async function onSelectApi(apiId: string) {
   // 先导航、确认没被「未保存修改」确认框取消，再收面板：
   // 原先先收起后 push，用户取消导航时接口没切、目录却已关闭/偏好被改。
   const failure = await router.push({
@@ -842,11 +838,11 @@ async function onSelectApi(apiId: number) {
  */
 function onCreateDir() {
   if (!canEditProject.value) return
-  treeRef.value?.promptCreateDir?.(0)
+  treeRef.value?.promptCreateDir?.(null)
 }
 function onCreateApi() {
   if (!canEditProject.value) return
-  treeRef.value?.promptCreateApi?.(0)
+  treeRef.value?.promptCreateApi?.(null)
 }
 
 /** 「更多」下拉的命令分发：导出 / 导入 / 数据银行（日志/设置/手册已移入全局菜单） */
@@ -935,7 +931,12 @@ async function onImportFile(event: Event) {
       ElMessage.error(t('workbench.unsupportedFormat'))
       return
     }
-    if (parsed.schema_version !== 1 && parsed.schema_version !== 2 && !(parsed as any).openapi) {
+    if (
+      parsed.schema_version !== 1
+      && parsed.schema_version !== 2
+      && (parsed as any).format !== 'simmock.project'
+      && !(parsed as any).openapi
+    ) {
       ElMessage.error(t('workbench.unsupportedFormat'))
       return
     }
@@ -952,7 +953,7 @@ async function onImportFile(event: Event) {
       importing.value = true
       try {
         const { data: summary } = await importOpenApi(projectId.value, parsed as any)
-        invalidateWorkbenchCaches(projectId.value || 0)
+        invalidateWorkbenchCaches(projectId.value || '')
         ElMessage.success(
           t('workbench.openApiImported', {
             apis: summary.apis_created,
@@ -1006,7 +1007,7 @@ async function onConfirmImport() {
     }
     importDialogVisible.value = false
     importPayload.value = null
-    invalidateWorkbenchCaches(projectId.value || 0)
+    invalidateWorkbenchCaches(projectId.value || '')
     await treeRef.value?.reload()
   } catch (e) {
     // 异常由 axios 拦截器统一弹错误，这里不重复

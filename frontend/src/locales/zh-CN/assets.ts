@@ -54,6 +54,8 @@ export default {
   updated: '已更新名称与网址',
   saveFailedManual: '保存失败，请手动确认当前资源信息',
   uploadFailed: '上传失败，请稍后再试',
+  fileTooLarge: '{name} 为 {size}，超过单文件上限 {limit}',
+  batchFilesLimit: '单次最多选择上传 {n} 个文件',
   batchDeleteConfirm: '删除选中的 {n} 个资源？被响应模板引用的删不掉。',
   batchDeleteTitle: '批量删除确认',
   deletedCount: '已删除 {n} 个资源',

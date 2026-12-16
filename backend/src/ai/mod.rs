@@ -244,12 +244,17 @@ pub fn trim_chat_history_to_budget(
         if turn.role == "system" {
             continue;
         }
-        let cost = turn_cost(turn);
+        let mut candidate = turn.clone();
+        let mut cost = turn_cost(&candidate);
+        while used.saturating_add(cost) > available_input && !candidate.image_data_urls.is_empty() {
+            candidate.image_data_urls.pop();
+            cost = turn_cost(&candidate);
+        }
         if used.saturating_add(cost) > available_input {
             break;
         }
         used = used.saturating_add(cost);
-        kept_reversed.push(turn.clone());
+        kept_reversed.push(candidate);
     }
     kept_reversed.reverse();
     let trimmed_messages = history
@@ -392,6 +397,45 @@ mod tests {
         assert!(report.trimmed_messages >= 1);
         assert_eq!(kept.first().unwrap().role, "system");
         assert_eq!(kept.last().unwrap().content, "latest question");
+    }
+
+    #[test]
+    fn context_budget_strips_history_images_before_dropping_text_turn() {
+        let history = vec![
+            ChatTurn {
+                role: "user".into(),
+                content: "X".repeat(6000),
+                image_data_urls: vec![],
+            },
+            ChatTurn {
+                role: "user".into(),
+                content: "Describe attached schema diagram".into(),
+                image_data_urls: vec!["data:image/png;base64,AAA".into()],
+            },
+            ChatTurn {
+                role: "assistant".into(),
+                content: "Schema looks valid.".into(),
+                image_data_urls: vec![],
+            },
+        ];
+        let latest = ChatTurn {
+            role: "user".into(),
+            content: "Short follow-up".into(),
+            image_data_urls: vec![],
+        };
+        let (kept, report) = trim_chat_history_to_budget(
+            "You are SimMock AI.",
+            &history,
+            &latest,
+            Some(1024),
+            Some(256),
+        );
+        assert_eq!(report.trimmed_messages, 1);
+        let preserved = kept
+            .iter()
+            .find(|t| t.content == "Describe attached schema diagram")
+            .expect("text turn should be preserved after stripping history image");
+        assert!(preserved.image_data_urls.is_empty());
     }
 
     #[test]

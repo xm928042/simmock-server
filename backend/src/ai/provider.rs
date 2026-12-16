@@ -516,13 +516,23 @@ pub async fn invoke_provider_completion(
         headers.insert("authorization".to_string(), format!("Bearer {}", k.as_str()));
     }
 
+    const MAX_AI_PROVIDER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
     let mut req = RunnerHttpRequest::new("POST", target_url);
     req.headers = headers;
     req.body = Some(body_bytes);
-    req.timeout_ms = Some(u64::try_from(cfg.timeout_s.max(5)).unwrap_or(180) * 1_000);
+    req.timeout_ms = Some(u64::try_from(cfg.timeout_s.clamp(5, 180)).unwrap_or(180) * 1_000);
+    req.max_response_bytes = MAX_AI_PROVIDER_RESPONSE_BYTES;
     req.follow_redirects = false;
 
-    let client = RunnerHttpClient::new(Arc::clone(&state.outbound_policy), OutboundCaller::RunnerStep);
+    let effective_proxy = cfg
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| state.settings_snapshot().ai_default_proxy);
+    let client = RunnerHttpClient::new(Arc::clone(&state.outbound_policy), OutboundCaller::RunnerStep)
+        .with_proxy_url(effective_proxy);
     let resp = client.execute(req).await.map_err(|err| {
         let clean_zh = scrub_ai_secrets(&err.zh, &secret_slices);
         let clean_en = scrub_ai_secrets(&err.en, &secret_slices);
@@ -549,9 +559,9 @@ pub async fn invoke_provider_completion(
         ));
     }
 
-    let raw_text = resp.body_text();
     let (answer, prompt_tokens, completion_tokens, total_tokens) =
         if let Some(json_val) = resp.json() {
+            drop(resp);
             let text = if cfg.api_format == "openai_responses" {
                 extract_responses_content(&json_val)
             } else {
@@ -574,23 +584,27 @@ pub async fn invoke_provider_completion(
                 .map(|v| v as i32)
                 .unwrap_or_else(|| p_tok.saturating_add(c_tok));
             (text, p_tok, c_tok, t_tok)
-        } else if let Some((sse_text, sse_usage)) = parse_sse_delta_stream(&raw_text) {
-            let (p_tok, c_tok, t_tok) = sse_usage.unwrap_or_else(|| {
-                let c = crate::ai::estimate_tokens(&sse_text);
-                (
-                    budget.estimated_input_tokens,
-                    c,
-                    budget.estimated_input_tokens.saturating_add(c),
-                )
-            });
-            (sse_text, p_tok, c_tok, t_tok)
         } else {
-            return Err(ServerError::new(
-                http::StatusCode::BAD_GATEWAY,
-                "server.ai_upstream_invalid",
-                "AI 模型响应既非有效 JSON 也非有效 SSE 流",
-                "AI provider returned neither valid JSON nor valid SSE response",
-            ));
+            let raw_text = resp.body_text();
+            drop(resp);
+            if let Some((sse_text, sse_usage)) = parse_sse_delta_stream(&raw_text) {
+                let (p_tok, c_tok, t_tok) = sse_usage.unwrap_or_else(|| {
+                    let c = crate::ai::estimate_tokens(&sse_text);
+                    (
+                        budget.estimated_input_tokens,
+                        c,
+                        budget.estimated_input_tokens.saturating_add(c),
+                    )
+                });
+                (sse_text, p_tok, c_tok, t_tok)
+            } else {
+                return Err(ServerError::new(
+                    http::StatusCode::BAD_GATEWAY,
+                    "server.ai_upstream_invalid",
+                    "AI 模型响应既非有效 JSON 也非有效 SSE 流",
+                    "AI provider returned neither valid JSON nor valid SSE response",
+                ));
+            }
         };
 
     let clean_answer = scrub_ai_secrets(&answer, &secret_slices);
@@ -614,7 +628,15 @@ pub async fn probe_ai_provider(
 ) -> Result<ProviderProbeResult, ServerError> {
     let key_opt = decrypt_config_key_opt(&state.config.master_key, cfg, override_api_key)?;
     let secret_slices: Vec<&str> = key_opt.iter().map(|s| s.as_str()).collect();
-    let client = RunnerHttpClient::new(Arc::clone(&state.outbound_policy), OutboundCaller::RunnerStep);
+    let effective_proxy = cfg
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| state.settings_snapshot().ai_default_proxy);
+    let client = RunnerHttpClient::new(Arc::clone(&state.outbound_policy), OutboundCaller::RunnerStep)
+        .with_proxy_url(effective_proxy);
     let base = cfg.base_url.trim_end_matches('/');
     let model = override_model
         .map(str::trim)
@@ -625,10 +647,12 @@ pub async fn probe_ai_provider(
     let mut tried = Vec::new();
     let models_url = format!("{base}/models");
 
+    const MAX_AI_PROBE_RESPONSE_BYTES: usize = 1_048_576;
     if cfg.probe_mode != "completion_only" {
         tried.push(models_url.clone());
         let mut req = RunnerHttpRequest::new("GET", models_url.clone());
         req.timeout_ms = Some(15_000);
+        req.max_response_bytes = MAX_AI_PROBE_RESPONSE_BYTES;
         req.follow_redirects = false;
         req.headers
             .insert("accept".to_string(), "application/json".to_string());
@@ -711,6 +735,7 @@ pub async fn probe_ai_provider(
 
     let mut req = RunnerHttpRequest::new("POST", comp_url.clone());
     req.timeout_ms = Some(20_000);
+    req.max_response_bytes = MAX_AI_PROBE_RESPONSE_BYTES;
     req.follow_redirects = false;
     req.headers
         .insert("content-type".to_string(), "application/json".to_string());

@@ -658,6 +658,75 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
         assert_eq!(st, StatusCode::CREATED);
         let preset_op_id = preset_op_body["operation"]["id"].as_str().unwrap().to_string();
 
+        // P0-4: Server preset datasource strictly forbids is_write=true creation & PATCH escalation
+        let (st, _) = send_req(
+            &test_state,
+            Method::POST,
+            "/api/projects/bank-demo/bank-operations",
+            Some(&bob_token),
+            Some(json!({
+                "key": "preset_write_forbidden",
+                "name": "Preset Write Forbidden",
+                "op_type": "db_query",
+                "datasource_id": placeholder_ds_id,
+                "sql_text": "SELECT 1",
+                "is_write": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = send_req(
+            &test_state,
+            Method::PATCH,
+            &format!("/api/projects/bank-demo/bank-operations/{preset_op_id}"),
+            Some(&bob_token),
+            Some(json!({ "is_write": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // P1-3: Preview http_call restricts unsafe methods (POST/PUT/DELETE/PATCH -> 400)
+        // and records `bank_operation.preview` audit log on valid GET preview.
+        let echo_url = format!("http://127.0.0.1:{echo_port}/preview-check");
+        let (st, _) = send_req(
+            &test_state,
+            Method::POST,
+            "/api/projects/bank-demo/bank-operations/preview",
+            Some(&bob_token),
+            Some(json!({
+                "op_type": "http_call",
+                "http_method": "POST",
+                "http_url": &echo_url,
+                "http_body": { "x": 1 }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, preview_ok) = send_req(
+            &test_state,
+            Method::POST,
+            "/api/projects/bank-demo/bank-operations/preview",
+            Some(&bob_token),
+            Some(json!({
+                "op_type": "http_call",
+                "op_name": "safe-preview-get",
+                "http_method": "GET",
+                "http_url": &echo_url
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "safe GET preview failed: {preview_ok}");
+
+        let preview_audit_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM simmock_audit_logs WHERE project_id = $1 AND action = 'bank_operation.preview'",
+        )
+        .bind(project_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(preview_audit_cnt >= 1, "bank preview must record audit log");
+
         // Member alice without user-grant gets 403 on /execute
         let (st, _) = send_req(
             &test_state,
@@ -707,6 +776,34 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
         .await;
         assert_eq!(st, StatusCode::CREATED);
         assert_eq!(ug_body["user_grant"]["username"], "alice");
+
+        // P1-2: Authorized user previewing read-only SQL rejects dangerous functions,
+        // system catalogs, and write statements (400 / 403 -> never 200).
+        for bad_sql in [
+            "SELECT pg_sleep(1)",
+            "SELECT * FROM information_schema.tables LIMIT 1",
+            "SELECT * FROM pg_catalog.pg_tables LIMIT 1",
+            "SELECT set_config('work_mem', '4MB', false)",
+            "SELECT pg_terminate_backend(1)",
+        ] {
+            let (st, err) = send_req(
+                &test_state,
+                Method::POST,
+                "/api/projects/bank-demo/bank-operations/preview",
+                Some(&alice_token),
+                Some(json!({
+                    "op_type": "db_query",
+                    "datasource_id": placeholder_ds_id,
+                    "sql_text": bad_sql
+                })),
+            )
+            .await;
+            assert_eq!(
+                st, StatusCode::FORBIDDEN,
+                "dangerous read-only SQL `{bad_sql}` must return 403 runner.write_not_allowed: {err}"
+            );
+            assert_eq!(err["error"]["code"], "runner.write_not_allowed");
+        }
 
         let (st, ug_list) = send_req(
             &test_state,
@@ -1301,19 +1398,7 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
         assert_eq!(st, StatusCode::CREATED);
         assert_eq!(var_api["variable"]["scope"], "api");
 
-        let scenario_id: Uuid = sqlx::query_scalar(
-            r#"
-            INSERT INTO simmock_scenarios (project_id, scenario_key, name)
-            VALUES ($1, 'sc-1', 'Scenario 1')
-            RETURNING id
-            "#,
-        )
-        .bind(project_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-
-        let (st, var_sc) = send_req(
+        let (st, var_sc_err) = send_req(
             &test_state,
             Method::POST,
             "/api/projects/bank-demo/bank-variables",
@@ -1321,13 +1406,11 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
             Some(json!({
                 "name": "sc_var",
                 "scope": "scenario",
-                "scenario_id": scenario_id.to_string(),
                 "value": "sc-v1"
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::CREATED);
-        assert_eq!(var_sc["variable"]["scope"], "scenario");
+        assert_eq!(st, StatusCode::BAD_REQUEST, "scenario scope rejected: {var_sc_err}");
 
         // GET bank-variables must redact secret_token
         let (st, vars_list) = send_req(
@@ -1742,14 +1825,15 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
         // while the `/execute` HTTP JSON response scrubbed all occurrences of the secret!
         {
             let recorded = recorded_http_reqs.lock().unwrap();
-            assert_eq!(recorded.len(), 1);
-            assert_eq!(recorded[0].path, "/items/widget");
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].path, "/preview-check");
+            assert_eq!(recorded[1].path, "/items/widget");
             assert_eq!(
-                recorded[0].authorization,
+                recorded[1].authorization,
                 "Bearer super-secret-api-tok-999"
             );
-            assert_eq!(recorded[0].x_api_token, "super-secret-api-tok-999");
-            assert!(recorded[0].query.contains("super-secret-api-tok-999"));
+            assert_eq!(recorded[1].x_api_token, "super-secret-api-tok-999");
+            assert!(recorded[1].query.contains("super-secret-api-tok-999"));
         }
         let http_exec_str = http_exec.to_string();
         assert!(!http_exec_str.contains("super-secret-api-tok-999"));

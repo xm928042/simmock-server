@@ -1,6 +1,6 @@
 -- ============================================================================
 -- SimMock Server Canonical PostgreSQL 16 Schema
--- Synced 1:1 between backend/migrations/0001_initial_schema.sql and simmock_schema.sql
+-- Synced 1:1 between backend/migrations/*.sql and simmock_schema.sql
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
@@ -115,9 +115,15 @@ CREATE TABLE simmock_audit_logs (
     detail JSONB NOT NULL DEFAULT '{}'::jsonb,
     request_id VARCHAR(64) NULL,
     client_ip VARCHAR(64) NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    snapshot_before JSONB NULL,
+    snapshot_after JSONB NULL,
+    snapshot_before_raw TEXT NULL,
+    snapshot_after_raw TEXT NULL
 );
 
+CREATE INDEX ix_simmock_audit_logs_created_at
+    ON simmock_audit_logs (created_at DESC);
 CREATE INDEX ix_simmock_audit_logs_project_created
     ON simmock_audit_logs (project_id, created_at DESC);
 CREATE INDEX ix_simmock_audit_logs_actor
@@ -251,6 +257,9 @@ CREATE TABLE simmock_api_examples (
 
 CREATE INDEX ix_simmock_api_examples_api_sort
     ON simmock_api_examples (api_id, sort_order);
+CREATE UNIQUE INDEX uq_simmock_api_examples_default_per_api
+    ON simmock_api_examples (api_id)
+    WHERE is_default = TRUE;
 CREATE INDEX ix_simmock_api_examples_match_headers_gin
     ON simmock_api_examples USING GIN (match_headers);
 CREATE INDEX ix_simmock_api_examples_match_query_gin
@@ -407,10 +416,8 @@ CREATE TABLE simmock_bank_variables (
     project_id UUID NOT NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
     key VARCHAR(128) NOT NULL,
     name VARCHAR(120) NOT NULL,
-    scope VARCHAR(16) NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'api', 'scenario')),
+    scope VARCHAR(16) NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'api')),
     api_id UUID NULL REFERENCES simmock_apis(id) ON DELETE CASCADE,
-    -- Foreign key to simmock_scenarios(id) ON DELETE CASCADE is added right after simmock_scenarios
-    scenario_id UUID NULL,
     value TEXT NULL,
     secrets_ciphertext TEXT NULL,
     is_secret BOOLEAN NOT NULL DEFAULT FALSE,
@@ -419,9 +426,8 @@ CREATE TABLE simmock_bank_variables (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT ck_simmock_bank_variables_scope_refs CHECK (
-        (scope = 'global' AND api_id IS NULL AND scenario_id IS NULL)
-        OR (scope = 'api' AND api_id IS NOT NULL AND scenario_id IS NULL)
-        OR (scope = 'scenario' AND scenario_id IS NOT NULL AND api_id IS NULL)
+        (scope = 'global' AND api_id IS NULL)
+        OR (scope = 'api' AND api_id IS NOT NULL)
     ),
     CONSTRAINT ck_simmock_bank_variables_secret_slot CHECK (
         (is_secret = FALSE AND secrets_ciphertext IS NULL)
@@ -431,17 +437,12 @@ CREATE TABLE simmock_bank_variables (
 
 CREATE UNIQUE INDEX uq_simmock_bank_variables_global
     ON simmock_bank_variables (project_id, name)
-    WHERE scope = 'global' AND api_id IS NULL AND scenario_id IS NULL;
+    WHERE scope = 'global' AND api_id IS NULL;
 CREATE UNIQUE INDEX uq_simmock_bank_variables_api
     ON simmock_bank_variables (project_id, api_id, name)
     WHERE scope = 'api' AND api_id IS NOT NULL;
-CREATE UNIQUE INDEX uq_simmock_bank_variables_scenario
-    ON simmock_bank_variables (project_id, scenario_id, name)
-    WHERE scope = 'scenario' AND scenario_id IS NOT NULL;
 CREATE INDEX ix_simmock_bank_variables_api_id
     ON simmock_bank_variables (api_id);
-CREATE INDEX ix_simmock_bank_variables_scenario_id
-    ON simmock_bank_variables (scenario_id);
 
 CREATE TABLE simmock_bank_operations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -472,100 +473,14 @@ CREATE INDEX ix_simmock_bank_operations_http_config_gin
     ON simmock_bank_operations USING GIN (http_config);
 
 -- ============================================================================
--- Domain 4: Scenarios, Load Plans, Load Reports & Sync (4 tables)
+-- Domain 4: Sync (1 table)
 -- ============================================================================
-
-CREATE TABLE simmock_scenarios (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    project_id UUID NOT NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
-    scenario_key VARCHAR(128) NOT NULL,
-    name VARCHAR(120) NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    variables JSONB NOT NULL DEFAULT '{}'::jsonb,
-    setup_steps JSONB NOT NULL DEFAULT '[]'::jsonb,
-    main_steps JSONB NOT NULL DEFAULT '[]'::jsonb,
-    teardown_steps JSONB NOT NULL DEFAULT '[]'::jsonb,
-    canonical_hash CHAR(64) NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT uq_simmock_scenarios_project_key UNIQUE (project_id, scenario_key)
-);
-
-CREATE INDEX ix_simmock_scenarios_variables_gin
-    ON simmock_scenarios USING GIN (variables);
-CREATE INDEX ix_simmock_scenarios_setup_steps_gin
-    ON simmock_scenarios USING GIN (setup_steps);
-CREATE INDEX ix_simmock_scenarios_main_steps_gin
-    ON simmock_scenarios USING GIN (main_steps);
-CREATE INDEX ix_simmock_scenarios_teardown_steps_gin
-    ON simmock_scenarios USING GIN (teardown_steps);
-
-ALTER TABLE simmock_bank_variables
-    ADD CONSTRAINT fk_simmock_bank_variables_scenario
-    FOREIGN KEY (scenario_id) REFERENCES simmock_scenarios(id) ON DELETE CASCADE;
-
-CREATE TABLE simmock_load_plans (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    project_id UUID NOT NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
-    plan_key VARCHAR(128) NOT NULL,
-    name VARCHAR(120) NOT NULL,
-    scenario_id UUID NOT NULL REFERENCES simmock_scenarios(id) ON DELETE CASCADE,
-    target_env_slug VARCHAR(64) NOT NULL,
-    profile JSONB NOT NULL,
-    datasets JSONB NOT NULL DEFAULT '[]'::jsonb,
-    sla_rules JSONB NOT NULL DEFAULT '[]'::jsonb,
-    push_report_to_server BOOLEAN NOT NULL DEFAULT FALSE,
-    canonical_hash CHAR(64) NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT uq_simmock_load_plans_project_key UNIQUE (project_id, plan_key)
-);
-
-CREATE INDEX ix_simmock_load_plans_scenario_id
-    ON simmock_load_plans (scenario_id);
-CREATE INDEX ix_simmock_load_plans_profile_gin
-    ON simmock_load_plans USING GIN (profile);
-CREATE INDEX ix_simmock_load_plans_datasets_gin
-    ON simmock_load_plans USING GIN (datasets);
-CREATE INDEX ix_simmock_load_plans_sla_rules_gin
-    ON simmock_load_plans USING GIN (sla_rules);
-
-CREATE TABLE simmock_load_reports (
-    id UUID NOT NULL DEFAULT gen_random_uuid(),
-    project_id UUID NOT NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
-    plan_id UUID NULL REFERENCES simmock_load_plans(id) ON DELETE SET NULL,
-    scenario_id UUID NULL REFERENCES simmock_scenarios(id) ON DELETE SET NULL,
-    report_key VARCHAR(128) NOT NULL,
-    source VARCHAR(16) NOT NULL CHECK (source IN ('desktop', 'cli', 'server', 'worker')),
-    started_at TIMESTAMPTZ NOT NULL,
-    ended_at TIMESTAMPTZ NOT NULL,
-    summary JSONB NOT NULL,
-    sla_passed BOOLEAN NOT NULL DEFAULT TRUE,
-    sla_results JSONB NOT NULL DEFAULT '[]'::jsonb,
-    timeseries_1s JSONB NOT NULL DEFAULT '[]'::jsonb,
-    hdr_histogram_b64 TEXT NULL,
-    created_by UUID NULL REFERENCES simmock_users(id) ON DELETE SET NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (id, created_at)
-) PARTITION BY RANGE (created_at);
-
-CREATE TABLE simmock_load_reports_default
-    PARTITION OF simmock_load_reports DEFAULT;
-
-CREATE INDEX ix_simmock_load_reports_project_created
-    ON simmock_load_reports (project_id, created_at DESC);
-CREATE INDEX ix_simmock_load_reports_plan_created
-    ON simmock_load_reports (plan_id, created_at DESC);
-CREATE INDEX ix_simmock_load_reports_summary_gin
-    ON simmock_load_reports USING GIN (summary);
-CREATE INDEX ix_simmock_load_reports_sla_results_gin
-    ON simmock_load_reports USING GIN (sla_results);
 
 CREATE TABLE simmock_sync_revisions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     project_id UUID NOT NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
-    entity_kind VARCHAR(24) NOT NULL CHECK (entity_kind IN ('directory', 'api', 'environment', 'bank', 'scenario', 'load_plan', 'asset')),
-    entity_key VARCHAR(512) NOT NULL,
+    entity_kind VARCHAR(24) NOT NULL CHECK (entity_kind IN ('directory', 'api', 'environment', 'bank', 'asset')),
+    entity_key TEXT NOT NULL,
     canonical_hash CHAR(64) NOT NULL,
     revision_no BIGINT NOT NULL DEFAULT 1 CHECK (revision_no >= 1),
     updated_by UUID NULL REFERENCES simmock_users(id) ON DELETE SET NULL,
@@ -1005,7 +920,7 @@ DECLARE
     v_to_ts TIMESTAMPTZ;
     v_attempt INTEGER;
 BEGIN
-    IF p_parent_table IS NULL OR p_parent_table NOT IN ('simmock_request_logs', 'simmock_load_reports') THEN
+    IF p_parent_table IS NULL OR p_parent_table NOT IN ('simmock_request_logs') THEN
         RAISE EXCEPTION 'Unsupported partitioned table: %', COALESCE(p_parent_table, '<NULL>')
             USING ERRCODE = 'invalid_parameter_value';
     END IF;
@@ -1066,3 +981,33 @@ BEGIN
     RETURN v_partition_name;
 END;
 $$;
+
+-- ============================================================================
+-- Collaboration Comments & Comment Image Attachments
+-- ============================================================================
+
+CREATE TABLE simmock_comments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_id UUID NOT NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
+    api_id UUID NULL REFERENCES simmock_apis(id) ON DELETE CASCADE,
+    example_id UUID NULL REFERENCES simmock_api_examples(id) ON DELETE CASCADE,
+    user_id UUID NULL REFERENCES simmock_users(id) ON DELETE SET NULL,
+    body TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX ix_simmock_comments_scope_created
+    ON simmock_comments (project_id, api_id, example_id, created_at);
+
+CREATE TABLE simmock_comment_images (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    comment_id UUID NOT NULL REFERENCES simmock_comments(id) ON DELETE CASCADE,
+    storage_object_id UUID NOT NULL REFERENCES simmock_storage_objects(id) ON DELETE RESTRICT,
+    filename VARCHAR(255) NOT NULL DEFAULT '',
+    mime_type VARCHAR(120) NOT NULL,
+    size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX ix_simmock_comment_images_comment_id
+    ON simmock_comment_images (comment_id);

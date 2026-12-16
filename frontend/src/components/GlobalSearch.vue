@@ -3,7 +3,7 @@
   放左侧 rail 品牌下方；收起态隐藏（tooltip 模式下无处展示结果）。
 -->
 <template>
-  <div v-if="!collapsed" class="global-search">
+  <div v-if="!collapsed" ref="wrapRef" class="global-search">
     <!-- ⚠️ EP 2.x 的 el-input **没有 `#input` 插槽**：input 是组件里硬编码的
          createElementVNode("input", …)，插槽写法会被静默丢弃（实测过，
          连 aria-* 都一个不剩）。可用的两条正规通道：
@@ -29,94 +29,109 @@
       @keydown.up.prevent="move(-1)"
       @keydown.esc="closePanel"
       @blur="hideLater"
-      @focus="showResults = !!hasAny"
+      @focus="onFocus"
     >
       <template #prefix>
         <el-icon><search /></el-icon>
       </template>
     </el-input>
-    <div
-      v-if="showResults && searched"
-      id="gs-listbox"
-      class="gs-panel"
-      role="listbox"
-      :aria-label="t('shell.search.ariaResults', { n: flat.length })"
-    >
-      <div v-if="!hasAny" class="gs-empty">{{ t('shell.search.empty') }}</div>
-      <template v-if="result">
-        <div v-if="result.projects.length" class="gs-group">{{ t('shell.search.groupProjects') }}</div>
-        <div
-          v-for="(p, i) in result.projects"
-          :id="itemId(offsetOf('projects', i))"
-          :key="'p' + p.id"
-          class="gs-item"
-          role="option"
-          :aria-selected="activeIdx === offsetOf('projects', i)"
-          :class="{ 'is-active': activeIdx === offsetOf('projects', i) }"
-          @mousedown.prevent="goProject(p.id)"
-          @mouseenter="activeIdx = offsetOf('projects', i)"
-        >
-          <span class="gs-name">{{ p.name }}</span>
-          <span class="gs-sub">{{ p.code }}</span>
-        </div>
-        <div v-if="result.apis.length" class="gs-group">{{ t('shell.search.groupApis') }}</div>
-        <div
-          v-for="(a, i) in result.apis"
-          :id="itemId(offsetOf('apis', i))"
-          :key="'a' + a.id"
-          class="gs-item"
-          role="option"
-          :aria-selected="activeIdx === offsetOf('apis', i)"
-          :class="{ 'is-active': activeIdx === offsetOf('apis', i) }"
-          @mousedown.prevent="goApi(a)"
-          @mouseenter="activeIdx = offsetOf('apis', i)"
-        >
-          <span class="gs-method">{{ a.method }}</span>
-          <span class="gs-name">{{ a.name || a.path }}</span>
-          <span class="gs-sub">{{ apiSub(a) }}</span>
-        </div>
-        <div v-if="result.examples.length" class="gs-group">{{ t('shell.search.groupExamples') }}</div>
-        <div
-          v-for="(e, i) in result.examples"
-          :id="itemId(offsetOf('examples', i))"
-          :key="'e' + e.id"
-          class="gs-item"
-          role="option"
-          :aria-selected="activeIdx === offsetOf('examples', i)"
-          :class="{ 'is-active': activeIdx === offsetOf('examples', i) }"
-          @mousedown.prevent="goExample(e)"
-          @mouseenter="activeIdx = offsetOf('examples', i)"
-        >
-          <span class="gs-name">{{ e.name }}</span>
-          <span class="gs-sub">{{ projName(e.project_id) || t('shell.search.templateFallback', { id: e.id }) }}</span>
-        </div>
-        <div v-if="result.logs.length" class="gs-group">{{ t('shell.search.groupLogs') }}</div>
-        <div
-          v-for="(l, i) in result.logs"
-          :id="itemId(offsetOf('logs', i))"
-          :key="'l' + l.id"
-          class="gs-item"
-          role="option"
-          :aria-selected="activeIdx === offsetOf('logs', i)"
-          :class="{ 'is-active': activeIdx === offsetOf('logs', i) }"
-          @mousedown.prevent="goLog(l)"
-          @mouseenter="activeIdx = offsetOf('logs', i)"
-        >
-          <span class="gs-name">#{{ l.id }}</span>
-          <span class="gs-sub">{{ apiLogSub(l) }}</span>
-        </div>
-      </template>
-    </div>
+    <Teleport to="body">
+      <div
+        v-if="showResults && searched"
+        id="gs-listbox"
+        class="gs-panel"
+        role="listbox"
+        :style="panelStyle"
+        :aria-label="t('shell.search.ariaResults', { n: flat.length })"
+      >
+        <div v-if="!hasAny" class="gs-empty">{{ t('shell.search.empty') }}</div>
+        <template v-if="result">
+          <div v-if="result.projects.length" class="gs-group">{{ t('shell.search.groupProjects') }}</div>
+          <div
+            v-for="(p, i) in result.projects"
+            :id="itemId(offsetOf('projects', i))"
+            :key="'p' + p.id"
+            class="gs-item"
+            role="option"
+            :aria-selected="activeIdx === offsetOf('projects', i)"
+            :class="{ 'is-active': activeIdx === offsetOf('projects', i) }"
+            @mousedown.prevent="goProject(p.id)"
+            @mouseenter="activeIdx = offsetOf('projects', i)"
+          >
+            <div class="gs-item-top">
+              <span class="gs-name" :title="p.name">{{ p.name }}</span>
+              <span class="gs-id" :title="p.id">#{{ shortId(p.id) }}</span>
+            </div>
+            <span class="gs-sub" :title="p.code">{{ p.code }}</span>
+          </div>
+          <div v-if="result.apis.length" class="gs-group">{{ t('shell.search.groupApis') }}</div>
+          <div
+            v-for="(a, i) in result.apis"
+            :id="itemId(offsetOf('apis', i))"
+            :key="'a' + a.id"
+            class="gs-item"
+            role="option"
+            :aria-selected="activeIdx === offsetOf('apis', i)"
+            :class="{ 'is-active': activeIdx === offsetOf('apis', i) }"
+            @mousedown.prevent="goApi(a)"
+            @mouseenter="activeIdx = offsetOf('apis', i)"
+          >
+            <div class="gs-item-top">
+              <span class="gs-method">{{ a.method }}</span>
+              <span class="gs-name" :title="a.name || a.path">{{ a.name || a.path }}</span>
+              <span class="gs-id" :title="a.id">#{{ shortId(a.id) }}</span>
+            </div>
+            <span :title="apiSub(a)" class="gs-sub">{{ apiSub(a) }}</span>
+          </div>
+          <div v-if="result.examples.length" class="gs-group">{{ t('shell.search.groupExamples') }}</div>
+          <div
+            v-for="(e, i) in result.examples"
+            :id="itemId(offsetOf('examples', i))"
+            :key="'e' + e.id"
+            class="gs-item"
+            role="option"
+            :aria-selected="activeIdx === offsetOf('examples', i)"
+            :class="{ 'is-active': activeIdx === offsetOf('examples', i) }"
+            @mousedown.prevent="goExample(e)"
+            @mouseenter="activeIdx = offsetOf('examples', i)"
+          >
+            <div class="gs-item-top">
+              <span class="gs-name" :title="e.name">{{ e.name }}</span>
+              <span class="gs-id" :title="e.id">#{{ shortId(e.id) }}</span>
+            </div>
+            <span class="gs-sub" :title="projName(e.project_id) || e.id">{{ projName(e.project_id) || t('shell.search.templateFallback', { id: shortId(e.id) }) }}</span>
+          </div>
+          <div v-if="result.logs.length" class="gs-group">{{ t('shell.search.groupLogs') }}</div>
+          <div
+            v-for="(l, i) in result.logs"
+            :id="itemId(offsetOf('logs', i))"
+            :key="'l' + l.id"
+            class="gs-item"
+            role="option"
+            :aria-selected="activeIdx === offsetOf('logs', i)"
+            :class="{ 'is-active': activeIdx === offsetOf('logs', i) }"
+            @mousedown.prevent="goLog(l)"
+            @mouseenter="activeIdx = offsetOf('logs', i)"
+          >
+            <div class="gs-item-top">
+              <span class="gs-name" :title="l.id">#{{ shortId(l.id) }}</span>
+            </div>
+            <span class="gs-sub" :title="apiLogSub(l)">{{ apiLogSub(l) }}</span>
+          </div>
+        </template>
+      </div>
+    </Teleport>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Search } from '@/components/icons'
 
 import { globalSearch, type GlobalSearchResult } from '@/api/search'
+import { shortId } from '@/utils/shortId'
 
 defineProps<{ collapsed: boolean }>()
 
@@ -124,16 +139,55 @@ const router = useRouter()
 /** 全站常驻控件：placeholder / 分组标题 / 空态 / 结果条数的 aria-label 都必须
  *  按当前语言取。ARIA 尤其容易漏 —— 它不进视觉回归，只有读屏用户会遇到。 */
 const { t } = useI18n()
+const wrapRef = ref<HTMLElement | null>(null)
 const keyword = ref('')
 const result = ref<GlobalSearchResult | null>(null)
 const searched = ref(false)
 const showResults = ref(false)
 /** 键盘/鼠标高亮的下标，指向 `flat` 里的位置；-1 = 无高亮。 */
 const activeIdx = ref(-1)
+const panelStyle = ref<Record<string, string>>({})
 let timer: ReturnType<typeof setTimeout> | null = null
 let hideTimer: ReturnType<typeof setTimeout> | null = null
 let searchController: AbortController | null = null
 let searchSeq = 0
+
+function updatePanelPos() {
+  const el = wrapRef.value
+  if (!el || typeof window === 'undefined') return
+  const rect = el.getBoundingClientRect()
+  const vw = window.innerWidth
+  const width = Math.min(360, Math.max(rect.width - 16, 320), vw - 16)
+  const left = Math.max(8, Math.min(rect.left + 8, vw - width - 8))
+  const top = Math.max(8, rect.bottom + 2)
+  panelStyle.value = {
+    position: 'fixed',
+    top: `${Math.round(top)}px`,
+    left: `${Math.round(left)}px`,
+    width: `${Math.round(width)}px`,
+    maxHeight: `${Math.max(200, Math.min(420, window.innerHeight - top - 16))}px`,
+  }
+}
+
+function onFocus() {
+  if (hasAny.value) {
+    updatePanelPos()
+    showResults.value = true
+  }
+}
+
+function onWindowReposition() {
+  if (showResults.value && searched.value) {
+    updatePanelPos()
+  }
+}
+
+onMounted(() => {
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', onWindowReposition, { passive: true })
+    window.addEventListener('scroll', onWindowReposition, { passive: true, capture: true })
+  }
+})
 
 const hasAny = computed(() => {
   const r = result.value
@@ -167,27 +221,19 @@ const activeId = computed(() => {
  *  ⚠️ 不能只查 `projects`：它只含**名字本身命中**关键词的项目，
  *  搜 `/order` 命中 10 个接口时 projects 是空数组 —— 那样每行都只剩裸 id，
  *  用户仍然不知道这条属于哪个项目（P0 #1 就白修了）。 */
-const projName = (id: number | null | undefined): string => {
+const projName = (id: string | null | undefined): string => {
   if (id == null) return ''
   const r = result.value
   if (!r) return ''
-  return r.project_names?.[String(id)] ?? r.projects.find((p) => p.id === id)?.name ?? `#${id}`
+  return r.project_names?.[String(id)] ?? r.projects.find((p) => p.id === id)?.name ?? `#${shortId(id)}`
 }
 
-/** 接口行的副标题：`所属项目 · path`。
- *  project_id 为 null/undefined 时（后端允许的孤儿接口）只显示 path，
- *  不留前导的 "· " —— 那是个只有分隔符没有内容的残行。 */
-const apiSub = (a: { project_id: number | null; path: string }): string => {
+const apiSub = (a: { project_id: string | null; path: string }): string => {
   const p = projName(a.project_id)
   return p ? `${p} · ${a.path}` : a.path
 }
 
-/** 日志行副标题：`{项目名} · {path} · {status}`。
- *  与 apiSub 同一个判据 —— 看**项目名**是否非空，不是看 project_id。
- *  project_id 非空但项目名为空串时（DB nullable=False 但历史数据/手工 SQL
- *  可能写入空串，代码路径上所有写入点都有 `or code` 兜底，所以当前不可达），
- *  判 project_id 会拼出前导孤点「 · /o · 200」。 */
-const apiLogSub = (l: { project_id: number | null; path: string; status: number }): string => {
+const apiLogSub = (l: { project_id: string | null; path: string; status: number }): string => {
   const p = projName(l.project_id)
   return `${p ? p + ' · ' : ''}${l.path} · ${l.status}`
 }
@@ -234,6 +280,7 @@ async function doSearch() {
     if (seq !== searchSeq || ac.signal.aborted) return
     result.value = data
     searched.value = true
+    updatePanelPos()
     showResults.value = true
     activeIdx.value = -1
   } catch {
@@ -254,6 +301,10 @@ onBeforeUnmount(() => {
   if (hideTimer) clearTimeout(hideTimer)
   searchController?.abort()
   searchController = null
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', onWindowReposition)
+    window.removeEventListener('scroll', onWindowReposition, { capture: true })
+  }
 })
 
 function closePanel() {
@@ -265,7 +316,10 @@ function closePanel() {
 function move(delta: number) {
   const n = flat.value.length
   if (!n) return
-  if (!showResults.value) showResults.value = true
+  if (!showResults.value) {
+    updatePanelPos()
+    showResults.value = true
+  }
   const next = activeIdx.value + delta
   activeIdx.value = Math.max(0, Math.min(n - 1, next))
   const el = document.getElementById(itemId(activeIdx.value))
@@ -276,23 +330,24 @@ function move(delta: number) {
 function onEnter() {
   const cur = flat.value[activeIdx.value]
   if (!cur) return
-  if (cur.kind === 'project') goProject((cur.data as { id: number }).id)
-  else if (cur.kind === 'api') goApi(cur.data as { id: number; project_id: number })
-  else if (cur.kind === 'example') goExample(cur.data as { id: number; api_id: number; project_id: number | null })
-  else goLog(cur.data as { id: number; project_id: number | null })
+  if (cur.kind === 'project') goProject((cur.data as { id: string }).id)
+  else if (cur.kind === 'api') goApi(cur.data as { id: string; project_id: string })
+  else if (cur.kind === 'example') goExample(cur.data as { id: string; api_id: string; project_id: string | null })
+  else goLog(cur.data as { id: string; project_id: string | null })
 }
 
-function goProject(id: number) {
+function goProject(id: string) {
   showResults.value = false
   router.push({ name: 'project-settings', params: { id } })
 }
 
-async function goApi(a: { id: number; project_id: number }) {
+async function goApi(a: { id: string; project_id: string | null }) {
   showResults.value = false
+  if (!a.project_id) return
   router.push({ name: 'workbench-api', params: { id: a.project_id, apiId: a.id } })
 }
 
-async function goExample(e: { id: number; api_id: number; project_id: number | null }) {
+async function goExample(e: { id: string; api_id: string; project_id: string | null }) {
   showResults.value = false
   if (!e.project_id) return
   router.push({
@@ -302,7 +357,7 @@ async function goExample(e: { id: number; api_id: number; project_id: number | n
   })
 }
 
-function goLog(l: { id: number; project_id: number | null }) {
+function goLog(l: { id: string; project_id: string | null }) {
   showResults.value = false
   if (!l.project_id) return
   router.push({ name: 'workbench-logs', params: { id: l.project_id } })
@@ -315,39 +370,45 @@ function goLog(l: { id: number; project_id: number | null }) {
   padding: 8px 12px 4px;
 }
 .gs-panel {
-  position: absolute;
-  top: 100%;
-  left: 8px;
-  right: 8px;
-  z-index: 50;
+  position: fixed;
+  z-index: 2050;
   max-height: 420px;
   overflow-y: auto;
+  overflow-x: hidden;
   background: var(--mp-color-bg-card);
   border: 1px solid var(--mp-color-border);
   border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
   padding: 6px;
 }
 .gs-empty {
   padding: 12px;
   font-size: 12px;
-  color: #909399;
+  color: var(--mp-color-text-secondary);
   text-align: center;
 }
 .gs-group {
   font-size: 11px;
   font-weight: 600;
-  color: #909399;
+  color: var(--mp-color-text-secondary);
   padding: 6px 8px 2px;
 }
 .gs-item {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
   padding: 6px 8px;
   border-radius: 6px;
   cursor: pointer;
   font-size: 13px;
+  min-width: 0;
+}
+.gs-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 .gs-item:hover {
   background: var(--mp-color-bg-soft);
@@ -368,14 +429,31 @@ function goLog(l: { id: number; project_id: number | null }) {
   flex-shrink: 0;
 }
 .gs-name {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--mp-color-text-primary);
+}
+.gs-id {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--mp-color-text-secondary);
+  background: var(--mp-color-bg-soft);
+  padding: 0 5px;
+  border-radius: 3px;
+  line-height: 16px;
 }
 .gs-sub {
-  margin-left: auto;
+  display: block;
+  width: 100%;
   font-size: 11px;
-  color: #909399;
-  flex-shrink: 0;
+  color: var(--mp-color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

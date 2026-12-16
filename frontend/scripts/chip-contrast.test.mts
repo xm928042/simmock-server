@@ -63,6 +63,11 @@ const CHIP_TOKENS: Array<[string, string]> = [
   ['--mp-chip-template', '匹配 chip 路径参数'],
   ['--mp-chip-contains', '匹配 chip 包含'],
   ['--mp-chip-regex', '匹配 chip 正则'],
+  ['--mp-chip-proto-http', '协议徽标 HTTP'],
+  ['--mp-chip-proto-graphql', '协议徽标 GraphQL'],
+  ['--mp-chip-proto-sse', '协议徽标 SSE'],
+  ['--mp-chip-proto-ws', '协议徽标 WebSocket'],
+  ['--mp-chip-proto-grpc', '协议徽标 gRPC'],
   ['--mp-on-soft-info', '浅蓝底上的 ID 标（#ecf5ff）'],
 ]
 /* 捕获整条 `--name: value;`（含前导 --，查表键名要对得上）。
@@ -198,14 +203,14 @@ console.log('\n== 5) 搜索结果显示所属项目名走 project_names，不靠
   const api = read('src/api/search.ts')
   yes(/project_names/.test(api), 'search.ts 的 GlobalSearchResult 声明了 project_names')
   yes(/project_names\?\.[^)]*/.test(gs), 'GlobalSearch 读 project_names（不是只查 projects）')
-  yes(/#\$\{id\}/.test(gs) || /`#\$\{id\}`/.test(gs), 'projName 仍有 #id 兜底（project_names 缺失时不显示空串）')
+  yes(/#\$\{(?:shortId\()?id/.test(gs) || /`#\$\{(?:shortId\()?id/.test(gs), 'projName 仍有 #id 兜底（project_names 缺失时不显示空串）')
   /* 接口行必须走 apiSub()：project_id 为 null 时直接拼「项目名 · path」会留下前导孤点。
      ⚠️ 判据写成「模板里出现 apiSub(a)」，**不要**写成否定式正则去匹配那串拼接原文 ——
      第一版那么写，变异验证时把模板改回直接拼，断言依然全绿（正则里的 `·`
      转义后匹配不上）。否定式判据在目标消失时会永真，踩过两次了。 */
   yes(/class="gs-sub">\{\{ apiSub\(a\) \}\}/.test(gs),
      '接口行调用 apiSub(a)（project_id 为空时只显示 path，不留前导孤点）')
-  yes(/const apiSub = \(a: \{ project_id: number \| null; path: string \}\): string/.test(gs),
+  yes(/const apiSub = \(a: \{ project_id: string \| null; path: string \}\): string/.test(gs),
      'apiSub() 的签名显式接受 project_id 可为 null')
   /* 下面四条钉 projName 回退链的**形状**。都是 2026-10-28 用 7 条边界数据实测过的
      （/tmp/probe-projname.mjs），每一条对应一个具体的坏渲染：
@@ -238,10 +243,10 @@ console.log('\n== 5) 搜索结果显示所属项目名走 project_names，不靠
      中文渲染与原先逐字一致（`模板 #7`）。字面量被替换成 `t(...)` 调用，
      正则随之更新 —— **仍钉整行形状**，不放宽成「只要出现 projName」：
      放宽后把判据改回 project_id 三元也照样命中（否定式/宽松判据的永真陷阱）。 */
-  yes(/\{\{ projName\(e\.project_id\) \|\| t\('shell\.search\.templateFallback', \{ id: e\.id \}\) \}\}/.test(gs),
+  yes(/\{\{ projName\(e\.project_id\) \|\| t\('shell\.search\.templateFallback', \{ id: shortId\(e\.id\) \}\) \}\}/.test(gs),
      '模板行判的是项目名（projName(...) || 兜底），不是 project_id')
   yes(/\{\{ apiLogSub\(l\) \}\}/.test(gs), '日志行走 apiLogSub()（与 apiSub 同构）')
-  yes(/const apiLogSub = \(l: \{ project_id: number \| null; path: string; status: number \}\): string/.test(gs),
+  yes(/const apiLogSub = \(l: \{ project_id: string \| null; path: string; status: number \}\): string/.test(gs),
      'apiLogSub() 签名显式接受 project_id 可为 null')
   yes(/return `\$\{p \? p \+ ' · ' : ''\}\$\{l\.path\} · \$\{l\.status\}`/.test(gs),
      'apiLogSub 用三元：无项目名时不留下前导孤点')

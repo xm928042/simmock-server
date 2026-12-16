@@ -50,14 +50,14 @@ import preferences from './en/preferences.ts'
 import tryRequestCard from './en/tryRequestCard.ts'
 import notFound from './en/notFound.ts'
 import varSource from './en/varSource.ts'
+import protocol from './en/protocol.ts'
 
 import aiAssistant from './en/aiAssistant.ts'
-import teamConsole from './en/teamConsole.ts'
-import aiWorkflow from './en/aiWorkflow.ts'
 
 const en: MessageSchema = {
   notFound,
   varSource,
+  protocol,
   common,
   auth,
   shell,
@@ -102,8 +102,6 @@ const en: MessageSchema = {
   preferences,
   tryRequestCard,
   aiAssistant,
-  teamConsole,
-  aiWorkflow,
 }
 
 export default en

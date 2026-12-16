@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use http::header::{ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
@@ -22,13 +22,16 @@ use crate::error::ServerError;
 use crate::gateway::{self, BoxBody};
 use crate::routers::{
     ai_actions, ai_assistant, ai_configs, ai_workflows, apis, assets, audit, auth, bank,
-    directories, environments, examples, health, load_plans, load_reports, logs, members, presets,
-    projects, scenarios, settings, sync, tokens, users, RequestContext,
+    comments, directories, environments, examples, health, logs, members, port, presets, projects,
+    search, settings, sync, template, tokens, users, RequestContext,
 };
 use crate::state::AppState;
 
 /// Hard ceiling for incoming JSON request bodies (1 MiB).
 pub const MAX_JSON_BODY_BYTES: usize = 1_048_576;
+
+/// Hard ceiling for user avatar uploads (`POST /api/auth/me/avatar`, 2 MiB).
+pub const MAX_AVATAR_BODY_BYTES: usize = 2_097_152;
 
 /// Hard ceiling for content-addressed asset blob uploads (`PUT .../assets/blobs/{sha256}`, 32 MiB).
 pub const MAX_BLOB_BODY_BYTES: usize = 33_554_432;
@@ -93,38 +96,51 @@ pub fn resolve_request_id(headers: &HeaderMap) -> String {
     Uuid::new_v4().to_string()
 }
 
-fn parse_ip_candidate(raw: &str) -> Option<String> {
+fn parse_ip_candidate(raw: &str) -> Option<IpAddr> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
         return None;
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Some(ip.to_string());
+        return Some(ip);
     }
     if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-        return Some(sock.ip().to_string());
+        return Some(sock.ip());
     }
     if let Some(bracketed) = trimmed.strip_prefix('[') {
         if let Some((inside, _rest)) = bracketed.split_once(']') {
             if let Ok(ip) = inside.parse::<IpAddr>() {
-                return Some(ip.to_string());
+                return Some(ip);
             }
         }
     }
     None
 }
 
-/// Safely extracts a validated client IP from `Forwarded`, `X-Forwarded-For`, or connection peer address.
+/// Safely extracts client IP, honoring proxy headers ONLY when `peer_addr` belongs to `trusted_proxies`.
 #[must_use]
-pub fn extract_client_ip(headers: &HeaderMap, peer_addr: Option<SocketAddr>) -> Option<String> {
+pub fn extract_client_ip(
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+    trusted_proxies: &[simmock_template::IpCidr],
+) -> Option<String> {
+    let peer_ip = peer_addr.map(|addr| addr.ip())?;
+    let is_trusted_peer = !trusted_proxies.is_empty()
+        && trusted_proxies.iter().any(|cidr| cidr.contains(peer_ip));
+    if !is_trusted_peer {
+        return Some(peer_ip.to_string());
+    }
+
     if let Some(forwarded) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
-        for entry in forwarded.split(',') {
+        for entry in forwarded.split(',').rev() {
             for param in entry.split(';') {
                 let param = param.trim();
                 if let Some((k, v)) = param.split_once('=') {
                     if k.trim().eq_ignore_ascii_case("for") {
                         if let Some(ip) = parse_ip_candidate(v) {
-                            return Some(ip);
+                            if !trusted_proxies.iter().any(|cidr| cidr.contains(ip)) {
+                                return Some(ip.to_string());
+                            }
                         }
                     }
                 }
@@ -133,14 +149,24 @@ pub fn extract_client_ip(headers: &HeaderMap, peer_addr: Option<SocketAddr>) -> 
     }
 
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next() {
-            if let Some(ip) = parse_ip_candidate(first) {
-                return Some(ip);
+        for candidate in xff.split(',').rev() {
+            if let Some(ip) = parse_ip_candidate(candidate) {
+                if !trusted_proxies.iter().any(|cidr| cidr.contains(ip)) {
+                    return Some(ip.to_string());
+                }
             }
         }
     }
 
-    peer_addr.map(|addr| addr.ip().to_string())
+    if let Some(x_real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        if let Some(ip) = parse_ip_candidate(x_real) {
+            if !trusted_proxies.iter().any(|cidr| cidr.contains(ip)) {
+                return Some(ip.to_string());
+            }
+        }
+    }
+
+    Some(peer_ip.to_string())
 }
 
 fn is_versioned_api_path(path: &str) -> bool {
@@ -196,8 +222,10 @@ fn decode_path_segments(raw_path: &str) -> Result<Vec<String>, ServerError> {
 fn max_body_bytes_for_request(method: &Method, raw_path: &str) -> usize {
     if let Ok(segments) = decode_path_segments(raw_path) {
         let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
-        if *method == Method::PUT
-            && matches!(refs.as_slice(), ["api", "projects", _, "assets", "blobs", _])
+        if (*method == Method::PUT
+            && matches!(refs.as_slice(), ["api", "projects", _, "assets", "blobs", _]))
+            || (*method == Method::POST
+                && matches!(refs.as_slice(), ["api", "projects", _, "assets", "upload"]))
         {
             return MAX_BLOB_BODY_BYTES;
         }
@@ -206,8 +234,54 @@ fn max_body_bytes_for_request(method: &Method, raw_path: &str) -> usize {
         {
             return MAX_AI_IMAGE_BYTES;
         }
+        if *method == Method::POST && matches!(refs.as_slice(), ["api", "auth", "me", "avatar"]) {
+            return MAX_AVATAR_BODY_BYTES;
+        }
+        if *method == Method::POST
+            && matches!(
+                refs.as_slice(),
+                ["api", "projects", _, "comments", _, "images"]
+            )
+        {
+            return comments::MAX_COMMENT_IMAGE_BYTES;
+        }
     }
     MAX_JSON_BODY_BYTES
+}
+
+async fn precheck_jwt_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), ServerError> {
+    let principal =
+        crate::auth::authenticate_request(&state.pool, &state.config.jwt_secret, headers).await?;
+    let _user = principal.require_user()?;
+    Ok(())
+}
+
+async fn precheck_comment_image_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    raw_path: &str,
+) -> Result<(), ServerError> {
+    let segments = decode_path_segments(raw_path)?;
+    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let ["api", "projects", project_ref, "comments", comment_id_raw, "images"] = refs.as_slice()
+    else {
+        return Ok(());
+    };
+    crate::routers::parse_uuid_param(comment_id_raw, "评论 ID", "comment_id")?;
+    let principal =
+        crate::auth::authenticate_request(&state.pool, &state.config.jwt_secret, headers).await?;
+    let project = crate::auth::resolve_project(&state.pool, project_ref).await?;
+    let _access = crate::auth::authorize_project_access(
+        &state.pool,
+        &principal,
+        &project,
+        crate::auth::ProjectRole::Member,
+    )
+    .await?;
+    Ok(())
 }
 
 async fn precheck_blob_upload(
@@ -217,10 +291,14 @@ async fn precheck_blob_upload(
 ) -> Result<(), ServerError> {
     let segments = decode_path_segments(raw_path)?;
     let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
-    let ["api", "projects", project_ref, "assets", "blobs", sha256_raw] = refs.as_slice() else {
-        return Ok(());
+    let project_ref = match refs.as_slice() {
+        ["api", "projects", project_ref, "assets", "blobs", sha256_raw] => {
+            assets::validate_sha256_hex(sha256_raw)?;
+            *project_ref
+        }
+        ["api", "projects", project_ref, "assets", "upload"] => *project_ref,
+        _ => return Ok(()),
     };
-    assets::validate_sha256_hex(sha256_raw)?;
     let principal =
         crate::auth::authenticate_request(&state.pool, &state.config.jwt_secret, headers).await?;
     let project = crate::auth::resolve_project(&state.pool, project_ref).await?;
@@ -280,7 +358,7 @@ impl SimMockHttpService {
     ) -> Response<Full<Bytes>> {
         let started_at = Instant::now();
         let request_id = resolve_request_id(&parts.headers);
-        let client_ip = extract_client_ip(&parts.headers, peer_addr);
+        let client_ip = extract_client_ip(&parts.headers, peer_addr, &state.config.trusted_proxies);
         let method = parts.method;
         let raw_path = parts.uri.path().to_string();
         let query_raw = parts.uri.query().unwrap_or_default().to_string();
@@ -302,7 +380,28 @@ impl SimMockHttpService {
             body: body_bytes,
         };
 
-        let mut resp = route_request(&ctx, &method, &raw_path).await;
+        let timeout_secs = if raw_path.starts_with("/api/ai/") {
+            200
+        } else {
+            60
+        };
+        let mut resp = match tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            route_request(&ctx, &method, &raw_path),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(_) => error_response_with_request_id(
+                ServerError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "server.request_timeout",
+                    format!("请求处理超时（超过 {timeout_secs} 秒）"),
+                    format!("Request processing timed out after {timeout_secs}s"),
+                ),
+                &request_id,
+            ),
+        };
         attach_request_id_header(&mut resp, &request_id);
 
         let latency_ms = started_at.elapsed().as_millis();
@@ -345,6 +444,16 @@ impl Service<Request<Full<Bytes>>> for SimMockHttpService {
                 }
             } else if max_body_bytes == MAX_AI_IMAGE_BYTES {
                 if let Err(err) = ai_assistant::precheck_ai_image_upload_guard(&state, &parts.headers).await {
+                    return Ok(error_response_with_request_id(err, &request_id));
+                }
+            } else if max_body_bytes == MAX_AVATAR_BODY_BYTES {
+                if let Err(err) = precheck_jwt_upload(&state, &parts.headers).await {
+                    return Ok(error_response_with_request_id(err, &request_id));
+                }
+            } else if max_body_bytes == comments::MAX_COMMENT_IMAGE_BYTES {
+                if let Err(err) =
+                    precheck_comment_image_upload(&state, &parts.headers, parts.uri.path()).await
+                {
                     return Ok(error_response_with_request_id(err, &request_id));
                 }
             }
@@ -412,6 +521,16 @@ pub async fn handle_incoming_request(
         }
     } else if max_body_bytes == MAX_AI_IMAGE_BYTES {
         if let Err(err) = ai_assistant::precheck_ai_image_upload_guard(&state, req.headers()).await {
+            return Ok(error_response_with_request_id(err, &request_id).map(|b| b.boxed()));
+        }
+    } else if max_body_bytes == MAX_AVATAR_BODY_BYTES {
+        if let Err(err) = precheck_jwt_upload(&state, req.headers()).await {
+            return Ok(error_response_with_request_id(err, &request_id).map(|b| b.boxed()));
+        }
+    } else if max_body_bytes == comments::MAX_COMMENT_IMAGE_BYTES {
+        if let Err(err) =
+            precheck_comment_image_upload(&state, req.headers(), req.uri().path()).await
+        {
             return Ok(error_response_with_request_id(err, &request_id).map(|b| b.boxed()));
         }
     }
@@ -565,20 +684,70 @@ async fn route_request(
         },
         ["api", "auth", "me"] => match *method {
             Method::GET => auth::me(ctx).await,
-            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+            Method::PATCH => auth::patch_me(ctx).await,
+            _ => return method_not_allowed_response(method, "GET, PATCH", &ctx.request_id),
+        },
+        ["api", "auth", "me", "avatar"] => match *method {
+            Method::POST => auth::upload_my_avatar(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "auth", "change-password"] => match *method {
             Method::POST => auth::change_password(ctx).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "search"] => match *method {
+            Method::GET => search::global_search(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "template", "preview"] => match *method {
+            Method::POST => template::preview(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "template", "validate"] => match *method {
+            Method::POST => template::validate(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "template", "json-duplicates"] => match *method {
+            Method::POST => template::json_duplicates(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "template", "try"] => match *method {
+            Method::POST => template::try_expression(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "template", "resolve-vars"] => match *method {
+            Method::POST => template::resolve_vars(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "template", "faker", "locales"] => match *method {
+            Method::GET => template::faker_locales(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "template", "functions"] => match *method {
+            Method::GET => template::functions(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "template", "manual"] => match *method {
+            Method::GET => template::manual(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "users"] => match *method {
             Method::GET => users::list_users(ctx).await,
             Method::POST => users::create_user(ctx).await,
             _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
         },
+        ["api", "users", "search"] => match *method {
+            Method::GET => users::search_users(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
         ["api", "users", user_id] => match *method {
             Method::PATCH => users::patch_user(ctx, user_id).await,
-            _ => return method_not_allowed_response(method, "PATCH", &ctx.request_id),
+            Method::DELETE => users::delete_user(ctx, user_id).await,
+            _ => return method_not_allowed_response(method, "PATCH, DELETE", &ctx.request_id),
+        },
+        ["api", "users", user_id, "avatar"] => match *method {
+            Method::GET => auth::get_user_avatar(ctx, user_id).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "projects"] => match *method {
             Method::GET => projects::list_projects(ctx).await,
@@ -631,6 +800,10 @@ async fn route_request(
             Method::DELETE => apis::delete_api(ctx, project_ref, api_id).await,
             _ => return method_not_allowed_response(method, "GET, PATCH, DELETE", &ctx.request_id),
         },
+        ["api", "projects", project_ref, "apis", api_id, "example-hits"] => match *method {
+            Method::GET => examples::get_example_hits(ctx, project_ref, api_id).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
         ["api", "projects", project_ref, "apis", api_id, "examples"] => match *method {
             Method::GET => examples::list_examples(ctx, project_ref, api_id).await,
             Method::POST => examples::create_example(ctx, project_ref, api_id).await,
@@ -642,6 +815,12 @@ async fn route_request(
             Method::DELETE => examples::delete_example(ctx, project_ref, api_id, example_id).await,
             _ => return method_not_allowed_response(method, "GET, PATCH, DELETE", &ctx.request_id),
         },
+        ["api", "projects", project_ref, "apis", api_id, "examples", example_id, "match-test"] => {
+            match *method {
+                Method::POST => examples::match_test(ctx, project_ref, api_id, example_id).await,
+                _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+            }
+        }
         ["api", "projects", project_ref, "apis", api_id, "examples", example_id, "versions"] => {
             match *method {
                 Method::GET => {
@@ -665,10 +844,18 @@ async fn route_request(
                 _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
             }
         }
+        ["api", "projects", project_ref, "examples", example_id, "image"] => match *method {
+            Method::GET => examples::get_example_image(ctx, project_ref, example_id).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
         ["api", "projects", project_ref, "assets"] => match *method {
             Method::GET => assets::list_assets(ctx, project_ref).await,
             Method::POST => assets::create_asset(ctx, project_ref).await,
             _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "assets", "upload"] => match *method {
+            Method::POST => assets::upload_asset(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "projects", project_ref, "assets", asset_id] => match *method {
             Method::GET => assets::get_asset(ctx, project_ref, asset_id).await,
@@ -706,22 +893,75 @@ async fn route_request(
             Method::POST => sync::sync_push(ctx, project_ref).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
+        ["api", "projects", project_ref, "import-openapi"] => match *method {
+            Method::POST => port::import_openapi(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "comments"] => match *method {
+            Method::GET => comments::list_comments(ctx, project_ref).await,
+            Method::POST => comments::create_comment(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "comments", comment_id] => match *method {
+            Method::DELETE => comments::delete_comment(ctx, project_ref, comment_id).await,
+            _ => return method_not_allowed_response(method, "DELETE", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "comments", comment_id, "images"] => match *method {
+            Method::POST => comments::upload_comment_image(ctx, project_ref, comment_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "comment-images", image_id] => match *method {
+            Method::GET => comments::get_comment_image(ctx, project_ref, image_id).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
         ["api", "projects", project_ref, "logs"] => match *method {
             Method::GET => logs::list_logs(ctx, project_ref).await,
             Method::DELETE => logs::clear_logs(ctx, project_ref).await,
             _ => return method_not_allowed_response(method, "GET, DELETE", &ctx.request_id),
         },
+        ["api", "projects", project_ref, "logs", "stats"] => match *method {
+            Method::GET => logs::get_log_stats(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "logs", "cleanup"] => match *method {
+            Method::POST => logs::cleanup_project_logs(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
         ["api", "projects", project_ref, "logs", log_id] => match *method {
             Method::GET => logs::get_log(ctx, project_ref, log_id).await,
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "logs", log_id, "to-example"] => match *method {
+            Method::POST => logs::log_to_example(ctx, project_ref, log_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "audit-logs"] => match *method {
             Method::GET => audit::list_global_audit_logs(ctx).await,
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
+        ["api", "audit-logs", "expired"] => match *method {
+            Method::DELETE => audit::delete_expired_audit_logs(ctx).await,
+            _ => return method_not_allowed_response(method, "DELETE", &ctx.request_id),
+        },
+        ["api", "audit-logs", audit_id] => match *method {
+            Method::GET => audit::get_global_audit_log(ctx, audit_id).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "audit-logs", audit_id, "restore"] => match *method {
+            Method::POST => audit::restore_global_audit_log(ctx, audit_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
         ["api", "projects", project_ref, "audit-logs"] => match *method {
             Method::GET => audit::list_project_audit_logs(ctx, project_ref).await,
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "audit-logs", audit_id] => match *method {
+            Method::GET => audit::get_project_audit_log(ctx, project_ref, audit_id).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "audit-logs", audit_id, "restore"] => match *method {
+            Method::POST => audit::restore_project_audit_log(ctx, project_ref, audit_id).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "system", "settings"] => match *method {
             Method::GET => settings::list_settings(ctx).await,
@@ -730,6 +970,11 @@ async fn route_request(
         ["api", "system", "settings", key] => match *method {
             Method::PUT => settings::put_setting(ctx, key).await,
             _ => return method_not_allowed_response(method, "PUT", &ctx.request_id),
+        },
+        ["api", "admin", "storage-credentials"] => match *method {
+            Method::GET => settings::get_storage_credentials(ctx).await,
+            Method::PUT => settings::put_storage_credentials(ctx).await,
+            _ => return method_not_allowed_response(method, "GET, PUT", &ctx.request_id),
         },
         ["api", "datasource-presets"] => match *method {
             Method::GET => presets::list_presets(ctx).await,
@@ -803,10 +1048,18 @@ async fn route_request(
             Method::DELETE => bank::delete_bank_variable(ctx, project_ref, var_id).await,
             _ => return method_not_allowed_response(method, "PATCH, DELETE", &ctx.request_id),
         },
+        ["api", "projects", project_ref, "bank-jsonpath-test"] => match *method {
+            Method::POST => bank::test_jsonpath(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
         ["api", "projects", project_ref, "bank-operations"] => match *method {
             Method::GET => bank::list_bank_operations(ctx, project_ref).await,
             Method::POST => bank::create_bank_operation(ctx, project_ref).await,
             _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "bank-operations", "preview"] => match *method {
+            Method::POST => bank::preview_bank_operation(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "projects", project_ref, "bank-operations", op_id] => match *method {
             Method::GET => bank::get_bank_operation(ctx, project_ref, op_id).await,
@@ -823,54 +1076,6 @@ async fn route_request(
         ["api", "projects", project_ref, "bank-operations", op_id, "execute"] => match *method {
             Method::POST => bank::execute_bank_operation(ctx, project_ref, op_id).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
-        },
-        ["api", "projects", project_ref, "scenarios"] => match *method {
-            Method::GET => scenarios::list_scenarios(ctx, project_ref).await,
-            Method::POST => scenarios::create_scenario(ctx, project_ref).await,
-            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
-        },
-        ["api", "projects", project_ref, "scenarios", scenario_id] => match *method {
-            Method::GET => scenarios::get_scenario(ctx, project_ref, scenario_id).await,
-            Method::PATCH => scenarios::patch_scenario(ctx, project_ref, scenario_id).await,
-            Method::DELETE => scenarios::delete_scenario(ctx, project_ref, scenario_id).await,
-            _ => {
-                return method_not_allowed_response(
-                    method,
-                    "GET, PATCH, DELETE",
-                    &ctx.request_id,
-                )
-            }
-        },
-        ["api", "projects", project_ref, "load-plans"] => match *method {
-            Method::GET => load_plans::list_load_plans(ctx, project_ref).await,
-            Method::POST => load_plans::create_load_plan(ctx, project_ref).await,
-            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
-        },
-        ["api", "projects", project_ref, "load-plans", plan_id] => match *method {
-            Method::GET => load_plans::get_load_plan(ctx, project_ref, plan_id).await,
-            Method::PATCH => load_plans::patch_load_plan(ctx, project_ref, plan_id).await,
-            Method::DELETE => load_plans::delete_load_plan(ctx, project_ref, plan_id).await,
-            _ => {
-                return method_not_allowed_response(
-                    method,
-                    "GET, PATCH, DELETE",
-                    &ctx.request_id,
-                )
-            }
-        },
-        ["api", "projects", project_ref, "load-reports"] => match *method {
-            Method::GET => load_reports::list_load_reports(ctx, project_ref).await,
-            Method::POST => load_reports::create_load_report(ctx, project_ref).await,
-            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
-        },
-        ["api", "projects", project_ref, "load-reports", "trends"] => match *method {
-            Method::GET => load_reports::get_load_report_trends(ctx, project_ref).await,
-            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
-        },
-        ["api", "projects", project_ref, "load-reports", report_id] => match *method {
-            Method::GET => load_reports::get_load_report(ctx, project_ref, report_id).await,
-            Method::DELETE => load_reports::delete_load_report(ctx, project_ref, report_id).await,
-            _ => return method_not_allowed_response(method, "GET, DELETE", &ctx.request_id),
         },
         ["api", "ai", "providers"] => match *method {
             Method::GET => ai_configs::list_system_providers(ctx).await,
@@ -1385,10 +1590,26 @@ mod tests {
 
         headers.insert(
             "x-forwarded-for",
-            HeaderValue::from_static("203.0.113.195, 70.41.3.18"),
+            HeaderValue::from_static("203.0.113.195, 10.0.0.2"),
+        );
+        let untrusted_peer: SocketAddr = "198.51.100.44:54321".parse().unwrap();
+        let trusted_peer: SocketAddr = "10.0.0.5:54321".parse().unwrap();
+        let trusted = crate::config::parse_trusted_proxies("10.0.0.0/8").unwrap();
+
+        // Untrusted peer or empty trusted list ignores spoofed XFF
+        assert_eq!(extract_client_ip(&headers, None, &trusted), None);
+        assert_eq!(
+            extract_client_ip(&headers, Some(untrusted_peer), &[]).as_deref(),
+            Some("198.51.100.44")
         );
         assert_eq!(
-            extract_client_ip(&headers, None).as_deref(),
+            extract_client_ip(&headers, Some(untrusted_peer), &trusted).as_deref(),
+            Some("198.51.100.44")
+        );
+
+        // Trusted peer strips trusted proxy hops right-to-left
+        assert_eq!(
+            extract_client_ip(&headers, Some(trusted_peer), &trusted).as_deref(),
             Some("203.0.113.195")
         );
 
@@ -1397,7 +1618,7 @@ mod tests {
             HeaderValue::from_static("for=\"[2001:db8:cafe::17]:4711\";proto=https"),
         );
         assert_eq!(
-            extract_client_ip(&headers, None).as_deref(),
+            extract_client_ip(&headers, Some(trusted_peer), &trusted).as_deref(),
             Some("2001:db8:cafe::17")
         );
     }

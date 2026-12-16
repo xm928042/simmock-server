@@ -20,11 +20,12 @@ use crate::state::AppState;
 
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
-    attach_request_id_box, build_template_context, compile_proto_registry,
-    compute_delay_ms_capped, elapsed_ms_i32, execute_pre_steps, gateway_error_status,
+    attach_request_id_box, build_template_context, compute_delay_ms_capped, elapsed_ms_i32,
+    execute_pre_steps, get_or_compile_proto_registry, gateway_error_status,
     grpc_api_normalized_path, merge_api_scoped_vars, merge_headers, non_empty_owned,
     render_json_value_async, render_response_headers_async, scrub_bilingual_error,
     scrub_headers_map, BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData,
+    TemplateRequestContext,
 };
 
 const GRPC_MESSAGE_ENCODE_SET: &AsciiSet = &CONTROLS.add(b'%').add(b'\r').add(b'\n');
@@ -95,7 +96,7 @@ pub async fn handle_grpc_request(
         .await;
     };
 
-    let registry = match compile_proto_registry(data.proto_sources.clone()).await {
+    let registry = match get_or_compile_proto_registry(&state, &data).await {
         Ok(Some(reg)) => reg,
         Ok(None) => {
             return finish_grpc_error(
@@ -241,16 +242,17 @@ pub async fn handle_grpc_request(
     let faker_locale = non_empty_owned(&data.project.faker_locale);
     let mut vars = merge_api_scoped_vars(&data, api_entry.id);
 
-    let pre_ctx = build_template_context(
-        &method,
-        &raw_path,
-        &headers,
-        &query,
-        &BTreeMap::new(),
-        &headers,
-        request_body_json.clone(),
-        &vars,
-    );
+    let pre_ctx = build_template_context(&TemplateRequestContext {
+        method: method.clone(),
+        path: raw_path.clone(),
+        headers: headers.clone(),
+        query: query.clone(),
+        metadata: headers.clone(),
+        body_json: request_body_json.clone(),
+        client_ip: client_ip.clone(),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
         match execute_pre_steps(
             &state,
@@ -260,6 +262,7 @@ pub async fn handle_grpc_request(
             &mut vars,
             &pre_ctx,
             faker_locale.as_deref(),
+            Some(&headers),
         )
         .await
         {
@@ -306,12 +309,14 @@ pub async fn handle_grpc_request(
             &method,
             &raw_path,
             &headers,
+            client_ip.as_deref(),
             &decoded_frames,
             request_body_json.as_ref(),
             &vars,
         ),
         faker_locale.clone(),
         Arc::clone(&state.outbound_policy),
+        Arc::clone(&state.template_render_semaphore),
     )
     .await;
     scrub_headers_map(&mut extra_headers, &data.secret_values);
@@ -341,11 +346,13 @@ pub async fn handle_grpc_request(
             &method,
             &raw_path,
             &headers,
+            client_ip.as_deref(),
             &decoded_frames,
             request_body_json.as_ref(),
             &vars,
             faker_locale,
             Arc::clone(&state.outbound_policy),
+            Arc::clone(&state.template_render_semaphore),
         )
         .await
         {
@@ -459,20 +466,21 @@ fn build_grpc_template_ctx(
     method: &str,
     path: &str,
     metadata: &BTreeMap<String, String>,
+    client_ip: Option<&str>,
     decoded_frames: &[Value],
     request_body_json: Option<&Value>,
     vars: &BTreeMap<String, Value>,
 ) -> Value {
-    let mut ctx = build_template_context(
-        method,
-        path,
-        metadata,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        metadata,
-        request_body_json.cloned(),
-        vars,
-    );
+    let mut ctx = build_template_context(&TemplateRequestContext {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        headers: metadata.clone(),
+        metadata: metadata.clone(),
+        body_json: request_body_json.cloned(),
+        client_ip: client_ip.map(str::to_owned),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     if let Value::Object(map) = &mut ctx {
         if let Some(Value::Object(req_obj)) = map.get_mut("request") {
             req_obj.insert("messages".to_owned(), Value::Array(decoded_frames.to_vec()));
@@ -491,11 +499,13 @@ async fn render_grpc_response_messages(
     method: &str,
     path: &str,
     metadata: &BTreeMap<String, String>,
+    client_ip: Option<&str>,
     decoded_frames: &[Value],
     request_body_json: Option<&Value>,
     vars: &BTreeMap<String, Value>,
     faker_locale: Option<String>,
     outbound_policy: Arc<dyn OutboundPolicy>,
+    render_semaphore: Arc<tokio::sync::Semaphore>,
 ) -> Result<Vec<Value>, BilingualError> {
     let raw_tpl = stub.response_body.trim();
     if raw_tpl.is_empty() {
@@ -506,16 +516,16 @@ async fn render_grpc_response_messages(
     if call_type == GrpcCallType::BidiStreaming && decoded_frames.len() > 1 && !parsed_is_array {
         let mut results = Vec::with_capacity(decoded_frames.len());
         for (idx, frame_val) in decoded_frames.iter().enumerate() {
-            let mut ctx = build_template_context(
-                method,
-                path,
-                metadata,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                metadata,
-                Some(frame_val.clone()),
-                vars,
-            );
+            let mut ctx = build_template_context(&TemplateRequestContext {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                headers: metadata.clone(),
+                metadata: metadata.clone(),
+                body_json: Some(frame_val.clone()),
+                client_ip: client_ip.map(str::to_owned),
+                vars: vars.clone(),
+                ..TemplateRequestContext::default()
+            });
             if let Value::Object(map) = &mut ctx {
                 if let Some(Value::Object(req_obj)) = map.get_mut("request") {
                     req_obj.insert(
@@ -537,6 +547,7 @@ async fn render_grpc_response_messages(
                 ctx,
                 faker_locale.clone(),
                 Arc::clone(&outbound_policy),
+                Arc::clone(&render_semaphore),
             )
             .await?;
             results.push(rendered);
@@ -544,16 +555,16 @@ async fn render_grpc_response_messages(
         return Ok(results);
     }
 
-    let mut ctx = build_template_context(
-        method,
-        path,
-        metadata,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        metadata,
-        request_body_json.cloned(),
-        vars,
-    );
+    let mut ctx = build_template_context(&TemplateRequestContext {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        headers: metadata.clone(),
+        metadata: metadata.clone(),
+        body_json: request_body_json.cloned(),
+        client_ip: client_ip.map(str::to_owned),
+        vars: vars.clone(),
+        ..TemplateRequestContext::default()
+    });
     if let Value::Object(map) = &mut ctx {
         if let Some(Value::Object(req_obj)) = map.get_mut("request") {
             req_obj.insert(
@@ -569,8 +580,14 @@ async fn render_grpc_response_messages(
         }
     }
 
-    let rendered =
-        render_json_value_async(raw_tpl.to_owned(), ctx, faker_locale, outbound_policy).await?;
+    let rendered = render_json_value_async(
+        raw_tpl.to_owned(),
+        ctx,
+        faker_locale,
+        outbound_policy,
+        render_semaphore,
+    )
+    .await?;
 
     match call_type {
         GrpcCallType::ServerStreaming | GrpcCallType::BidiStreaming => match rendered {

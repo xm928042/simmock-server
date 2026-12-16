@@ -97,9 +97,9 @@ const props = defineProps<{
   /** 模拟请求上下文（透传给 VarInput 悬浮预览） */
   requestCtx?: RequestCtx | Record<string, any>
   /** 项目 id：hover 回显 ${vars.global.*} 的值要读变量表 */
-  projectId?: number | null
+  projectId?: string | null
   /** 接口 id：hover 回显 ${vars.interface.*} 的持久值要读变量表；缺省 = 不读接口级 */
-  apiId?: number | null
+  apiId?: string | null
   /** 变量模式开关：默认 false 保持原 el-input；仅需变量着色的场景显式开启 */
   varsEnabled?: boolean
   /**

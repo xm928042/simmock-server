@@ -1,76 +1,71 @@
 #!/usr/bin/env bash
-# Dev environment launcher: starts MySQL (if needed), backend, and frontend.
-# Usage: ./dev-start.sh
+# SimMock Server 本地开发启动脚本：PostgreSQL(Docker) + Rust 后端(Axum) + Vue 前端(Vite)。
+# 用法：./dev-start.sh            （前台运行，Ctrl+C 一并停止后端/前端，PG 容器保留）
+#       STOP_PG=1 ./dev-start.sh  （退出时同时停止 PG 容器）
 #
-# 2026-11-03 硬化（起因：用户「项目设置菜单打不开」——旧标签页引用了上一代
-# prebundle chunk；排查同时发现本脚本四个会让故障更难定位的口子）：
-#   ① 启动前预检 8000/5173：占用就退出。原来端口被占时 uvicorn 直接报错、
-#      vite 静默漂到 5310/5311，用户以为服务在跑，其实开的是另一个实例。
-#   ② 每个服务独立进程组：退出时整组回收。原来只 kill npm，vite 孙进程会
-#      变成孤儿占住 5173，下次启动又漂端口（实测 kill npm 后孙进程存活）。
-#   ③ 等健康检查通过再宣布启动成功；任一服务先退出就报错并回收另一个。
-#      原来裸 `wait` 在 bash 3.2 下即使子进程失败也返回 0，单服务崩溃被吞。
-#   ④ prebundle 缓存本轮被重建时提示硬刷新：旧标签页会报
-#      "Failed to fetch dynamically imported module"。
+# 可用环境变量覆盖：
+#   DATABASE_URL        外部 PostgreSQL 连接串；设置后不再启动 Docker PG 容器
+#   PG_PORT             Docker PG 映射到宿主的端口（默认 15433，避开 simmock-pg-test 的 15432）
+#   BACKEND_PORT        后端端口（默认 8000；vite 代理固定指向 8000，改动需同步 vite.config.ts）
+#   FRONTEND_PORT       前端端口（默认 5173，唯一前端入口）
+#   SIMMOCK_JWT_SECRET / SIMMOCK_MASTER_KEY   开发期默认值仅限本机，严禁用于生产
+#   DEV_ADMIN_USER / DEV_ADMIN_PASSWORD       首次自动初始化的超级管理员
 set -euo pipefail
-set -m  # 后台任务各自成进程组，cleanup 才能 kill -- -PID 带走孙进程
+set -m  # 后台任务各自成进程组，退出时整组回收（cargo/vite 孙进程不留孤儿）
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_PORT="${BACKEND_PORT:-8000}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
+PG_PORT="${PG_PORT:-15433}"
+PG_CONTAINER="simmock-pg-dev"
+PG_USER="simmock"
+PG_PASSWORD="simmock_dev"
+PG_DB="simmock"
+DEV_ADMIN_USER="${DEV_ADMIN_USER:-admin}"
+DEV_ADMIN_PASSWORD="${DEV_ADMIN_PASSWORD:-SimMockDev!2026}"
 BACKEND_PID=""
 FRONTEND_PID=""
 CLEANED=0
+
+export PATH="$HOME/.cargo/bin:$PATH"
 
 cleanup() {
   [ "$CLEANED" = 1 ] && return 0
   CLEANED=1
   trap - EXIT INT TERM
-  local touched=0 pid alive_any
+  local pid
   for pid in "$FRONTEND_PID" "$BACKEND_PID"; do
     [ -n "$pid" ] || continue
-    touched=1
-    # 有进程组就整组 TERM（npm/vite/uvicorn reloader/worker 都在组里）
-    if kill -0 -- "-$pid" 2>/dev/null; then
-      kill -TERM -- "-$pid" 2>/dev/null || true
-    else
-      kill -TERM "$pid" 2>/dev/null || true
-    fi
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
   done
-  # 最多等 5 秒优雅退出，超时整组 KILL
   for _ in 1 2 3 4 5; do
-    alive_any=0
+    local any=0
     for pid in "$FRONTEND_PID" "$BACKEND_PID"; do
       [ -n "$pid" ] || continue
-      if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
-        alive_any=1
-      fi
+      if kill -0 "$pid" 2>/dev/null; then any=1; fi
     done
-    [ "$alive_any" = 1 ] || break
+    [ "$any" = 1 ] || break
     sleep 1
   done
   for pid in "$FRONTEND_PID" "$BACKEND_PID"; do
     [ -n "$pid" ] || continue
     kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
   done
-  wait "$FRONTEND_PID" "$BACKEND_PID" 2>/dev/null || true
-  [ "$touched" = 1 ] && echo "Stopped."
+  if [ "${STOP_PG:-0}" = 1 ] && [ -z "${EXTERNAL_DB:-}" ]; then
+    docker stop "$PG_CONTAINER" >/dev/null 2>&1 || true
+  fi
+  echo "Stopped."
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
-port_owner() {
-  lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true
-}
-
 require_free_port() {
   local port="$1" name="$2" pid
-  pid="$(port_owner "$port")"
+  pid="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true)"
   if [ -n "$pid" ]; then
     echo "ERROR: $name 端口 $port 已被占用（PID ${pid}）：" >&2
     ps -o pid=,command= -p "$pid" >&2 || true
-    echo "先停掉旧进程再启动（可能是上一次 dev-start 留下的孤儿）。" >&2
     exit 1
   fi
 }
@@ -78,9 +73,8 @@ require_free_port() {
 wait_http() {
   local url="$1" name="$2" seconds="$3" i=0
   while [ "$i" -lt "$seconds" ]; do
-    if curl -sf --max-time 2 -o /dev/null "$url"; then
-      return 0
-    fi
+    curl -sf --max-time 2 -o /dev/null "$url" && return 0
+    # 进程已死则不再空等
     i=$((i + 1))
     sleep 1
   done
@@ -88,111 +82,100 @@ wait_http() {
   return 1
 }
 
-# 注意：直接 `kill -0` 对僵尸进程也返回 0，必须看 ps 的 stat 前缀。
 alive() {
   local stat
   stat="$(ps -o stat= -p "$1" 2>/dev/null || true)"
   [ -n "$stat" ] && [ "${stat#Z}" = "$stat" ]
 }
 
-file_mtime() {
-  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
-}
-
 echo "=== 1. 端口预检 ==="
-require_free_port "$BACKEND_PORT" "backend"
-require_free_port "$FRONTEND_PORT" "frontend"
+require_free_port "$BACKEND_PORT" backend
+require_free_port "$FRONTEND_PORT" frontend
 echo "ports free: backend=$BACKEND_PORT frontend=$FRONTEND_PORT"
 
 echo ""
-echo "=== 2. MySQL ==="
-if docker ps --format '{{.Names}}' | grep -q '^simmock-mysql$'; then
-  echo "simmock-mysql already running"
+echo "=== 2. PostgreSQL ==="
+if [ -n "${DATABASE_URL:-}" ]; then
+  EXTERNAL_DB=1
+  echo "使用外部 DATABASE_URL（不启动 Docker 容器）"
 else
-  docker start simmock-mysql 2>/dev/null || docker run -d \
-    --name simmock-mysql \
-    -p 13306:3306 \
-    -e MYSQL_ROOT_PASSWORD=root \
-    -e MYSQL_DATABASE=simmock \
-    -e MYSQL_USER=mockuser \
-    -e MYSQL_PASSWORD=mockpass \
-    mysql:8.0
-  echo "Started simmock-mysql (waiting for readiness...)"
-fi
-i=0
-until MYSQL_PWD=root docker exec simmock-mysql mysqladmin ping -h 127.0.0.1 -uroot --silent >/dev/null 2>&1; do
-  i=$((i + 1))
-  if [ "$i" -ge 60 ]; then
-    echo "ERROR: MySQL 60s 内未就绪" >&2
-    exit 1
+  command -v docker >/dev/null || { echo "ERROR: 未找到 docker，请安装或设置 DATABASE_URL" >&2; exit 1; }
+  docker info >/dev/null 2>&1 || { echo "ERROR: Docker daemon 未运行，请先启动 Docker Desktop" >&2; exit 1; }
+  if docker ps --format '{{.Names}}' | grep -qx "$PG_CONTAINER"; then
+    echo "$PG_CONTAINER already running"
+  elif docker ps -a --format '{{.Names}}' | grep -qx "$PG_CONTAINER"; then
+    docker start "$PG_CONTAINER" >/dev/null
+    echo "Started existing $PG_CONTAINER"
+  else
+    require_free_port "$PG_PORT" postgres
+    docker run -d --name "$PG_CONTAINER" \
+      -p "127.0.0.1:$PG_PORT:5432" \
+      -e POSTGRES_USER="$PG_USER" -e POSTGRES_PASSWORD="$PG_PASSWORD" -e POSTGRES_DB="$PG_DB" \
+      -v simmock_pg_dev_data:/var/lib/postgresql/data \
+      postgres:16-alpine >/dev/null
+    echo "Created $PG_CONTAINER (127.0.0.1:$PG_PORT)"
   fi
-  sleep 1
-done
-echo "MySQL ready"
-
-DEPS_META="$ROOT/frontend/node_modules/.vite/deps/_metadata.json"
-DEPS_MTIME_BEFORE="$(file_mtime "$DEPS_META")"
+  i=0
+  until docker exec "$PG_CONTAINER" pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; do
+    i=$((i + 1))
+    [ "$i" -ge 60 ] && { echo "ERROR: PostgreSQL 60s 内未就绪" >&2; exit 1; }
+    sleep 1
+  done
+  # 容器已存在时端口以实际映射为准
+  PG_PORT="$(docker port "$PG_CONTAINER" 5432/tcp | head -n 1 | sed 's/.*://')"
+  export DATABASE_URL="postgres://$PG_USER:$PG_PASSWORD@127.0.0.1:$PG_PORT/$PG_DB"
+fi
+echo "PostgreSQL ready"
 
 echo ""
-echo "=== 3. Backend (uvicorn :$BACKEND_PORT) ==="
-# 统一存储 local 后端的对象目录：默认 data/ai-images 相对进程 cwd（容器 cwd=/app
-# 时即 /app/data/ai-images）；开发机沿用仓库内的 backend/.local/ai-images，避免
-# 对象落进 backend/data/ 之外的临时位置。
-# macOS 本地不可写；开发环境固定指向仓库内目录（可用环境变量覆盖）。
-export SIMMOCK_AI_IMAGE_LOCAL_DIR="${SIMMOCK_AI_IMAGE_LOCAL_DIR:-$ROOT/backend/.local/ai-images}"
+echo "=== 3. Backend (cargo run :$BACKEND_PORT) ==="
+export SIMMOCK_BIND_ADDR="0.0.0.0:$BACKEND_PORT"
+export SIMMOCK_JWT_SECRET="${SIMMOCK_JWT_SECRET:-dev-only-jwt-secret-change-me-0123456789abcdef}"
+export SIMMOCK_MASTER_KEY="${SIMMOCK_MASTER_KEY:-dev-only-master-key-change-me-0123456789abcdef}"
+export SIMMOCK_SERVE_STATIC="false"   # 开发期前端由 vite(5173) 提供
+export RUST_LOG="${RUST_LOG:-info}"
 cd "$ROOT/backend"
-.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port "$BACKEND_PORT" --reload &
+cargo run --bin simmock-server &
 BACKEND_PID=$!
-echo "Backend PID: $BACKEND_PID"
-echo "Waiting for backend readiness..."
-if ! wait_http "http://localhost:$BACKEND_PORT/api/v1/health/ready" "backend" 90; then
-  echo "后端启动失败，查看上面的 uvicorn 日志。" >&2
-  exit 1
+echo "Backend PID: ${BACKEND_PID}（首次编译可能需数分钟）"
+# 首次编译耗时长：等待上限 600s，期间进程死亡立即失败
+i=0
+until curl -sf --max-time 2 -o /dev/null "http://127.0.0.1:$BACKEND_PORT/api/health/ready"; do
+  alive "$BACKEND_PID" || { echo "ERROR: 后端进程已退出，见上方日志" >&2; exit 1; }
+  i=$((i + 1))
+  [ "$i" -ge 600 ] && { echo "ERROR: 后端 600s 内未就绪" >&2; exit 1; }
+  sleep 1
+done
+echo "Backend ready"
+
+# 首次初始化超级管理员（仅用户表为空时成功；已初始化则 4xx，忽略）
+if curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$BACKEND_PORT/api/auth/setup" \
+  -H 'Content-Type: application/json' \
+  -d "{\"username\":\"$DEV_ADMIN_USER\",\"password\":\"$DEV_ADMIN_PASSWORD\"}" | grep -q '^2'; then
+  echo "已初始化超级管理员：$DEV_ADMIN_USER / $DEV_ADMIN_PASSWORD"
+else
+  echo "超级管理员已存在（沿用此前设置的账号密码）"
 fi
 
 echo ""
 echo "=== 4. Frontend (vite :$FRONTEND_PORT) ==="
 cd "$ROOT/frontend"
-# --strictPort：端口被占时直接失败，不再静默漂到 5310/5311
-npm run dev -- --strictPort --port "$FRONTEND_PORT" &
+[ -d node_modules ] || npm install
+npm run dev -- --strictPort --port "$FRONTEND_PORT" --host 127.0.0.1 &
 FRONTEND_PID=$!
 echo "Frontend PID: $FRONTEND_PID"
-echo "Waiting for frontend readiness..."
-if ! wait_http "http://localhost:$FRONTEND_PORT/" "frontend" 60; then
-  echo "前端启动失败（strictPort 下端口被占会直接报错，不会漂端口）。" >&2
-  exit 1
-fi
-
-DEPS_MTIME_AFTER="$(file_mtime "$DEPS_META")"
-if [ "$DEPS_MTIME_BEFORE" != "$DEPS_MTIME_AFTER" ]; then
-  echo ""
-  echo "⚠️  Vite 依赖预构建缓存本轮被重建（node_modules/.vite/deps）。"
-  echo "   已经打开的旧标签页必须硬刷新（Cmd+Shift+R），否则会报"
-  echo "   'Failed to fetch dynamically imported module'。"
-fi
+wait_http "http://127.0.0.1:$FRONTEND_PORT/" frontend 60 || exit 1
 
 echo ""
 echo "=== All services ready ==="
-echo "Backend:  http://localhost:$BACKEND_PORT"
-echo "Frontend: http://localhost:$FRONTEND_PORT"
-echo "Login:    admin / admin123"
-echo ""
-echo "Press Ctrl+C to stop backend and frontend."
+echo "Backend:  http://127.0.0.1:$BACKEND_PORT   (health: /api/health/ready)"
+echo "Frontend: http://127.0.0.1:$FRONTEND_PORT"
+echo "Login:    $DEV_ADMIN_USER / ${DEV_ADMIN_PASSWORD}（首次初始化账号）"
+echo "DB:       ${DATABASE_URL//:$PG_PASSWORD@/:***@}"
+echo "Press Ctrl+C to stop."
 
 while :; do
-  if ! alive "$BACKEND_PID"; then
-    rc=0
-    wait "$BACKEND_PID" 2>/dev/null || rc=$?
-    echo "" >&2
-    echo "ERROR: backend 进程已退出（rc=${rc}），停止前端。" >&2
-    exit "$rc"
-  fi
-  if ! alive "$FRONTEND_PID"; then
-    rc=0
-    wait "$FRONTEND_PID" 2>/dev/null || rc=$?
-    echo "" >&2
-    echo "ERROR: frontend 进程已退出（rc=${rc}），停止后端。" >&2
-    exit "$rc"
-  fi
+  alive "$BACKEND_PID" || { echo "ERROR: backend 已退出" >&2; exit 1; }
+  alive "$FRONTEND_PID" || { echo "ERROR: frontend 已退出" >&2; exit 1; }
   sleep 1
 done

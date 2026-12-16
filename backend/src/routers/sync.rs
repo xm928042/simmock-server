@@ -6,16 +6,15 @@ use http::{Response, StatusCode};
 use http_body_util::Full;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use simmock_matcher::{MatchMode, MatchType};
 use simmock_protocol::{
-    canonical_sha256, compute_project_sync_plan, load_plan_canonical_sha256,
-    scenario_canonical_sha256, validate_project_json_secrets, validate_project_secrets, ApiSpec,
-    AssetKind, AssetManifestEntry, BankOperationSpec, BankOperationType, BankSpec,
-    BankVariableScope, BankVariableSpec, DataSourceSpec, EnvironmentScope, EnvironmentSpec,
-    ExampleStub, GrpcMethodSpec, LoadPlanSpec, ProjectMeta, ProtocolKind, ScenarioSpec,
+    canonical_sha256, compute_project_sync_plan, validate_project_json_secrets,
+    validate_project_secrets, ApiSpec, AssetKind, AssetManifestEntry, BankOperationSpec,
+    BankOperationType, BankSpec, BankVariableScope, BankVariableSpec, DataSourceSpec,
+    EnvironmentScope, EnvironmentSpec, ExampleStub, GrpcMethodSpec, ProjectMeta, ProtocolKind,
     SimMockProjectEnvelope, SyncEntityKind, SyncPlan, UpstreamProxySpec, PROJECT_FORMAT,
 };
-use simmock_runner::validate_sla_rules;
 use sqlx::{Executor, FromRow, Postgres};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -81,7 +80,6 @@ struct SyncBankVarRow {
     name: String,
     scope: String,
     api_id: Option<Uuid>,
-    scenario_id: Option<Uuid>,
     value: Option<String>,
     secrets_ciphertext: Option<String>,
     is_secret: bool,
@@ -101,30 +99,6 @@ struct SyncBankOpRow {
     timeout_ms: i32,
     max_rows: i32,
     is_write: bool,
-}
-
-#[derive(Debug, FromRow)]
-struct SyncScenarioRow {
-    id: Uuid,
-    scenario_key: String,
-    name: String,
-    description: String,
-    variables: Value,
-    setup_steps: Value,
-    main_steps: Value,
-    teardown_steps: Value,
-}
-
-#[derive(Debug, FromRow)]
-struct SyncLoadPlanRow {
-    plan_key: String,
-    name: String,
-    scenario_id: Uuid,
-    target_env_slug: String,
-    profile: Value,
-    datasets: Value,
-    sla_rules: Value,
-    push_report_to_server: bool,
 }
 
 #[derive(Debug, FromRow)]
@@ -153,6 +127,7 @@ struct SyncExampleExistingRow {
     id: Uuid,
     name: String,
     latest_version_no: i32,
+    asset_refs: Value,
 }
 
 #[derive(Serialize)]
@@ -284,15 +259,14 @@ fn asset_kind_str(kind: AssetKind) -> &'static str {
     }
 }
 
-fn sync_entity_kind_str(kind: SyncEntityKind) -> &'static str {
+fn sync_entity_kind_str(kind: SyncEntityKind) -> Option<&'static str> {
     match kind {
-        SyncEntityKind::Directory => "directory",
-        SyncEntityKind::Api => "api",
-        SyncEntityKind::Environment => "environment",
-        SyncEntityKind::Bank => "bank",
-        SyncEntityKind::Scenario => "scenario",
-        SyncEntityKind::LoadPlan => "load_plan",
-        SyncEntityKind::Asset => "asset",
+        SyncEntityKind::Directory => Some("directory"),
+        SyncEntityKind::Api => Some("api"),
+        SyncEntityKind::Environment => Some("environment"),
+        SyncEntityKind::Bank => Some("bank"),
+        SyncEntityKind::Scenario | SyncEntityKind::LoadPlan => None,
+        SyncEntityKind::Asset => Some("asset"),
     }
 }
 
@@ -618,38 +592,9 @@ async fn load_project_envelope_from_db(
         }
     }
 
-    let scenario_rows = sqlx::query_as::<_, SyncScenarioRow>(
-        r#"
-        SELECT
-            id, scenario_key, name, description,
-            variables, setup_steps, main_steps, teardown_steps
-        FROM simmock_scenarios
-        WHERE project_id = $1
-        ORDER BY created_at ASC, scenario_key ASC
-        "#,
-    )
-    .bind(project.id)
-    .fetch_all(&mut *conn)
-    .await?;
-
-    let mut scenarios = Vec::with_capacity(scenario_rows.len());
-    let mut scenario_id_to_key = HashMap::with_capacity(scenario_rows.len());
-    for row in scenario_rows {
-        scenario_id_to_key.insert(row.id, row.scenario_key.clone());
-        scenarios.push(ScenarioSpec {
-            id: row.scenario_key,
-            name: row.name,
-            description: row.description,
-            variables: json_object_to_value_map(&row.variables),
-            setup_steps: serde_json::from_value(row.setup_steps).unwrap_or_default(),
-            main_steps: serde_json::from_value(row.main_steps).unwrap_or_default(),
-            teardown_steps: serde_json::from_value(row.teardown_steps).unwrap_or_default(),
-        });
-    }
-
     let bank_var_rows = sqlx::query_as::<_, SyncBankVarRow>(
         r#"
-        SELECT id, key, name, scope, api_id, scenario_id, value, secrets_ciphertext, is_secret, source
+        SELECT id, key, name, scope, api_id, value, secrets_ciphertext, is_secret, source
         FROM simmock_bank_variables
         WHERE project_id = $1
         ORDER BY created_at ASC, key ASC, name ASC
@@ -665,11 +610,6 @@ async fn load_project_envelope_from_db(
             "api" => (
                 BankVariableScope::Api,
                 row.api_id.and_then(|id| api_id_to_sync_key.get(&id).cloned()),
-            ),
-            "scenario" => (
-                BankVariableScope::Scenario,
-                row.scenario_id
-                    .and_then(|id| scenario_id_to_key.get(&id).cloned()),
             ),
             _ => (BankVariableScope::Global, None),
         };
@@ -725,40 +665,6 @@ async fn load_project_envelope_from_db(
         });
     }
 
-    let plan_rows = sqlx::query_as::<_, SyncLoadPlanRow>(
-        r#"
-        SELECT
-            plan_key, name, scenario_id, target_env_slug,
-            profile, datasets, sla_rules, push_report_to_server
-        FROM simmock_load_plans
-        WHERE project_id = $1
-        ORDER BY created_at ASC, plan_key ASC
-        "#,
-    )
-    .bind(project.id)
-    .fetch_all(&mut *conn)
-    .await?;
-
-    let mut load_plans = Vec::with_capacity(plan_rows.len());
-    for row in plan_rows {
-        let Some(scenario_key) = scenario_id_to_key.get(&row.scenario_id).cloned() else {
-            continue;
-        };
-        let Ok(profile) = serde_json::from_value(row.profile) else {
-            continue;
-        };
-        load_plans.push(LoadPlanSpec {
-            id: row.plan_key,
-            name: row.name,
-            scenario_id: scenario_key,
-            target_env_slug: row.target_env_slug,
-            profile,
-            datasets: serde_json::from_value(row.datasets).unwrap_or_default(),
-            sla_rules: serde_json::from_value(row.sla_rules).unwrap_or_default(),
-            push_report_to_server: row.push_report_to_server,
-        });
-    }
-
     let asset_rows = sqlx::query_as::<_, SyncAssetRow>(
         r#"
         SELECT id, asset_key, kind, name, relative_path, mime_type, sha256, size_bytes, object_id
@@ -809,8 +715,8 @@ async fn load_project_envelope_from_db(
             variables: bank_variables,
             operations: bank_operations,
         },
-        scenarios,
-        load_plans,
+        scenarios: Vec::new(),
+        load_plans: Vec::new(),
         assets_manifest,
     };
 
@@ -831,6 +737,17 @@ fn compute_base_hashes(
         }
     }
     Ok(hashes)
+}
+
+fn compute_project_revision(base_hashes: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    for (k, v) in base_hashes {
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(v.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
 }
 
 /// `GET /api/projects/{project_ref}/sync/pull` — exports project envelope and entity `base_hashes` (`Viewer+`).
@@ -856,15 +773,21 @@ pub async fn sync_pull(
         Some(EnvironmentScope::Local) | None => include_local_opt.unwrap_or(true),
     };
 
-    let mut conn = ctx.state.pool.acquire().await?;
-    let envelope = load_project_envelope_from_db(&mut conn, &project, include_local_envs).await?;
+    let mut tx = ctx.state.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let envelope = load_project_envelope_from_db(&mut tx, &project, include_local_envs).await?;
+    tx.commit().await?;
     let base_hashes = compute_base_hashes(&envelope, include_local_envs)?;
+    let project_revision = compute_project_revision(&base_hashes);
 
     Ok(json_response(
         StatusCode::OK,
         &json!({
             "project": envelope,
-            "base_hashes": base_hashes
+            "base_hashes": base_hashes,
+            "project_revision": project_revision
         }),
     ))
 }
@@ -874,6 +797,8 @@ struct ParsedPushRequest {
     base_hashes: Option<BTreeMap<String, String>>,
     include_local_envs: Option<bool>,
     conflict_strategy: Option<String>,
+    expected_revision: Option<String>,
+    confirm_secret_drop: bool,
 }
 
 fn parse_sync_push_body(raw: Value) -> Result<ParsedPushRequest, ServerError> {
@@ -883,6 +808,8 @@ fn parse_sync_push_body(raw: Value) -> Result<ParsedPushRequest, ServerError> {
             base_hashes: None,
             include_local_envs: None,
             conflict_strategy: None,
+            expected_revision: None,
+            confirm_secret_drop: false,
         });
     }
 
@@ -959,11 +886,41 @@ fn parse_sync_push_body(raw: Value) -> Result<ParsedPushRequest, ServerError> {
         }
     };
 
+    let expected_revision = match obj.get("expected_revision") {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                ServerError::validation_failed(
+                    "expected_revision 必须为字符串",
+                    "`expected_revision` must be a string",
+                )
+            })?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+
+    let confirm_secret_drop = match obj.get("confirm_secret_drop") {
+        None | Some(Value::Null) => false,
+        Some(val) => val.as_bool().ok_or_else(|| {
+            ServerError::validation_failed(
+                "confirm_secret_drop 必须为布尔值",
+                "`confirm_secret_drop` must be a boolean",
+            )
+        })?,
+    };
+
     Ok(ParsedPushRequest {
         project_val,
         base_hashes,
         include_local_envs,
         conflict_strategy,
+        expected_revision,
+        confirm_secret_drop,
     })
 }
 
@@ -1024,17 +981,13 @@ fn normalize_incoming_envelope(incoming: &mut SimMockProjectEnvelope) -> Result<
         }
     }
 
-    for sc in &mut incoming.scenarios {
-        sc.id = sc.id.trim().to_string();
-        sc.name = sc.name.trim().to_string();
-    }
-
-    for lp in &mut incoming.load_plans {
-        lp.id = lp.id.trim().to_string();
-        lp.name = lp.name.trim().to_string();
-        lp.scenario_id = lp.scenario_id.trim().to_string();
-        lp.target_env_slug = lp.target_env_slug.trim().to_string();
-    }
+    // Server has decommissioned scenarios, load plans, and scenario-scoped variables.
+    incoming.scenarios.clear();
+    incoming.load_plans.clear();
+    incoming
+        .bank
+        .variables
+        .retain(|v| !matches!(v.scope, BankVariableScope::Scenario));
 
     for asset in &mut incoming.assets_manifest {
         asset.asset_key = asset.asset_key.trim().to_string();
@@ -1137,7 +1090,11 @@ fn validate_incoming_envelope(incoming: &SimMockProjectEnvelope) -> Result<(), S
         }
 
         let mut seen_ex_names = BTreeSet::new();
+        let mut default_ex_count = 0usize;
         for ex in &api.examples {
+            if ex.is_default {
+                default_ex_count += 1;
+            }
             let ex_name = ex.name.trim();
             if ex_name.is_empty() {
                 return Err(ServerError::validation_failed(
@@ -1164,6 +1121,18 @@ fn validate_incoming_envelope(incoming: &SimMockProjectEnvelope) -> Result<(), S
                     "`delay_min` must be <= `delay_max`",
                 ));
             }
+        }
+        if default_ex_count > 1 {
+            return Err(ServerError::validation_failed(
+                format!(
+                    "接口 `{} {}` 下不允许存在多个默认示例 (is_default)",
+                    api.method, api.path
+                ),
+                format!(
+                    "Multiple default examples (`is_default=true`) declared on API `{} {}`",
+                    api.method, api.path
+                ),
+            ));
         }
     }
 
@@ -1212,7 +1181,7 @@ fn validate_incoming_envelope(incoming: &SimMockProjectEnvelope) -> Result<(), S
         let scope_tag = match var.scope {
             BankVariableScope::Global => "global",
             BankVariableScope::Api => "api",
-            BankVariableScope::Scenario => "scenario",
+            BankVariableScope::Scenario => continue,
         };
         let target_ref = var.api_key.as_deref().map(str::trim).unwrap_or("");
         if !seen_var_slots.insert((scope_tag, target_ref.to_string(), name.to_string())) {
@@ -1243,53 +1212,6 @@ fn validate_incoming_envelope(incoming: &SimMockProjectEnvelope) -> Result<(), S
         if let Some(ref cmd) = op.redis_command {
             validate_max_chars(cmd.trim(), 64, "Redis 命令 redis_command", "Bank operation `redis_command`")?;
         }
-    }
-
-    let mut seen_scenario_ids = BTreeSet::new();
-    for sc in &incoming.scenarios {
-        let key = validate_bank_key(&sc.id, "场景 key", "Scenario `id`")?;
-        if !seen_scenario_ids.insert(key.clone()) {
-            return Err(ServerError::validation_failed(
-                format!("重复的场景标识 `{key}`"),
-                format!("Duplicate scenario id `{key}`"),
-            ));
-        }
-        let name = sc.name.trim();
-        if name.is_empty() {
-            return Err(ServerError::validation_failed(
-                "场景名称不能为空",
-                "Scenario name must not be empty",
-            ));
-        }
-        validate_max_chars(name, 120, "场景名称", "Scenario name")?;
-    }
-
-    let mut seen_plan_ids = BTreeSet::new();
-    for lp in &incoming.load_plans {
-        let key = validate_bank_key(&lp.id, "压测计划 key", "Load plan `id`")?;
-        if !seen_plan_ids.insert(key.clone()) {
-            return Err(ServerError::validation_failed(
-                format!("重复的压测计划标识 `{key}`"),
-                format!("Duplicate load plan id `{key}`"),
-            ));
-        }
-        let name = lp.name.trim();
-        if name.is_empty() {
-            return Err(ServerError::validation_failed(
-                "压测计划名称不能为空",
-                "Load plan name must not be empty",
-            ));
-        }
-        validate_max_chars(name, 120, "压测计划名称", "Load plan name")?;
-        validate_max_chars(&lp.target_env_slug, 64, "target_env_slug", "target_env_slug")?;
-        if lp.profile.max_vus == 0 {
-            return Err(ServerError::validation_failed(
-                "profile.max_vus 必须大于 0",
-                "`profile.max_vus` must be greater than 0",
-            ));
-        }
-        validate_sla_rules(&lp.sla_rules)
-            .map_err(|err| ServerError::validation_failed(err.zh, err.en))?;
     }
 
     let mut seen_asset_keys = BTreeSet::new();
@@ -1477,10 +1399,13 @@ fn map_sync_tx_error(err: SyncTxError) -> ServerError {
 
 enum SyncPushTxOutcome {
     Conflict(Box<SyncPlan>),
+    SecretDropConfirmationRequired(Vec<String>),
     Applied {
         project_code: String,
         base_hashes: BTreeMap<String, String>,
+        project_revision: String,
         missing_asset_blobs: Vec<String>,
+        pending_storage_cleanups: Vec<(String, Option<String>)>,
     },
 }
 
@@ -1514,7 +1439,6 @@ pub async fn sync_push(
                 "Failed to deserialize SimMockProjectEnvelope payload",
             )
         })?;
-    validate_project_secrets(&incoming_project).map_err(map_protocol_err)?;
 
     if !incoming_project
         .project
@@ -1534,7 +1458,9 @@ pub async fn sync_push(
         ));
     }
 
+    // Normalize and strip decommissioned scenario runtime fields before secret validation (P2-9).
     normalize_incoming_envelope(&mut incoming_project)?;
+    validate_project_secrets(&incoming_project).map_err(map_protocol_err)?;
     validate_incoming_envelope(&incoming_project)?;
 
     let effective_include_local_envs = match env_scope {
@@ -1563,14 +1489,45 @@ pub async fn sync_push(
 
     match outcome {
         SyncPushTxOutcome::Conflict(plan) => Ok(conflict_response(&plan, &ctx.request_id)),
+        SyncPushTxOutcome::SecretDropConfirmationRequired(dropped_secret_keys) => Ok(json_response(
+            StatusCode::CONFLICT,
+            &json!({
+                "error": {
+                    "code": "server.sync_secret_drop_confirmation_required",
+                    "message_zh": format!(
+                        "此次同步将清除 {} 个已有环境 Secret 键（{}），请传 confirm_secret_drop=true 后重试",
+                        dropped_secret_keys.len(),
+                        dropped_secret_keys.join(", ")
+                    ),
+                    "message_en": format!(
+                        "Sync push would drop {} existing environment secret key(s) ({}); pass `confirm_secret_drop: true` to confirm",
+                        dropped_secret_keys.len(),
+                        dropped_secret_keys.join(", ")
+                    ),
+                    "request_id": ctx.request_id
+                },
+                "dropped_secret_keys": dropped_secret_keys
+            }),
+        )),
         SyncPushTxOutcome::Applied {
             project_code,
             base_hashes,
+            project_revision,
             missing_asset_blobs,
+            pending_storage_cleanups,
         } => {
             tx.commit()
                 .await
                 .map_err(|err| map_sync_tx_error(SyncTxError::Sqlx(err)))?;
+            ctx.state.invalidate_gateway_cache(project.id).await;
+            for (source, storage_key) in pending_storage_cleanups {
+                crate::storage::delete_physical_object_best_effort(
+                    &ctx.state,
+                    &source,
+                    storage_key.as_deref(),
+                )
+                .await;
+            }
             Ok(json_response(
                 StatusCode::OK,
                 &json!({
@@ -1578,6 +1535,7 @@ pub async fn sync_push(
                     "synced": true,
                     "project_code": project_code,
                     "base_hashes": base_hashes,
+                    "project_revision": project_revision,
                     "missing_asset_blobs": missing_asset_blobs
                 }),
             ))
@@ -1619,28 +1577,47 @@ async fn sync_push_tx(
     let current_server_full =
         load_project_envelope_from_db(tx, &locked_project, true).await?;
 
-    // Check scope collisions even when client omits `base_hashes`.
-    let scope_check_plan = compute_project_sync_plan(
-        &BTreeMap::new(),
-        incoming_project,
-        &current_server_full,
-        effective_include_local_envs,
-    )
-    .map_err(map_protocol_err)?;
-    let _ = scope_check_plan;
+    if let Some(ref expected_rev) = parsed.expected_revision {
+        let current_rev_hashes =
+            compute_base_hashes(&current_server_full, effective_include_local_envs)?;
+        let current_rev = compute_project_revision(&current_rev_hashes);
+        if expected_rev != &current_rev {
+            return Err(SyncTxError::Server(ServerError::new(
+                StatusCode::CONFLICT,
+                "sync.revision_mismatch",
+                format!(
+                    "项目修订版本不匹配：期望 `{expected_rev}`，当前为 `{current_rev}`，请先拉取最新快照"
+                ),
+                format!(
+                    "Project revision mismatch: expected `{expected_rev}`, current `{current_rev}`; pull latest snapshot first"
+                ),
+            )));
+        }
+    }
 
-    if let Some(ref client_base) = parsed.base_hashes {
-        if !force_local {
-            let plan = compute_project_sync_plan(
-                client_base,
-                incoming_project,
-                &current_server_full,
-                effective_include_local_envs,
-            )
-            .map_err(map_protocol_err)?;
-            if plan.conflict_count > 0 || plan.pull_count > 0 {
-                return Ok(SyncPushTxOutcome::Conflict(Box::new(plan)));
-            }
+    // Enforce three-way sync conflict detection even when `base_hashes` is omitted (P0-5),
+    // using an empty baseline unless explicit `conflict_strategy = "local"|"force_local"` is set.
+    if !force_local {
+        let filtered_base: BTreeMap<String, String> = parsed
+            .base_hashes
+            .as_ref()
+            .map(|client_base| {
+                client_base
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with("scenario:") && !k.starts_with("load_plan:"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let plan = compute_project_sync_plan(
+            &filtered_base,
+            incoming_project,
+            &current_server_full,
+            effective_include_local_envs,
+        )
+        .map_err(map_protocol_err)?;
+        if plan.conflict_count > 0 || plan.pull_count > 0 {
+            return Ok(SyncPushTxOutcome::Conflict(Box::new(plan)));
         }
     }
 
@@ -1804,6 +1781,7 @@ async fn sync_push_tx(
         .collect();
 
     let mut kept_env_slugs = BTreeSet::new();
+    let mut dropped_secret_keys: Vec<String> = Vec::new();
     for env in &incoming_project.environments {
         let should_apply = match env.scope {
             EnvironmentScope::Local => sync_local_track,
@@ -1854,6 +1832,11 @@ async fn sync_push_tx(
                     .filter(|v| v.is_secret)
                     .map(|v| v.key.as_str())
                     .collect();
+                for k in secret_map.keys() {
+                    if !declared.contains(k.as_str()) {
+                        dropped_secret_keys.push(format!("{slug}.{k}"));
+                    }
+                }
                 secret_map.retain(|k, _| declared.contains(k.as_str()));
                 encrypt_env_secrets_map(
                     &ctx.state.config.master_key,
@@ -1938,11 +1921,28 @@ async fn sync_push_tx(
             _ => false,
         };
         if can_delete && !kept_env_slugs.contains(&slug) {
+            if let Some(ct) = existing.secrets_ciphertext.as_deref().filter(|s| !s.is_empty()) {
+                let secret_map = decrypt_env_secrets_map(
+                    &ctx.state.config.master_key,
+                    project.id,
+                    existing.id,
+                    Some(ct),
+                )?;
+                for k in secret_map.keys() {
+                    dropped_secret_keys.push(format!("{slug}.{k}"));
+                }
+            }
             sqlx::query("DELETE FROM simmock_environments WHERE id = $1")
                 .bind(existing.id)
                 .execute(&mut **tx)
                 .await?;
         }
+    }
+
+    if !dropped_secret_keys.is_empty() && !parsed.confirm_secret_drop {
+        return Ok(SyncPushTxOutcome::SecretDropConfirmationRequired(
+            dropped_secret_keys,
+        ));
     }
 
     // 4. Sync bank datasources (NEVER modify or delete `managed_by_server = TRUE` / `preset_id IS NOT NULL` rows).
@@ -2093,6 +2093,7 @@ async fn sync_push_tx(
         .collect();
 
     let mut api_key_to_id: HashMap<String, Uuid> = HashMap::new();
+    let mut pending_comment_reclaim_oids: Vec<Uuid> = Vec::new();
     for api in &incoming_project.apis {
         let protocol_s = protocol_str(api.protocol).to_string();
         let method = api.method.trim().to_ascii_uppercase();
@@ -2206,10 +2207,16 @@ async fn sync_push_tx(
 
         // Sync examples for this API.
         let existing_examples = sqlx::query_as::<_, SyncExampleExistingRow>(
-            "SELECT id, name, latest_version_no FROM simmock_api_examples WHERE api_id = $1 FOR UPDATE",
+            "SELECT id, name, latest_version_no, asset_refs FROM simmock_api_examples WHERE api_id = $1 FOR UPDATE",
         )
         .bind(api_id)
         .fetch_all(&mut **tx)
+        .await?;
+        sqlx::query(
+            "UPDATE simmock_api_examples SET is_default = FALSE WHERE api_id = $1 AND is_default = TRUE",
+        )
+        .bind(api_id)
+        .execute(&mut **tx)
         .await?;
         let mut existing_ex_by_name: HashMap<String, SyncExampleExistingRow> = existing_examples
             .into_iter()
@@ -2274,6 +2281,12 @@ async fn sync_push_tx(
                 .map_err(|_| ServerError::internal_error())?;
             let status_code = i32::from(ex.status_code);
 
+            let existing_ex_opt = existing_ex_by_name.remove(&ex_name);
+            let snapshot_asset_refs = existing_ex_opt
+                .as_ref()
+                .map(|row| row.asset_refs.clone())
+                .unwrap_or_else(|| json!([]));
+
             let snapshot = serde_json::to_value(ExampleSnapshotPayload {
                 name: ex_name.clone(),
                 match_headers: match_headers.clone(),
@@ -2286,7 +2299,7 @@ async fn sync_push_tx(
                 response_headers: response_headers.clone(),
                 response_body: ex.response_body.clone(),
                 response_format: response_format.clone(),
-                asset_refs: json!([]),
+                asset_refs: snapshot_asset_refs,
                 response_delay,
                 delay_strategy: delay_strategy.clone(),
                 delay_min,
@@ -2300,7 +2313,7 @@ async fn sync_push_tx(
             })
             .map_err(|_| ServerError::internal_error())?;
 
-            if let Some(existing_ex) = existing_ex_by_name.remove(&ex_name) {
+            if let Some(existing_ex) = existing_ex_opt {
                 let next_ver = existing_ex.latest_version_no.saturating_add(1).max(1);
                 sqlx::query(
                     r#"
@@ -2428,108 +2441,38 @@ async fn sync_push_tx(
             }
         }
 
-        for (_, stale_ex) in existing_ex_by_name {
-            sqlx::query("DELETE FROM simmock_api_examples WHERE id = $1")
-                .bind(stale_ex.id)
+        let stale_ex_ids: Vec<Uuid> = existing_ex_by_name.values().map(|e| e.id).collect();
+        if !stale_ex_ids.is_empty() {
+            let mut oids =
+                crate::storage::collect_comment_image_objects_for_examples(tx, &stale_ex_ids)
+                    .await?;
+            pending_comment_reclaim_oids.append(&mut oids);
+            for stale_ex_id in stale_ex_ids {
+                sqlx::query("DELETE FROM simmock_api_examples WHERE id = $1")
+                    .bind(stale_ex_id)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+        }
+    }
+
+    let stale_api_ids: Vec<Uuid> = existing_apis_by_route.values().copied().collect();
+    if !stale_api_ids.is_empty() {
+        let mut oids =
+            crate::storage::collect_comment_image_objects_for_apis(tx, &stale_api_ids).await?;
+        pending_comment_reclaim_oids.append(&mut oids);
+        for stale_api_id in stale_api_ids {
+            sqlx::query("DELETE FROM simmock_apis WHERE id = $1")
+                .bind(stale_api_id)
                 .execute(&mut **tx)
                 .await?;
         }
     }
 
-    for (_, stale_api_id) in existing_apis_by_route {
-        sqlx::query("DELETE FROM simmock_apis WHERE id = $1")
-            .bind(stale_api_id)
-            .execute(&mut **tx)
-            .await?;
-    }
-
-    // 6. Sync scenarios.
-    let existing_scenarios: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, scenario_key FROM simmock_scenarios WHERE project_id = $1 FOR UPDATE",
-    )
-    .bind(project.id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut existing_scenarios_by_key: HashMap<String, Uuid> =
-        existing_scenarios.into_iter().map(|(id, k)| (k, id)).collect();
-    let mut scenario_key_to_id: HashMap<String, Uuid> = HashMap::new();
-
-    for sc in &incoming_project.scenarios {
-        let scenario_key = validate_bank_key(&sc.id, "场景 key", "Scenario `id`")?;
-        let variables_json =
-            serde_json::to_value(&sc.variables).map_err(|_| ServerError::internal_error())?;
-        let setup_json =
-            serde_json::to_value(&sc.setup_steps).map_err(|_| ServerError::internal_error())?;
-        let main_json =
-            serde_json::to_value(&sc.main_steps).map_err(|_| ServerError::internal_error())?;
-        let teardown_json =
-            serde_json::to_value(&sc.teardown_steps).map_err(|_| ServerError::internal_error())?;
-        let canonical_hash =
-            scenario_canonical_sha256(sc).map_err(|_| ServerError::internal_error())?;
-
-        let sc_id = if let Some(existing_id) = existing_scenarios_by_key.remove(&scenario_key) {
-            sqlx::query(
-                r#"
-                UPDATE simmock_scenarios
-                SET name = $1,
-                    description = $2,
-                    variables = $3,
-                    setup_steps = $4,
-                    main_steps = $5,
-                    teardown_steps = $6,
-                    canonical_hash = $7,
-                    updated_at = NOW()
-                WHERE id = $8
-                "#,
-            )
-            .bind(sc.name.trim())
-            .bind(&sc.description)
-            .bind(&variables_json)
-            .bind(&setup_json)
-            .bind(&main_json)
-            .bind(&teardown_json)
-            .bind(&canonical_hash)
-            .bind(existing_id)
-            .execute(&mut **tx)
-            .await?;
-            existing_id
-        } else {
-            sqlx::query_scalar::<_, Uuid>(
-                r#"
-                INSERT INTO simmock_scenarios (
-                    project_id, scenario_key, name, description,
-                    variables, setup_steps, main_steps, teardown_steps, canonical_hash
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                RETURNING id
-                "#,
-            )
-            .bind(project.id)
-            .bind(&scenario_key)
-            .bind(sc.name.trim())
-            .bind(&sc.description)
-            .bind(&variables_json)
-            .bind(&setup_json)
-            .bind(&main_json)
-            .bind(&teardown_json)
-            .bind(&canonical_hash)
-            .fetch_one(&mut **tx)
-            .await?
-        };
-        scenario_key_to_id.insert(scenario_key, sc_id);
-    }
-
-    for (_, stale_sc_id) in existing_scenarios_by_key {
-        sqlx::query("DELETE FROM simmock_scenarios WHERE id = $1")
-            .bind(stale_sc_id)
-            .execute(&mut **tx)
-            .await?;
-    }
-
-    // 7. Sync bank variables (preserving existing `secrets_ciphertext` for secret variables).
+    // 6. Sync bank variables (preserving existing `secrets_ciphertext` for secret variables).
     let existing_bank_vars = sqlx::query_as::<_, SyncBankVarRow>(
         r#"
-        SELECT id, key, name, scope, api_id, scenario_id, value, secrets_ciphertext, is_secret, source
+        SELECT id, key, name, scope, api_id, value, secrets_ciphertext, is_secret, source
         FROM simmock_bank_variables
         WHERE project_id = $1
         FOR UPDATE
@@ -2539,18 +2482,17 @@ async fn sync_push_tx(
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut existing_bv_by_slot: HashMap<(String, Option<Uuid>, Option<Uuid>, String), SyncBankVarRow> =
+    let mut existing_bv_by_slot: HashMap<(String, Option<Uuid>, String), SyncBankVarRow> =
         HashMap::new();
     let mut existing_bv_by_key: HashMap<String, SyncBankVarRow> = HashMap::new();
     for bv in existing_bank_vars {
-        let slot = (bv.scope.clone(), bv.api_id, bv.scenario_id, bv.name.clone());
+        let slot = (bv.scope.clone(), bv.api_id, bv.name.clone());
         existing_bv_by_key.insert(bv.key.clone(), SyncBankVarRow {
             id: bv.id,
             key: bv.key.clone(),
             name: bv.name.clone(),
             scope: bv.scope.clone(),
             api_id: bv.api_id,
-            scenario_id: bv.scenario_id,
             value: bv.value.clone(),
             secrets_ciphertext: bv.secrets_ciphertext.clone(),
             is_secret: bv.is_secret,
@@ -2565,7 +2507,6 @@ async fn sync_push_tx(
         name: String,
         scope_str: &'static str,
         api_id: Option<Uuid>,
-        scenario_id: Option<Uuid>,
         target_row_id: Uuid,
         is_existing_slot: bool,
         preserved_ct: Option<String>,
@@ -2576,8 +2517,8 @@ async fn sync_push_tx(
     for bv in &incoming_project.bank.variables {
         let key = validate_bank_key(&bv.key, "变量 key", "Bank variable `key`")?;
         let name = bv.name.trim().to_string();
-        let (scope_str, api_id, scenario_id) = match bv.scope {
-            BankVariableScope::Global => ("global", None, None),
+        let (scope_str, api_id) = match bv.scope {
+            BankVariableScope::Global => ("global", None),
             BankVariableScope::Api => {
                 let target_key = bv.api_key.as_deref().map(str::trim).unwrap_or("");
                 let aid = api_key_to_id.get(target_key).copied().ok_or_else(|| {
@@ -2586,21 +2527,12 @@ async fn sync_push_tx(
                         format!("Bank variable `{key}` references unknown API `{target_key}`"),
                     )
                 })?;
-                ("api", Some(aid), None)
+                ("api", Some(aid))
             }
-            BankVariableScope::Scenario => {
-                let target_key = bv.api_key.as_deref().map(str::trim).unwrap_or("");
-                let sid = scenario_key_to_id.get(target_key).copied().ok_or_else(|| {
-                    ServerError::validation_failed(
-                        format!("数据银行变量 `{key}` 引用的场景 `{target_key}` 不存在"),
-                        format!("Bank variable `{key}` references unknown scenario `{target_key}`"),
-                    )
-                })?;
-                ("scenario", None, Some(sid))
-            }
+            BankVariableScope::Scenario => continue,
         };
 
-        let slot = (scope_str.to_string(), api_id, scenario_id, name.clone());
+        let slot = (scope_str.to_string(), api_id, name.clone());
         let existing_slot_row = existing_bv_by_slot.get(&slot);
         let matched = existing_slot_row.or_else(|| existing_bv_by_key.get(&key));
         let (target_row_id, is_existing_slot) = match existing_slot_row {
@@ -2639,7 +2571,6 @@ async fn sync_push_tx(
             name,
             scope_str,
             api_id,
-            scenario_id,
             target_row_id,
             is_existing_slot,
             preserved_ct,
@@ -2691,10 +2622,10 @@ async fn sync_push_tx(
             sqlx::query(
                 r#"
                 INSERT INTO simmock_bank_variables (
-                    id, project_id, key, name, scope, api_id, scenario_id,
+                    id, project_id, key, name, scope, api_id,
                     value, secrets_ciphertext, is_secret, source, description
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, '')
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '')
                 "#,
             )
             .bind(rv.target_row_id)
@@ -2703,7 +2634,6 @@ async fn sync_push_tx(
             .bind(&rv.name)
             .bind(rv.scope_str)
             .bind(rv.api_id)
-            .bind(rv.scenario_id)
             .bind(&value)
             .bind(&rv.preserved_ct)
             .bind(rv.spec.is_secret)
@@ -2729,10 +2659,17 @@ async fn sync_push_tx(
             BankOperationType::DbQuery => "db_query",
             BankOperationType::RedisCmd => "redis_cmd",
         };
-        let datasource_id = if op.datasource_key.trim().is_empty() {
+        let ds_key_trimmed = op.datasource_key.trim();
+        if op.is_write && server_managed_keys.contains(ds_key_trimmed) {
+            return Err(SyncTxError::Server(ServerError::forbidden(
+                format!("系统预设数据源 `{ds_key_trimmed}` 仅支持只读操作，禁止同步写入操作"),
+                format!("Server-managed preset datasource `{ds_key_trimmed}` is read-only; write operations cannot be synced"),
+            )));
+        }
+        let datasource_id = if ds_key_trimmed.is_empty() {
             None
         } else {
-            ds_key_to_id.get(op.datasource_key.trim()).copied()
+            ds_key_to_id.get(ds_key_trimmed).copied()
         };
         let redis_args_json = op
             .redis_args
@@ -2816,99 +2753,7 @@ async fn sync_push_tx(
             .await?;
     }
 
-    // 9. Sync load plans.
-    let existing_plan_rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, plan_key FROM simmock_load_plans WHERE project_id = $1 FOR UPDATE",
-    )
-    .bind(project.id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut existing_plans_by_key: HashMap<String, Uuid> =
-        existing_plan_rows.into_iter().map(|(id, k)| (k, id)).collect();
-
-    for lp in &incoming_project.load_plans {
-        let plan_key = validate_bank_key(&lp.id, "压测计划 key", "Load plan `id`")?;
-        let scenario_id = scenario_key_to_id
-            .get(lp.scenario_id.trim())
-            .copied()
-            .ok_or_else(|| {
-                ServerError::validation_failed(
-                    format!("压测计划 `{plan_key}` 引用的场景 `{}` 不存在", lp.scenario_id),
-                    format!(
-                        "Load plan `{plan_key}` references unknown scenario `{}`",
-                        lp.scenario_id
-                    ),
-                )
-            })?;
-        let profile_json =
-            serde_json::to_value(&lp.profile).map_err(|_| ServerError::internal_error())?;
-        let datasets_json =
-            serde_json::to_value(&lp.datasets).map_err(|_| ServerError::internal_error())?;
-        let sla_json =
-            serde_json::to_value(&lp.sla_rules).map_err(|_| ServerError::internal_error())?;
-        let canonical_hash =
-            load_plan_canonical_sha256(lp).map_err(|_| ServerError::internal_error())?;
-
-        if let Some(existing_id) = existing_plans_by_key.remove(&plan_key) {
-            sqlx::query(
-                r#"
-                UPDATE simmock_load_plans
-                SET name = $1,
-                    scenario_id = $2,
-                    target_env_slug = $3,
-                    profile = $4,
-                    datasets = $5,
-                    sla_rules = $6,
-                    push_report_to_server = $7,
-                    canonical_hash = $8,
-                    updated_at = NOW()
-                WHERE id = $9
-                "#,
-            )
-            .bind(lp.name.trim())
-            .bind(scenario_id)
-            .bind(lp.target_env_slug.trim())
-            .bind(&profile_json)
-            .bind(&datasets_json)
-            .bind(&sla_json)
-            .bind(lp.push_report_to_server)
-            .bind(&canonical_hash)
-            .bind(existing_id)
-            .execute(&mut **tx)
-            .await?;
-        } else {
-            sqlx::query(
-                r#"
-                INSERT INTO simmock_load_plans (
-                    project_id, plan_key, name, scenario_id, target_env_slug,
-                    profile, datasets, sla_rules, push_report_to_server, canonical_hash
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                "#,
-            )
-            .bind(project.id)
-            .bind(&plan_key)
-            .bind(lp.name.trim())
-            .bind(scenario_id)
-            .bind(lp.target_env_slug.trim())
-            .bind(&profile_json)
-            .bind(&datasets_json)
-            .bind(&sla_json)
-            .bind(lp.push_report_to_server)
-            .bind(&canonical_hash)
-            .execute(&mut **tx)
-            .await?;
-        }
-    }
-
-    for (_, stale_plan_id) in existing_plans_by_key {
-        sqlx::query("DELETE FROM simmock_load_plans WHERE id = $1")
-            .bind(stale_plan_id)
-            .execute(&mut **tx)
-            .await?;
-    }
-
-    // 10. Sync assets manifest & collect missing blob SHA-256 digests (project-scoped CAS PoP).
+    // 8. Sync assets manifest & collect missing blob SHA-256 digests (project-scoped CAS PoP).
     let existing_assets = sqlx::query_as::<_, SyncAssetRow>(
         r#"
         SELECT id, asset_key, kind, name, relative_path, mime_type, sha256, size_bytes, object_id
@@ -2935,6 +2780,7 @@ async fn sync_push_tx(
 
     let mut missing_blob_set = BTreeSet::new();
     let mut missing_asset_blobs = Vec::new();
+    let mut reclaim_object_ids: BTreeSet<Uuid> = pending_comment_reclaim_oids.into_iter().collect();
 
     for entry in &incoming_project.assets_manifest {
         let asset_key = validate_bank_key(&entry.asset_key, "asset_key", "asset_key")?;
@@ -2961,7 +2807,8 @@ async fn sync_push_tx(
             SELECT a.object_id
             FROM simmock_assets a
             INNER JOIN simmock_storage_objects s ON s.id = a.object_id
-            WHERE a.project_id = $1 AND a.sha256 = $2 AND s.source = 'db' AND s.content_bytes IS NOT NULL
+            WHERE a.project_id = $1 AND a.sha256 = $2
+              AND (s.content_bytes IS NOT NULL OR (s.source IN ('local', 's3') AND s.storage_key IS NOT NULL))
             LIMIT 1
             "#,
         )
@@ -2986,6 +2833,11 @@ async fn sync_push_tx(
         }
 
         if let Some(existing) = existing_opt {
+            if existing.object_id != effective_oid {
+                if let Some(old_oid) = existing.object_id {
+                    reclaim_object_ids.insert(old_oid);
+                }
+            }
             let meta_empty = json!({});
             let canonical_hash = canonical_sha256(&AssetCanonicalPayload {
                 asset_key: &asset_key,
@@ -3076,10 +2928,43 @@ async fn sync_push_tx(
 
     for (_, stale_asset) in existing_assets_by_key {
         used_asset_names.remove(&stale_asset.name);
+        if let Some(old_oid) = stale_asset.object_id {
+            reclaim_object_ids.insert(old_oid);
+        }
         sqlx::query("DELETE FROM simmock_assets WHERE id = $1")
             .bind(stale_asset.id)
             .execute(&mut **tx)
             .await?;
+    }
+
+    let snap = ctx.state.settings_snapshot();
+    let quota_bytes = snap.asset_quota_mb.clamp(1, 10_240).saturating_mul(1_048_576);
+    let total_asset_bytes: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM simmock_assets WHERE project_id = $1",
+    )
+    .bind(project.id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if total_asset_bytes > quota_bytes {
+        return Err(SyncTxError::Server(ServerError::validation_failed(
+            format!(
+                "项目资源总大小（{total_asset_bytes} B）超过系统配额上限（{} MB）",
+                snap.asset_quota_mb
+            ),
+            format!(
+                "Project asset quota exceeded ({total_asset_bytes} bytes > {} MB)",
+                snap.asset_quota_mb
+            ),
+        )));
+    }
+
+    let mut pending_storage_cleanups = Vec::new();
+    for oid in reclaim_object_ids {
+        if let Some(removed) =
+            crate::storage::delete_unreferenced_storage_object_in_tx(tx, oid).await?
+        {
+            pending_storage_cleanups.push(removed);
+        }
     }
 
     // 11. Recompute entity revisions in `simmock_sync_revisions` and return `base_hashes`.
@@ -3098,7 +2983,9 @@ async fn sync_push_tx(
         let Some(ref hash) = item.local_hash else {
             continue;
         };
-        let kind_str = sync_entity_kind_str(item.kind);
+        let Some(kind_str) = sync_entity_kind_str(item.kind) else {
+            continue;
+        };
         current_revision_keys.insert((kind_str.to_string(), item.entity_key.clone()));
 
         sqlx::query(
@@ -3148,6 +3035,7 @@ async fn sync_push_tx(
         load_project_envelope_from_db(tx, &updated_project, false).await?
     };
     let new_base_hashes = compute_base_hashes(&final_scoped_envelope, effective_include_local_envs)?;
+    let new_project_revision = compute_project_revision(&new_base_hashes);
 
     record_audit_log(
         &mut **tx,
@@ -3159,7 +3047,8 @@ async fn sync_push_tx(
                 "include_local_envs": effective_include_local_envs,
                 "conflict_strategy": parsed.conflict_strategy,
                 "entity_count": new_base_hashes.len(),
-                "missing_asset_blobs": missing_asset_blobs.len()
+                "missing_asset_blobs": missing_asset_blobs.len(),
+                "dropped_secret_keys": dropped_secret_keys
             }))
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
@@ -3169,6 +3058,8 @@ async fn sync_push_tx(
     Ok(SyncPushTxOutcome::Applied {
         project_code: updated_project.code,
         base_hashes: new_base_hashes,
+        project_revision: new_project_revision,
         missing_asset_blobs,
+        pending_storage_cleanups,
     })
 }

@@ -15,7 +15,7 @@ export interface BankOpHandoffConsumeInput {
   /** 抽屉当前是否可见 */
   visible: boolean
   /** 抽屉绑定的项目 id（route/props） */
-  drawerProjectId: number
+  drawerProjectId: string
   /** 只读访客：弹窗打不开，也不得消费草稿 */
   readonly: boolean
   /**
@@ -64,7 +64,7 @@ export function isBankOpHandoffStillCurrent(input: {
   pending: BankOpHandoffPayload | null
   draft: BankOpHandoffPayload
   visible: boolean
-  drawerProjectId: number
+  drawerProjectId: string
 }): boolean {
   return input.visible
     && input.drawerProjectId === input.draft.project_id
@@ -77,7 +77,7 @@ export function isBankOpHandoffStillCurrent(input: {
  */
 export function shouldOpenBankDrawerFor(
   pending: BankOpHandoffPayload | null,
-  projectId: number,
+  projectId: string,
 ): boolean {
   return pending !== null && pending.project_id === projectId
 }

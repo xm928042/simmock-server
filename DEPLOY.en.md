@@ -2,7 +2,7 @@
 
 English | [简体中文](DEPLOY.md)
 
-This guide covers containerized and standalone production deployment for **SimMock Server** (pure Rust backend + Vue 3 SPA + PostgreSQL 16). For full schema details across all 43 normalized tables, GIN/trigram indexes, and monthly declarative partitions, see [Database Architecture](docs/database.en.md).
+This guide covers containerized and standalone production deployment for **SimMock Server** (pure Rust backend + Vue 3 SPA + PostgreSQL 16). For full schema details across all 42 normalized tables, GIN/trigram indexes, and monthly declarative partitions, see [Database Architecture](docs/database.en.md).
 
 ---
 
@@ -44,7 +44,7 @@ docker compose up -d --build
 
 Startup flow:
 1. `postgres:16-alpine` initializes and passes `pg_isready` healthchecks;
-2. `simmock-server` automatically runs embedded transactional `sqlx::migrate!`, provisioning all **43 tables**, partial unique indexes, `simmock_ensure_monthly_partition`, and initial monthly partitions;
+2. `simmock-server` automatically runs embedded transactional `sqlx::migrate!`, provisioning all **42 tables**, partial unique indexes, `simmock_ensure_monthly_partition`, and initial monthly partitions;
 3. Container `HEALTHCHECK` probes `GET http://127.0.0.1:8000/api/health/ready` every 15 seconds (verifying both database connectivity and core table readiness).
 
 > To inspect or audit the complete baseline SQL offline, refer to [simmock_schema.sql](simmock_schema.sql).
@@ -94,6 +94,8 @@ docker run -d \
 | `SIMMOCK_JWT_SECRET` | Required | — | Non-empty high-entropy secret for HS256 JWT signing |
 | `SIMMOCK_MASTER_KEY` | Required | — | Non-empty high-entropy master key for HKDF-SHA256 + AES-256-GCM encryption |
 | `SIMMOCK_BIND_ADDR` | Optional | `0.0.0.0:8000` | HTTP / HTTP/2 bind socket address |
+| `SIMMOCK_STORAGE_DIR` | Optional | `./.simmock-storage` (`/app/.simmock-storage` in Compose) | Local object storage directory (persisted via `simmock_storage_data` volume) |
+| `SIMMOCK_TRUSTED_PROXIES` | Optional | Empty | Comma-separated trusted proxy IPs/CIDRs (`Forwarded`/`X-Forwarded-For` honored only from trusted peers) |
 | `SIMMOCK_STATIC_DIR` | Optional | Unset (`/app/static` in container) | Read-only directory hosting built Vue 3 `dist/` assets |
 | `SIMMOCK_SERVE_STATIC` | Optional | `true` | Enable static SPA hosting (`false`/`0` disables; always preserves `/api/*` & `/mock/*` JSON 404s and blocks traversal/escaping symlinks) |
 | `SIMMOCK_JWT_TTL_SECS` | Optional | `86400` | JWT lifetime in seconds |
@@ -109,26 +111,6 @@ When placing Nginx or a cloud load balancer in front of `simmock-server`:
 2. Disable proxy buffering for SSE streams (`/api/ai/assistant/stream`, `/api/ai/workflows/*/stream`, and `/mock/...` SSE): `proxy_buffering off;`;
 3. For HTTP/2 gRPC mock traffic (`x-simmock-project` metadata or `<project_code>.grpc.<domain>` authority), enable downstream HTTP/2 pass-through;
 4. Content-addressed asset blob uploads allow up to 32 MiB (10 MiB for AI raster images), so configure `client_max_body_size 40m;` accordingly.
-
----
-
-## Integrating Distributed `simmock-cli` Load Workers
-
-Use `simmock-cli` (from `simmock-core`) as a headless runner or distributed HTTP/2 gRPC worker cluster and push losslessly merged `HdrHistogram` load reports back to `simmock-server`:
-
-```bash
-# Start distributed gRPC workers on load generator nodes
-SIMMOCK_WORKER_TOKEN=cluster-secret simmock-cli worker --grpc-listen 0.0.0.0:50051 --auth-token-env SIMMOCK_WORKER_TOKEN
-
-# Dispatch sharded execution and archive merged percentiles to SimMock Server
-SIMMOCK_WORKER_TOKEN=cluster-secret SIMMOCK_TOKEN=smp_your_project_token \
-  simmock-cli load ./mock --plan peak-load \
-  --remote-workers https://worker1.internal:50051,https://worker2.internal:50051 \
-  --worker-token-env SIMMOCK_WORKER_TOKEN \
-  --push-server https://mock.example.internal \
-  --token-env SIMMOCK_TOKEN \
-  --confirm-target
-```
 
 ---
 

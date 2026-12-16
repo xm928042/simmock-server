@@ -8,7 +8,7 @@
  * body：两层合成
  * 1. match_body 条件（命中必要条件，最准）：按 dot-path 生成嵌套结构，
  * 值做类型还原（"true"→true、"3"→3，字符串化比较语义下都能命中）
- * 2. 模板扫描 request.json.* 引用补缺：default(request.json.num, 3)
+ * 2. 模板扫描 request.body.* 引用补缺：default(request.body.num, 3)
  * 优先取默认值字面量；其余按字段名启发式（num/count→3、page→1、
  * size/limit→10、id→"1"、name/user→"demo"，repeat 上下文→[1,2,3]）
  *
@@ -130,27 +130,27 @@ function guessByName(field: string): unknown {
   return 'value'
 }
 
-/** 从模板扫描 request.json.* 引用 → {path: 建议值}（default 默认值优先） */
+/** 从模板扫描 request.body.* / req.body.* 引用 → {path: 建议值}（default 默认值优先） */
 export function scanTemplateBodyRefs(template: string): Record<string, unknown> {
   const out: Record<string, unknown> = {}
   if (!template) return out
-  // 1) default(request.json.PATH, LITERAL)：默认值是最准的建议
+  // 1) default(request.body.PATH, LITERAL)：默认值是最准的建议
   const defRe =
-    /default\(\s*request\.json\.([A-Za-z_]\w*(?:\.\w+|\[\d+\])*)\s*,\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?)|(true|false))\s*\)/g
+    /default\(\s*(?:request|req)\.body\.([A-Za-z_]\w*(?:\.\w+|\[\d+\])*)\s*,\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?)|(true|false))\s*\)/g
   for (const m of template.matchAll(defRe)) {
     const path = m[1]
     out[path] = m[4] !== undefined ? Number(m[4]) : m[5] !== undefined ? m[5] === 'true' : (m[2] ?? m[3] ?? '')
   }
-  // 2) 其余 request.json.PATH 引用：repeat 上下文优先判断，再按字段名猜
-  const refRe = /request\.json\.([A-Za-z_]\w*(?:\.\w+|\[\d+\])*)/g
+  // 2) 其余 request.body.PATH / req.body.PATH 引用：repeat 上下文优先判断，再按字段名猜
+  const refRe = /(?:request|req)\.body\.([A-Za-z_]\w*(?:\.\w+|\[\d+\])*)/g
   for (const m of template.matchAll(refRe)) {
     const path = m[1]
     if (path in out) continue
     const esc = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     // repeat(X, as='it') → X 是数组；repeat(X) → X 是重复次数（数字）
-    if (new RegExp(`repeat\\s*\\(\\s*request\\.json\\.${esc}\\s*,`).test(template)) {
+    if (new RegExp(`repeat\\s*\\(\\s*(?:request|req)\\.body\\.${esc}\\s*,`).test(template)) {
       out[path] = [1, 2, 3]
-    } else if (new RegExp(`repeat\\s*\\(\\s*request\\.json\\.${esc}\\s*\\)`).test(template)) {
+    } else if (new RegExp(`repeat\\s*\\(\\s*(?:request|req)\\.body\\.${esc}\\s*\\)`).test(template)) {
       out[path] = 3
     } else {
       out[path] = guessByName(path)

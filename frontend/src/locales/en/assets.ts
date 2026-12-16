@@ -58,6 +58,8 @@ export default {
   updated: 'Name and URL updated',
   saveFailedManual: 'Save failed — verify the asset manually',
   uploadFailed: 'Upload failed, try again later',
+  fileTooLarge: '{name} is {size}, exceeding the {limit} per-file limit',
+  batchFilesLimit: 'You can upload at most {n} files per batch',
   batchDeleteConfirm: 'Delete the {n} selected assets? Assets referenced by response templates cannot be deleted.',
   batchDeleteTitle: 'Confirm Batch Delete',
   deletedCount: 'Deleted {n} assets',

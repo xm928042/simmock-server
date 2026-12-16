@@ -420,10 +420,11 @@ const DEPS = { loadFunctions: async () => [] }
 
   // request. 分支回归
   const req = await ask(p, '${request.')
-  // ⚠️ 2026-10-16 全局审计删掉了 `path_params`：`_RequestNs` 上**没有**这个属性
-  // （路径参数是**顶层**的 `path.x` / `path_params.x`），补出来必然报变量未定义。
-  // 同理 `CTX_VARS` 里的裸 `client_ip` 也删了（引擎里是 `request.client_ip`）。
-  eq(labels(req).sort().join(','), 'body,client_ip,headers,method,path,query', '${request. 仍给 6 个属性（不含引擎里没有的 path_params）')
+  eq(
+    labels(req).sort().join(','),
+    'body,client_ip,form,headers,method,path,path_params,query,raw_body',
+    '${request. 给出完整 9 个属性（与 Rust TemplateRequestContext 一致）',
+  )
   eq(req.incomplete, true, 'request 分支也标 incomplete（monaco 才会重新问 provider）')
 
   setBankVarFetcher(null)

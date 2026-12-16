@@ -1161,6 +1161,8 @@ dependencies = [
  "memo-map",
  "serde",
  "serde_json",
+ "unicase",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -1886,7 +1888,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 [[package]]
 name = "simmock-faker"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=3c8cbff620cf598841cfb24cfb7d81693eee5afb#3c8cbff620cf598841cfb24cfb7d81693eee5afb"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=62462f59810e0bf1bf579609bf5a1e8ae251c068#62462f59810e0bf1bf579609bf5a1e8ae251c068"
 dependencies = [
  "rand 0.8.8",
  "schemars",
@@ -1897,7 +1899,7 @@ dependencies = [
 [[package]]
 name = "simmock-matcher"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=3c8cbff620cf598841cfb24cfb7d81693eee5afb#3c8cbff620cf598841cfb24cfb7d81693eee5afb"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=62462f59810e0bf1bf579609bf5a1e8ae251c068#62462f59810e0bf1bf579609bf5a1e8ae251c068"
 dependencies = [
  "regex",
  "schemars",
@@ -1910,7 +1912,7 @@ dependencies = [
 [[package]]
 name = "simmock-protocol"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=3c8cbff620cf598841cfb24cfb7d81693eee5afb#3c8cbff620cf598841cfb24cfb7d81693eee5afb"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=62462f59810e0bf1bf579609bf5a1e8ae251c068#62462f59810e0bf1bf579609bf5a1e8ae251c068"
 dependencies = [
  "base64",
  "chrono",
@@ -1929,7 +1931,7 @@ dependencies = [
 [[package]]
 name = "simmock-runner"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=3c8cbff620cf598841cfb24cfb7d81693eee5afb#3c8cbff620cf598841cfb24cfb7d81693eee5afb"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=62462f59810e0bf1bf579609bf5a1e8ae251c068#62462f59810e0bf1bf579609bf5a1e8ae251c068"
 dependencies = [
  "async-trait",
  "base64",
@@ -1977,7 +1979,6 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
- "flate2",
  "futures-util",
  "hex",
  "hkdf",
@@ -2014,7 +2015,7 @@ dependencies = [
 [[package]]
 name = "simmock-template"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=3c8cbff620cf598841cfb24cfb7d81693eee5afb#3c8cbff620cf598841cfb24cfb7d81693eee5afb"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=62462f59810e0bf1bf579609bf5a1e8ae251c068#62462f59810e0bf1bf579609bf5a1e8ae251c068"
 dependencies = [
  "async-trait",
  "base64",
@@ -2533,6 +2534,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-bidi"

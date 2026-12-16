@@ -771,7 +771,7 @@ import { useAssistantStore } from '@/stores/assistant'
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUpBold, ChatDotRound, Check, CircleCheck, CircleClose, Clock, Close, CopyDocument, EditPen, Expand, Loading, QuestionFilled, RefreshLeft, Setting, VideoPause, VideoPlay, WarningFilled } from '@/components/icons'
 
 const props = withDefaults(defineProps<{
-  taskId?: number | null
+  taskId?: string | null
   initialTask?: V2Task | null
   /** 本卡是否为 dock 的当前任务：非当前历史卡折叠且不轮询。 */
   isCurrent?: boolean
@@ -802,13 +802,13 @@ const emit = defineEmits<{
   /** 0 步任务没有可执行内容，回到输入框补充上下文。 */
   (e: 'continue-chat'): void
   /** 非当前折叠卡点「展开」：dock 把该任务切为 currentTaskId。 */
-  (e: 'focus-task', taskId: number): void
+  (e: 'focus-task', taskId: string): void
   /** 人工检查点直达跳转：由 dock 统一持有 router 并导航。 */
-  (e: 'checkpoint-nav', projectId: number, actionKind: string): void
+  (e: 'checkpoint-nav', projectId: string, actionKind: string): void
   /** Stage 2 确认方案大纲并编译执行步骤（交由 dock 渲染蓝色重新生成 loading 气泡）。 */
-  (e: 'outline-confirm', payload: { taskId: number; revision: number; feedback?: string }): void
+  (e: 'outline-confirm', payload: { taskId: string; revision: number; feedback?: string }): void
   /** Stage 2 按意见调整方案大纲（交由 dock 渲染蓝色重新生成 loading 气泡）。 */
-  (e: 'outline-revise', payload: { taskId: number; revision: number; feedback: string }): void
+  (e: 'outline-revise', payload: { taskId: string; revision: number; feedback: string }): void
 }>()
 const { t, locale } = useI18n()
 const store = useAssistantStore()
@@ -894,7 +894,7 @@ let batchApproveSeq = 0
 const approvingStepKey = ref<string | null>(null)
 const continuingTask = ref(false)
 /** 详情请求的在途 taskId：轮询与展开同时触发 refresh 时只允许一个请求。 */
-let refreshInFlightFor: number | null = null
+let refreshInFlightFor: string | null = null
 /** 重排请求在途标志：3s 轮询不能叠加第二个 /replan/run（服务端租约之外的前端护栏）。 */
 let replanInFlight = false
 
@@ -1548,9 +1548,9 @@ const activeCheckpointInfo = computed(() => {
   if (!step) return null
   const out = (step.output ?? {}) as Record<string, unknown>
   const inp = (step.input ?? {}) as Record<string, unknown>
-  const pid = typeof out.project_id === 'number'
+  const pid = typeof out.project_id === 'string' && out.project_id
     ? out.project_id
-    : (typeof task.value?.project_id === 'number' ? task.value.project_id : null)
+    : (typeof task.value?.project_id === 'string' && task.value.project_id ? task.value.project_id : null)
   return {
     stepKey: step.step_key,
     title: String(out.title ?? inp.title ?? ''),
@@ -1567,7 +1567,7 @@ function checkpointNavLabel(actionKind: string): string {
   return t('aiAssistant.v2CheckpointOpenProject')
 }
 
-function openCheckpointTarget(projectId: number, actionKind: string): void {
+function openCheckpointTarget(projectId: string, actionKind: string): void {
   emit('checkpoint-nav', projectId, actionKind)
 }
 
@@ -1878,7 +1878,7 @@ async function retryPrefill(step: V2Step): Promise<void> {
   const prefill = stepPrefill(step)
   const payload = prefill ? toApplyPayload(prefill) : null
   const key = `${task.value.id}:${step.step_key}`
-  if (!payload || typeof payload.project_id !== 'number' || payload.project_id <= 0) return
+  if (!payload || typeof payload.project_id !== 'string' || !payload.project_id) return
   if (prefillInFlight.has(key)) return
   prefillInFlight.add(key)
   try {
@@ -2064,7 +2064,7 @@ function onRejectModeChange(cmd: string) {
   if (cmd === 'single' || cmd === 'all') rejectMode.value = cmd
 }
 
-async function approve(step: V2Step, fromBatch = false, pinnedTaskId?: number): Promise<V2Task | null> {
+async function approve(step: V2Step, fromBatch = false, pinnedTaskId?: string): Promise<V2Task | null> {
   if (unmounted || !step.approval_digest || !task.value) return null
   if (!fromBatch && (batchApproving.value || approvingStepKey.value !== null)) return null
   const activeTaskId = pinnedTaskId ?? task.value.id

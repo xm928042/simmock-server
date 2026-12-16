@@ -29,6 +29,7 @@ pub struct UpstreamProxyConfig {
     pub base_url: Option<String>,
     pub target_env_slug: String,
     pub record_misses: bool,
+    pub timeout_s: u64,
 }
 
 #[must_use]
@@ -56,11 +57,17 @@ pub fn extract_upstream_proxy_config(project: &ProjectRecord) -> Option<Upstream
         .or_else(|| obj.get("record_on_miss"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let timeout_s = obj
+        .get("timeout_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 30);
     Some(UpstreamProxyConfig {
         enabled,
         base_url,
         target_env_slug,
         record_misses: project.record_misses || cfg_record,
+        timeout_s,
     })
 }
 
@@ -142,6 +149,10 @@ fn is_sensitive_forwarding_header(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "host"
             | "content-length"
+            | "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "x-mock-token"
             | "x-simmock-hop"
             | "forwarded"
             | "x-forwarded-for"
@@ -212,10 +223,33 @@ pub async fn handle_upstream_proxy(
         }
     };
 
+    const MAX_PROXY_HOPS: u32 = 5;
+    const MAX_PROXY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
     let current_hop = match lookup_case_insensitive(&headers, "x-simmock-hop") {
         None => 0,
         Some(raw) => raw.trim().parse::<u32>().unwrap_or(u32::MAX),
     };
+    if current_hop >= MAX_PROXY_HOPS {
+        let hop_err = BilingualError::new(
+            "server.proxy_hop_limit_exceeded",
+            format!("透传代理跳数 ({current_hop}) 超过上限 ({MAX_PROXY_HOPS})，已终止防环路"),
+            format!("Upstream passthrough hop count ({current_hop}) reached maximum limit ({MAX_PROXY_HOPS})"),
+        );
+        return finish_proxy_error(
+            &state,
+            &data,
+            method,
+            sub_path,
+            headers,
+            query,
+            request_text,
+            &hop_err,
+            client_ip,
+            started_at,
+        )
+        .await;
+    }
     let next_hop = current_hop.saturating_add(1);
 
     let mut proxy_headers = BTreeMap::new();
@@ -228,6 +262,9 @@ pub async fn handle_upstream_proxy(
 
     let mut proxy_req = RunnerHttpRequest::new(method.clone(), target_url);
     proxy_req.headers = proxy_headers;
+    proxy_req.follow_redirects = false;
+    proxy_req.timeout_ms = Some(proxy_cfg.timeout_s.clamp(1, 30) * 1_000);
+    proxy_req.max_response_bytes = MAX_PROXY_RESPONSE_BYTES;
     if !body_bytes.is_empty() {
         proxy_req.body = Some(body_bytes.to_vec());
     }
@@ -235,10 +272,12 @@ pub async fn handle_upstream_proxy(
     let proxy_client = RunnerHttpClient::new(
         Arc::clone(&state.outbound_policy),
         OutboundCaller::MockPassthrough,
-    );
+    )
+    .with_local_mock_port(state.listen_port());
 
-    let upstream_resp = match proxy_client.execute_with_hop(proxy_req, next_hop).await {
-        Ok(resp) => resp,
+    let (upstream_resp, was_truncated) =
+        match proxy_client.execute_with_hop_truncatable(proxy_req, next_hop).await {
+        Ok(res) => res,
         Err(err) => {
             let mapped = if err.code.starts_with("outbound.") {
                 BilingualError::new("server.proxy_blocked", err.zh, err.en)
@@ -263,9 +302,17 @@ pub async fn handle_upstream_proxy(
 
     let mut clean_resp_headers = BTreeMap::new();
     for (k, v) in &upstream_resp.headers {
-        if !is_hop_by_hop_header(k) && !k.eq_ignore_ascii_case("content-length") {
+        if !is_hop_by_hop_header(k)
+            && !k.eq_ignore_ascii_case("content-length")
+            && !k.eq_ignore_ascii_case("x-mock-fallback")
+            && !k.eq_ignore_ascii_case("x-mock-truncated")
+        {
             clean_resp_headers.insert(k.clone(), v.clone());
         }
+    }
+    clean_resp_headers.insert("x-mock-fallback".to_owned(), "upstream".to_owned());
+    if was_truncated {
+        clean_resp_headers.insert("x-mock-truncated".to_owned(), "1".to_owned());
     }
 
     let response_text = String::from_utf8_lossy(&upstream_resp.body).into_owned();
@@ -404,6 +451,7 @@ async fn record_missed_stub(
     };
 
     let mut tx = state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project_id).await?;
 
     let canonical_api_hash = simmock_protocol::canonical_sha256(&json!({
         "protocol": "http",
@@ -502,6 +550,7 @@ async fn record_missed_stub(
     .await?;
 
     tx.commit().await?;
+    state.invalidate_gateway_cache(project_id).await;
     Ok((api_id, example_id, example_name))
 }
 

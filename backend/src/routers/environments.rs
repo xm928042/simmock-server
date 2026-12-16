@@ -34,18 +34,18 @@ pub fn env_aad(project_id: Uuid, env_id: Uuid) -> String {
 }
 
 #[derive(Debug, Clone, FromRow)]
-struct EnvironmentRow {
-    id: Uuid,
-    project_id: Uuid,
-    slug: String,
-    name: String,
-    scope: String,
-    is_default: bool,
-    variables_json: Value,
-    secrets_ciphertext: Option<String>,
-    canonical_hash: String,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+pub(crate) struct EnvironmentRow {
+    pub(crate) id: Uuid,
+    pub(crate) project_id: Uuid,
+    pub(crate) slug: String,
+    pub(crate) name: String,
+    pub(crate) scope: String,
+    pub(crate) is_default: bool,
+    pub(crate) variables_json: Value,
+    pub(crate) secrets_ciphertext: Option<String>,
+    pub(crate) canonical_hash: String,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
 }
 
 /// Sanitized environment DTO returned by HTTP endpoints (never exposes secret values or ciphertext).
@@ -329,14 +329,17 @@ pub fn encrypt_env_secrets_map(
     Ok(Some(ct))
 }
 
-fn env_scope_str(scope: EnvironmentScope) -> &'static str {
+pub(crate) fn env_scope_str(scope: EnvironmentScope) -> &'static str {
     match scope {
         EnvironmentScope::Local => "local",
         EnvironmentScope::Server => "server",
     }
 }
 
-fn row_to_dto(master_key: &str, row: EnvironmentRow) -> Result<EnvironmentDto, ServerError> {
+pub(crate) fn row_to_dto(
+    master_key: &str,
+    row: EnvironmentRow,
+) -> Result<EnvironmentDto, ServerError> {
     let variables = parse_variables_json(&row.variables_json);
     let secret_var_keys: BTreeSet<&str> = variables
         .iter()
@@ -370,7 +373,7 @@ fn row_to_dto(master_key: &str, row: EnvironmentRow) -> Result<EnvironmentDto, S
     })
 }
 
-fn compute_env_hash(
+pub(crate) fn compute_env_hash(
     slug: &str,
     name: &str,
     scope: EnvironmentScope,
@@ -385,6 +388,33 @@ fn compute_env_hash(
         variables,
     };
     environment_canonical_sha256(&spec).map_err(|_| ServerError::internal_error())
+}
+
+/// Builds a secret-free audit snapshot from a sanitized [`EnvironmentDto`].
+/// Never stores plaintext secret values or `secrets_ciphertext`.
+pub(crate) fn environment_audit_snapshot(dto: &EnvironmentDto) -> Value {
+    let safe_variables: Vec<EnvVariableSpec> = dto
+        .variables
+        .iter()
+        .cloned()
+        .map(|mut v| {
+            if v.is_secret {
+                v.default_value = None;
+            }
+            v
+        })
+        .collect();
+    json!({
+        "id": dto.id,
+        "project_id": dto.project_id,
+        "slug": dto.slug,
+        "name": dto.name,
+        "scope": dto.scope,
+        "is_default": dto.is_default,
+        "variables": safe_variables,
+        "secret_keys": dto.secret_keys,
+        "has_secret": dto.has_secret
+    })
 }
 
 fn validate_secret_values_against_vars(
@@ -557,12 +587,15 @@ pub async fn create_environment(
                 "is_default": dto.is_default,
                 "has_secret": dto.has_secret
             }))
+            .with_snapshot_after(Some(environment_audit_snapshot(&dto)))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::CREATED,
@@ -642,6 +675,9 @@ pub async fn patch_environment(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ServerError::not_found("环境不存在", "Environment not found"))?;
+
+    let before_dto = row_to_dto(&ctx.state.config.master_key, current.clone())?;
+    let before_snapshot = environment_audit_snapshot(&before_dto);
 
     let slug = match body.slug {
         Some(raw) => validate_env_slug(&raw)?,
@@ -770,12 +806,18 @@ pub async fn patch_environment(
                 "is_default": dto.is_default,
                 "has_secret": dto.has_secret
             }))
+            .with_snapshots(
+                Some(before_snapshot),
+                Some(environment_audit_snapshot(&dto)),
+            )
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(StatusCode::OK, &json!({ "environment": dto })))
 }
@@ -802,8 +844,16 @@ pub async fn delete_environment(
         return Err(ServerError::not_found("项目不存在", "Project not found"));
     }
 
-    let deleted = sqlx::query_as::<_, (Uuid, String, String)>(
-        "DELETE FROM simmock_environments WHERE id = $1 AND project_id = $2 RETURNING id, slug, scope",
+    let before_row = sqlx::query_as::<_, EnvironmentRow>(
+        r#"
+        SELECT
+            id, project_id, slug, name, scope, is_default,
+            variables_json, secrets_ciphertext, canonical_hash,
+            created_at, updated_at
+        FROM simmock_environments
+        WHERE id = $1 AND project_id = $2
+        FOR UPDATE
+        "#,
     )
     .bind(env_id)
     .bind(project.id)
@@ -811,24 +861,38 @@ pub async fn delete_environment(
     .await?
     .ok_or_else(|| ServerError::not_found("环境不存在", "Environment not found"))?;
 
+    let before_dto = row_to_dto(&ctx.state.config.master_key, before_row)?;
+    let before_snapshot = environment_audit_snapshot(&before_dto);
+
+    sqlx::query("DELETE FROM simmock_environments WHERE id = $1 AND project_id = $2")
+        .bind(env_id)
+        .bind(project.id)
+        .execute(&mut *tx)
+        .await?;
+
     record_audit_log(
         &mut *tx,
         AuditLogEntry::from_principal(&principal, "environment.delete", "environment")
             .with_project_id(Some(project.id))
-            .with_target_id(deleted.0.to_string())
+            .with_target_id(before_dto.id.to_string())
             .with_detail(json!({
-                "slug": deleted.1,
-                "scope": deleted.2
+                "slug": before_dto.slug,
+                "name": before_dto.name,
+                "scope": before_dto.scope,
+                "has_secret": before_dto.has_secret
             }))
+            .with_snapshot_before(Some(before_snapshot))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::OK,
-        &json!({ "deleted": true, "id": deleted.0 }),
+        &json!({ "deleted": true, "id": before_dto.id }),
     ))
 }

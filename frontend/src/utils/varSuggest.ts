@@ -17,7 +17,7 @@
 
 /** 光标前是否处在 `${xxx` 里；是则返回已打的片段（可为空串），否则 null。 */
 export function typedTemplateFragment(text: string): string | null {
-  const m = /\$\{([a-zA-Z_$][\w$.]*)?$/.exec(text || '')
+  const m = /\$\{([\p{ID_Start}_$][\p{ID_Continue}$.]*)?$/u.exec(text || '')
   return m ? (m[1] ?? '') : null
 }
 
@@ -74,7 +74,7 @@ export function insertSuggestion(
   const src = text || ''
   const at = Math.max(0, Math.min(Number.isFinite(caret) ? caret : src.length, src.length))
   const before = src.slice(0, at)
-  const m = /\$\{([a-zA-Z_$][\w$.]*)?$/.exec(before)
+  const m = /\$\{([\p{ID_Start}_$][\p{ID_Continue}$.]*)?$/u.exec(before)
   const start = m ? m.index : at
   const inserted = '${' + value + '}'
   return {

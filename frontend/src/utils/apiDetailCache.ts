@@ -39,13 +39,13 @@ export function createApiDetailCache<TApi, TEx>(
   const limit = Math.max(1, Math.floor(maxEntries))
   const map = new Map<string, StoredApiDetailEntry<TApi, TEx>>()
 
-  function makeKey(projectId: number, apiId: number): string {
+  function makeKey(projectId: string, apiId: string): string {
     return `${projectId}:${apiId}`
   }
 
   function get(
-    projectId: number,
-    apiId: number,
+    projectId: string,
+    apiId: string,
     now = Date.now(),
   ): ApiDetailCacheEntry<TApi, TEx> | null {
     if (!projectId || !apiId) return null
@@ -66,8 +66,8 @@ export function createApiDetailCache<TApi, TEx>(
   }
 
   function set(
-    projectId: number,
-    apiId: number,
+    projectId: string,
+    apiId: string,
     value: ApiDetailCacheEntry<TApi, TEx>,
     now = Date.now(),
   ): void {
@@ -86,7 +86,7 @@ export function createApiDetailCache<TApi, TEx>(
     }
   }
 
-  function invalidateApi(apiId: number): void {
+  function invalidateApi(apiId: string): void {
     if (!apiId) return
     const suffix = `:${apiId}`
     for (const k of Array.from(map.keys())) {
@@ -94,7 +94,7 @@ export function createApiDetailCache<TApi, TEx>(
     }
   }
 
-  function invalidateProject(projectId: number): void {
+  function invalidateProject(projectId: string): void {
     if (!projectId) return
     const prefix = `${projectId}:`
     for (const k of Array.from(map.keys())) {
@@ -124,9 +124,9 @@ export function createApiDetailCache<TApi, TEx>(
 }
 
 export interface PreviewCacheMeta {
-  projectId: number
-  apiId: number
-  exampleId: number
+  projectId: string
+  apiId: string
+  exampleId: string
 }
 
 export interface PreviewResultEntry<TPreview, TIssue> {
@@ -142,9 +142,9 @@ interface StoredPreviewEntry<TPreview, TIssue> {
 }
 
 export interface BuildPreviewCacheKeyParams {
-  projectId: number
-  apiId: number
-  exampleId: number
+  projectId: string
+  apiId: string
+  exampleId: string
   format: string
   responseBody: string
   responseHeaders?: Record<string, unknown> | null
@@ -160,9 +160,9 @@ function stableHeadersString(headers?: Record<string, unknown> | null): string {
 
 export function buildPreviewCacheKey(params: BuildPreviewCacheKeyParams): string {
   return JSON.stringify([
-    params.projectId || 0,
-    params.apiId || 0,
-    params.exampleId || 0,
+    params.projectId || '',
+    params.apiId || '',
+    params.exampleId || '',
     params.format || 'json',
     stableHeadersString(params.responseHeaders),
     params.responseBody || '',
@@ -216,21 +216,21 @@ export function createPreviewResultCache<TPreview, TIssue>(
     }
   }
 
-  function invalidateExample(exampleId: number): void {
+  function invalidateExample(exampleId: string): void {
     if (!exampleId) return
     for (const [k, v] of Array.from(map.entries())) {
       if (v.meta.exampleId === exampleId) map.delete(k)
     }
   }
 
-  function invalidateApi(apiId: number): void {
+  function invalidateApi(apiId: string): void {
     if (!apiId) return
     for (const [k, v] of Array.from(map.entries())) {
       if (v.meta.apiId === apiId) map.delete(k)
     }
   }
 
-  function invalidateProject(projectId: number): void {
+  function invalidateProject(projectId: string): void {
     if (!projectId) return
     for (const [k, v] of Array.from(map.entries())) {
       if (v.meta.projectId === projectId) map.delete(k)
@@ -262,11 +262,11 @@ export function createPreviewResultCache<TPreview, TIssue>(
 export const sharedApiDetailCache = createApiDetailCache<any, any>()
 export const sharedPreviewCache = createPreviewResultCache<any, any>()
 
-export function invalidateApiDetailCache(apiId: number): void {
+export function invalidateApiDetailCache(apiId: string): void {
   sharedApiDetailCache.invalidateApi(apiId)
 }
 
-export function invalidateProjectApiDetailCache(projectId: number): void {
+export function invalidateProjectApiDetailCache(projectId: string): void {
   sharedApiDetailCache.invalidateProject(projectId)
 }
 
@@ -274,15 +274,15 @@ export function clearApiDetailCache(): void {
   sharedApiDetailCache.clear()
 }
 
-export function invalidatePreviewCacheForExample(exampleId: number): void {
+export function invalidatePreviewCacheForExample(exampleId: string): void {
   sharedPreviewCache.invalidateExample(exampleId)
 }
 
-export function invalidatePreviewCacheForApi(apiId: number): void {
+export function invalidatePreviewCacheForApi(apiId: string): void {
   sharedPreviewCache.invalidateApi(apiId)
 }
 
-export function invalidateProjectPreviewCache(projectId: number): void {
+export function invalidateProjectPreviewCache(projectId: string): void {
   sharedPreviewCache.invalidateProject(projectId)
 }
 

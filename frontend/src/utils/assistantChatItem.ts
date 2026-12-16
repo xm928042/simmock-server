@@ -50,7 +50,7 @@ export interface ChatNavigateLike {
 }
 
 export interface ChatImageLike {
-  id: number
+  id: string
   width: number | null
   height: number | null
   expired: boolean
@@ -67,7 +67,7 @@ export interface ChatMetaLike {
   navigate?: ChatNavigateLike | null
   error?: string | null
   notice?: string | null
-  workflow_task_id?: number | null
+  workflow_task_id?: string | null
   plan_targets?: unknown
   plan_context_usage?: unknown
   permission_denied?: unknown
@@ -75,7 +75,7 @@ export interface ChatMetaLike {
 }
 
 export interface ChatMessageLike {
-  id: number
+  id: string
   role: string
   content: string
   images?: ChatImageLike[]
@@ -84,7 +84,7 @@ export interface ChatMessageLike {
 
 /** `toChatItem` 的返回形状；action 本地恒为 null（确认卡只由发送路径挂）。 */
 export interface ProjectedChatItem {
-  id: number
+  id: string
   role: 'user' | 'assistant'
   content: string
   citations: ChatCitationLike[]
@@ -93,7 +93,7 @@ export interface ProjectedChatItem {
   notice: string | null
   pending: false
   action: null
-  taskId: number | null
+  taskId: string | null
   planTargets: PlanBadgeItem[]
   images: ChatImageLike[]
   permissionDenied: PermissionAction[]
@@ -141,7 +141,7 @@ export function toChatItem(m: ChatMessageLike): ProjectedChatItem {
     notice: typeof meta.notice === 'string' ? meta.notice : null,
     pending: false,
     action: null,
-    taskId: typeof meta.workflow_task_id === 'number' ? meta.workflow_task_id : null,
+    taskId: typeof meta.workflow_task_id === 'string' && meta.workflow_task_id ? meta.workflow_task_id : null,
     planTargets: planBadgesFromMeta(meta),
     images: m.images ?? [],
     permissionDenied: permissionActionsFrom(meta.permission_denied) ?? [],

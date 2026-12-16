@@ -93,7 +93,7 @@
         <span class="ai-diff-label">{{ t('aiAssistant.actionPreStepsList') }}</span>
         <ol class="ai-steps-list">
           <li v-for="(s, i) in card.steps_detail" :key="s.op_id">
-            <span class="ai-steps-name">{{ i + 1 }}. {{ s.name || `#${s.op_id}` }}</span>
+            <span class="ai-steps-name" :title="s.name || s.op_id">{{ i + 1 }}. {{ s.name || `#${shortId(s.op_id)}` }}</span>
             <span v-if="!s.required" class="ai-steps-optional">
               {{ t('aiAssistant.actionPreStepsOptional') }}
             </span>
@@ -373,6 +373,7 @@ import {
   suggestionRows,
 } from '@/utils/assistantPageMatch'
 import { impactParts } from './impactParts'
+import { shortId } from '@/utils/shortId'
 
 /**
  * 确认卡的三种形态 + 已执行态。字段与后端 preview 响应同形：
@@ -599,7 +600,7 @@ async function addSelectedVars(force = false): Promise<void> {
   const suggestions = selectedSuggestions.value
   if (suggestions.length === 0) return
   const payload = {
-    project_id: props.card.project_id ?? 0,
+    project_id: props.card.project_id ?? '',
     datasource_id: props.card.datasource_id ?? null,
     operation_id: props.card.operation_id ?? null,
     sql: props.card.after ?? '',
@@ -646,7 +647,7 @@ async function addSelectedVars(force = false): Promise<void> {
 async function openSqlSettings(): Promise<void> {
   try {
     await bridge.openBankOpSettings({
-      project_id: props.card.project_id ?? 0,
+      project_id: props.card.project_id ?? '',
       datasource_id: props.card.datasource_id ?? null,
       operation_id: props.card.operation_id ?? null,
       sql: props.card.after ?? '',

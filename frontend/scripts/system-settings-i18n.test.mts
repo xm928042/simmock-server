@@ -17,8 +17,6 @@
  * 跑法：node --experimental-strip-types scripts/system-settings-i18n.test.mts
  */
 import { readFileSync } from 'node:fs'
-import { i18n } from '../src/locales/index.ts'
-import { hasKeyInCurrentLocale } from '../src/utils/errorText.ts'
 
 let pass = 0
 let fails = 0
@@ -58,32 +56,21 @@ yes(naked.length === 0,
   '模板里没有 :placeholder 直绑 it.placeholder',
   naked.map(([l, n]) => `${VIEW}:${n} ${l.trim()}`).join('\n    '))
 
-// ---- 4) 后端设置保存期校验的键，过得了**真实闸门** ----
-// 后端 `system_settings.py` 的 15 个 I18nValueError 键，英文界面下必须能真渲染。
-// 为什么不在后端测：后端只能证明「字符串在目录文件里」，证明不了 intlify 真能
-// 解析这个路径（带回退语言时 `te()` 甚至会骗人）。这里用真正被 errorText 用的
-// 那个闸门跑一遍，且**逐键验证渲染结果不是键名本身**。
+// ---- 4) Rust 后端设置注册表的双语标签/说明/placeholder 对齐 ----
 const backendSrc = readFileSync(
-  new URL('../../backend/app/services/system_settings.py', import.meta.url), 'utf8')
-const settingKeys = [...new Set(
-  [...backendSrc.matchAll(/"(errors\.setting\.\w+)"/g)].map((m) => m[1]))]
+  new URL('../../backend/src/settings_registry.rs', import.meta.url), 'utf8')
+const defBlocks = [...backendSrc.matchAll(/SettingDef\s*\{([\s\S]*?)\n\s*\},/g)].map((m) => m[1])
+yes(defBlocks.length >= 30, `后端注册表定义数量 >= 30（实际：${defBlocks.length}）`)
 
-yes(settingKeys.length >= 15,
-  `后端引用了 ${settingKeys.length} 个 errors.setting.* 键`, settingKeys.join(', '))
-
-const prev = i18n.global.locale.value
-i18n.global.locale.value = 'en' as typeof prev
-const notTranslated = settingKeys.filter((k) => !hasKeyInCurrentLocale(k))
-const rendersKey = settingKeys.filter((k) => {
-  const out = i18n.global.t(k, { p1: 'X', p2: 'Y', p3: 'Z', p4: 'W' })
-  // 中文目录里必然含中文引号或汉字；英文渲染出汉字 = 回退成了中文
-  return out === k || /[一-鿿]/.test(out)
+const missingEn = defBlocks.filter((b) => {
+  const hasLabelEn = /label_en:\s*"[^"]+"/.test(b)
+  const hasDescEn = /description_en:\s*"[^"]+"/.test(b)
+  const hasGroupEn = /group_en:\s*"[^"]+"/.test(b)
+  const ph = b.match(/placeholder:\s*"([^"]*)"/)?.[1] ?? ''
+  const phEn = b.match(/placeholder_en:\s*"([^"]*)"/)?.[1] ?? ''
+  return !hasLabelEn || !hasDescEn || !hasGroupEn || (ph.length > 0 && phEn.length === 0)
 })
-i18n.global.locale.value = prev
-yes(notTranslated.length === 0,
-  '每个 errors.setting.* 键在 en 目录里都存在（闸门返回 true）', notTranslated.join(', '))
-yes(rendersKey.length === 0,
-  '每个键渲染出的是英文（不是键名、也不是中文）', rendersKey.join(', '))
+yes(missingEn.length === 0, '后端每项 SettingDef 的 label_en / description_en / group_en / placeholder_en 均已对齐')
 
 console.log(`\n${pass + fails} 条断言：${pass} 通过 / ${fails} 失败`)
 if (fails) process.exit(1)

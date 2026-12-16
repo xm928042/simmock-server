@@ -40,7 +40,7 @@
             <el-input v-model="form.description" type="textarea" :rows="3" :disabled="!canManage" />
           </el-form-item>
           <el-form-item :label="t('projects.columns.visibility')">
-            <el-switch v-model="form.is_public" :active-text="t('projects.create.publicText')" :inactive-text="t('projects.create.privateText')" :disabled="!canManage" />
+            <el-switch v-model="form.is_public" :active-text="t('projects.create.publicText')" :inactive-text="t('projects.create.privateText')" :disabled="!canDeleteProject" />
           </el-form-item>
         </el-form>
 
@@ -450,7 +450,7 @@
         />
       </el-tab-pane>
 
-      <el-tab-pane v-if="canEditContent" :label="t('projects.settings.tabAudit')" name="audit" lazy>
+      <el-tab-pane v-if="canManage" :label="t('projects.settings.tabAudit')" name="audit" lazy>
         <div class="audit-toolbar">
           <el-select
             v-model="auditFilters.resource_type"
@@ -463,6 +463,7 @@
             <el-option label="API" value="api" />
             <el-option :label="t('projects.audit.example')" value="example" />
             <el-option :label="t('projects.audit.directory')" value="directory" />
+            <el-option :label="t('projects.audit.environment')" value="environment" />
             <el-option :label="t('projects.audit.member')" value="member" />
             <el-option :label="t('projects.audit.aiGrant')" value="ai_user_grant" />
             <el-option :label="t('projects.audit.dsGrant')" value="ds_grant" />
@@ -477,6 +478,8 @@
             <el-option :label="t('projects.audit.create')" value="create" />
             <el-option :label="t('projects.audit.update')" value="update" />
             <el-option :label="t('projects.audit.delete')" value="delete" />
+            <el-option :label="t('projects.audit.restoreOp')" value="restore" />
+            <el-option :label="t('projects.audit.rollback')" value="rollback" />
           </el-select>
           <el-button type="primary" :icon="Search" :loading="auditLoading" @click="onAuditQuery">{{ t('common.action.search') }}</el-button>
           <span class="audit-count" v-if="!auditLoading">
@@ -494,7 +497,8 @@
           <el-table-column type="expand">
             <template #default="{ row }">
               <div class="audit-expand">
-                <audit-diff :before="row.snapshot_before" :after="row.snapshot_after" />
+                <div v-if="auditExpandingIds[row.id]" v-loading="true" style="min-height: 48px" />
+                <audit-diff v-else :before="row.snapshot_before" :after="row.snapshot_after" />
               </div>
             </template>
           </el-table-column>
@@ -524,7 +528,10 @@
               <div class="audit-resource-cell">
                 <span class="audit-resource">
                   <span class="audit-resource-type">{{ resourceTypeLabel(row.resource_type) }}</span>
-                  <span class="audit-resource-name">{{ row.resource_name || '—' }}</span>
+                  <span
+                    class="audit-resource-name"
+                    :title="row.resource_name || undefined"
+                  >{{ isUuid(row.resource_name) ? formatHashId(row.resource_name) : (row.resource_name || '—') }}</span>
                 </span>
                 <span v-if="changeSummary(row)" class="audit-change-summary">
                   {{ changeSummary(row) }}
@@ -540,7 +547,7 @@
           <el-table-column :label="t('common.actions')" width="100" align="right">
             <template #default="{ row }">
               <el-button
-                v-if="canRestoreAudit(row) && canEditContent"
+                v-if="canRestoreAudit(row) && canManage"
                 link
                 type="primary"
                 :loading="auditRestoringId === row.id"
@@ -772,7 +779,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  canManageProjectSettings, canViewProjectAudit,
+  canManageProjectSettings,
+  canViewProjectAudit,
   isProjectMember as isMemberOfProject,
   type ProjectPermissionInput,
 } from '@/utils/guestAccess'
@@ -809,8 +817,10 @@ import {
   createProjectToken,
   listProjectTokens,
   revokeProjectToken,
+  type ProjectToken,
 } from '@/api/project-tokens'
 import { snapshotPayloadEqual, summarizeAuditDiff } from '@/utils/auditDiff'
+import { canRestoreAuditEntry, normalizeActionKind } from '@/utils/auditHelpers'
 import { listFakerLocales, type FakerLocale } from '@/api/template'
 import { defaultFakerLocale } from '@/api/projects'
 import {
@@ -824,14 +834,15 @@ import { copyToClipboard } from '@/utils/clipboard'
 import { formatTime, utcTitle } from '@/utils/datetime'
 import { escapeHtmlFull } from '@/utils/highlight'
 import { makeRowIndex } from '@/utils/rowIndex'
+import { formatHashId, isUuid } from '@/utils/shortId'
 import { useAuthStore } from '@/stores/auth'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
 
 const route = useRoute()
 const router = useRouter()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const auth = useAuthStore()
-const projectId = computed(() => Number(route.params.id))
+const projectId = computed(() => String(route.params.id || ''))
 
 type ProjectTab = 'basic' | 'advanced' | 'members' | 'audit' | 'tokens' | 'datasources'
 const activeTab = ref<ProjectTab>('basic')
@@ -1165,7 +1176,7 @@ function memberRoleTagType(role: string): 'success' | 'warning' | 'danger' | 'in
  * 从「已选成员」弹窗里单条取消勾选。
  * ⚠️ 必须调 toggleRowSelection：表格带 row-key + reserve-selection，翻页回来会按
  * key 恢复选中；只改本地快照的话，那行下次翻回来又变成勾选态（同资源库）。 */
-function unselectMember(userId: number) {
+function unselectMember(userId: string) {
   selectedMemberRows.value = selectedMemberRows.value.filter((r) => r.user_id !== userId)
   memberTableRef.value?.toggleRowSelection?.(
     members.value.find((r) => r.user_id === userId),
@@ -1208,7 +1219,7 @@ function onMemberSizeChange() {
  * （members 名单里 role=admin）或平台管理员可改，对齐后端 require_project_admin。
  */
 const permissionInput = computed<ProjectPermissionInput>(() => ({
-  isAdmin: !!auth.user?.is_admin,
+  isAdmin: !!(auth.user?.is_super_admin ?? auth.user?.is_admin),
   userId: auth.user?.id ?? null,
   ownerId: form.owner_id ?? null,
   members: members.value,
@@ -1219,10 +1230,7 @@ const canManage = computed(() => canManageProjectSettings(permissionInput.value)
 /** 成员管理：与设置同口径（后端 require_project_admin）。 */
 const canManageMembers = computed(() => canManage.value)
 
-/**
- * 变更历史可读：与后端 require_member_strict 同口径。
- * viewer 与访客都会 403，入口直接藏。
- */
+/** 访客与成员判断（showApplyCard 依赖）。 */
 const canEditContent = computed(() => canViewProjectAudit(permissionInput.value))
 
 /** 数据源 tab 可见：真实成员（含 viewer）；访客直输 URL 时藏。 */
@@ -1232,7 +1240,7 @@ const isProjectMember = computed(() => isMemberOfProject(permissionInput.value))
 const canDeleteProject = computed(() => {
   const u = auth.user
   if (!u) return false
-  if (u.is_admin) return true
+  if (u.is_super_admin ?? u.is_admin) return true
   return form.owner_id != null && form.owner_id === u.id
 })
 
@@ -1309,7 +1317,7 @@ async function onSaveBasic() {
     await updateProject(projectId.value, {
       name: form.name,
       description: form.description,
-      is_public: form.is_public,
+      ...(canDeleteProject.value ? { is_public: form.is_public } : {}),
     })
     orig.is_public = submittedBasic.is_public
     // 仅回写本次提交的身份字段，绝不覆盖「高级设置」Tab 未保存草稿的基线
@@ -1442,7 +1450,7 @@ const transferCandidates = computed(() =>
   members.value.filter(m => m.role !== 'owner'),
 )
 const transferDialogVisible = ref(false)
-const transferTargetId = ref<number | null>(null)
+const transferTargetId = ref<string | null>(null)
 const transferring = ref(false)
 
 /** 成员行「设为负责人」：二次确认后直接转让，原负责人自动变成员 */
@@ -1476,7 +1484,7 @@ async function onTransferDirect() {
     ElMessage.warning(t('projects.members.inputRequired'))
     return
   }
-  let userId: number | null = null
+  let userId: string | null = null
   const { data: candidates } = await searchUsers(input, 10)
   const byUsername = candidates.filter(c => c.username === input)
   if (byUsername.length > 0) userId = byUsername[0].id
@@ -1495,7 +1503,7 @@ async function onTransferDirect() {
   await doTransfer(userId)
 }
 
-async function doTransfer(userId: number) {
+async function doTransfer(userId: string) {
   transferring.value = true
   try {
     await transferOwner(projectId.value, userId)
@@ -1604,15 +1612,6 @@ async function onToggleDisable() {
   }
 }
 /* 项目级 API 令牌（CI 服务账号），仅负责人管理 */
-interface ProjectToken {
-  id: number
-  project_id: number
-  name: string
-  scopes: string
-  expires_at: string | null
-  revoked: boolean
-  created_at: string
-}
 const tokens = ref<ProjectToken[]>([])
 const tokenDialogVisible = ref(false)
 const tokenCreating = ref(false)
@@ -1693,16 +1692,21 @@ async function loadAuditLogs() {
 }
 
 function actionTagType(action: string) {
-  if (action === 'create') return 'success'
-  if (action === 'update') return 'primary'
-  if (action === 'delete') return 'danger'
+  const kind = normalizeActionKind(action)
+  if (kind === 'create') return 'success'
+  if (kind === 'update') return 'primary'
+  if (kind === 'delete') return 'danger'
+  if (kind === 'restore' || kind === 'rollback') return 'warning'
   return 'info'
 }
 
 function actionLabel(action: string) {
-  if (action === 'create') return t('projects.audit.create')
-  if (action === 'update') return t('projects.audit.update')
-  if (action === 'delete') return t('projects.audit.delete')
+  const kind = normalizeActionKind(action)
+  if (kind === 'create') return t('projects.audit.create')
+  if (kind === 'update') return t('projects.audit.update')
+  if (kind === 'delete') return t('projects.audit.delete')
+  if (kind === 'restore') return t('projects.audit.restoreOp')
+  if (kind === 'rollback') return t('projects.audit.rollback')
   return action
 }
 
@@ -1712,6 +1716,7 @@ function resourceTypeLabel(type: string) {
     api: 'API',
     example: t('projects.audit.example'),
     directory: t('projects.audit.directory'),
+    environment: t('projects.audit.environment'),
     member: t('projects.audit.member'),
     ai_user_grant: t('projects.audit.aiGrant'),
     ds_grant: t('projects.audit.dsGrant'),
@@ -1723,29 +1728,30 @@ function changeSummary(row: AuditLogEntry): string {
   return summarizeAuditDiff(row.snapshot_before, row.snapshot_after)
 }
 
-function onAuditExpand(_row: AuditLogEntry) {
-  // Expand toggle — no extra fetch needed; snapshots are inline
+const auditExpandingIds = ref<Record<string, boolean>>({})
+
+async function onAuditExpand(row: AuditLogEntry, expandedRows?: AuditLogEntry[]) {
+  if (expandedRows && !expandedRows.some((r) => r.id === row.id)) return
+  if (!row.has_snapshots || row.snapshot_before !== null || row.snapshot_after !== null) return
+  if (auditExpandingIds.value[row.id]) return
+  auditExpandingIds.value = { ...auditExpandingIds.value, [row.id]: true }
+  try {
+    const { getProjectAuditLogDetail } = await import('@/api/audit')
+    const detail = await getProjectAuditLogDetail(projectId.value, row.id)
+    Object.assign(row, detail)
+  } catch {
+    /* 拦截器已提示 */
+  } finally {
+    const next = { ...auditExpandingIds.value }
+    delete next[row.id]
+    auditExpandingIds.value = next
+  }
 }
 
-const AUDIT_RESTORABLE_TYPES = new Set(['api', 'example', 'directory'])
-const auditRestoringId = ref<number | null>(null)
+const auditRestoringId = ref<string | null>(null)
 
 function canRestoreAudit(row: AuditLogEntry) {
-  if (row.action === 'create') return false
-  // AI 助手写入的删除/撤销留痕快照不显示还原按钮，与后端同口径。
-  if (row.action === 'delete' && row.user_id == null && row.username?.startsWith('ai:')) return false
-  const snap = row.snapshot_before
-  if (snap && (snap.undone_action_id !== undefined || snap.__restore_blocked__)) return false
-  // 旧 M-2 AI update：before/after 双双失真成新值，后端拒绝，前端同口径隐藏。
-  if (
-    row.action === 'update' &&
-    row.user_id == null &&
-    row.username?.startsWith('ai:') &&
-    snapshotPayloadEqual(row.snapshot_before, row.snapshot_after)
-  ) return false
-  if (!AUDIT_RESTORABLE_TYPES.has(row.resource_type)) return false
-  if (!row.snapshot_before) return false
-  return true
+  return canRestoreAuditEntry(row, snapshotPayloadEqual)
 }
 
 async function onRestoreAuditAsk(row: AuditLogEntry) {
@@ -1758,9 +1764,16 @@ async function onRestoreAuditAsk(row: AuditLogEntry) {
 async function onRestoreAudit(row: AuditLogEntry) {
   auditRestoringId.value = row.id
   try {
-    await restoreAuditLog(row.id)
+    const res = await restoreAuditLog(row.id, projectId.value)
     ElMessage.success(t('projects.audit.restored'))
+    for (const w of res.data?.warnings ?? []) {
+      const text = locale.value === 'en' ? (w.message_en || w.message) : (w.message || w.message_en)
+      if (text) ElMessage.warning({ message: text, duration: 6000 })
+    }
     await loadAuditLogs()
+    if (row.resource_type === 'project') {
+      await loadProject(true)
+    }
   } catch {
     /* 拦截器已提示 */
   } finally {
@@ -2182,8 +2195,11 @@ useAssistantOverlay(() => tokenDialogVisible.value || addMembersVisible.value ||
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  min-width: 0;
 }
 .audit-resource-type {
+  flex-shrink: 0;
   font-size: 11px;
   color: var(--mp-color-text-secondary);
   background: var(--mp-color-bg-soft);
@@ -2192,6 +2208,10 @@ useAssistantOverlay(() => tokenDialogVisible.value || addMembersVisible.value ||
 }
 .audit-resource-name {
   color: var(--mp-color-text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .audit-change-summary {
   font-size: 12px;

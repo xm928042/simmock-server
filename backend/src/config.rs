@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use simmock_template::IpCidr;
 use url::Url;
 
 use crate::error::ServerError;
@@ -22,8 +23,11 @@ pub struct ServerConfig {
     pub jwt_secret: String,
     pub master_key: String,
     pub jwt_ttl_secs: u64,
+    pub jwt_ttl_from_env: bool,
     pub max_db_connections: u32,
     pub static_dir: Option<PathBuf>,
+    pub storage_dir: PathBuf,
+    pub trusted_proxies: Vec<IpCidr>,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -34,8 +38,11 @@ impl fmt::Debug for ServerConfig {
             .field("jwt_secret", &"[REDACTED]")
             .field("master_key", &"[REDACTED]")
             .field("jwt_ttl_secs", &self.jwt_ttl_secs)
+            .field("jwt_ttl_from_env", &self.jwt_ttl_from_env)
             .field("max_db_connections", &self.max_db_connections)
             .field("static_dir", &self.static_dir)
+            .field("storage_dir", &self.storage_dir)
+            .field("trusted_proxies_count", &self.trusted_proxies.len())
             .finish()
     }
 }
@@ -149,8 +156,11 @@ impl ServerConfig {
             jwt_secret,
             master_key,
             jwt_ttl_secs,
+            jwt_ttl_from_env: false,
             max_db_connections,
             static_dir: None,
+            storage_dir: PathBuf::from("./.simmock-storage"),
+            trusted_proxies: Vec::new(),
         })
     }
 
@@ -158,6 +168,27 @@ impl ServerConfig {
     #[must_use]
     pub fn with_static_dir(mut self, static_dir: impl Into<Option<PathBuf>>) -> Self {
         self.static_dir = static_dir.into();
+        self
+    }
+
+    /// Marks whether `jwt_ttl_secs` was explicitly pinned via process environment variables.
+    #[must_use]
+    pub const fn with_jwt_ttl_from_env(mut self, from_env: bool) -> Self {
+        self.jwt_ttl_from_env = from_env;
+        self
+    }
+
+    /// Configures the local disk root directory used by `local` storage backends.
+    #[must_use]
+    pub fn with_storage_dir(mut self, storage_dir: impl Into<PathBuf>) -> Self {
+        self.storage_dir = storage_dir.into();
+        self
+    }
+
+    /// Configures trusted reverse-proxy IPs/CIDRs permitted to supply `X-Forwarded-For` / `Forwarded`.
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, trusted_proxies: Vec<IpCidr>) -> Self {
+        self.trusted_proxies = trusted_proxies;
         self
     }
 
@@ -191,14 +222,17 @@ impl ServerConfig {
             )
         })?;
 
-        let jwt_ttl_secs = match std::env::var("SIMMOCK_JWT_TTL_SECS") {
-            Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|_| {
-                ServerError::config_invalid(
-                    "SIMMOCK_JWT_TTL_SECS 必须为正整数",
-                    "SIMMOCK_JWT_TTL_SECS must be a positive integer",
-                )
-            })?,
-            _ => DEFAULT_JWT_TTL_SECS,
+        let (jwt_ttl_secs, jwt_ttl_from_env) = match std::env::var("SIMMOCK_JWT_TTL_SECS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let parsed = raw.trim().parse::<u64>().map_err(|_| {
+                    ServerError::config_invalid(
+                        "SIMMOCK_JWT_TTL_SECS 必须为正整数",
+                        "SIMMOCK_JWT_TTL_SECS must be a positive integer",
+                    )
+                })?;
+                (parsed, true)
+            }
+            _ => (DEFAULT_JWT_TTL_SECS, false),
         };
 
         let max_db_connections = match std::env::var("SIMMOCK_MAX_DB_CONNECTIONS") {
@@ -214,6 +248,15 @@ impl ServerConfig {
         let serve_static = std::env::var("SIMMOCK_SERVE_STATIC").ok();
         let raw_static_dir = std::env::var("SIMMOCK_STATIC_DIR").ok();
         let static_dir = parse_static_dir_setting(serve_static.as_deref(), raw_static_dir.as_deref());
+        let storage_dir = std::env::var("SIMMOCK_STORAGE_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| PathBuf::from("./.simmock-storage"), PathBuf::from);
+        let trusted_proxies = match std::env::var("SIMMOCK_TRUSTED_PROXIES") {
+            Ok(raw) if !raw.trim().is_empty() => parse_trusted_proxies(&raw)?,
+            _ => Vec::new(),
+        };
 
         Self::new(
             database_url,
@@ -223,8 +266,44 @@ impl ServerConfig {
             jwt_ttl_secs,
             max_db_connections,
         )
-        .map(|cfg| cfg.with_static_dir(static_dir))
+        .map(|cfg| {
+            cfg.with_static_dir(static_dir)
+                .with_jwt_ttl_from_env(jwt_ttl_from_env)
+                .with_storage_dir(storage_dir)
+                .with_trusted_proxies(trusted_proxies)
+        })
     }
+}
+
+/// Parses comma/whitespace-separated IP or CIDR strings from `SIMMOCK_TRUSTED_PROXIES`.
+pub fn parse_trusted_proxies(raw: &str) -> Result<Vec<IpCidr>, ServerError> {
+    let mut out = Vec::new();
+    for token in raw.split(|c: char| matches!(c, ',' | ';' | '\n' | '\r') || c.is_whitespace()) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(cidr) = IpCidr::parse(trimmed) {
+            out.push(cidr);
+            continue;
+        }
+        if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            let prefix = match ip {
+                std::net::IpAddr::V4(_) => 32,
+                std::net::IpAddr::V6(_) => 128,
+            };
+            let cidr = IpCidr::new(ip, prefix).map_err(|err| {
+                ServerError::config_invalid(err.zh, err.en)
+            })?;
+            out.push(cidr);
+            continue;
+        }
+        return Err(ServerError::config_invalid(
+            format!("SIMMOCK_TRUSTED_PROXIES 包含无效条目 `{trimmed}`"),
+            format!("SIMMOCK_TRUSTED_PROXIES contains invalid entry `{trimmed}`"),
+        ));
+    }
+    Ok(out)
 }
 
 fn parse_static_dir_setting(
@@ -271,6 +350,16 @@ mod tests {
         assert_eq!(parse_static_dir_setting(Some("false"), Some("/app/static")), None);
         assert_eq!(parse_static_dir_setting(Some("0"), Some("/app/static")), None);
         assert_eq!(parse_static_dir_setting(Some("true"), Some("   ")), None);
+    }
+
+    #[test]
+    fn trusted_proxies_parser_accepts_ips_and_cidrs_and_rejects_garbage() {
+        let parsed = parse_trusted_proxies("127.0.0.1, 10.0.0.0/8\n::1 fc00::/7")
+            .expect("valid trusted proxies");
+        assert_eq!(parsed.len(), 4);
+        assert!(parsed[0].contains("127.0.0.1".parse().unwrap()));
+        assert!(parsed[1].contains("10.20.30.40".parse().unwrap()));
+        assert!(parse_trusted_proxies("not-an-ip/24").is_err());
     }
 
     #[test]

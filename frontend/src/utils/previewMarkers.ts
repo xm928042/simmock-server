@@ -15,6 +15,8 @@
  * 不是简单的「preview.ok 就全清」。
  */
 
+import { headerEntryEnabled } from './httpBodyFormat.ts'
+
 export interface MarkerLike {
   severity: 'warning' | 'error'
   message: string
@@ -29,6 +31,36 @@ export interface PreviewLike {
   ok?: boolean
   mode?: string
   output?: string | null
+}
+
+/**
+ * 推导响应模板实际是否走 JSON 渲染与 JSON 语法校验。
+ *
+ * 与后端保持同一优先级：
+ * 1) 非 JSON 的显式响应格式（text / xml / html / asset）永远返回 false；
+ * 2) 当格式为空或 json 时，读取首个启用的 Content-Type 响应头（跳过 enabled:false）；
+ *    - 若为非空静态值（不含 `${`），仅 `application/json` 或 `*+json` 返回 true；
+ *    - 否则（无启用头、空串或含 `${` 动态表达式）返回 true。
+ */
+export function resolveEffectiveIsJson(
+  responseFormat: string | null | undefined,
+  responseHeaders?: Record<string, unknown> | null,
+): boolean {
+  const fmt = String(responseFormat || '').trim().toLowerCase()
+  if (fmt === 'asset') return false
+  if (fmt !== '' && fmt !== 'json') return false
+
+  const headers = responseHeaders || {}
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() !== 'content-type') continue
+    if (!headerEntryEnabled(v)) continue
+    const rawVal = typeof v === 'string' ? v : String((v as { value?: unknown } | null)?.value ?? '')
+    const trimmed = rawVal.trim()
+    if (!trimmed || trimmed.includes('${')) return true
+    const mime = trimmed.toLowerCase().split(';', 1)[0].trim()
+    return mime === 'application/json' || mime.endsWith('+json')
+  }
+  return true
 }
 
 /** 渲染结果是否是合法 JSON（空/非字符串一律 false） */
@@ -62,7 +94,8 @@ export function filterMarkersForDisplay(
     // warning 永远保留
     if (m.severity === 'warning') return true
     // 只有「模板文本不是合法 JSON」这一种误报才可能被抑制
-    if (String(m.code || '') !== 'json_parse_error') return true
+    const code = String(m.code || '')
+    if (code !== 'json_parse_error' && code !== 'template.invalid_json') return true
     // 预览失败 / 非 JSON 格式 → 照常显示
     if (!clean || responseFormat !== 'json') return true
     // 渲染结果必须是合法 JSON（真跑才会成功）→ 才能认定这条 parse 错是误报

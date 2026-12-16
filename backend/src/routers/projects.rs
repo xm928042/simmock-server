@@ -13,8 +13,8 @@ use crate::auth::{authorize_project_access, resolve_project, validate_project_co
 use crate::error::ServerError;
 use crate::http_app::json_response;
 use crate::routers::{
-    deserialize_double_option, escape_like_pattern, unique_violation_constraint, validate_max_chars,
-    RequestContext,
+    deserialize_double_option, escape_like_pattern, extract_uuid_prefix_filter, push_uuid_filter,
+    unique_violation_constraint, validate_max_chars, RequestContext,
 };
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -92,6 +92,27 @@ struct PatchProjectRequest {
     cors_origins: Option<Option<Value>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     upstream_proxy: Option<Option<Value>>,
+}
+
+pub(crate) fn project_audit_snapshot(rec: &ProjectRecord) -> Value {
+    json!({
+        "id": rec.id,
+        "code": rec.code,
+        "name": rec.name,
+        "description": rec.description,
+        "faker_locale": rec.faker_locale,
+        "base_path": rec.base_path,
+        "default_port": rec.default_port,
+        "global_headers": rec.global_headers,
+        "cors_origins": rec.cors_origins,
+        "upstream_proxy": rec.upstream_proxy,
+        "default_datasource_id": rec.default_datasource_id,
+        "owner_id": rec.owner_id,
+        "is_public": rec.is_public,
+        "is_disabled": rec.is_disabled,
+        "record_misses": rec.record_misses,
+        "log_retention_days": rec.log_retention_days
+    })
 }
 
 fn validate_default_port(port: i32) -> Result<(), ServerError> {
@@ -258,11 +279,29 @@ pub async fn list_projects(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
     let user = principal.require_user()?;
 
     let (page, page_size, offset) = ctx.pagination()?;
-    let q_filter = ctx
+    let q_raw = ctx
         .query_param("q")
+        .or_else(|| ctx.query_param("search"))
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{}%", escape_like_pattern(&s)));
+        .filter(|s| !s.is_empty());
+    let q_id_filter = q_raw.as_deref().and_then(extract_uuid_prefix_filter);
+    let q_filter = q_raw.map(|s| format!("%{}%", escape_like_pattern(&s)));
+
+    let view_filter = match ctx.query_param("view") {
+        Some(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
+            "mine" => Some("mine"),
+            "joined" => Some("joined"),
+            "public" => Some("public"),
+            "all" => None,
+            _ => {
+                return Err(ServerError::validation_failed(
+                    "参数 view 必须为 mine、joined、public 或 all",
+                    "Query parameter `view` must be one of: mine, joined, public, all",
+                ));
+            }
+        },
+        _ => None,
+    };
 
     let mut count_qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
         r#"
@@ -277,12 +316,31 @@ pub async fn list_projects(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
     if !user.is_super_admin {
         count_qb.push(" AND (m.user_id IS NOT NULL OR (p.is_public = TRUE AND p.is_disabled = FALSE))");
     }
+    match view_filter {
+        Some("mine") => {
+            count_qb.push(" AND p.owner_id = ");
+            count_qb.push_bind(user.user_id);
+        }
+        Some("joined") => {
+            count_qb.push(" AND m.user_id IS NOT NULL AND p.owner_id <> ");
+            count_qb.push_bind(user.user_id);
+        }
+        Some("public") => {
+            count_qb.push(" AND p.is_public = TRUE");
+        }
+        _ => {}
+    }
     if let Some(ref pattern) = q_filter {
         count_qb.push(" AND (p.code ILIKE ");
         count_qb.push_bind(pattern);
         count_qb.push(" ESCAPE '\\' OR p.name ILIKE ");
         count_qb.push_bind(pattern);
-        count_qb.push(" ESCAPE '\\')");
+        count_qb.push(" ESCAPE '\\'");
+        if let Some(ref uf) = q_id_filter {
+            count_qb.push(" OR");
+            push_uuid_filter(&mut count_qb, "p.id", uf);
+        }
+        count_qb.push(")");
     }
 
     let total: i64 = count_qb
@@ -316,12 +374,31 @@ pub async fn list_projects(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
     if !user.is_super_admin {
         list_qb.push(" AND (m.user_id IS NOT NULL OR (p.is_public = TRUE AND p.is_disabled = FALSE))");
     }
+    match view_filter {
+        Some("mine") => {
+            list_qb.push(" AND p.owner_id = ");
+            list_qb.push_bind(user.user_id);
+        }
+        Some("joined") => {
+            list_qb.push(" AND m.user_id IS NOT NULL AND p.owner_id <> ");
+            list_qb.push_bind(user.user_id);
+        }
+        Some("public") => {
+            list_qb.push(" AND p.is_public = TRUE");
+        }
+        _ => {}
+    }
     if let Some(ref pattern) = q_filter {
         list_qb.push(" AND (p.code ILIKE ");
         list_qb.push_bind(pattern);
         list_qb.push(" ESCAPE '\\' OR p.name ILIKE ");
         list_qb.push_bind(pattern);
-        list_qb.push(" ESCAPE '\\')");
+        list_qb.push(" ESCAPE '\\'");
+        if let Some(ref uf) = q_id_filter {
+            list_qb.push(" OR");
+            push_uuid_filter(&mut list_qb, "p.id", uf);
+        }
+        list_qb.push(")");
     }
     list_qb.push(" ORDER BY p.created_at DESC, p.id ASC LIMIT ");
     list_qb.push_bind(page_size);
@@ -461,6 +538,8 @@ pub async fn create_project(ctx: &RequestContext) -> Result<Response<Full<Bytes>
                 "name": project.name,
                 "is_public": project.is_public
             }))
+            .with_snapshot_after(Some(project_audit_snapshot(&project)))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
@@ -503,7 +582,7 @@ pub async fn patch_project(
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
     let project = resolve_project(&ctx.state.pool, project_ref).await?;
-    let _access =
+    let access =
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Admin).await?;
 
     let body: PatchProjectRequest = ctx.parse_json()?;
@@ -621,6 +700,14 @@ pub async fn patch_project(
         validated_upstream_proxy.unwrap_or_else(|| locked_project.upstream_proxy.clone());
     let is_public = body.is_public.unwrap_or(locked_project.is_public);
     let is_disabled = body.is_disabled.unwrap_or(locked_project.is_disabled);
+    if (is_public != locked_project.is_public || is_disabled != locked_project.is_disabled)
+        && !access.effective_role.has_at_least(ProjectRole::Owner)
+    {
+        return Err(ServerError::forbidden(
+            "仅项目负责人（Owner）或超级管理员可以修改公开可见性或禁用状态",
+            "Only project owners or super administrators can modify `is_public` or `is_disabled`",
+        ));
+    }
     let record_misses = body.record_misses.unwrap_or(locked_project.record_misses);
     let updated = sqlx::query_as::<_, ProjectRecord>(
         r#"
@@ -676,12 +763,18 @@ pub async fn patch_project(
                 "is_disabled": updated.is_disabled,
                 "default_port": updated.default_port
             }))
+            .with_snapshots(
+                Some(project_audit_snapshot(&locked_project)),
+                Some(project_audit_snapshot(&updated)),
+            )
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(updated.id).await;
 
     Ok(json_response(StatusCode::OK, &json!({ "project": updated })))
 }
@@ -697,15 +790,53 @@ pub async fn delete_project(
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Owner).await?;
 
     let mut tx = ctx.state.pool.begin().await?;
-    let deleted_id: Option<Uuid> =
-        sqlx::query_scalar("DELETE FROM simmock_projects WHERE id = $1 RETURNING id")
-            .bind(project.id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let before_project = sqlx::query_as::<_, ProjectRecord>(
+        r#"
+        SELECT
+            id, code, name, description, faker_locale, base_path, default_port,
+            global_headers, cors_origins, upstream_proxy, default_datasource_id,
+            owner_id, is_public, is_disabled, record_misses, log_retention_days,
+            created_at, updated_at
+        FROM simmock_projects
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(project.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ServerError::not_found("项目不存在", "Project not found"))?;
 
-    let Some(deleted_id) = deleted_id else {
-        return Err(ServerError::not_found("项目不存在", "Project not found"));
-    };
+    let deleted_id = before_project.id;
+    let candidate_object_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT object_id FROM (
+            SELECT object_id FROM simmock_assets WHERE project_id = $1 AND object_id IS NOT NULL
+            UNION ALL
+            SELECT ci.storage_object_id AS object_id
+            FROM simmock_comment_images ci
+            INNER JOIN simmock_comments c ON c.id = ci.comment_id
+            WHERE c.project_id = $1
+        ) objs
+        "#,
+    )
+    .bind(deleted_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM simmock_projects WHERE id = $1")
+        .bind(deleted_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let mut physical_cleanups = Vec::new();
+    for oid in candidate_object_ids {
+        if let Some(removed) =
+            crate::storage::delete_unreferenced_storage_object_in_tx(&mut tx, oid).await?
+        {
+            physical_cleanups.push(removed);
+        }
+    }
 
     // Record after deleting with `project_id = None` (consistent with `ON DELETE SET NULL`)
     // so the audit trail survives project deletion without FK conflicts.
@@ -716,15 +847,27 @@ pub async fn delete_project(
             .with_target_id(deleted_id.to_string())
             .with_detail(json!({
                 "deleted_project_id": deleted_id,
-                "code": project.code,
-                "name": project.name
+                "code": before_project.code,
+                "name": before_project.name
             }))
+            .with_snapshot_before(Some(project_audit_snapshot(&before_project)))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
+
+    for (source, storage_key) in physical_cleanups {
+        crate::storage::delete_physical_object_best_effort(
+            &ctx.state,
+            &source,
+            storage_key.as_deref(),
+        )
+        .await;
+    }
 
     Ok(json_response(
         StatusCode::OK,

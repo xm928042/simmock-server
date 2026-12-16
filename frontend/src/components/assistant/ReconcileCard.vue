@@ -122,7 +122,7 @@ import {
  * canRetry：仅未取消任务可 confirm_retry；已取消任务禁止复活计划。
  */
 const props = withDefaults(defineProps<{
-  taskId: number
+  taskId: string
   effects: ReconcileEffect[]
   canAct: boolean
   canRetry?: boolean
@@ -138,12 +138,12 @@ const emit = defineEmits<{
 }>()
 
 const { t, te } = useI18n()
-const BASE = '/api/v1/ai/assistant/v2/tasks'
+const BASE = '/api/ai/workflows/tasks'
 
-const drafts = reactive<Record<number, string>>({})
-const busyEffectId = ref<number | null>(null)
+const drafts = reactive<Record<string, string>>({})
+const busyEffectId = ref<string | null>(null)
 const errorKey = ref('')
-const errorEffectId = ref<number | null>(null)
+const errorEffectId = ref<string | null>(null)
 const retryEffect = computed(() =>
   props.effects.find((effect) => effect.state === 'reconciled_not_executed') ?? null,
 )
@@ -161,12 +161,12 @@ function formatTime(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
 
-function fail(effectId: number, key: string): void {
+function fail(effectId: string, key: string): void {
   errorKey.value = key
   errorEffectId.value = effectId
 }
 
-function setDraft(effectId: number, value: string): void {
+function setDraft(effectId: string, value: string): void {
   drafts[effectId] = value
 }
 
@@ -181,9 +181,10 @@ async function submit(
   busyEffectId.value = effect.id
   errorKey.value = ''
   try {
+    const resolution = conclusion === 'succeeded' ? 'mark_succeeded' : 'mark_failed'
     const { data } = await api.post<V2Task>(
-      `${BASE}/${props.taskId}/effects/${effect.id}/reconcile`,
-      { conclusion, evidence },
+      `${BASE}/${props.taskId}/reconcile`,
+      { effect_id: effect.id, resolution },
     )
     drafts[effect.id] = ''
     emit('applied', data)
@@ -202,10 +203,10 @@ async function retry(): Promise<void> {
   errorKey.value = ''
   try {
     const { data } = await api.post<V2Task>(
-      `${BASE}/${props.taskId}/effects/${effect.id}/confirm-retry`,
+      `${BASE}/${props.taskId}/reconcile`,
       {
-        confirmation_token: newConfirmationToken(),
-        reason: 'reconcile_not_executed',
+        effect_id: effect.id,
+        resolution: 'advance_generation',
       },
     )
     emit('applied', data)

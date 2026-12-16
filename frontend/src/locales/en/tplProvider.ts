@@ -14,7 +14,10 @@ export default {
   propPath: 'Request path (without the query string)',
   propHeaders: 'Request headers dict (keys are case-sensitive)',
   propQuery: 'Query parameters dict',
-  propBody: 'Raw body string',
+  propPathParams: 'Path parameters dict',
+  propBody: 'Request body (parsed JSON object, raw text for non-JSON, null if empty)',
+  propRawBody: 'Raw body string',
+  propForm: 'Form fields dict (application/x-www-form-urlencoded)',
   propClientIp: 'Client IP string',
 
   directiveIf:

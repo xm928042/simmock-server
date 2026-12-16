@@ -428,7 +428,7 @@ async fn crypto_primitives_and_pg_auth_rbac_constraints() {
                 .await
                 .unwrap_err()
                 .status,
-            StatusCode::FORBIDDEN
+            StatusCode::NOT_FOUND
         );
         let pub_access =
             authorize_project_access(&pool, &outsider_principal, &proj_b, ProjectRole::Viewer)
@@ -529,13 +529,13 @@ async fn crypto_primitives_and_pg_auth_rbac_constraints() {
                 .status,
             StatusCode::FORBIDDEN
         );
-        // Cross-project access even on public proj_b must be 403
+        // Cross-project access must be 404 (no project existence oracle)
         assert_eq!(
             authorize_project_access(&pool, &read_principal, &proj_b, ProjectRole::Viewer)
                 .await
                 .unwrap_err()
                 .status,
-            StatusCode::FORBIDDEN
+            StatusCode::NOT_FOUND
         );
 
         // Valid write token: Viewer & Member ok, Admin & Owner 403 (no governance escalation)
@@ -562,13 +562,13 @@ async fn crypto_primitives_and_pg_auth_rbac_constraints() {
                 .status,
             StatusCode::FORBIDDEN
         );
-        // Write token cross-project 403
+        // Write token cross-project 404
         assert_eq!(
             authorize_project_access(&pool, &write_principal, &proj_b, ProjectRole::Viewer)
                 .await
                 .unwrap_err()
                 .status,
-            StatusCode::FORBIDDEN
+            StatusCode::NOT_FOUND
         );
 
         // Revoked / Expired / Unknown tokens -> 401 server.token_invalid
@@ -651,23 +651,7 @@ async fn crypto_primitives_and_pg_auth_rbac_constraints() {
         .await
         .expect("insert api_2");
 
-        let scen_1_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO simmock_scenarios (project_id, scenario_key, name) VALUES ($1, 'scen-1', 'Scenario 1') RETURNING id",
-        )
-        .bind(proj_a_id)
-        .fetch_one(&pool)
-        .await
-        .expect("insert scen_1");
-
-        let scen_2_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO simmock_scenarios (project_id, scenario_key, name) VALUES ($1, 'scen-2', 'Scenario 2') RETURNING id",
-        )
-        .bind(proj_a_id)
-        .fetch_one(&pool)
-        .await
-        .expect("insert scen_2");
-
-        // Same name 'shared_var' across global, api_1, api_2, scen_1, scen_2 must all succeed!
+        // Same name 'shared_var' across global, api_1, api_2 must all succeed!
         sqlx::query(
             "INSERT INTO simmock_bank_variables (project_id, key, name, scope, value) VALUES ($1, 'k_global', 'shared_var', 'global', 'v0')",
         )
@@ -711,31 +695,7 @@ async fn crypto_primitives_and_pg_auth_rbac_constraints() {
             .is_err()
         );
 
-        for (key, scen_id) in [("k_scen_1", scen_1_id), ("k_scen_2", scen_2_id)] {
-            sqlx::query(
-                "INSERT INTO simmock_bank_variables (project_id, key, name, scope, scenario_id, value) VALUES ($1, $2, 'shared_var', 'scenario', $3, 'v_scen')",
-            )
-            .bind(proj_a_id)
-            .bind(key)
-            .bind(scen_id)
-            .execute(&pool)
-            .await
-            .expect("insert scenario bank var");
-        }
-
-        // Duplicate scenario name under same scen_1 must fail (uq_simmock_bank_variables_scenario)
-        assert!(
-            sqlx::query(
-                "INSERT INTO simmock_bank_variables (project_id, key, name, scope, scenario_id, value) VALUES ($1, 'k_scen_dup', 'shared_var', 'scenario', $2, 'v_dup')",
-            )
-            .bind(proj_a_id)
-            .bind(scen_1_id)
-            .execute(&pool)
-            .await
-            .is_err()
-        );
-
-        // Verify ON DELETE CASCADE for api_1 -> removes only api_1 variable (5 -> 4)
+        // Verify ON DELETE CASCADE for api_1 -> removes only api_1 variable (3 -> 2)
         sqlx::query("DELETE FROM simmock_apis WHERE id = $1")
             .bind(api_1_id)
             .execute(&pool)
@@ -747,23 +707,9 @@ async fn crypto_primitives_and_pg_auth_rbac_constraints() {
                 .fetch_one(&pool)
                 .await
                 .expect("count after api delete");
-        assert_eq!(after_api_del, 4);
+        assert_eq!(after_api_del, 2);
 
-        // Verify ON DELETE CASCADE for scen_1 -> removes only scen_1 variable (4 -> 3)
-        sqlx::query("DELETE FROM simmock_scenarios WHERE id = $1")
-            .bind(scen_1_id)
-            .execute(&pool)
-            .await
-            .expect("delete scen_1");
-        let after_scen_del: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM simmock_bank_variables WHERE project_id = $1")
-                .bind(proj_a_id)
-                .fetch_one(&pool)
-                .await
-                .expect("count after scenario delete");
-        assert_eq!(after_scen_del, 3);
-
-        // Verify ON DELETE CASCADE for project -> removes all remaining bank variables (3 -> 0)
+        // Verify ON DELETE CASCADE for project -> removes all remaining bank variables (2 -> 0)
         sqlx::query("DELETE FROM simmock_projects WHERE id = $1")
             .bind(proj_a_id)
             .execute(&pool)
@@ -780,7 +726,7 @@ async fn crypto_primitives_and_pg_auth_rbac_constraints() {
         // ====================================================================
         // 8. 4-way concurrent `simmock_ensure_monthly_partition` idempotency
         // ====================================================================
-        for parent in ["simmock_request_logs", "simmock_load_reports"] {
+        for parent in ["simmock_request_logs"] {
             let mut handles = Vec::with_capacity(4);
             for _ in 0..4 {
                 let p = pool.clone();
@@ -813,6 +759,17 @@ async fn crypto_primitives_and_pg_auth_rbac_constraints() {
             .expect("verify single partition exists");
             assert_eq!(count_parts, 1);
         }
+
+        // Decommissioned partitioned table `simmock_load_reports` must be rejected
+        assert!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT simmock_ensure_monthly_partition('simmock_load_reports', DATE '2027-02-18')",
+            )
+            .fetch_one(&pool)
+            .await
+            .is_err(),
+            "simmock_load_reports partition must be rejected after decommission"
+        );
     });
 
     let join_res = test_handle.await;

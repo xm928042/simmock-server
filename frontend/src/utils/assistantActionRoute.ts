@@ -41,18 +41,11 @@ export function routeDiffCard(
 
 /** C5 前置步骤的元素形状（与 `api/examples.ts` 的 ExampleUpdate 同口径）。 */
 export interface PreStep {
-  op_id: number
+  op_id: string
   required?: boolean
   fallback?: Record<string, unknown>
 }
 
-/**
- * 把 C5 卡片上的 `after`（JSON 文本）解析成 pre_steps 数组。
- *
- * 返回 `null` = 不执行。卡片 `after` 是模型产物，而 preview / 签票 / apply
- * 三处都要求同一组 op_id——解析失败还发一个空数组，等于「确认了 A 执行 B」
- * （服务端会把前置步骤清空）。所以这里宁可失败，不做部分采纳。
- */
 export function parsePreSteps(after: string | null | undefined): PreStep[] | null {
   if (typeof after !== 'string' || after.trim() === '') return null
   let parsed: unknown
@@ -66,7 +59,7 @@ export function parsePreSteps(after: string | null | undefined): PreStep[] | nul
   for (const item of parsed) {
     if (typeof item !== 'object' || item === null || Array.isArray(item)) return null
     const opId = (item as Record<string, unknown>).op_id
-    if (typeof opId !== 'number' || !Number.isInteger(opId) || opId <= 0) return null
+    if (typeof opId !== 'string' || !opId.trim()) return null
     out.push(item as PreStep)
   }
   return out
@@ -74,28 +67,22 @@ export function parsePreSteps(after: string | null | undefined): PreStep[] | nul
 
 /** C8 三处调用（preview / 签票 / apply）共用的载荷。 */
 export interface SqlCardRequest {
-  conversation_id: number
-  project_id: number
+  conversation_id: string
+  project_id: string
   sql_text: string
   /** create 必填（1..100）；update 为 null = 不声明改名意图。 */
   name: string | null
-  datasource_id: number | null
-  bind_example_id: number | null
-  operation_id: number | null
+  datasource_id: string | null
+  bind_example_id: string | null
+  operation_id: string | null
 }
 
-/**
- * 由卡片构造 SQL 载荷；前置条件不满足返回 `null`（调用方按失败处理）。
- *
- * 三处调用必须用**同一个**对象：服务端按这组字段重建载荷算摘要，
- * 少传/换值都会让签票或 apply 被拒（这是设计，不是缺陷）。
- */
 export function buildSqlCardRequest(
   card: Pick<
     ActionCardState,
     'project_id' | 'after' | 'name' | 'datasource_id' | 'example_id' | 'operation_id'
   >,
-  conversationId: number | null,
+  conversationId: string | null,
 ): SqlCardRequest | null {
   if (conversationId === null) return null
   const projectId = card.project_id ?? null

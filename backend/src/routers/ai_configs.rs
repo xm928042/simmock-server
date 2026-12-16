@@ -285,10 +285,10 @@ async fn create_ai_config_common(
     let proxy_url: Option<String> = None;
 
     let timeout_s = body.timeout_s.unwrap_or(180);
-    if !(1..=600).contains(&timeout_s) {
+    if !(1..=180).contains(&timeout_s) {
         return Err(ServerError::validation_failed(
-            "timeout_s 必须在 1 ~ 600 秒之间",
-            "`timeout_s` must be between 1 and 600 seconds",
+            "timeout_s 必须在 1 ~ 180 秒之间",
+            "`timeout_s` must be between 1 and 180 seconds",
         ));
     }
     let max_tokens = validate_positive_opt_int(body.max_tokens, "max_tokens", 1, 2_000_000)?;
@@ -502,10 +502,10 @@ async fn update_ai_config_common(
 
     let timeout_s = match body.timeout_s {
         Some(v) => {
-            if !(1..=600).contains(&v) {
+            if !(1..=180).contains(&v) {
                 return Err(ServerError::validation_failed(
-                    "timeout_s 必须在 1 ~ 600 秒之间",
-                    "`timeout_s` must be between 1 and 600 seconds",
+                    "timeout_s 必须在 1 ~ 180 秒之间",
+                    "`timeout_s` must be between 1 and 180 seconds",
                 ));
             }
             v

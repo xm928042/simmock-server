@@ -134,12 +134,12 @@
             <el-option :label="t('aiAssistant.personalProbeChat')" value="chat" />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="auth.user?.is_admin" :label="t('aiAssistant.personalFieldProxy')">
+        <el-form-item v-if="auth.user?.is_super_admin ?? auth.user?.is_admin" :label="t('aiAssistant.personalFieldProxy')">
           <el-input v-model="form.proxy_url" :placeholder="t('aiAssistant.personalProxyPlaceholder')" />
           <span class="pa-form-hint">{{ t('aiAssistant.personalProxyHint') }}</span>
         </el-form-item>
         <el-form-item :label="t('aiAssistant.personalFieldTimeout')">
-          <el-input-number v-model="form.timeout_s" :min="5" :max="600" :step="5" />
+          <el-input-number v-model="form.timeout_s" :min="5" :max="180" :step="5" />
           <span class="pa-form-hint pa-inline">{{ t('settings.unitSecond') }}</span>
         </el-form-item>
         <el-form-item :label="t('aiAssistant.personalFieldBudget')">
@@ -197,8 +197,8 @@ const auth = useAuthStore()
 
 const loading = ref(false)
 const saving = ref(false)
-const testingId = ref<number | null>(null)
-const busyId = ref<number | null>(null)
+const testingId = ref<string | null>(null)
+const busyId = ref<string | null>(null)
 /** 开关的 loading 按 row.key 记（个人/系统两套 id 可能重号，不能用裸 id）。
  *  用集合而不是单个 key：两行先后切换时，先完成的一行不能把后一行的 loading 抹掉。 */
 const busyKeys = ref<Set<string>>(new Set())
@@ -209,7 +209,7 @@ const hasLoaded = ref(false)
 const options = ref<PersonalAIConfig[]>([])
 const granted = ref<GrantedAIConfig[]>([])
 const formVisible = ref(false)
-const form = ref<Partial<PersonalAIConfigPayload> & { id?: number }>({})
+const form = ref<Partial<PersonalAIConfigPayload> & { id?: string }>({})
 
 /** 合并列表的一行：个人配置与系统授权配置共用一个卡片模板。
  *  顺序固定为「个人配置 → 系统授权配置」，各自按 id 倒序（新建在前）。
@@ -217,7 +217,7 @@ const form = ref<Partial<PersonalAIConfigPayload> & { id?: number }>({})
 interface ConfigRow {
   key: string
   source: 'personal' | 'system'
-  id: number
+  id: string
   name: string
   model: string
   is_default: boolean
@@ -229,7 +229,7 @@ interface ConfigRow {
   granted?: GrantedAIConfig
 }
 
-const byIdDesc = (a: { id: number }, b: { id: number }) => b.id - a.id
+const byIdDesc = (a: { id: string }, b: { id: string }) => b.id.localeCompare(a.id)
 
 const merged = computed<ConfigRow[]>(() => [
   ...options.value.slice().sort(byIdDesc).map((c): ConfigRow => ({
@@ -415,7 +415,7 @@ async function onToggleEnabled(row: PersonalAIConfig, value: boolean) {
   }
 }
 
-async function onSetDefault(row: { id: number; name: string }) {
+async function onSetDefault(row: { id: string; name: string }) {
   busyId.value = row.id
   try {
     await setMyAIConfig(row.id)

@@ -29,7 +29,12 @@
             :disabled="!canEdit"
           />
         </div>
-        <span class="ad-api-id" :title="t('apiDetail.apiIdTitle')">#{{ apiId }}</span>
+        <button
+          type="button"
+          class="ad-api-id"
+          :title="t('common.copy.clickToCopyId', { id: apiId })"
+          @click="onCopyId(apiId)"
+        >#{{ shortId(apiId) }}</button>
         <div class="ad-save-zone">
           <!--
             不要其余描述」。那句补充说明（保存接口基本信息 + 当前模板、其他模板不受影响）
@@ -43,10 +48,31 @@
         </div>
       </div>
       <div class="ad-addr-row">
-        <el-select v-model="form.method" class="method-select" size="small" :disabled="!canEdit">
-          <el-option v-for="m in METHODS" :key="m" :label="m" :value="m" />
+        <el-select
+          :model-value="currentProtocol"
+          class="protocol-select"
+          size="small"
+          :disabled="!canEdit"
+          :aria-label="t('protocol.protocol')"
+          @change="onProtocolChange"
+        >
+          <el-option v-for="p in PROTOCOL_OPTIONS" :key="p" :label="protocolLabel(p)" :value="p" />
         </el-select>
-        <el-input v-model="form.path" class="path-input path-input--mono" size="small" placeholder="/api/path" :disabled="!canEdit" />
+        <el-select
+          v-model="form.method"
+          class="method-select"
+          size="small"
+          :disabled="!canEdit || isMethodLocked(currentProtocol)"
+        >
+          <el-option v-for="m in allowedMethods" :key="m" :label="m" :value="m" />
+        </el-select>
+        <el-input
+          v-model="form.path"
+          class="path-input path-input--mono"
+          size="small"
+          :placeholder="protocolPathPlaceholder(currentProtocol)"
+          :disabled="!canEdit"
+        />
       </div>
       <div class="ad-desc-row" v-if="canEdit || form.description">
         <el-input
@@ -67,10 +93,10 @@
               <span class="mock-url-value" :title="mockUrl">{{ mockUrl }}</span>
               <el-icon class="mock-url-copy-icon"><document-copy /></el-icon>
             </code>
-            <el-tooltip :content="t('apiDetail.copyCurlTip')" placement="top">
+            <el-tooltip :content="copyCommandTip" placement="top">
               <el-button size="small" @click="onCopyCurl">
                 <el-icon><promotion /></el-icon>
-                <span>cURL</span>
+                <span>{{ copyCommandLabel }}</span>
               </el-button>
             </el-tooltip>
           </div>
@@ -123,6 +149,14 @@
           <el-input-number v-model="form.priority" :min="0" :max="1000000" size="small" class="ad-prio-input" controls-position="right" :disabled="!canEdit" />
         </div>
       </div>
+      <grpc-spec-bar
+        v-if="currentProtocol === 'grpc'"
+        :model-value="form.grpc_spec"
+        :project-id="form.project_id || projectId"
+        :readonly="!canEdit"
+        @update:model-value="form.grpc_spec = $event"
+        @sync-path="onSyncGrpcPath"
+      />
     </header>
 
     <!-- 接口级前后置已搬进下方响应模板编辑器的“前置步骤 / 后置步骤”页签（ApiStepsPane），数据仍归本页 form 所有 -->
@@ -255,7 +289,11 @@
                 <span class="sl-item-body-preview">{{ ex.response_body?.slice(0, 40) || '' }}</span>
               </div>
               <div class="sl-item-footer">
-                <span class="sl-item-id" :title="t('apiDetail.stubIdTitle')">#{{ idx + 1 }}{{ t('apiDetail.stubRef', { id: ex.id }) }}</span>
+                <span
+                  class="sl-item-id"
+                  :title="t('common.copy.clickToCopyId', { id: ex.id })"
+                  @click.stop="onCopyId(ex.id)"
+                >#{{ idx + 1 }}{{ t('apiDetail.stubRef', { id: shortId(ex.id) }) }}</span>
               </div>
             </div>
           </div>
@@ -304,10 +342,13 @@
           ref="editorRef"
           :model-value="currentExample"
           :project-id="form.project_id"
+          :project-code="workbenchProjectCode"
           :mock-base-url="mockBaseUrl"
           :api-path="form.path || '/'"
           :api-method="form.method || 'GET'"
           :api-match-type="form.match_type || 'exact'"
+          :api-protocol="currentProtocol"
+          :api-grpc-spec="form.grpc_spec ?? null"
           :readonly="!canEdit"
           :api-pre-steps="form.pre_steps"
           :api-post-steps="form.post_steps"
@@ -336,7 +377,9 @@ import {
   shadowPreview,
   updateApi,
   type ApiItem,
+  type ApiProtocol,
   type ApiStep,
+  type GrpcMethodSpec,
   type HttpMethod,
   type MatchType,
 } from '@/api/apis'
@@ -361,11 +404,21 @@ import {
   type AssistantAppliedDetail,
 } from '@/utils/assistantApplied'
 import ExampleEditor from '@/components/workbench/ExampleEditor.vue'
+import GrpcSpecBar from '@/components/workbench/GrpcSpecBar.vue'
 import { isCanceledError } from '@/utils/errorText'
 import { clearOtherDefaults, effectiveDefaultId as resolveEffectiveDefaultId } from '@/utils/effectiveDefault'
-import { buildMockUrl, buildMockBaseUrl } from '@/utils/mockUrl'
+import { buildMockBaseUrl, buildProtocolMockUrl } from '@/utils/mockUrl'
+import {
+  PROTOCOL_OPTIONS,
+  buildProtocolCopyCommand,
+  isMethodLocked,
+  normalizeProtocol,
+  protocolAllowedMethods,
+  protocolPathPlaceholder,
+} from '@/utils/protocolMeta'
 import { stubTemplates, type StubTemplateKind } from '@/utils/stubTemplates'
 import { copyToClipboard } from '@/utils/clipboard'
+import { shortId } from '@/utils/shortId'
 import { useCtxMenu } from '@/utils/ctxMenu'
 import { writeSelection, clearSelection } from '@/utils/workbenchMemory'
 import { prefetchLastRequestContext } from '@/api/logs'
@@ -376,21 +429,11 @@ import {
   sharedApiDetailCache,
 } from '@/utils/apiDetailCache'
 
-const METHODS: HttpMethod[] = [
-  'GET',
-  'POST',
-  'PUT',
-  'DELETE',
-  'PATCH',
-  'HEAD',
-  'OPTIONS',
-]
-
-
 const { t, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const apiId = computed(() => Number(route.params.apiId))
+const projectId = computed(() => String(route.params.id ?? ''))
+const apiId = computed(() => String(route.params.apiId ?? ''))
 /**
  * `examples` 当前属于哪个接口。
  *
@@ -400,7 +443,7 @@ const apiId = computed(() => Number(route.params.apiId))
  * 于是误报「模板 #747 不存在或已删除」（模板其实存在，只是属于新接口）。
  * 现在只有「examples 已属于当前 apiId」时才让 watcher 处理，否则交给 load()。
  */
-const examplesForApiId = ref<number | null>(null)
+const examplesForApiId = ref<string | null>(null)
 
 // WorkbenchView 把 project 注入下来，用来拼 mock url
 const workbenchProject = inject<Ref<Project | null>>('workbenchProject')
@@ -416,7 +459,7 @@ const isStrictMember = inject<Ref<boolean | undefined>>('isStrictMember', ref(un
  */
 const isOverlay = panesOverlay
 function stubCollapsedKey(): string {
-  return `simmock:stub-collapsed:${apiId.value || 0}`
+  return `simmock:stub-collapsed:${apiId.value || ''}`
 }
 function readStubCollapsed(): boolean {
   try {
@@ -507,6 +550,8 @@ const showLoadingMask = ref(false)
 const isApiSyncPending = computed(() => loading.value && examplesForApiId.value !== apiId.value)
 const saving = ref(false)
 const form = reactive<Partial<ApiItem>>({
+  protocol: 'http' as ApiProtocol,
+  grpc_spec: null as GrpcMethodSpec | null,
   method: 'GET',
   path: '/',
   match_type: 'exact' as MatchType,
@@ -514,6 +559,21 @@ const form = reactive<Partial<ApiItem>>({
   name: '',
   description: '',
 })
+
+/** 当前表单协议（归一化别名，未知值兜底 http） */
+const currentProtocol = computed<ApiProtocol>(() => normalizeProtocol(form.protocol))
+/** 当前协议允许的请求方法 */
+const allowedMethods = computed<HttpMethod[]>(() => protocolAllowedMethods(currentProtocol.value))
+
+function protocolLabel(p: ApiProtocol): string {
+  switch (normalizeProtocol(p)) {
+    case 'graphql': return t('protocol.nameGraphql')
+    case 'sse': return t('protocol.nameSse')
+    case 'websocket': return t('protocol.nameWebsocket')
+    case 'grpc': return t('protocol.nameGrpc')
+    default: return t('protocol.nameHttp')
+  }
+}
 
 // 记录上一次保存的 API 基本信息快照；是否"有未保存修改"只在保存 / 切换 /
 // 离开等离散时机按需对比一次，不做常驻监听（之前 basicDirty/stubDirty
@@ -545,8 +605,8 @@ function normalizeApiSteps(raw: unknown): ApiStep[] {
   for (const s of raw) {
     if (!s || typeof s !== 'object') continue
     const r = s as Record<string, unknown>
-    const opId = Number(r.op_id)
-    if (!Number.isInteger(opId) || opId <= 0) continue
+    const opId = String(r.op_id ?? '').trim()
+    if (!opId) continue
     const step: ApiStep = { op_id: opId }
     if (r.required === false) step.required = false
     if (r.fallback && typeof r.fallback === 'object') {
@@ -570,14 +630,14 @@ const examples = ref<ApiExample[]>([])
  * 与后端 select_example / match-test 同口径。只在读取时虚拟化，不写库
  * 因此删除当前默认后无需额外请求，列表自然把剩余最小 id 标为默认。
  */
-const effectiveDefaultId = computed<number | null>(
+const effectiveDefaultId = computed<string | null>(
   () => resolveEffectiveDefaultId(examples.value),
 )
 function isEffectiveDefault(ex: ApiExample): boolean {
   return ex.id === effectiveDefaultId.value
 }
 /* 近 7 天命中数 + 条件摘要 */
-const exampleHits = ref<Record<number, number>>({})
+const exampleHits = ref<Record<string, number>>({})
 function condCounts(ex: ApiExample): [number, number, number, number] {
   const n = (o: any) => (o ? Object.keys(o).length : 0)
   return [n(ex.match_headers), n(ex.match_query), n(ex.match_body), n((ex as any).match_path_params)]
@@ -590,10 +650,11 @@ function condSummary(ex: ApiExample): string {
   return `H${h} Q${q} B${b} P${p}·${mode}`
 }
 async function loadExampleHits(targetId = apiId.value, signal?: AbortSignal) {
-  if (!targetId) return
+  const pid = workbenchProject?.value?.id || projectId.value
+  if (!pid || !targetId) return
   const seq = ++hitsSeq
   try {
-    const { data } = await getExampleHits(targetId, 7, { signal })
+    const { data } = await getExampleHits(pid, targetId, 7, { signal })
     if (apiDetailUnmounted || seq !== hitsSeq || signal?.aborted) return
     exampleHits.value = data || {}
   } catch (e: any) {
@@ -602,7 +663,7 @@ async function loadExampleHits(targetId = apiId.value, signal?: AbortSignal) {
   }
 }
 
-const currentExampleId = ref<number | null>(null)
+const currentExampleId = ref<string | null>(null)
 
 /**
  * 把「当前位置」记进 workbench 记忆，供侧栏「工作台」返回时还原。
@@ -615,7 +676,7 @@ const currentExampleId = ref<number | null>(null)
 watch(
   [currentExampleId, apiId],
   ([exId, id]) => {
-    if (typeof id !== 'number' || id <= 0) return
+    if (!id || !form.project_id) return
     // 跨接口切换期间 examples 还是旧接口的：等新接口选定模板后再写记忆
     if (examplesForApiId.value !== id) return
     // 项目 id 取 form.project_id（load() 从接口填的），而不是路由的 params.id ——
@@ -627,16 +688,16 @@ watch(
 )
 
 // 单独跟踪当前正在切换默认的 example id，让按钮显示 loading 同时屏蔽重复点击
-const settingDefaultId = ref<number | null>(null)
+const settingDefaultId = ref<string | null>(null)
 // 同理，跟踪当前正在克隆的 example id，避免双击重复发起
-const cloningExampleId = ref<number | null>(null)
+const cloningExampleId = ref<string | null>(null)
 const currentExample = computed(() =>
   examples.value.find((e) => e.id === currentExampleId.value) || null,
 )
 
 // ----------- 多选模式 -----------
 const multiSelectMode = ref(false)
-const checkedStubIds = ref<number[]>([])
+const checkedStubIds = ref<string[]>([])
 const allStubChecked = computed(() =>
   examples.value.length > 0 && checkedStubIds.value.length === examples.value.length,
 )
@@ -663,7 +724,7 @@ function toggleSelectAllStubs() {
   }
 }
 
-function toggleStubCheck(id: number) {
+function toggleStubCheck(id: string) {
   const idx = checkedStubIds.value.indexOf(id)
   if (idx >= 0) {
     checkedStubIds.value.splice(idx, 1)
@@ -692,7 +753,7 @@ async function onBatchDeleteStubs() {
       t('apiDetail.batchDeleteTitle'),
       { type: 'warning', confirmButtonText: t('common.action.delete'), cancelButtonText: t('common.action.cancel') },
     )
-    await batchDeleteExamples(apiId.value, checkedStubIds.value)
+    await batchDeleteExamples(form.project_id || projectId.value, apiId.value, checkedStubIds.value)
     ElMessage.success(t('apiDetail.deletedCount', { n: checkedStubIds.value.length }))
     // 从本地列表移除已删除的
     const deletedIds = new Set(checkedStubIds.value)
@@ -717,10 +778,21 @@ async function onBatchDeleteStubs() {
  * - 不强制 origin，使用 location.origin 让本地 / 测试 / 生产环境通用
  * - 路径里的 {param} 不替换，让测试工程师自己改成具体值
  */
-const mockUrl = computed(() => buildMockUrl(workbenchProject?.value, form.path))
+const mockUrl = computed(() => buildProtocolMockUrl(workbenchProject?.value, form.path, currentProtocol.value))
+const workbenchProjectCode = computed(() => workbenchProject?.value?.code || '')
 /* 复制用 URL——{param} 占位替换为示例值 1，直接 curl 可调通 */
 const mockUrlForCopy = computed(() => mockUrl.value.replace(/\{[^/]+\}/g, '1'))
 const mockUrlHasParams = computed(() => /\{[^/]+\}/.test(mockUrl.value))
+const copyCommandLabel = computed(() => {
+  if (currentProtocol.value === 'websocket') return t('protocol.btnWebsocat')
+  if (currentProtocol.value === 'grpc') return t('protocol.btnGrpcurl')
+  return 'cURL'
+})
+const copyCommandTip = computed(() => {
+  if (currentProtocol.value === 'websocket') return t('protocol.copyWebsocat')
+  if (currentProtocol.value === 'grpc') return t('protocol.copyGrpcurl')
+  return t('apiDetail.copyCurlTip')
+})
 
 /**
  * 试一试用的 mock 基础 URL：origin + /mock/{code}（不带 api path）。
@@ -764,29 +836,93 @@ function condEqualPairs(obj: any): [string, string][] {
   return out
 }
 
+/** 从当前模板 match_body 里读取 GraphQL operationName（字符串或条件对象） */
+function graphqlOperationFromExample(ex: ApiExample | null): string | undefined {
+  const body = (ex as any)?.match_body
+  if (!body || typeof body !== 'object') return undefined
+  const raw = (body as any).operationName ?? (body as any).operation_name
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    return trimmed || undefined
+  }
+  if (raw && typeof raw === 'object') {
+    const value = (raw as any).value
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      return trimmed || undefined
+    }
+  }
+  return undefined
+}
+
 async function onCopyCurl() {
-  const method = (form.method || 'GET').toUpperCase()
-  const hasBody = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)
-  let url = mockUrlForCopy.value
   const ex = currentExample.value
   const qrys = condEqualPairs((ex as any)?.match_query)
-  if (qrys.length) {
+  const allowQuery = (
+    currentProtocol.value === 'http'
+    || currentProtocol.value === 'sse'
+    || currentProtocol.value === 'websocket'
+  )
+  let url = mockUrlForCopy.value
+  if (allowQuery && qrys.length) {
     const sep = url.includes('?') ? '&' : '?'
     url += sep + qrys.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')
   }
-  const parts = ['curl -i', `-X ${method}`, `'${url}'`]
-  for (const [k, v] of condEqualPairs((ex as any)?.match_headers)) {
-    parts.push(`-H '${k}: ${v}'`)
-  }
-  if (hasBody) parts.push(`-H 'Content-Type: application/json' -d '{}'`)
+  const command = buildProtocolCopyCommand({
+    protocol: currentProtocol.value,
+    method: form.method || 'GET',
+    url,
+    headers: condEqualPairs((ex as any)?.match_headers),
+    grpcSpec: form.grpc_spec ?? null,
+    graphqlOperation: graphqlOperationFromExample(ex),
+    projectCode: workbenchProject?.value?.code || '',
+  })
   try {
-    await copyToClipboard(parts.join(' '))
-    ElMessage.success(
-      qrys.length ? t('apiDetail.copyCurlWithParams') : t('apiDetail.copyCurl'),
+    await copyToClipboard(command)
+    if (allowQuery && qrys.length) {
+      ElMessage.success(t('apiDetail.copyCurlWithParams'))
+    } else if (currentProtocol.value === 'websocket' || currentProtocol.value === 'grpc') {
+      ElMessage.success(t('protocol.copied'))
+    } else {
+      ElMessage.success(t('apiDetail.copyCurl'))
+    }
+  } catch {
+    ElMessage.error(
+      currentProtocol.value === 'grpc' ? t('protocol.copyFailed') : t('apiDetail.copyFailed'),
+    )
+  }
+}
+
+async function onProtocolChange(nextRaw: string) {
+  if (!canEdit.value) return
+  const next = normalizeProtocol(nextRaw)
+  if (next === currentProtocol.value) return
+  try {
+    await ElMessageBox.confirm(
+      t('protocol.switchConfirm'),
+      t('protocol.switchTitle'),
+      {
+        type: 'warning',
+        confirmButtonText: t('protocol.actionConfirm'),
+        cancelButtonText: t('protocol.actionCancel'),
+      },
     )
   } catch {
-    ElMessage.error(t('apiDetail.copyFailed'))
+    return
   }
+  form.protocol = next
+  if (next === 'graphql' || next === 'grpc') {
+    form.method = 'POST'
+  } else if (next === 'websocket') {
+    form.method = 'GET'
+  } else if (next === 'sse') {
+    if (form.method !== 'GET' && form.method !== 'POST') form.method = 'GET'
+  }
+  ElMessage.success(t('protocol.switchDone'))
+}
+
+function onSyncGrpcPath(nextPath: string) {
+  form.path = nextPath
 }
 
 /**
@@ -796,6 +932,8 @@ async function onCopyCurl() {
  */
 function applyApiToForm(api: ApiItem): void {
   Object.assign(form, {
+    protocol: normalizeProtocol(api.protocol),
+    grpc_spec: api.grpc_spec ? { ...api.grpc_spec } : null,
     method: api.method,
     path: api.path,
     match_type: api.match_type,
@@ -808,14 +946,14 @@ function applyApiToForm(api: ApiItem): void {
   })
 }
 
-function selectInitialExampleId(ex: ApiExample[], warnMissingRequested: boolean): number | null {
+function selectInitialExampleId(ex: ApiExample[], warnMissingRequested: boolean): string | null {
   const requested = requestedExampleId()
   if (requested !== null) {
     if (ex.some((e) => e.id === requested)) {
       return requested
     }
     if (warnMissingRequested) {
-      ElMessage.warning(t('apiDetail.stubNotFound', { n: requested }))
+      ElMessage.warning(t('apiDetail.stubNotFound', { n: shortId(requested) }))
     }
   }
   const def = ex.find((e) => e.id === resolveEffectiveDefaultId(ex))
@@ -846,7 +984,7 @@ async function load() {
   exampleHits.value = {}
   assistantRefreshSeq.clear()
   loading.value = true
-  const pidForCache = workbenchProject?.value?.id ?? Number(route.params.id)
+  const pidForCache = workbenchProject?.value?.id || projectId.value
   if (pidForCache && isStrictMember.value === true) {
     prefetchLastRequestContext(pidForCache, targetApiId)
   }
@@ -873,8 +1011,8 @@ async function load() {
       // 两个都 silent：接口可能刚好被删了/无权访问（尤其从侧栏「工作台」还原
       // 上次位置时）。那不是异常路径，交给下面的 catch 说人话，而不是弹接口层
       // 的原始报错。examples 不 silent 会红弹「API xxx 不存在」双 toast
-      getApi(targetApiId, { silent: true, signal: ac.signal }),
-      listExamples(targetApiId, { silent: true, signal: ac.signal }),
+      getApi(pidForCache, targetApiId, { silent: true, signal: ac.signal }),
+      listExamples(pidForCache, targetApiId, { silent: true, signal: ac.signal }),
     ])
     if (apiDetailUnmounted || seq !== loadSeq || ac.signal.aborted) return
     const cachePid = (api as ApiItem).project_id || pidForCache
@@ -928,11 +1066,11 @@ async function load() {
     // 清掉这条失效记录并退回工作台空态——空态是安全的一侧。
     // ⚠️ 用路由的项目 id 清，不能用 form.project_id —— 它只在 load **成功**
     // 后才被接口填上，失败路径上恒为 undefined，clearSelection 会清个寂寞
-    clearSelection(Number(route.params.id))
-    const pid = Number(route.params.id)
+    clearSelection(projectId.value)
+    const pid = projectId.value
     ElMessage.warning(t('apiDetail.apiGone'))
     router.replace(
-      Number.isFinite(pid) && pid > 0
+      pid
         ? { name: 'workbench-home', params: { id: pid } }
         : { name: 'projects' },
     ).catch(() => {})
@@ -963,8 +1101,8 @@ async function load() {
  * （全局单序号会让先到的模板刷新被后到的事件丢弃，而它恰好是当前页
  * 正在看的那条）。同一条模板的两次刷新仍按序号串行。
  */
-const assistantRefreshSeq = new Map<number, number>()
-function beginAssistantRefresh(exampleId: number): number {
+const assistantRefreshSeq = new Map<string, number>()
+function beginAssistantRefresh(exampleId: string): number {
   const seq = (assistantRefreshSeq.get(exampleId) ?? 0) + 1
   assistantRefreshSeq.set(exampleId, seq)
   return seq
@@ -989,8 +1127,10 @@ async function addMissingExample(detail: AssistantAppliedDetail): Promise<void> 
   if (apiDetailUnmounted || loading.value || examplesForApiId.value !== apiId.value) return
   const targetApiId = detail.api_id
   if (targetApiId == null || targetApiId !== apiId.value) return
+  const pid = workbenchProject?.value?.id || projectId.value
+  if (!pid) return
   try {
-    const { data } = await getExample(detail.example_id)
+    const { data } = await getExample(pid, targetApiId, detail.example_id)
     if (apiDetailUnmounted || loading.value || examplesForApiId.value !== apiId.value) return
     if (targetApiId !== apiId.value) return
     // 后端新建恒把新模板设为默认并清掉其它默认；本地只 push 会出现两个
@@ -1007,12 +1147,12 @@ async function addMissingExample(detail: AssistantAppliedDetail): Promise<void> 
 /** 当前接口或所属项目已被 AI 删除时，安全退回工作台/项目列表（绕过脏拦截）。 */
 function leaveDeletedApi(messageKey: string): void {
   if (apiDetailUnmounted) return
-  const pid = Number(route.params.id)
+  const pid = projectId.value
   bypassDirtyLeaveGuard = true
   clearSelection(pid)
   ElMessage.warning(t(messageKey))
   router.replace(
-    Number.isFinite(pid) && pid > 0
+    pid
       ? { name: 'workbench-home', params: { id: pid } }
       : { name: 'projects' },
   ).then((failure) => {
@@ -1048,8 +1188,10 @@ async function refreshApiStepsAfterAssistantApply(
     return
   }
   const seq = ++apiStepsRefreshSeq
+  const reqPid = pid || projectId.value
+  if (!reqPid) return
   try {
-    const { data: api } = await getApi(apiId.value, { silent: true })
+    const { data: api } = await getApi(reqPid, apiId.value, { silent: true })
     if (apiDetailUnmounted || seq !== apiStepsRefreshSeq || detail.api_id !== apiId.value) return
     // await 期间用户可能开始编辑：二次复查，绝不覆盖草稿。
     if (hasBasicChanges()) {
@@ -1072,26 +1214,26 @@ async function refreshAfterAssistantApply(
 ): Promise<void> {
   if (apiDetailUnmounted) return
   // 当前项目被 AI 删除：先置绕过标记，让 AppShell 的微任务路由跳转不被脏提示拦死。
-  if (isProjectDeletedEvent(detail, Number(route.params.id))) {
+  if (isProjectDeletedEvent(detail, projectId.value)) {
     bypassDirtyLeaveGuard = true
     return
   }
   // 当前接口被 AI 删除：清空工作台记忆并回到工作台首页（绕过脏拦截）。
   if (isApiDeletedEvent(detail, apiId.value)) {
-    const pid = workbenchProject?.value?.id ?? Number(route.params.id)
-    if (detail.project_id != null && Number.isFinite(pid) && pid > 0 && detail.project_id !== pid) return
+    const pid = workbenchProject?.value?.id || projectId.value
+    if (detail.project_id != null && pid && detail.project_id !== pid) return
     leaveDeletedApi('apiDetail.assistantDeletedApi')
     return
   }
   // 目录被 AI 删除可能级联删掉当前接口：探测接口是否存在，仅 404 时离开，500/网络错不误跳。
   if (detail.resource_kind === 'directory' && detail.action === 'delete') {
-    const pid = workbenchProject?.value?.id ?? Number(route.params.id)
-    if (detail.project_id != null && Number.isFinite(pid) && pid > 0 && detail.project_id !== pid) return
+    const pid = workbenchProject?.value?.id || projectId.value
+    if (detail.project_id != null && pid && detail.project_id !== pid) return
     if (loading.value) return
     const targetApiId = apiId.value
-    if (!targetApiId) return
+    if (!targetApiId || !pid) return
     try {
-      await getApi(targetApiId, { silent: true })
+      await getApi(pid, targetApiId, { silent: true })
     } catch (err: any) {
       if (!apiDetailUnmounted && err?.response?.status === 404 && apiId.value === targetApiId) {
         leaveDeletedApi('apiDetail.assistantDeletedApi')
@@ -1163,7 +1305,9 @@ async function refreshAfterAssistantApply(
       ? await editorRef.value?.fetchLatestVersion?.()
       : undefined
     if (assistantRefreshSeq.get(detail.example_id) !== seq) return
-    const { data } = await getExample(detail.example_id)
+    const reqPid = pid || projectId.value
+    if (!reqPid) return
+    const { data } = await getExample(reqPid, apiId.value, detail.example_id)
     // await 期间可能：① 又来了一次应用（seq 过期）；② 用户切到并开始编辑该模板
     // （草稿会被下面的 splice 重置丢掉）；③ 切走了示例（版本不能串号）；④ 页面已卸载。
     if (apiDetailUnmounted) return
@@ -1201,12 +1345,12 @@ onBeforeUnmount(stopAssistantApplied)
  * 日志跳转用：从 ?exampleId= 解析目标模板 id。
  * 非数字（缺省/乱串）返回 null——调用方按默认模板处理，不弹警告。
  */
-function requestedExampleId(): number | null {
+function requestedExampleId(): string | null {
   const raw = route.query.exampleId
   const s = Array.isArray(raw) ? raw[0] : raw
-  if (s === null || s === undefined || s === '') return null
-  const n = Number(s)
-  return Number.isInteger(n) && n > 0 ? n : null
+  if (typeof s !== 'string') return null
+  const trimmed = s.trim()
+  return trimmed ? trimmed : null
 }
 
 /** ?exampleId= 变化（同接口内跳转另一模板）：脏检查后切换；目标不存在则警告并保持当前 */
@@ -1216,13 +1360,12 @@ watch(
     // 跨接口跳转时 examples 还是旧接口的 —— 由 load() 在加载完后按 ?exampleId= 选中
     if (!apiId.value || examplesForApiId.value !== apiId.value) return
     if (examples.value.length === 0) return
-    const s = Array.isArray(v) ? v[0] : v
-    if (s === null || s === undefined || s === '') return
-    const n = Number(s)
-    if (!Number.isInteger(n) || n <= 0) return
+    const raw = Array.isArray(v) ? v[0] : v
+    const n = typeof raw === 'string' ? raw.trim() : ''
+    if (!n) return
     if (n === currentExampleId.value) return
     if (!examples.value.some((e) => e.id === n)) {
-      ElMessage.warning(t('apiDetail.stubGone', { n }))
+      ElMessage.warning(t('apiDetail.stubGone', { n: shortId(n) }))
       return
     }
     if ((await confirmDiscardIfDirty()) === false) {
@@ -1234,6 +1377,16 @@ watch(
   },
 )
 
+async function onCopyId(id: string) {
+  if (!id) return
+  try {
+    await copyToClipboard(id)
+    ElMessage.success(t('common.copy.idCopied', { id }))
+  } catch {
+    ElMessage.error(t('common.copy.failed'))
+  }
+}
+
 /**
  * 切换 example 前的拦截：
  * 当前编辑器有未保存修改时，先弹个确认；用户选"放弃"才真的切。
@@ -1241,7 +1394,7 @@ watch(
  * 在 setter 阶段拦截需要 setter 函数，复杂；这里把 li 的 click handler
  * 改成显式调用，简单直接。
  */
-async function onSwitchExample(id: number) {
+async function onSwitchExample(id: string) {
   if (isApiSyncPending.value) return
   if (id === currentExampleId.value) return
   if (await confirmDiscardIfDirty() === false) return
@@ -1329,7 +1482,7 @@ async function onMatchTypeChange(v: string) {
   if (v === 'contains' || v === 'regex') {
     try {
       const { data: shadowed, truncated } = await shadowPreview(
-        form.project_id || 0, form.method || 'GET', apiId.value,
+        form.project_id || projectId.value, form.method || 'GET', apiId.value,
         form.path || '', v,
       )
       // 截断时不能把 length 当总数：服务端扫描有墙钟预算，
@@ -1378,7 +1531,7 @@ async function onMatchTypeChange(v: string) {
   }
   try {
     for (const ex of affected) {
-      const { data: updated } = await updateExample(ex.id, { match_path_params: null })
+      const { data: updated } = await updateExample(form.project_id || projectId.value, apiId.value, ex.id, { match_path_params: null })
       const idx = examples.value.findIndex((e) => e.id === ex.id)
       if (idx >= 0) examples.value[idx] = updated
       invalidatePreviewCacheForExample(ex.id)
@@ -1410,9 +1563,26 @@ async function onSaveAll() {
     let savedBasic = false
     // 保存 API 基本信息（如果有修改）：发请求前冻结快照，避免在途继续编辑被吞掉
     if (needBasic) {
+      const trimmedPath = (form.path ?? '').trim()
+      const mt = form.match_type || 'exact'
+      if (
+        trimmedPath &&
+        form.protocol !== 'grpc' &&
+        (mt === 'exact' || mt === 'template') &&
+        !trimmedPath.startsWith('/')
+      ) {
+        form.path = `/${trimmedPath}`
+      } else if (form.path !== trimmedPath) {
+        form.path = trimmedPath
+      }
       const submittedBasicSnapshot = JSON.stringify(form)
-      await updateApi(apiId.value, form)
-      savedBasicSnapshot = submittedBasicSnapshot
+      const { data: savedApi } = await updateApi(form.project_id || projectId.value, apiId.value, form)
+      if (savedApi?.path && JSON.stringify(form) === submittedBasicSnapshot) {
+        form.path = savedApi.path
+        savedBasicSnapshot = JSON.stringify(form)
+      } else {
+        savedBasicSnapshot = submittedBasicSnapshot
+      }
       invalidateApiDetailCache(apiId.value)
       invalidatePreviewCacheForApi(apiId.value)
       savedBasic = true
@@ -1448,13 +1618,21 @@ async function onCreateExample(kind: string = 'blank') {
   if ((await confirmDiscardIfDirty()) === false) return
   const templates = stubTemplates(locale.value === 'en')
   const tpl = templates[kind as StubTemplateKind] || templates.blank
-  const { data } = await createExample(apiId.value, {
+  const payload: Partial<ApiExample> = {
     name: t('apiDetail.stubName', { n: examples.value.length + 1 }),
-    status_code: tpl.status_code,
+    status_code: currentProtocol.value === 'websocket' ? 101 : tpl.status_code,
     is_default: examples.value.length === 0,
-    response_body: tpl.body,
-    response_headers: { 'Content-Type': 'application/json' },
-  })
+    response_body: currentProtocol.value === 'graphql' && kind === 'blank'
+      ? JSON.stringify({ data: {}, errors: [] }, null, 2)
+      : tpl.body,
+    response_headers: currentProtocol.value === 'sse' || currentProtocol.value === 'websocket'
+      ? {}
+      : { 'Content-Type': 'application/json' },
+  }
+  if (currentProtocol.value === 'sse') {
+    payload.sse_events = [{ event: 'message', id: null, delay_ms: 0, data: '{"ok":true}' }]
+  }
+  const { data } = await createExample(form.project_id || projectId.value, apiId.value, payload)
   examples.value.push(data)
   invalidateApiDetailCache(apiId.value)
   currentExampleId.value = data.id
@@ -1495,7 +1673,7 @@ async function onSetDefault(ex: ApiExample) {
   if (isApiSyncPending.value || isEffectiveDefault(ex)) return
   settingDefaultId.value = ex.id
   try {
-    const { data } = await updateExample(ex.id, { is_default: true })
+    const { data } = await updateExample(form.project_id || projectId.value, apiId.value, ex.id, { is_default: true })
     examples.value = examples.value.map((e) =>
       e.id === ex.id ? data : { ...e, is_default: false },
     )
@@ -1520,7 +1698,7 @@ async function onCloneExample(ex: ApiExample) {
   if ((await confirmDiscardIfDirty()) === false) return
   cloningExampleId.value = ex.id
   try {
-    const { data } = await cloneExample(ex.id)
+    const { data } = await cloneExample(form.project_id || projectId.value, apiId.value, ex.id)
     examples.value.push(data)
     invalidateApiDetailCache(apiId.value)
     currentExampleId.value = data.id
@@ -1545,7 +1723,7 @@ async function onCloneExample(ex: ApiExample) {
   }
 }
 
-function onExampleDeleted(id: number) {
+function onExampleDeleted(id: string) {
   invalidateApiDetailCache(apiId.value)
   invalidatePreviewCacheForExample(id)
   examples.value = examples.value.filter((e) => e.id !== id)
@@ -1554,9 +1732,9 @@ function onExampleDeleted(id: number) {
   }
 }
 
-async function onDeleteExample(id: number) {
+async function onDeleteExample(id: string) {
   if (isApiSyncPending.value) return
-  await deleteExample(id)
+  await deleteExample(form.project_id || projectId.value, apiId.value, id)
   // 删错指引
   ElNotification.success({
     title: t('apiDetail.deletedNotifyTitle'),
@@ -1654,7 +1832,7 @@ async function menuDeleteStub() {
 
 // ----------- Stub 拖拽排序 -----------
 const dragFromIdx = ref<number | null>(null)
-const dragOverId = ref<number | null>(null)
+const dragOverId = ref<string | null>(null)
 
 function onDragStart(event: DragEvent, idx: number) {
   dragFromIdx.value = idx
@@ -1688,7 +1866,7 @@ async function onDrop(event: DragEvent, toIdx: number) {
   // 写入后端
   const items = list.map((ex, i) => ({ id: ex.id, sort_order: i }))
   try {
-    await reorderExamples(apiId.value, items)
+    await reorderExamples(form.project_id || projectId.value, apiId.value, items)
     invalidateApiDetailCache(apiId.value)
     ElMessage.success(t('apiDetail.sorted'))
   } catch {
@@ -1768,16 +1946,24 @@ watch(apiId, load, { immediate: true })
 }
 .ad-api-id {
   font-size: 11px;
-  font-weight: 600;
   color: var(--mp-color-text-secondary);
-  background: transparent;
-  border: 0;
-  padding: 0;
+  background: var(--mp-color-bg-soft);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 2px 6px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   flex-shrink: 0;
   white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
 }
+.ad-api-id:hover {
+  color: var(--mp-color-primary);
+  background: var(--mp-color-primary-soft);
+}
+.protocol-select { width: 118px; flex: 0 0 auto; }
 .method-select { width: 88px; }
 /*
  * 方案 A：路径与名称各占一行，宽度都由 flex 分配。
@@ -2099,13 +2285,21 @@ watch(apiId, load, { immediate: true })
 .sl-item-id {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 10px;
-  font-weight: 600;
   color: var(--mp-color-text-placeholder);
   background: transparent;
   border: 0;
   padding: 0;
   font-weight: 500;
-  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sl-item-id:hover {
+  color: var(--mp-color-primary);
 }
 .sl-item-status {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

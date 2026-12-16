@@ -438,7 +438,7 @@ console.log('\n== 7) 徽标实心底 ==')
 {
   const darkVars = varsIn(darkBlock, '--mp-chip-')
   const solids = [...darkVars.keys()].filter((k) => k.endsWith('-solid'))
-  yes(solids.length === 10, `深色实心徽标底 ${solids.length}/10 枚（缺一枚 = 某方法白字低于 4.5）`)
+  yes(solids.length === 15, `深色实心徽标底 ${solids.length}/15 枚（含 5 协议徽标；缺一枚 = 某白字低于 4.5）`)
   for (const k of solids) {
     const rgb = parseHex(darkVars.get(k) || '')
     if (!rgb) { yes(false, `${k} 不是可解析的十六进制`); continue }

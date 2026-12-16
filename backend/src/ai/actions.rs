@@ -790,6 +790,14 @@ pub async fn issue_confirm_token_tx(
     }
 
     let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM simmock_confirm_token_bindings WHERE expires_at <= NOW()")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "DELETE FROM simmock_confirm_token_uses WHERE consumed_at < NOW() - INTERVAL '1 day'",
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         r#"
         INSERT INTO simmock_confirm_token_bindings (token_digest, versions_json, expires_at)
@@ -953,6 +961,9 @@ pub async fn apply_confirmed_action(
 
     let token_digest = sha256_hex(token.as_bytes());
     let mut tx = pool.begin().await?;
+    if let Some(pid) = plan.project_id {
+        crate::routers::lock_project_for_update(&mut *tx, pid).await?;
+    }
 
     // 1. Verify binding exists and not expired.
     let binding: Option<(Value, DateTime<Utc>)> = sqlx::query_as(
@@ -1004,11 +1015,11 @@ pub async fn apply_confirmed_action(
         ));
     }
 
-    // 2. Single-use atomic claim (unique index blocks concurrent double-apply replay).
+    // 2. Single-use atomic claim (hashed token digest stored; unique index blocks double-apply replay).
     let claim_res = sqlx::query(
         "INSERT INTO simmock_confirm_token_uses (token) VALUES ($1) ON CONFLICT (token) DO NOTHING",
     )
-    .bind(token)
+    .bind(&token_digest)
     .execute(&mut *tx)
     .await?;
     if claim_res.rows_affected() == 0 {
@@ -1240,12 +1251,12 @@ pub async fn apply_confirmed_action(
                     .and_then(|s| Uuid::parse_str(s).ok());
                 let raw_key = format!("ai_sql_{}", &Uuid::new_v4().simple().to_string()[..12]);
                 let clean_key = validate_bank_key(&raw_key, "操作 key", "key")?;
-                let op_id: Uuid = sqlx::query_scalar(
+                let (op_id, op_updated_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
                     "INSERT INTO simmock_bank_operations (
                         project_id, key, name, op_type, datasource_id, sql_text, is_write
                     )
                     VALUES ($1, $2, $3, 'db_query', $4, $5, FALSE)
-                    RETURNING id",
+                    RETURNING id, updated_at",
                 )
                 .bind(proj_id)
                 .bind(&clean_key)
@@ -1260,7 +1271,8 @@ pub async fn apply_confirmed_action(
                 snapshot_after = json!({
                     "kind": "sql_create",
                     "operation_id": op_id,
-                    "project_id": proj_id
+                    "project_id": proj_id,
+                    "updated_at": op_updated_at.to_rfc3339()
                 });
             }
         }
@@ -1336,9 +1348,28 @@ pub async fn undo_applied_action(
     conversation_id: Uuid,
     request_id: &str,
     client_ip: Option<&str>,
-) -> Result<(), ServerError> {
+) -> Result<Option<Uuid>, ServerError> {
     let user = principal.require_user()?;
+    // Pre-read project_id before starting the transaction so we can acquire
+    // `simmock_projects FOR UPDATE` prior to `simmock_ai_actions FOR UPDATE`,
+    // matching `ai_workflows::undo_workflow_effect` canonical lock order (P1-A).
+    let pre_project_id: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT project_id FROM simmock_ai_actions WHERE id = $1",
+    )
+    .bind(action_id)
+    .fetch_optional(pool)
+    .await?;
+    let pre_pid = pre_project_id
+        .ok_or_else(|| ServerError::not_found("AI 动作记录不存在", "AI action record not found"))?;
+    if let Some(pid) = pre_pid {
+        let proj = resolve_project(pool, &pid.to_string()).await?;
+        authorize_project_access(pool, principal, &proj, ProjectRole::Member).await?;
+    }
+
     let mut tx = pool.begin().await?;
+    if let Some(pid) = pre_pid {
+        crate::routers::lock_project_for_update(&mut *tx, pid).await?;
+    }
 
     let row = sqlx::query_as::<_, AiActionUndoRow>(
         "SELECT id, user_id, conversation_id, project_id, capability,
@@ -1352,6 +1383,13 @@ pub async fn undo_applied_action(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ServerError::not_found("AI 动作记录不存在", "AI action record not found"))?;
+
+    if row.project_id != pre_pid {
+        return Err(ServerError::conflict(
+            "AI 动作关联项目在并发期间发生变化，请重试撤回",
+            "AI action project binding changed concurrently; retry undo",
+        ));
+    }
 
     if row.user_id != user.user_id {
         return Err(ServerError::forbidden(
@@ -1370,10 +1408,6 @@ pub async fn undo_applied_action(
             "该动作已撤回或尚未处于已应用状态，禁止重复撤回",
             "Action is already undone or not in applied state",
         ));
-    }
-    if let Some(pid) = row.project_id {
-        let proj = resolve_project(pool, &pid.to_string()).await?;
-        authorize_project_access(pool, principal, &proj, ProjectRole::Member).await?;
     }
 
     match row.capability.as_str() {
@@ -1432,6 +1466,30 @@ pub async fn undo_applied_action(
             let op_id = row.target_id.ok_or_else(ServerError::internal_error)?;
             let before = row.snapshot_before.as_ref().unwrap_or(&Value::Null);
             if before.is_null() {
+                let expected_ts = row
+                    .snapshot_after
+                    .as_ref()
+                    .and_then(|v| v.get("updated_at"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let cur_ts: Option<DateTime<Utc>> = sqlx::query_scalar(
+                    "SELECT updated_at FROM simmock_bank_operations WHERE id = $1 FOR UPDATE",
+                )
+                .bind(op_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(ts) = cur_ts else {
+                    return Err(ServerError::conflict(
+                        "目标 SQL 操作已不存在，无法撤回创建",
+                        "Target SQL operation no longer exists; cannot undo creation",
+                    ));
+                };
+                if !expected_ts.is_empty() && ts.to_rfc3339() != expected_ts {
+                    return Err(ServerError::conflict(
+                        "目标 SQL 操作在创建后已被修改，禁止覆盖撤回",
+                        "Target SQL operation was modified after creation; undo conflict",
+                    ));
+                }
                 sqlx::query("DELETE FROM simmock_bank_operations WHERE id = $1")
                     .bind(op_id)
                     .execute(&mut *tx)
@@ -1500,5 +1558,5 @@ pub async fn undo_applied_action(
     .await?;
 
     tx.commit().await?;
-    Ok(())
+    Ok(row.project_id)
 }

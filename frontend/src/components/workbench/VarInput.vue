@@ -90,9 +90,9 @@ const props = defineProps<{
   globalVarSources?: Record<string, string>
   requestCtx?: RequestCtx | Record<string, any>
   /** 项目 id：hover 回显 `${vars.global.*}` 的值要读变量表，没它就只能报未定义 */
-  projectId?: number | null
+  projectId?: string | null
   /** 接口 id：hover 回显 `${vars.interface.*}` 的持久值要读变量表；缺省 = 不读接口级。 */
-  apiId?: number | null
+  apiId?: string | null
   /** 字段级变量错误（如「变量 vars.global.nope 未定义」）：只标红框。
    *  文案由「试一试」的聚合提示统一渲染，字段内不再重复。 */
   invalid?: boolean
@@ -266,7 +266,7 @@ function registerLanguage() {
           [/\}/, { token: 'placeholder.bracket', next: '@pop' }],
           // 函数：标识符紧跟 (
           [/[a-zA-Z_][a-zA-Z0-9_]*(?=\()/, 'support.function'],
-          [/[a-zA-Z_][a-zA-Z0-9_]*/, 'variable'],
+          [/[a-zA-Z_\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff][a-zA-Z0-9_\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]*/, 'variable'],
           [/'([^'\\]|\\.)*'/, 'string'],
           [/"([^"\\]|\\.)*"/, 'string'],
           [/-?\d+(\.\d+)?/, 'number'],

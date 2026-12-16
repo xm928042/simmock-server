@@ -9,7 +9,7 @@ use simmock_server::db::run_migrations;
 const DEFAULT_TEST_DB_URL: &str =
     "postgres://simmock:simmock_test_pass@127.0.0.1:15432/simmock_test";
 
-const EXPECTED_TABLES: [&str; 43] = [
+const EXPECTED_TABLES: [&str; 42] = [
     // Domain 1: Identity, RBAC, Audit & System Settings (6)
     "simmock_users",
     "simmock_projects",
@@ -32,10 +32,7 @@ const EXPECTED_TABLES: [&str; 43] = [
     "simmock_datasource_user_grants",
     "simmock_bank_variables",
     "simmock_bank_operations",
-    // Domain 4: Scenarios, Load Plans, Load Reports & Sync (4)
-    "simmock_scenarios",
-    "simmock_load_plans",
-    "simmock_load_reports",
+    // Domain 4: Sync (1)
     "simmock_sync_revisions",
     // Domain 5: Request Logs (1)
     "simmock_request_logs",
@@ -59,6 +56,9 @@ const EXPECTED_TABLES: [&str; 43] = [
     "simmock_ai_workflow_effect_generations",
     "simmock_confirm_token_bindings",
     "simmock_confirm_token_uses",
+    // Domain 7: Collaboration Comments (2)
+    "simmock_comments",
+    "simmock_comment_images",
 ];
 
 fn replace_db_name(base_url: &Url, db_name: &str) -> String {
@@ -101,7 +101,7 @@ async fn fetch_columns(pool: &PgPool, tables: &[String]) -> Vec<ColumnMeta> {
         r#"
         SELECT
             table_name::text,
-            ordinal_position::int4,
+            ROW_NUMBER() OVER (PARTITION BY table_name ORDER BY ordinal_position)::int4 AS ordinal_position,
             column_name::text,
             data_type::text,
             udt_name::text,
@@ -221,7 +221,7 @@ async fn fetch_partition_function_def(pool: &PgPool) -> String {
 }
 
 async fn verify_partition_behavior(pool: &PgPool, label: &str) {
-    for parent in ["simmock_request_logs", "simmock_load_reports"] {
+    for parent in ["simmock_request_logs"] {
         let relkind: String = sqlx::query_scalar(
             r#"
             SELECT c.relkind::text
@@ -288,25 +288,10 @@ async fn verify_partition_behavior(pool: &PgPool, label: &str) {
         .expect("count rows in simmock_request_logs_p202612");
     assert_eq!(part_count, 1, "[{label}] row must land in dec 2026 partition");
 
-    // Idempotent monthly partition creation for simmock_load_reports
-    let lr_1: String = sqlx::query_scalar(
-        "SELECT simmock_ensure_monthly_partition('simmock_load_reports', DATE '2026-12-01')",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("create dec 2026 load reports partition first call");
-    let lr_2: String = sqlx::query_scalar(
-        "SELECT simmock_ensure_monthly_partition('simmock_load_reports', DATE '2026-12-20')",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("create dec 2026 load reports partition second call");
-    assert_eq!(lr_1, "simmock_load_reports_p202612");
-    assert_eq!(lr_2, "simmock_load_reports_p202612");
-
-    // Whitelist enforcement against non-whitelisted / injection table names
+    // Whitelist enforcement against non-whitelisted / decommissioned / injection table names
     for bad_name in [
         "simmock_users",
+        "simmock_load_reports",
         "simmock_request_logs; DROP TABLE simmock_users;--",
     ] {
         let res = sqlx::query_scalar::<_, String>(
@@ -374,18 +359,18 @@ async fn migration_and_root_schema_sql_are_100_percent_identical() {
             .await
             .expect("execute root simmock_schema.sql on temp db");
 
-        // 1. Compare all 43 logical table names
+        // 1. Compare all 42 logical table names
         let mut expected_sorted: Vec<String> =
             EXPECTED_TABLES.iter().map(|s| (*s).to_string()).collect();
         expected_sorted.sort();
-        assert_eq!(expected_sorted.len(), 43);
+        assert_eq!(expected_sorted.len(), 42);
 
         let tables_mig = fetch_logical_tables(&pool_mig).await;
         let tables_ddl = fetch_logical_tables(&pool_ddl).await;
         assert_eq!(tables_mig, tables_ddl, "logical table lists diverged");
         assert_eq!(
             tables_mig, expected_sorted,
-            "logical table list does not match expected 43 tables"
+            "logical table list does not match expected 42 tables"
         );
 
         // 2. Compare all columns, types, nullability, defaults
@@ -428,7 +413,6 @@ async fn migration_and_root_schema_sql_are_100_percent_identical() {
         for partial_idx in [
             "uq_simmock_bank_variables_global",
             "uq_simmock_bank_variables_api",
-            "uq_simmock_bank_variables_scenario",
         ] {
             let found = idx_mig
                 .iter()
@@ -448,8 +432,8 @@ async fn migration_and_root_schema_sql_are_100_percent_identical() {
             .collect();
         assert_eq!(
             bank_var_fks.len(),
-            3,
-            "simmock_bank_variables must have 3 FKs (project, api, scenario)"
+            2,
+            "simmock_bank_variables must have 2 FKs (project, api)"
         );
         for fk in bank_var_fks {
             assert!(

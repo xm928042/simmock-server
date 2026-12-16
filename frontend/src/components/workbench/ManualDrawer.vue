@@ -72,7 +72,7 @@ import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
  * ⚠️ 两条加载失败分支是**直接喂给 marked 的 markdown 正文**（不是 el-empty），
  *    所以标题与正文分开建键、在这里拼：`#` 标题用同一个 `loadFailed`，
  *    保证「空态文案」与「错误页标题」不会一处改了另一处没改。 */
-const { t } = useI18n()
+const { t, locale } = useI18n()
 function errorDoc(body: string): string {
   return `# ${escapeHtmlFull(t('workbench.manual.loadFailed'))}\n\n${escapeHtmlFull(body)}`
 }
@@ -266,6 +266,10 @@ async function scrollToAnchor(anchor?: string) {
   }
 }
 
+watch(locale, () => {
+  content.value = ''
+})
+
 watch(
   () => props.visible,
   async (v) => {
@@ -284,7 +288,8 @@ watch(
     if (!content.value) {
       loading.value = true
       try {
-        const res = await getManual()
+        const lang = locale.value.toLowerCase().startsWith('en') ? 'en' : 'zh'
+        const res = await getManual(lang)
         const raw = res.data
         if (raw && raw.content) {
           content.value = raw.content

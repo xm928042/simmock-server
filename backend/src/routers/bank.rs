@@ -6,6 +6,7 @@ use http::{Response, StatusCode};
 use http_body_util::Full;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use simmock_matcher::{compile_linear_regex, eval_jsonpath, JsonPathResult};
 use simmock_protocol::{BankOperationSpec, BankOperationType};
 use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
@@ -212,7 +213,6 @@ struct BankVariableRow {
     name: String,
     scope: String,
     api_id: Option<Uuid>,
-    scenario_id: Option<Uuid>,
     value: Option<String>,
     secrets_ciphertext: Option<String>,
     is_secret: bool,
@@ -231,7 +231,6 @@ pub struct BankVariableDto {
     pub name: String,
     pub scope: String,
     pub api_id: Option<Uuid>,
-    pub scenario_id: Option<Uuid>,
     pub value: Option<String>,
     pub is_secret: bool,
     pub has_secret: bool,
@@ -255,7 +254,6 @@ impl From<BankVariableRow> for BankVariableDto {
                 name: row.name,
                 scope: row.scope,
                 api_id: row.api_id,
-                scenario_id: row.scenario_id,
                 value: None,
                 is_secret: true,
                 has_secret,
@@ -272,7 +270,6 @@ impl From<BankVariableRow> for BankVariableDto {
                 name: row.name,
                 scope: row.scope,
                 api_id: row.api_id,
-                scenario_id: row.scenario_id,
                 value: row.value,
                 is_secret: false,
                 has_secret: false,
@@ -295,8 +292,6 @@ struct CreateBankVariableRequest {
     #[serde(default)]
     api_id: Option<Uuid>,
     #[serde(default)]
-    scenario_id: Option<Uuid>,
-    #[serde(default)]
     value: Option<String>,
     #[serde(default)]
     is_secret: Option<bool>,
@@ -316,8 +311,6 @@ struct PatchBankVariableRequest {
     scope: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     api_id: Option<Option<Uuid>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    scenario_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     value: Option<Option<String>>,
     #[serde(default)]
@@ -557,6 +550,7 @@ pub async fn create_datasource(
     };
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     let insert_res = sqlx::query(
         r#"
         INSERT INTO simmock_data_sources (
@@ -614,6 +608,7 @@ pub async fn create_datasource(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     let row = load_datasource_list_row(&ctx.state.pool, project.id, ds_id).await?;
     let dto = DataSourceDto::from(row);
@@ -655,6 +650,7 @@ pub async fn patch_datasource(
     let body: PatchDataSourceRequest = ctx.parse_json()?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     let existing = sqlx::query_as::<_, DataSourceRow>(
         r#"
         SELECT
@@ -812,6 +808,7 @@ pub async fn patch_datasource(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     let row = load_datasource_list_row(&ctx.state.pool, project.id, ds_id).await?;
     let dto = DataSourceDto::from(row);
@@ -897,6 +894,7 @@ pub async fn delete_datasource(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::OK,
@@ -1073,6 +1071,7 @@ pub async fn add_user_grant(
         .filter(|s| !s.is_empty());
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     // Peek `preset_id` unlocked first so we can strictly follow global lock order:
     // `simmock_datasource_preset_grants` -> `simmock_data_sources` (matching `presets.rs`).
     let peeked_preset_id =
@@ -1239,6 +1238,7 @@ pub async fn add_user_grant(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     let status = if inserted_id.is_some() {
         StatusCode::CREATED
@@ -1264,6 +1264,7 @@ pub async fn delete_user_grant(
     let target_user_id = parse_uuid_param(raw_user_id, "用户 ID", "user_id")?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     let preset_id =
         require_preset_datasource_for_user_grants(&mut *tx, project.id, ds_id, true).await?;
     let deleted_id: Option<Uuid> = sqlx::query_scalar(
@@ -1306,6 +1307,7 @@ pub async fn delete_user_grant(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::OK,
@@ -1324,10 +1326,9 @@ fn validate_var_scope(raw: &str) -> Result<&'static str, ServerError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "global" => Ok("global"),
         "api" => Ok("api"),
-        "scenario" => Ok("scenario"),
         _ => Err(ServerError::validation_failed(
-            "无效的变量作用域 scope（仅支持 global、api、scenario）",
-            "Invalid variable scope (must be one of global, api, scenario)",
+            "无效的变量作用域 scope（仅支持 global、api）",
+            "Invalid variable scope (must be one of global, api)",
         )),
     }
 }
@@ -1337,14 +1338,13 @@ async fn validate_var_scope_refs(
     project_id: Uuid,
     scope: &str,
     api_id: Option<Uuid>,
-    scenario_id: Option<Uuid>,
 ) -> Result<(), ServerError> {
     match scope {
         "global" => {
-            if api_id.is_some() || scenario_id.is_some() {
+            if api_id.is_some() {
                 return Err(ServerError::validation_failed(
-                    "global 作用域变量不能绑定 api_id 或 scenario_id",
-                    "`global` scope variables must not specify `api_id` or `scenario_id`",
+                    "global 作用域变量不能绑定 api_id",
+                    "`global` scope variables must not specify `api_id`",
                 ));
             }
         }
@@ -1355,12 +1355,6 @@ async fn validate_var_scope_refs(
                     "`api` scope variables require `api_id`",
                 ));
             };
-            if scenario_id.is_some() {
-                return Err(ServerError::validation_failed(
-                    "api 作用域变量不能同时指定 scenario_id",
-                    "`api` scope variables must not specify `scenario_id`",
-                ));
-            }
             let exists: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM simmock_apis WHERE id = $1 AND project_id = $2 FOR SHARE",
             )
@@ -1372,33 +1366,6 @@ async fn validate_var_scope_refs(
                 return Err(ServerError::not_found(
                     "绑定的接口 api_id 不存在或不属于当前项目",
                     "Referenced `api_id` does not exist in this project",
-                ));
-            }
-        }
-        "scenario" => {
-            let Some(sid) = scenario_id else {
-                return Err(ServerError::validation_failed(
-                    "scenario 作用域变量必须指定 scenario_id",
-                    "`scenario` scope variables require `scenario_id`",
-                ));
-            };
-            if api_id.is_some() {
-                return Err(ServerError::validation_failed(
-                    "scenario 作用域变量不能同时指定 api_id",
-                    "`scenario` scope variables must not specify `api_id`",
-                ));
-            }
-            let exists: Option<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM simmock_scenarios WHERE id = $1 AND project_id = $2 FOR SHARE",
-            )
-            .bind(sid)
-            .bind(project_id)
-            .fetch_optional(&mut **tx)
-            .await?;
-            if exists.is_none() {
-                return Err(ServerError::not_found(
-                    "绑定的场景 scenario_id 不存在或不属于当前项目",
-                    "Referenced `scenario_id` does not exist in this project",
                 ));
             }
         }
@@ -1426,7 +1393,7 @@ pub async fn list_bank_variables(
         sqlx::query_as::<_, BankVariableRow>(
             r#"
             SELECT
-                id, project_id, key, name, scope, api_id, scenario_id,
+                id, project_id, key, name, scope, api_id,
                 value, secrets_ciphertext, is_secret, source, description,
                 created_at, updated_at
             FROM simmock_bank_variables
@@ -1442,7 +1409,7 @@ pub async fn list_bank_variables(
         sqlx::query_as::<_, BankVariableRow>(
             r#"
             SELECT
-                id, project_id, key, name, scope, api_id, scenario_id,
+                id, project_id, key, name, scope, api_id,
                 value, secrets_ciphertext, is_secret, source, description,
                 created_at, updated_at
             FROM simmock_bank_variables
@@ -1510,17 +1477,18 @@ pub async fn create_bank_variable(
     };
 
     let mut tx = ctx.state.pool.begin().await?;
-    validate_var_scope_refs(&mut tx, project.id, scope, body.api_id, body.scenario_id).await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
+    validate_var_scope_refs(&mut tx, project.id, scope, body.api_id).await?;
 
     let insert_res = sqlx::query_as::<_, BankVariableRow>(
         r#"
         INSERT INTO simmock_bank_variables (
-            id, project_id, key, name, scope, api_id, scenario_id,
+            id, project_id, key, name, scope, api_id,
             value, secrets_ciphertext, is_secret, source, description
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
         RETURNING
-            id, project_id, key, name, scope, api_id, scenario_id,
+            id, project_id, key, name, scope, api_id,
             value, secrets_ciphertext, is_secret, source, description,
             created_at, updated_at
         "#,
@@ -1531,7 +1499,6 @@ pub async fn create_bank_variable(
     .bind(&name)
     .bind(scope)
     .bind(body.api_id)
-    .bind(body.scenario_id)
     .bind(&db_value)
     .bind(&secrets_ciphertext)
     .bind(is_secret)
@@ -1551,8 +1518,8 @@ pub async fn create_bank_variable(
             }
             if is_foreign_key_violation(&err) {
                 return Err(ServerError::not_found(
-                    "关联的项目、接口或场景不存在",
-                    "Referenced project, API, or scenario not found",
+                    "关联的项目或接口不存在",
+                    "Referenced project or API not found",
                 ));
             }
             return Err(ServerError::from(err));
@@ -1576,6 +1543,7 @@ pub async fn create_bank_variable(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     let dto = BankVariableDto::from(row);
     Ok(json_response(
@@ -1599,17 +1567,18 @@ pub async fn patch_bank_variable(
     let body: PatchBankVariableRequest = ctx.parse_json()?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
 
-    // Peek existing scope references unlocked so parent locks (`simmock_apis` / `simmock_scenarios`)
-    // are acquired BEFORE `simmock_bank_variables FOR UPDATE`, matching `delete_api`/`delete_scenario`.
-    let peek_refs: Option<(String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
-        "SELECT scope, api_id, scenario_id FROM simmock_bank_variables WHERE id = $1 AND project_id = $2",
+    // Peek existing scope references unlocked so parent lock (`simmock_apis`)
+    // is acquired BEFORE `simmock_bank_variables FOR UPDATE`, matching `delete_api`.
+    let peek_refs: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT scope, api_id FROM simmock_bank_variables WHERE id = $1 AND project_id = $2",
     )
     .bind(var_id)
     .bind(project.id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((peek_scope_str, peek_api_id, peek_scenario_id)) = peek_refs else {
+    let Some((peek_scope_str, peek_api_id)) = peek_refs else {
         return Err(ServerError::not_found(
             "数据银行变量不存在",
             "Bank variable not found",
@@ -1619,33 +1588,20 @@ pub async fn patch_bank_variable(
         Some(ref s) => validate_var_scope(s)?,
         None => validate_var_scope(&peek_scope_str)?,
     };
-    let (pre_api_id, pre_scenario_id) = match pre_scope {
-        "global" => (
-            body.api_id.unwrap_or_default(),
-            body.scenario_id.unwrap_or_default(),
-        ),
-        "api" => (
-            match body.api_id {
-                Some(v) => v,
-                None => peek_api_id,
-            },
-            body.scenario_id.unwrap_or_default(),
-        ),
-        "scenario" => (
-            body.api_id.unwrap_or_default(),
-            match body.scenario_id {
-                Some(v) => v,
-                None => peek_scenario_id,
-            },
-        ),
+    let pre_api_id = match pre_scope {
+        "global" => body.api_id.unwrap_or_default(),
+        "api" => match body.api_id {
+            Some(v) => v,
+            None => peek_api_id,
+        },
         _ => unreachable!(),
     };
-    validate_var_scope_refs(&mut tx, project.id, pre_scope, pre_api_id, pre_scenario_id).await?;
+    validate_var_scope_refs(&mut tx, project.id, pre_scope, pre_api_id).await?;
 
     let existing = sqlx::query_as::<_, BankVariableRow>(
         r#"
         SELECT
-            id, project_id, key, name, scope, api_id, scenario_id,
+            id, project_id, key, name, scope, api_id,
             value, secrets_ciphertext, is_secret, source, description,
             created_at, updated_at
         FROM simmock_bank_variables
@@ -1672,28 +1628,15 @@ pub async fn patch_bank_variable(
         None => validate_var_scope(&existing.scope)?,
     };
 
-    let (api_id, scenario_id) = match scope {
-        "global" => (
-            body.api_id.unwrap_or_default(),
-            body.scenario_id.unwrap_or_default(),
-        ),
-        "api" => (
-            match body.api_id {
-                Some(v) => v,
-                None => existing.api_id,
-            },
-            body.scenario_id.unwrap_or_default(),
-        ),
-        "scenario" => (
-            body.api_id.unwrap_or_default(),
-            match body.scenario_id {
-                Some(v) => v,
-                None => existing.scenario_id,
-            },
-        ),
+    let api_id = match scope {
+        "global" => body.api_id.unwrap_or_default(),
+        "api" => match body.api_id {
+            Some(v) => v,
+            None => existing.api_id,
+        },
         _ => unreachable!(),
     };
-    if scope != pre_scope || api_id != pre_api_id || scenario_id != pre_scenario_id {
+    if scope != pre_scope || api_id != pre_api_id {
         return Err(ServerError::conflict(
             "变量作用域发生并发变更，请重试",
             "Bank variable scope changed concurrently; please retry",
@@ -1772,16 +1715,15 @@ pub async fn patch_bank_variable(
             name = $2,
             scope = $3,
             api_id = $4,
-            scenario_id = $5,
-            value = $6,
-            secrets_ciphertext = $7,
-            is_secret = $8,
-            source = $9,
-            description = $10,
+            value = $5,
+            secrets_ciphertext = $6,
+            is_secret = $7,
+            source = $8,
+            description = $9,
             updated_at = NOW()
-        WHERE id = $11 AND project_id = $12
+        WHERE id = $10 AND project_id = $11
         RETURNING
-            id, project_id, key, name, scope, api_id, scenario_id,
+            id, project_id, key, name, scope, api_id,
             value, secrets_ciphertext, is_secret, source, description,
             created_at, updated_at
         "#,
@@ -1790,7 +1732,6 @@ pub async fn patch_bank_variable(
     .bind(&name)
     .bind(scope)
     .bind(api_id)
-    .bind(scenario_id)
     .bind(&db_value)
     .bind(&secrets_ciphertext)
     .bind(target_is_secret)
@@ -1812,8 +1753,8 @@ pub async fn patch_bank_variable(
             }
             if is_foreign_key_violation(&err) {
                 return Err(ServerError::not_found(
-                    "关联的项目、接口或场景不存在",
-                    "Referenced project, API, or scenario not found",
+                    "关联的项目或接口不存在",
+                    "Referenced project or API not found",
                 ));
             }
             return Err(ServerError::from(err));
@@ -1837,6 +1778,7 @@ pub async fn patch_bank_variable(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     let dto = BankVariableDto::from(updated);
     Ok(json_response(StatusCode::OK, &json!({ "variable": dto })))
@@ -1855,6 +1797,7 @@ pub async fn delete_bank_variable(
     let var_id = parse_uuid_param(raw_var_id, "变量 ID", "var_id")?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     let deleted_name: Option<String> = sqlx::query_scalar(
         r#"
         DELETE FROM simmock_bank_variables
@@ -1889,6 +1832,7 @@ pub async fn delete_bank_variable(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::OK,
@@ -2161,6 +2105,7 @@ pub async fn create_bank_operation(
     let redis_args_val = body.redis_args.map(|args| json!(args));
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     let validated = validate_operation_fields(
         &mut tx,
         project.id,
@@ -2179,7 +2124,7 @@ pub async fn create_bank_operation(
     .await?;
 
     if let Some(ds_id) = validated.datasource_id {
-        ensure_caller_can_bind_datasource(&mut tx, &principal, &project, ds_id).await?;
+        ensure_caller_can_bind_datasource(&mut tx, &principal, &project, ds_id, is_write).await?;
     }
 
     let insert_res = sqlx::query_as::<_, BankOperationDto>(
@@ -2249,6 +2194,7 @@ pub async fn create_bank_operation(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::CREATED,
@@ -2302,6 +2248,7 @@ pub async fn patch_bank_operation(
     let body: PatchBankOperationRequest = ctx.parse_json()?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
 
     // Peek `datasource_id` unlocked so `simmock_data_sources FOR SHARE` is acquired BEFORE
     // `simmock_bank_operations FOR UPDATE` (matching `delete_datasource` / `revoke_preset_grant`).
@@ -2436,7 +2383,7 @@ pub async fn patch_bank_operation(
     .await?;
 
     if let Some(ds_id) = validated.datasource_id {
-        ensure_caller_can_bind_datasource(&mut tx, &principal, &project, ds_id).await?;
+        ensure_caller_can_bind_datasource(&mut tx, &principal, &project, ds_id, is_write).await?;
     }
 
     let update_res = sqlx::query_as::<_, BankOperationDto>(
@@ -2518,6 +2465,7 @@ pub async fn patch_bank_operation(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::OK,
@@ -2538,6 +2486,7 @@ pub async fn delete_bank_operation(
     let op_id = parse_uuid_param(raw_op_id, "操作 ID", "op_id")?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     let deleted_key: Option<String> = sqlx::query_scalar(
         r#"
         DELETE FROM simmock_bank_operations
@@ -2572,6 +2521,7 @@ pub async fn delete_bank_operation(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::OK,
@@ -2587,6 +2537,7 @@ async fn ensure_caller_can_bind_datasource(
     principal: &crate::auth::AuthPrincipal,
     project: &crate::auth::ProjectRecord,
     ds_id: Uuid,
+    is_write: bool,
 ) -> Result<(), ServerError> {
     let ds_row = sqlx::query_as::<_, DataSourceRow>(
         r#"
@@ -2610,6 +2561,12 @@ async fn ensure_caller_can_bind_datasource(
     })?;
 
     if ds_row.managed_by_server || ds_row.preset_id.is_some() {
+        if is_write {
+            return Err(ServerError::forbidden(
+                "系统预设数据源仅支持只读操作，禁止配置或执行写入操作",
+                "Server-managed preset datasources are strictly read-only; write operations are forbidden",
+            ));
+        }
         let _ = authorize_datasource_execution_conn(tx, principal, project, &ds_row).await?;
     }
     Ok(())
@@ -2621,45 +2578,34 @@ fn scrub_secret_list_from_error(mut err: ServerError, secrets: &[String]) -> Ser
     err
 }
 
-/// `POST /api/projects/{project_ref}/bank-operations/{op_id}/execute` — `Member+`.
-pub async fn execute_bank_operation(
+struct BankOpExecInput<'a> {
+    op_key: &'a str,
+    op_name: &'a str,
+    op_type: &'a str,
+    datasource_id: Option<Uuid>,
+    sql_text: Option<&'a str>,
+    redis_command: Option<&'a str>,
+    redis_args: Option<&'a Value>,
+    http_config: Option<&'a Value>,
+    capture_rules_json: &'a Value,
+    timeout_ms: i32,
+    max_rows: i32,
+    is_write: bool,
+    variables: Option<&'a Map<String, Value>>,
+    params: Option<&'a [Value]>,
+}
+
+async fn run_bank_operation_core(
     ctx: &RequestContext,
-    project_ref: &str,
-    raw_op_id: &str,
-) -> Result<Response<Full<Bytes>>, ServerError> {
-    let principal = ctx.authenticate().await?;
-    let project = resolve_project(&ctx.state.pool, project_ref).await?;
-    let _access =
-        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
-    let op_id = parse_uuid_param(raw_op_id, "操作 ID", "op_id")?;
-
-    let body: ExecuteBankOperationRequest = if ctx.body.is_empty() {
-        ExecuteBankOperationRequest::default()
-    } else {
-        ctx.parse_json()?
-    };
-
-    let op = sqlx::query_as::<_, BankOperationDto>(
-        r#"
-        SELECT
-            id, project_id, key, name, op_type, datasource_id,
-            sql_text, redis_command, redis_args, http_config, capture_rules,
-            timeout_ms, max_rows, is_write, description, created_at, updated_at
-        FROM simmock_bank_operations
-        WHERE id = $1 AND project_id = $2
-        "#,
-    )
-    .bind(op_id)
-    .bind(project.id)
-    .fetch_optional(&ctx.state.pool)
-    .await?
-    .ok_or_else(|| ServerError::not_found("数据银行操作不存在", "Bank operation not found"))?;
-
+    principal: &crate::auth::AuthPrincipal,
+    project: &crate::auth::ProjectRecord,
+    input: BankOpExecInput<'_>,
+) -> Result<Value, ServerError> {
     // Load project global bank variables into memory-only template context (never returned or logged).
     let var_rows = sqlx::query_as::<_, BankVariableRow>(
         r#"
         SELECT
-            id, project_id, key, name, scope, api_id, scenario_id,
+            id, project_id, key, name, scope, api_id,
             value, secrets_ciphertext, is_secret, source, description,
             created_at, updated_at
         FROM simmock_bank_variables
@@ -2697,7 +2643,7 @@ pub async fn execute_bank_operation(
         vars_map.insert(key.clone(), val.clone());
     }
 
-    if let Some(ref override_vars) = body.variables {
+    if let Some(override_vars) = input.variables {
         for (k, v) in override_vars {
             vars_map.insert(k.clone(), v.clone());
         }
@@ -2711,12 +2657,12 @@ pub async fn execute_bank_operation(
     }
     root.insert("vars".to_string(), Value::Object(vars_map));
     let template_ctx = Value::Object(root);
-    let explicit_params = body.params.unwrap_or_default();
-    let capture_rules = parse_capture_rules(&op.capture_rules)?;
+    let explicit_params = input.params.map(|p| p.to_vec()).unwrap_or_default();
+    let capture_rules = parse_capture_rules(input.capture_rules_json)?;
 
-    let mut response_payload = match op.op_type.as_str() {
+    let mut response_payload = match input.op_type {
         "db_query" | "redis_cmd" => {
-            let ds_id = op.datasource_id.ok_or_else(|| {
+            let ds_id = input.datasource_id.ok_or_else(|| {
                 ServerError::validation_failed(
                     "数据银行操作未绑定数据源",
                     "Bank operation is missing a bound datasource_id",
@@ -2740,16 +2686,23 @@ pub async fn execute_bank_operation(
                 ServerError::not_found("绑定的数据源不存在", "Bound datasource not found")
             })?;
 
+            if input.is_write && (ds_row.managed_by_server || ds_row.preset_id.is_some()) {
+                return Err(ServerError::forbidden(
+                    "系统预设数据源仅支持只读操作，禁止执行写入操作",
+                    "Server-managed preset datasources are strictly read-only; write operations are forbidden",
+                ));
+            }
+
             let auth_ds =
-                authorize_datasource_execution(&ctx.state.pool, &principal, &project, &ds_row)
+                authorize_datasource_execution(&ctx.state.pool, principal, project, &ds_row)
                     .await?;
 
-            let op_type = if op.op_type == "db_query" {
+            let op_type = if input.op_type == "db_query" {
                 BankOperationType::DbQuery
             } else {
                 BankOperationType::RedisCmd
             };
-            let redis_args = op.redis_args.as_ref().and_then(|v| {
+            let redis_args = input.redis_args.and_then(|v| {
                 v.as_array().map(|arr| {
                     arr.iter()
                         .filter_map(|item| item.as_str().map(str::to_owned))
@@ -2758,16 +2711,16 @@ pub async fn execute_bank_operation(
             });
 
             let op_spec = BankOperationSpec {
-                key: op.key.clone(),
-                name: op.name.clone(),
+                key: input.op_key.to_string(),
+                name: input.op_name.to_string(),
                 op_type,
                 datasource_key: auth_ds.spec.key.clone(),
-                sql_text: op.sql_text.clone(),
-                redis_command: op.redis_command.clone(),
+                sql_text: input.sql_text.map(str::to_owned),
+                redis_command: input.redis_command.map(str::to_owned),
                 redis_args,
-                timeout_ms: u64::try_from(op.timeout_ms).unwrap_or(5_000),
-                max_rows: u32::try_from(op.max_rows).ok(),
-                is_write: op.is_write,
+                timeout_ms: u64::try_from(input.timeout_ms).unwrap_or(5_000),
+                max_rows: u32::try_from(input.max_rows).ok(),
+                is_write: input.is_write,
                 capture_rules,
             };
 
@@ -2784,16 +2737,16 @@ pub async fn execute_bank_operation(
             serde_json::to_value(&result).map_err(|_| ServerError::internal_error())?
         }
         "http_call" => {
-            let http_cfg = op.http_config.as_ref().ok_or_else(|| {
+            let http_cfg = input.http_config.ok_or_else(|| {
                 ServerError::validation_failed(
                     "http_call 操作缺少 http_config",
                     "`http_call` operation is missing `http_config`",
                 )
             })?;
-            let timeout_ms = u64::try_from(op.timeout_ms).unwrap_or(5_000);
+            let timeout_ms = u64::try_from(input.timeout_ms).unwrap_or(5_000);
             execute_http_bank_call(
                 Arc::clone(&ctx.state.outbound_policy),
-                &op.key,
+                input.op_key,
                 http_cfg,
                 &capture_rules,
                 timeout_ms,
@@ -2805,8 +2758,66 @@ pub async fn execute_bank_operation(
         _ => return Err(ServerError::internal_error()),
     };
 
-    // Scrub all decrypted secret values and sensitive keys from the response payload before returning.
     scrub_json_with_secret_values(&mut response_payload, &secret_plaintexts);
+    Ok(response_payload)
+}
+
+/// `POST /api/projects/{project_ref}/bank-operations/{op_id}/execute` — `Member+`.
+pub async fn execute_bank_operation(
+    ctx: &RequestContext,
+    project_ref: &str,
+    raw_op_id: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
+    let op_id = parse_uuid_param(raw_op_id, "操作 ID", "op_id")?;
+
+    let body: ExecuteBankOperationRequest = if ctx.body.is_empty() {
+        ExecuteBankOperationRequest::default()
+    } else {
+        ctx.parse_json()?
+    };
+
+    let op = sqlx::query_as::<_, BankOperationDto>(
+        r#"
+        SELECT
+            id, project_id, key, name, op_type, datasource_id,
+            sql_text, redis_command, redis_args, http_config, capture_rules,
+            timeout_ms, max_rows, is_write, description, created_at, updated_at
+        FROM simmock_bank_operations
+        WHERE id = $1 AND project_id = $2
+        "#,
+    )
+    .bind(op_id)
+    .bind(project.id)
+    .fetch_optional(&ctx.state.pool)
+    .await?
+    .ok_or_else(|| ServerError::not_found("数据银行操作不存在", "Bank operation not found"))?;
+
+    let response_payload = run_bank_operation_core(
+        ctx,
+        &principal,
+        &project,
+        BankOpExecInput {
+            op_key: &op.key,
+            op_name: &op.name,
+            op_type: &op.op_type,
+            datasource_id: op.datasource_id,
+            sql_text: op.sql_text.as_deref(),
+            redis_command: op.redis_command.as_deref(),
+            redis_args: op.redis_args.as_ref(),
+            http_config: op.http_config.as_ref(),
+            capture_rules_json: &op.capture_rules,
+            timeout_ms: op.timeout_ms,
+            max_rows: op.max_rows,
+            is_write: op.is_write,
+            variables: body.variables.as_ref(),
+            params: body.params.as_deref(),
+        },
+    )
+    .await?;
 
     record_audit_log(
         &ctx.state.pool,
@@ -2825,4 +2836,224 @@ pub async fn execute_bank_operation(
     .await?;
 
     Ok(json_response(StatusCode::OK, &response_payload))
+}
+
+#[derive(Debug, Deserialize)]
+struct TestJsonPathRequest {
+    sample: Value,
+    path: String,
+    #[serde(default)]
+    regex: Option<String>,
+}
+
+/// `POST /api/projects/{project_ref}/bank-jsonpath-test` — evaluates JSONPath + optional regex (`Viewer+`).
+pub async fn test_jsonpath(
+    ctx: &RequestContext,
+    project_ref: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
+
+    let body: TestJsonPathRequest = ctx.parse_json()?;
+    let doc = match body.sample {
+        Value::String(ref raw) => serde_json::from_str::<Value>(raw).unwrap_or(Value::String(raw.clone())),
+        other => other,
+    };
+
+    let result = eval_jsonpath(&doc, &body.path).map_err(|err| map_core_error(err, None))?;
+    let mut values: Vec<Value> = match result {
+        JsonPathResult::Absent => Vec::new(),
+        JsonPathResult::Present(cow) => match cow.into_owned() {
+            Value::Array(items) => items,
+            single => vec![single],
+        },
+    };
+
+    if let Some(ref pattern) = body.regex {
+        let trimmed = pattern.trim();
+        if !trimmed.is_empty() {
+            let re = compile_linear_regex(trimmed).map_err(|err| map_core_error(err, None))?;
+            values = values
+                .into_iter()
+                .filter_map(|val| {
+                    let s = match &val {
+                        Value::String(s) => s.clone(),
+                        Value::Null => return None,
+                        other => other.to_string(),
+                    };
+                    re.captures(&s).map(|caps| {
+                        let matched = caps
+                            .get(1)
+                            .or_else(|| caps.get(0))
+                            .map(|m| m.as_str().to_string())
+                            .unwrap_or_default();
+                        Value::String(matched)
+                    })
+                })
+                .collect();
+        }
+    }
+
+    Ok(json_response(StatusCode::OK, &json!({ "values": values })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PreviewBankOperationRequest {
+    op_type: String,
+    #[serde(default)]
+    datasource_id: Option<Uuid>,
+    #[serde(default)]
+    sql_text: Option<String>,
+    #[serde(default)]
+    redis_command: Option<String>,
+    #[serde(default)]
+    redis_args: Option<Value>,
+    #[serde(default)]
+    http_config: Option<Value>,
+    #[serde(default)]
+    http_method: Option<String>,
+    #[serde(default)]
+    http_url: Option<String>,
+    #[serde(default)]
+    http_headers: Option<Value>,
+    #[serde(default)]
+    http_body: Option<Value>,
+    #[serde(default)]
+    capture_rules: Option<Value>,
+    #[serde(default)]
+    timeout_ms: Option<i32>,
+    #[serde(default)]
+    max_rows: Option<i32>,
+    #[serde(default)]
+    is_write: bool,
+    #[serde(default)]
+    op_name: Option<String>,
+    #[serde(default)]
+    variables: Option<Map<String, Value>>,
+    #[serde(default)]
+    params: Option<Vec<Value>>,
+}
+
+/// `POST /api/projects/{project_ref}/bank-operations/preview` — executes an unsaved read-only draft (`Member+`).
+pub async fn preview_bank_operation(
+    ctx: &RequestContext,
+    project_ref: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
+
+    let body: PreviewBankOperationRequest = ctx.parse_json()?;
+    if body.is_write {
+        return Err(ServerError::forbidden(
+            "预览接口仅允许只读操作，请先保存后再执行写入",
+            "Preview endpoint only permits read-only operations; save the operation before executing writes",
+        ));
+    }
+
+    let raw_op_type = if body.op_type.trim().eq_ignore_ascii_case("http_request") {
+        "http_call"
+    } else {
+        body.op_type.as_str()
+    };
+    let op_type = validate_op_type(raw_op_type)?;
+    let timeout_ms = body.timeout_ms.unwrap_or(5_000).clamp(1, 120_000);
+    let max_rows = body.max_rows.unwrap_or(100).max(1);
+    let capture_rules_json = body.capture_rules.unwrap_or_else(|| json!([]));
+
+    let synthesized_http_config = if body.http_config.is_some() {
+        body.http_config
+    } else if op_type == "http_call" {
+        let mut cfg = Map::new();
+        cfg.insert(
+            "method".to_string(),
+            Value::String(
+                body.http_method
+                    .unwrap_or_else(|| "GET".to_string())
+                    .trim()
+                    .to_ascii_uppercase(),
+            ),
+        );
+        cfg.insert(
+            "url".to_string(),
+            Value::String(body.http_url.unwrap_or_default()),
+        );
+        if let Some(h) = body.http_headers {
+            cfg.insert("headers".to_string(), h);
+        }
+        if let Some(b) = body.http_body {
+            cfg.insert("body".to_string(), b);
+        }
+        Some(Value::Object(cfg))
+    } else {
+        None
+    };
+
+    if let Some(ref cfg) = synthesized_http_config {
+        validate_http_config(cfg)?;
+        if op_type == "http_call" {
+            let method = cfg
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .trim()
+                .to_ascii_uppercase();
+            if !matches!(method.as_str(), "GET" | "HEAD") {
+                return Err(ServerError::validation_failed(
+                    format!("预览接口的 HTTP 调用仅允许 GET 或 HEAD 方法（当前为 `{method}`）"),
+                    format!("Preview endpoint only permits GET or HEAD HTTP methods (got `{method}`)"),
+                ));
+            }
+        }
+    }
+
+    let op_name = body
+        .op_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("preview_draft");
+
+    let payload = run_bank_operation_core(
+        ctx,
+        &principal,
+        &project,
+        BankOpExecInput {
+            op_key: "preview_draft",
+            op_name,
+            op_type,
+            datasource_id: body.datasource_id,
+            sql_text: body.sql_text.as_deref(),
+            redis_command: body.redis_command.as_deref(),
+            redis_args: body.redis_args.as_ref(),
+            http_config: synthesized_http_config.as_ref(),
+            capture_rules_json: &capture_rules_json,
+            timeout_ms,
+            max_rows,
+            is_write: false,
+            variables: body.variables.as_ref(),
+            params: body.params.as_deref(),
+        },
+    )
+    .await?;
+
+    record_audit_log(
+        &ctx.state.pool,
+        AuditLogEntry::from_principal(&principal, "bank_operation.preview", "bank_operation")
+            .with_project_id(Some(project.id))
+            .with_detail(json!({
+                "op_key": "preview_draft",
+                "op_name": op_name,
+                "op_type": op_type,
+                "datasource_id": body.datasource_id
+            }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
+    Ok(json_response(StatusCode::OK, &payload))
 }

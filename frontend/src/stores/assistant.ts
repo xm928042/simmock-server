@@ -123,14 +123,10 @@ export function freezeAssistantContext(
  * project_id 非法（缺失/0/负数/非整数）返回 null，由调用方提示重新发送。
  */
 export function buildReplayFallbackContext(
-  card: { project_id?: number | null },
+  card: { project_id?: string | null },
 ): AssistantContext | null {
-  const projectId = card?.project_id
-  if (
-    typeof projectId !== 'number'
-    || !Number.isInteger(projectId)
-    || projectId <= 0
-  ) return null
+  const projectId = typeof card?.project_id === 'string' ? card.project_id.trim() : ''
+  if (!projectId) return null
   return freezeAssistantContext({
     route: '',
     items: [],
@@ -142,7 +138,7 @@ export type { PermissionAction, PlanBadgeItem }
 
 /** 面板里的一条消息；本地乐观插入的用户消息还没有服务端 id。 */
 export interface ChatItem {
-  id: number | null
+  id: string | null
   role: 'user' | 'assistant'
   content: string
   citations: AssistantCitation[]
@@ -176,7 +172,7 @@ export interface ChatItem {
    * 本地发送路径恒为 null（dock 在发送后另行挂卡）；历史恢复路径从
    * meta 读回，TaskStepCard 按 id 拉服务端真实状态。
    */
-  taskId: number | null
+  taskId: string | null
   /* 计划目标申报（targets + context_usage，徽标渲染）。 */
   planTargets: PlanBadgeItem[]
   /* 用户消息附图（本地乐观消息由发送方填，历史消息由服务端返回）。 */
@@ -228,7 +224,7 @@ export const useAssistantStore = defineStore('assistant', () => {
    */
   const askRequestSeq = ref(0)
   const context = ref<AssistantContext | null>(null)
-  const conversationId = ref<number | null>(null)
+  const conversationId = ref<string | null>(null)
   const messages = ref<ChatItem[]>([])
   const conversations = ref<AssistantConversation[]>([])
   const config = ref<AssistantConfig | null>(null)
@@ -278,7 +274,7 @@ export const useAssistantStore = defineStore('assistant', () => {
   let controller: AbortController | null = null
   /** 用户新开/切走会话的代数：在途的 ensureConversation 不得把 id 抢回来。 */
   let ensureEpoch = 0
-  let ensurePromise: Promise<number> | null = null
+  let ensurePromise: Promise<string> | null = null
   /** 会话列表请求序号：只让最新一次请求落地，旧响应不得覆盖新选择。 */
   let conversationRefreshSeq = 0
   /**
@@ -286,7 +282,7 @@ export const useAssistantStore = defineStore('assistant', () => {
    * 列表响应时用它兜底，避免把新行冲掉；一旦服务端结果包含该行（或
    * 更晚发出的请求证明它已不存在）就移除。
    */
-  const locallyCreated = new Map<number, { row: AssistantConversation; seq: number }>()
+  const locallyCreated = new Map<string, { row: AssistantConversation; seq: number }>()
 
   async function refreshConversations(query = ''): Promise<void> {
     const seq = ++conversationRefreshSeq
@@ -319,8 +315,8 @@ export const useAssistantStore = defineStore('assistant', () => {
    * 复用它；即使请求被放弃，会话与用户消息也还能找回。
    */
   async function ensureConversation(
-    title: string, selectedConfigId?: number | null,
-  ): Promise<number> {
+    title: string, selectedConfigId?: string | null,
+  ): Promise<string> {
     // 没有在途加载才能直接复用当前会话；有加载时必须等它落地，
     // 否则用户刚点开的 B 会被旧 A 顶掉（loadConversation 在 fetch 后才改 id）。
     if (conversationId.value !== null && loadPromise === null) {
@@ -401,7 +397,7 @@ export const useAssistantStore = defineStore('assistant', () => {
     }
   }
 
-  function loadConversation(id: number): Promise<void> {
+  function loadConversation(id: string): Promise<void> {
     const seq = ++loadSeq
     const task = (async () => {
       const rows = await fetchAssistantMessages(id)
@@ -563,7 +559,7 @@ export const useAssistantStore = defineStore('assistant', () => {
     void refreshConfig().catch(() => { /* 失败保持旧值，发送时自有报错 */ })
   }
 
-  async function selectConversation(id: number): Promise<void> {
+  async function selectConversation(id: string): Promise<void> {
     if (sending.value) stop()
     ensureEpoch++
     ensurePromise = null
@@ -590,12 +586,12 @@ export const useAssistantStore = defineStore('assistant', () => {
    */
   async function send(
     text: string,
-    selectedConfigId?: number | null,
+    selectedConfigId?: string | null,
     opts?: {
       targetClientId?: string
-      targetExampleId?: number
+      targetExampleId?: string
       /* 随消息发送的图片 id（后端绑定到本条消息）。 */
-      imageIds?: number[]
+      imageIds?: string[]
       /** 本地乐观气泡要展示的图片元数据。 */
       images?: AssistantMessageImage[]
       /**
@@ -658,7 +654,7 @@ export const useAssistantStore = defineStore('assistant', () => {
     if (requestController.signal.aborted) return finishCancelled()
 
     // 先建会话再发请求：历史列表必须立刻有这一行，不能等整轮回答结束。
-    let ensuredId: number
+    let ensuredId: string
     try {
       ensuredId = await ensureConversation(content, selectedConfigId)
     } catch {
@@ -777,7 +773,7 @@ export const useAssistantStore = defineStore('assistant', () => {
           },
           onDone: (done) => {
             if (requestController.signal.aborted) return
-            cancelPendingDelta()
+            flushPendingDelta()
             settled = true
             reply.loadingText = null
             // final 帧的计划目标申报 → 徽标（空申报=无徽标）
@@ -785,8 +781,10 @@ export const useAssistantStore = defineStore('assistant', () => {
               plan_targets: done.plan_targets,
               plan_context_usage: done.plan_context_usage,
             })
-            // 用 done.answer 覆盖累积值：分帧只负责「看起来在打字」，最终以整段为准
-            reply.content = done.answer
+            // 仅当 done.answer 显式提供时覆盖累积 delta，避免大响应重复传输整段文本（P2-27）
+            if (typeof done.answer === 'string' && done.answer.length > 0) {
+              reply.content = done.answer
+            }
             reply.citations = done.citations ?? []
             reply.navigate = done.navigate
             reply.error = done.error
@@ -873,7 +871,7 @@ export const useAssistantStore = defineStore('assistant', () => {
     if (item.id == null || cid === null) return false
     try {
       await api.delete(
-        `/api/v1/ai/assistant/conversations/${cid}/messages/${item.id}`,
+        `/api/ai/assistant/conversations/${cid}/messages/${item.id}`,
         { params: { status }, silent: true },
       )
       item.action = null
@@ -895,8 +893,8 @@ export const useAssistantStore = defineStore('assistant', () => {
     const cid = conversationId.value
     if (item.id == null || cid === null) return false
     try {
-      const { data } = await api.post<{ status: string, message_id: number }>(
-        `/api/v1/ai/assistant/conversations/${cid}/messages/${item.id}/resume`,
+      const { data } = await api.post<{ status: string; message_id: string }>(
+        `/api/ai/assistant/conversations/${cid}/messages/${item.id}/resume`,
         undefined,
         { silent: true },
       )
@@ -966,13 +964,13 @@ export const useAssistantStore = defineStore('assistant', () => {
    * C7 的 targets 计数也来自这里（runner 的删除卡只带 id/type/name，
    * 不带计数——不补这一步，影响范围永远是空的）。
    */
-  async function runHydrate(card: ActionCardState, cid: number): Promise<boolean> {
+  async function runHydrate(card: ActionCardState, cid: string): Promise<boolean> {
     try {
       if (card.kind === 'delete') {
-        if (!card.target_type || !card.target_ids?.length) return false
+        if (!card.target_type || !card.target_ids?.length || !card.project_id) return false
         const prev = await previewDeleteTargets({
           conversation_id: cid,
-          project_id: card.project_id ?? 0,
+          project_id: card.project_id,
           target_type: card.target_type,
           target_ids: card.target_ids,
         })
@@ -1028,7 +1026,7 @@ export const useAssistantStore = defineStore('assistant', () => {
   /** 确保卡片已绑定 preview 摘要；已在跑就复用同一份。 */
   function hydrateActionCard(
     card: ActionCardState,
-    cid: number | null = conversationId.value,
+    cid: string | null = conversationId.value,
   ): Promise<boolean> {
     if (card.payload_digest) {
       card.hydrating = false
@@ -1077,7 +1075,7 @@ export const useAssistantStore = defineStore('assistant', () => {
    * 确认失败后清摘要并重新预览：卡片展示的是当前状态，下次点击按新基线签票。
    * 重新预览完成前 payload_digest 为空，确认按钮保持禁用——用户必须再看一眼。
    */
-  function refreshAfterFailure(card: ActionCardState, cid: number): void {
+  function refreshAfterFailure(card: ActionCardState, cid: string): void {
     card.payload_digest = undefined
     void hydrateActionCard(card, cid)
   }
@@ -1214,21 +1212,21 @@ export const useAssistantStore = defineStore('assistant', () => {
   /** C7 删除卡「确认」：卡片影响范围+摘要 → 票据 → apply。 */
   async function applyDeleteCard(card: ActionCardState): Promise<'applied' | 'expired' | 'failed'> {
     const cid = conversationId.value
-    if (cid === null || !card.target_type || !card.target_ids) return 'failed'
+    if (cid === null || !card.target_type || !card.target_ids || !card.project_id) return 'failed'
     // 删除的影响清单必须已经展示（targets 回填 + 摘要同时来自 preview）。
     if (!card.payload_digest) return 'failed'
     try {
       const tokenRes = await issueConfirmToken({
         conversation_id: cid,
         kind: 'delete',
-        project_id: card.project_id ?? 0,
+        project_id: card.project_id,
         target_type: card.target_type,
         target_ids: card.target_ids,
         payload_digest: card.payload_digest,
       })
       const res = await applyDeleteAction({
         conversation_id: cid,
-        project_id: card.project_id ?? 0,
+        project_id: card.project_id,
         target_type: card.target_type,
         target_ids: card.target_ids,
         // names 服务端重查（I-5：三端同源，客户端值不参与）——传 null 占位

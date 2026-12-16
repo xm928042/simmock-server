@@ -35,8 +35,8 @@ export interface BankVarNameSet {
  * `apiId` 用 `null` 表示「不带」（与缓存键同一口径）。
  */
 type Fetcher = (
-  projectId: number,
-  apiId?: number | null,
+  projectId: string,
+  apiId?: string | null,
 ) => Promise<BankVarNameSet>
 
 let fetcher: Fetcher | null = null
@@ -50,8 +50,8 @@ function toMeta(i: { name: string; description?: string | null; source?: string 
 }
 
 async function defaultFetcher(
-  projectId: number,
-  apiId?: number | null,
+  projectId: string,
+  apiId?: string | null,
 ): Promise<BankVarNameSet> {
   // ⚠️ 动态 import 而不是顶部静态 import：api/bank.ts 顶部会拉 client.ts，
   //    而 client.ts 拉着 axios + element-plus（还有一堆 vite 才认的扩展名省略
@@ -70,24 +70,24 @@ async function defaultFetcher(
 }
 
 interface CacheEntry {
-  projectId: number
-  apiId: number | null
+  projectId: string
+  apiId: string | null
   global: BankVarMeta[]
   interface: BankVarMeta[]
 }
 
 interface ProjectCache {
-  projectId: number
+  projectId: string
   /** apiId（null = 不带）→ 该次拉取的两份名册。 */
-  entries: Map<number | null, CacheEntry>
+  entries: Map<string | null, CacheEntry>
 }
 
 let cache: ProjectCache | null = null
 let cacheEpoch = 0
-const invalidationListeners = new Set<(projectId?: number) => void>()
+const invalidationListeners = new Set<(projectId?: string) => void>()
 
 /** 订阅变量缓存失效（VarInput / VarTextArea / 补全 provider 同步失效旧名册）。 */
-export function onBankVarsInvalidated(fn: (projectId?: number) => void): () => void {
+export function onBankVarsInvalidated(fn: (projectId?: string) => void): () => void {
   invalidationListeners.add(fn)
   return () => {
     invalidationListeners.delete(fn)
@@ -97,8 +97,8 @@ export function onBankVarsInvalidated(fn: (projectId?: number) => void): () => v
 /** 同步读缓存（精确匹配 projectId + apiId）。`apiId` 缺省 = 不带的那次拉取。
  *  项目不匹配即视同没有（两个项目的变量 id 会撞车，切项目整体失效）。 */
 export function getCachedBankVarNames(
-  projectId: number,
-  apiId?: number | null,
+  projectId: string,
+  apiId?: string | null,
 ): BankVarNameSet | null {
   if (!projectId) return null
   if (!cache || cache.projectId !== projectId) return null
@@ -107,13 +107,13 @@ export function getCachedBankVarNames(
 }
 
 /** 既有语义不变：只返回**项目级** global 名单。 */
-export function getCachedBankVars(projectId: number): BankVarMeta[] | null {
+export function getCachedBankVars(projectId: string): BankVarMeta[] | null {
   return getCachedBankVarNames(projectId)?.global ?? null
 }
 
 export async function loadBankVarNames(
-  projectId: number,
-  apiId?: number | null,
+  projectId: string,
+  apiId?: string | null,
   opts: { force?: boolean } = {},
 ): Promise<BankVarNameSet> {
   if (!projectId) return { global: [], interface: [] }
@@ -124,7 +124,7 @@ export async function loadBankVarNames(
   }
   const epochAtCall = cacheEpoch
   try {
-    const sets = await (fetcher ?? defaultFetcher)(projectId, key)
+    const sets = await defaultFetcher(projectId, key)
     if (epochAtCall === cacheEpoch) {
       if (!cache || cache.projectId !== projectId) {
         cache = { projectId, entries: new Map() }
@@ -145,7 +145,7 @@ export async function loadBankVarNames(
 
 /** 既有语义不变：只取项目级 global 名单的薄包装。 */
 export async function loadBankVars(
-  projectId: number,
+  projectId: string,
   opts: { force?: boolean } = {},
 ): Promise<BankVarMeta[]> {
   return (await loadBankVarNames(projectId, null, opts)).global
@@ -153,7 +153,7 @@ export async function loadBankVars(
 
 /** 显式失效。传 pid 只清该项目（global + 该项目下所有 apiId 条目）；
  *  不传清全部。调用时机：数据银行变量增删改成功后、项目切换时。 */
-export function invalidateBankVars(projectId?: number): void {
+export function invalidateBankVars(projectId?: string): void {
   if (projectId === undefined || !cache || cache.projectId === projectId) {
     cacheEpoch += 1
   }

@@ -890,7 +890,19 @@ async fn confirm_tokens_actions_and_workflow_state_machine_e2e() {
         .await;
         assert_eq!(st, StatusCode::OK);
 
-        for sk in ["s1", "s2", "s3"] {
+        // P2-26: Pre-approving `s2` with unresolved `$ref:s1.output.api_id` before `s1` finishes MUST fail 409!
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task_id}/steps/s2/approve"),
+            Some(&dev_jwt),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        for sk in ["s1", "s3"] {
             let (st, _, _) = send_req(
                 &state,
                 Method::POST,
@@ -916,6 +928,18 @@ async fn confirm_tokens_actions_and_workflow_state_machine_e2e() {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(after_s1["steps"][0]["status"], "succeeded");
         let eff_s1_id = after_s1["effects"][0]["id"].as_str().unwrap().to_string();
+
+        // Now that `s1` succeeded, approving `s2` resolves `$ref:s1.output.api_id` cleanly -> 200 OK
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task_id}/steps/s2/approve"),
+            Some(&dev_jwt),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
 
         // Re-approving an already `succeeded` step MUST fail 409
         let (st, _, _) = send_req(
@@ -957,12 +981,22 @@ async fn confirm_tokens_actions_and_workflow_state_machine_e2e() {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(after_s3_amb["status"], "awaiting_reconcile");
         assert_eq!(after_s3_amb["steps"][2]["status"], "ambiguous");
+        assert!(
+            !after_s3_amb["allowed_actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("cancel")),
+            "awaiting_reconcile must not expose cancel action"
+        );
 
-        // `run`, `retry`, `reject`, and `undo` while scope has active ambiguous effect MUST fail 409
+        // `run`, `retry`, `reject`, `pause`, `cancel`, and `undo` while scope has active ambiguous effect MUST fail 409
         for blocked_uri in [
             format!("/api/ai/workflows/tasks/{task_id}/run"),
             format!("/api/ai/workflows/tasks/{task_id}/steps/s3/retry"),
             format!("/api/ai/workflows/tasks/{task_id}/effects/{eff_s2_id}/undo"),
+            format!("/api/ai/workflows/tasks/{task_id}/pause"),
+            format!("/api/ai/workflows/tasks/{task_id}/cancel"),
         ] {
             let (st, _, _) = send_req(&state, Method::POST, &blocked_uri, Some(&dev_jwt), &[], None).await;
             assert_eq!(st, StatusCode::CONFLICT);
@@ -990,6 +1024,18 @@ async fn confirm_tokens_actions_and_workflow_state_machine_e2e() {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(rec_res["status"], "awaiting_approval");
+
+        // Reconcile when task is no longer `awaiting_reconcile` MUST fail 409 (P1-B)
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task_id}/reconcile"),
+            Some(&dev_jwt),
+            &[],
+            Some(json!({ "resolution": "advance_generation" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
 
         // `PUT /plan` while task has `succeeded` steps (`s1`, `s2`) MUST fail 409
         let (st, _, _) = send_req(

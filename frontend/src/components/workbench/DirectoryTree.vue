@@ -5,6 +5,7 @@
         v-model="filterText"
         size="small"
         :placeholder="t('workbench.searchPlaceholder')"
+        :title="t('protocol.treeSearchHint')"
         clearable
         @keyup.enter="locateFirstHit"
       >
@@ -84,12 +85,13 @@
       <template #default="{ data }">
         <span class="tree-node">
           <el-icon v-if="data.kind === 'dir'" class="node-icon"><folder /></el-icon>
-          <span
+          <protocol-badge
             v-else
-            :class="['method-tag', `method-${(data.method || '').toLowerCase()}`]"
-          >
-            {{ data.method }}
-          </span>
+            :protocol="data.protocol"
+            :method="data.method"
+            :path="data.path"
+            size="sm"
+          />
           <span class="node-label" :title="data.label" v-html="labelHtml(data)"></span>
           <!-- 匹配方式 chip：极小尺寸，仅显示 1~2 个汉字
                * exact   → 精确（蓝灰）
@@ -102,8 +104,12 @@
             :class="['match-chip', `match-${data.match_type}`]"
             :title="matchChipTitle(data.match_type)"
           >{{ matchChipText(data.match_type) }}</span>
-          <!-- ID 标签：贴在节点右侧，方便查看 -->
-          <span class="node-id" :title="`ID: ${data.id}`">{{ data.id }}</span>
+          <!-- ID 标签：贴在节点右侧，展示短 UUID 并支持点击复制完整 UUID -->
+          <span
+            class="node-id"
+            :title="t('common.copy.clickToCopyId', { id: data.id })"
+            @click.stop="onCopyNodeId(data.id)"
+          >{{ shortId(data.id) }}</span>
         </span>
       </template>
     </el-tree>
@@ -156,14 +162,38 @@
         label-position="top"
         @submit.prevent
       >
+        <el-form-item :label="t('protocol.protocol')">
+          <el-radio-group
+            v-model="newApiForm.protocol"
+            size="small"
+            @change="onNewApiProtocolChange(newApiForm.protocol)"
+          >
+            <el-radio-button v-for="p in PROTOCOL_OPTIONS" :key="p" :value="p">
+              {{ protocolLabel(p) }}
+            </el-radio-button>
+          </el-radio-group>
+        </el-form-item>
         <el-form-item :label="t('workbench.pathLabel')" prop="path">
-          <el-input
-            ref="newApiPathRef"
-            v-model="newApiForm.path"
-            :placeholder="t('workbench.pathPrompt')"
-            @input="onNewApiPathInput"
-            @keydown.enter="onNewApiPathEnter"
-          />
+          <div class="new-api-path-row">
+            <el-input
+              ref="newApiPathRef"
+              v-model="newApiForm.path"
+              :placeholder="newApiPathPlaceholder"
+              @input="onNewApiPathInput"
+              @keydown.enter="onNewApiPathEnter"
+            />
+            <el-select
+              v-model="newApiForm.method"
+              class="new-api-method-select"
+              :disabled="newApiMethodLocked"
+              :aria-label="t('workbench.colMethod')"
+            >
+              <el-option v-for="m in newApiMethodOptions" :key="m" :label="m" :value="m" />
+            </el-select>
+          </div>
+          <div v-if="newApiMethodLocked" class="new-api-method-hint">
+            {{ t('protocol.methodLockedHint') }}
+          </div>
         </el-form-item>
         <el-form-item :label="t('workbench.apiNamePrompt')" prop="name">
           <el-input
@@ -218,8 +248,10 @@ import {
 import { useI18n } from 'vue-i18n'
 
 import { useCtxMenu } from '@/utils/ctxMenu'
+import { copyToClipboard } from '@/utils/clipboard'
 import { isCanceledError, specificErrorText } from '@/utils/errorText'
 import { escapeHtml } from '@/utils/highlight'
+import { isUuidPrefix, matchesIdPrefix, normalizeIdQuery, shortId, UUID_RE } from '@/utils/shortId'
 import { getProjectTree, type TreeDirectory } from '@/api/tree'
 import {
   createDirectory,
@@ -235,9 +267,19 @@ import {
   reorderTree,
   updateApi,
   type ApiItem,
+  type ApiProtocol,
   type HttpMethod,
 } from '@/api/apis'
-import { getExample } from '@/api/examples'
+import {
+  PROTOCOL_OPTIONS,
+  isMethodLocked,
+  normalizeProtocol,
+  protocolAllowedMethods,
+  protocolDefaultMethod,
+  protocolPathPlaceholder,
+} from '@/utils/protocolMeta'
+import ProtocolBadge from './ProtocolBadge.vue'
+import { globalSearch } from '@/api/search'
 import {
   invalidateApiDetailCache,
   invalidatePreviewCacheForApi,
@@ -248,10 +290,11 @@ import {
 interface TreeNode {
   key: string
   kind: 'dir' | 'api'
-  id: number
+  id: string
   label: string
-  parent_id?: number
-  directory_id?: number
+  parent_id?: string | null
+  directory_id?: string | null
+  protocol?: ApiProtocol
   method?: HttpMethod
   path?: string
   /** 接口节点的匹配方式，用于在树节点旁渲染一个紧凑的 chip。
@@ -263,13 +306,13 @@ interface TreeNode {
 const { t } = useI18n()
 
 const props = defineProps<{
-  projectId: number
-  selectedApiId?: number | null
+  projectId: string
+  selectedApiId?: string | null
   /** 只读（公开项目访客）：禁拖拽/右键菜单/多选/新建 */
   readonly?: boolean
 }>()
 
-const emit = defineEmits<{ (e: 'select', apiId: number): void }>()
+const emit = defineEmits<{ (e: 'select', apiId: string): void }>()
 
 const treeRef = ref<any>(null)
 const treeData = shallowRef<TreeNode[]>([])
@@ -378,6 +421,16 @@ function matchChipTitle(kind: string | undefined): string {
   }
 }
 
+function protocolLabel(p: ApiProtocol): string {
+  switch (normalizeProtocol(p)) {
+    case 'graphql': return t('protocol.nameGraphql')
+    case 'sse': return t('protocol.nameSse')
+    case 'websocket': return t('protocol.nameWebsocket')
+    case 'grpc': return t('protocol.nameGrpc')
+    default: return t('protocol.nameHttp')
+  }
+}
+
 let stubLookupTimer: ReturnType<typeof setTimeout> | null = null
 let stubLookupController: AbortController | null = null
 let stubLookupSeq = 0
@@ -397,40 +450,38 @@ onBeforeUnmount(() => {
   cancelPendingReload()
 })
 
+async function onCopyNodeId(id: string) {
+  try {
+    await copyToClipboard(id)
+    ElMessage.success(t('common.copy.idCopied', { id }))
+  } catch {
+    ElMessage.error(t('common.copy.failed'))
+  }
+}
+
 watch(filterText, (v) => {
   cancelPendingStubLookup()
   const trimmed = v.trim()
-  // 检查是否是 stub: 前缀或纯数字（可能是 stub ID）
-  const stubIdMatch = trimmed.match(/^(?:stub:)?(\d+)$/i)
-  const isExplicitStub = trimmed.toLowerCase().startsWith('stub:')
-  const isPureNumber = /^\d+$/.test(trimmed)
+  const lower = trimmed.toLowerCase()
+  const isExplicitStub = lower.startsWith('stub:')
+  const rawAfterStub = isExplicitStub ? trimmed.slice(5).trim() : trimmed
+  const clean = normalizeIdQuery(rawAfterStub)
+  const isFullUuid = UUID_RE.test(clean)
+  const isStubLookupCandidate = isExplicitStub
+    ? isUuidPrefix(clean, 4)
+    : isFullUuid || isUuidPrefix(clean, 8)
 
-  if (stubIdMatch && (isExplicitStub || isPureNumber)) {
-    const stubId = parseInt(stubIdMatch[1])
-    // 纯数字：文本子串优先——"001" 应先命中 "XXXPDA_001" 这类接口，
-    // 避免误跳到 stub 1 对应的接口。只有零文本命中时才走 ID/stub 逻辑。
-    if (isPureNumber) {
-      const lowered = trimmed.toLowerCase()
-      const hasTextMatch = flatNodes.value.some(
-        (n) =>
-          n.label.toLowerCase().includes(lowered) ||
-          (n.kind === 'api' && (n.path?.toLowerCase().includes(lowered) ?? false)),
+  if (isStubLookupCandidate) {
+    if (!isExplicitStub) {
+      const apiMatch = flatNodes.value.find(
+        (n) => n.kind === 'api' && matchesIdPrefix(n.id, clean, 4),
       )
-      if (hasTextMatch) {
-        stubSearchApiId.value = null
-        treeRef.value?.filter(v)
-        return
-      }
-      const hasApiMatch = flatNodes.value.some(
-        (n) => n.kind === 'api' && n.id === stubId
-      )
-      if (hasApiMatch) {
+      if (apiMatch) {
         stubSearchApiId.value = null
         treeRef.value?.filter(v)
         return
       }
     }
-    // 先即时过滤本地树，仅对远程 stub 回退查询做 200ms 防抖与 AbortController 取消
     stubSearchApiId.value = null
     treeRef.value?.filter(v)
     const seq = ++stubLookupSeq
@@ -439,14 +490,22 @@ watch(filterText, (v) => {
       const ac = new AbortController()
       stubLookupController = ac
       try {
-        const { data: example } = await getExample(stubId, { silent: true, signal: ac.signal })
+        const { data } = await globalSearch(clean, { signal: ac.signal })
         if (seq !== stubLookupSeq || ac.signal.aborted) return
-        const nodeKey = `api-${example.api_id}`
+        const hitExample =
+          data.examples.find((e) => e.project_id === props.projectId && e.id.toLowerCase() === clean) ??
+          data.examples.find((e) => e.project_id === props.projectId && matchesIdPrefix(e.id, clean, 4))
+        if (!hitExample) {
+          stubSearchApiId.value = null
+          treeRef.value?.filter(v)
+          return
+        }
+        const nodeKey = `api-${hitExample.api_id}`
         const apiInTree = flatNodes.value.some(
-          (n) => n.kind === 'api' && n.id === example.api_id
+          (n) => n.kind === 'api' && n.id === hitExample.api_id,
         )
         if (apiInTree) {
-          stubSearchApiId.value = example.api_id
+          stubSearchApiId.value = hitExample.api_id
           await nextTick()
           if (seq !== stubLookupSeq || ac.signal.aborted) return
           let node = treeRef.value?.getNode(nodeKey)
@@ -463,7 +522,7 @@ watch(filterText, (v) => {
             node = node.parent
           }
           treeRef.value?.setCurrentKey(nodeKey)
-          emit('select', example.api_id)
+          emit('select', hitExample.api_id)
         } else {
           // Stub 属于其他项目：不跳转，过滤显示无结果
           stubSearchApiId.value = null
@@ -565,6 +624,7 @@ function apiToNode(a: ApiItem): TreeNode {
     kind: 'api',
     id: a.id,
     directory_id: a.directory_id,
+    protocol: normalizeProtocol(a.protocol),
     method: a.method,
     path: a.path,
     // 把 match_type 透到节点上，模板里渲染 chip
@@ -574,41 +634,40 @@ function apiToNode(a: ApiItem): TreeNode {
 }
 
 // stub ID 搜索时，通过 API 查到对应的 api_id 后缓存，用于 filterNode 过滤
-const stubSearchApiId = ref<number | null>(null)
+const stubSearchApiId = ref<string | null>(null)
 
-/** 递归检查 node 或其子树中是否包含指定 API ID */
-function nodeOrDescendantHasApi(node: TreeNode, apiId: number): boolean {
-  if (node.kind === 'api' && node.id === apiId) return true
+/** 递归检查 node 或其子树中是否包含指定 API ID（支持前缀） */
+function nodeOrDescendantHasApi(node: TreeNode, apiIdQuery: string): boolean {
+  if (node.kind === 'api' && matchesIdPrefix(node.id, apiIdQuery, 1)) return true
   if (node.children?.length) {
-    return node.children.some(child => nodeOrDescendantHasApi(child, apiId))
+    return node.children.some(child => nodeOrDescendantHasApi(child, apiIdQuery))
   }
   return false
 }
 
-function filterNode(value: string, data: TreeNode) {  if (!value) return true
+function filterNode(value: string, data: TreeNode) {
+  if (!value) return true
   const v = value.toLowerCase().trim()
-  // 带前缀的搜索：api:123 / stub:123
+  // 带前缀的搜索：api:<id|prefix> / stub:<id|prefix>
   if (v.startsWith('api:')) {
-    const id = v.slice(4).trim()
+    const id = normalizeIdQuery(v.slice(4))
     if (!id) return data.kind === 'api'
-    const apiId = parseInt(id)
     // 让包含目标 API 的父目录也返回 true，否则子树会被隐藏
-    return nodeOrDescendantHasApi(data, apiId)
+    return nodeOrDescendantHasApi(data, id)
   }
   if (v.startsWith('stub:')) {
-    const id = v.slice(5).trim()
+    const id = normalizeIdQuery(v.slice(5))
     if (!id) return data.kind === 'api'
     if (stubSearchApiId.value !== null) {
       return nodeOrDescendantHasApi(data, stubSearchApiId.value)
     }
     return false
   }
-  // 纯数字：先匹配 API ID，如果没有则尝试作为 Stub ID 查找；
-  // 同时保留子串兜底，否则 "001" 无法命中 "XXXPDA_001" 这类 path/name。
-  if (/^\d+$/.test(v)) {
-    const numId = parseInt(v, 10)
+  // UUID 完整值或 >=4 位十六进制前缀（支持可选 #）：匹配 ID / stub / 文本子串
+  const cleanId = normalizeIdQuery(v)
+  if (isUuidPrefix(cleanId, 4)) {
     if (data.kind === 'api') {
-      if (data.id === numId) return true
+      if (matchesIdPrefix(data.id, cleanId, 4)) return true
       if (stubSearchApiId.value !== null && data.id === stubSearchApiId.value) return true
       return (
         data.label.toLowerCase().includes(v) ||
@@ -616,21 +675,23 @@ function filterNode(value: string, data: TreeNode) {  if (!value) return true
       )
     }
     // 目录：自身名命中，或子孙有 ID / stub / 文本命中（否则子树会被整片隐藏）
+    if (matchesIdPrefix(data.id, cleanId, 4)) return true
     if (data.label.toLowerCase().includes(v)) return true
-    if (nodeOrDescendantHasApi(data, numId)) return true
+    if (nodeOrDescendantHasApi(data, cleanId)) return true
     if (
       stubSearchApiId.value !== null &&
       nodeOrDescendantHasApi(data, stubSearchApiId.value)
     ) {
       return true
     }
-    return (data.children || []).some((c) => subtreeHasHit(c, '', v))
+    return (data.children || []).some((c) => subtreeHasHit(c, '', '', v))
   }
-  // 方法 token（POST / method:POST）+ 文本混合搜索（同一过滤批次只分词一次）
-  const { methodTok, text } = value === filterText.value
+  // 协议 / 方法 token（protocol:sse / method:POST / POST）+ 文本混合搜索
+  const { methodTok, protocolTok, text } = value === filterText.value
     ? parsedSearch.value
     : getCachedSearchTokens(v)
   if (data.kind === 'api') {
+    if (protocolTok && normalizeProtocol(data.protocol) !== protocolTok) return false
     if (methodTok && (data.method || '').toUpperCase() !== methodTok) return false
     if (!text) return true
     return (
@@ -640,28 +701,53 @@ function filterNode(value: string, data: TreeNode) {  if (!value) return true
   }
   // 目录：自身名命中，或子孙有命中接口（否则子树会被整片隐藏）
   const selfHit = !text || data.label.toLowerCase().includes(text)
-  if (selfHit && !methodTok) return true
-  return (data.children || []).some((c) => subtreeHasHit(c, methodTok, text))
+  if (selfHit && !methodTok && !protocolTok) return true
+  return (data.children || []).some((c) => subtreeHasHit(c, methodTok, protocolTok, text))
 }
 
-/** 子树是否存在命中（目录自身名也算命中，但 method token 限定只看接口） */
-function subtreeHasHit(node: TreeNode, methodTok: string, text: string): boolean {
+/** 子树是否存在命中（目录自身名也算命中，但 method/protocol token 限定只看接口） */
+function subtreeHasHit(
+  node: TreeNode,
+  methodTok: string,
+  protocolTok: ApiProtocol | '',
+  text: string,
+): boolean {
   if (node.kind === 'api') {
+    if (protocolTok && normalizeProtocol(node.protocol) !== protocolTok) return false
     if (methodTok && (node.method || '').toUpperCase() !== methodTok) return false
     if (!text) return true
+    const cleanId = normalizeIdQuery(text)
+    if (isUuidPrefix(cleanId, 4) && matchesIdPrefix(node.id, cleanId, 4)) return true
     return node.label.toLowerCase().includes(text) ||
       (node.path?.toLowerCase().includes(text) ?? false)
   }
-  if (!methodTok && (!text || node.label.toLowerCase().includes(text))) return true
-  return (node.children || []).some((c) => subtreeHasHit(c, methodTok, text))
+  if (!methodTok && !protocolTok && (!text || node.label.toLowerCase().includes(text))) return true
+  return (node.children || []).some((c) => subtreeHasHit(c, methodTok, protocolTok, text))
 }
 
-/* 搜索分词：独立的 method 单词（或 method: 前缀）拆出来，其余拼回文本 */
+/* 搜索分词：独立的 protocol: / method: 前缀与 HTTP 方法单词拆出来，其余拼回文本 */
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS']
-function parseSearchTokens(v: string): { methodTok: string; text: string } {
+const PROTOCOL_SEARCH_VALUES = ['http', 'graphql', 'sse', 'websocket', 'grpc', 'ws', 'gql']
+interface ParsedSearch {
+  methodTok: string
+  protocolTok: ApiProtocol | ''
+  text: string
+}
+function parseSearchTokens(v: string): ParsedSearch {
   let methodTok = ''
+  let protocolTok: ApiProtocol | '' = ''
   const rest: string[] = []
   for (const tok of v.split(/\s+/).filter(Boolean)) {
+    const pm = tok.match(/^protocol:(.+)$/i)
+    if (pm) {
+      const raw = pm[1].toLowerCase()
+      if (!protocolTok && PROTOCOL_SEARCH_VALUES.includes(raw)) {
+        protocolTok = normalizeProtocol(raw)
+      } else {
+        rest.push(tok.toLowerCase())
+      }
+      continue
+    }
     const m = tok.match(/^method:(.+)$/i)
     const word = (m ? m[1] : tok).toUpperCase()
     if (HTTP_METHODS.includes(word) && !methodTok) {
@@ -670,12 +756,12 @@ function parseSearchTokens(v: string): { methodTok: string; text: string } {
       rest.push(tok.toLowerCase())
     }
   }
-  return { methodTok, text: rest.join(' ') }
+  return { methodTok, protocolTok, text: rest.join(' ') }
 }
 
 let _filterTokKey = ''
-let _filterTokVal: { methodTok: string; text: string } = { methodTok: '', text: '' }
-function getCachedSearchTokens(v: string): { methodTok: string; text: string } {
+let _filterTokVal: ParsedSearch = { methodTok: '', protocolTok: '', text: '' }
+function getCachedSearchTokens(v: string): ParsedSearch {
   if (v !== _filterTokKey) {
     _filterTokKey = v
     _filterTokVal = parseSearchTokens(v)
@@ -701,13 +787,41 @@ function labelHtml(data: TreeNode): string {
 /* 回车定位首个命中的接口（展开父链 + 选中） */
 function locateFirstHit() {
   const v = (filterText.value || '').toLowerCase().trim()
-  if (!v || v.startsWith('api:') || v.startsWith('stub:')) return
-  // 纯数字：ID 精确命中优先，否则退化为子串搜索（"001" → "XXXPDA_001"）
-  if (/^\d+$/.test(v)) {
-    const numId = parseInt(v, 10)
+  if (!v) return
+  if (v.startsWith('api:')) {
+    const id = normalizeIdQuery(v.slice(4))
+    if (!id) return
+    const hit = flattenNodes(treeData.value).find((n) => n.kind === 'api' && matchesIdPrefix(n.id, id, 1))
+    if (!hit) return
+    const nodeKey = `api-${hit.id}`
+    const node = treeRef.value?.getNode(nodeKey)
+    let p = node?.parent
+    while (p) {
+      p.expanded = true
+      p = p.parent
+    }
+    treeRef.value?.setCurrentKey(nodeKey)
+    emit('select', hit.id)
+    return
+  }
+  if (v.startsWith('stub:')) {
+    if (!stubSearchApiId.value) return
+    const nodeKey = `api-${stubSearchApiId.value}`
+    const node = treeRef.value?.getNode(nodeKey)
+    let p = node?.parent
+    while (p) {
+      p.expanded = true
+      p = p.parent
+    }
+    treeRef.value?.setCurrentKey(nodeKey)
+    emit('select', stubSearchApiId.value)
+    return
+  }
+  const cleanId = normalizeIdQuery(v)
+  if (isUuidPrefix(cleanId, 4)) {
     const flat = flattenNodes(treeData.value)
     const hit =
-      flat.find((n) => n.kind === 'api' && n.id === numId) ??
+      flat.find((n) => n.kind === 'api' && matchesIdPrefix(n.id, cleanId, 4)) ??
       (stubSearchApiId.value !== null
         ? flat.find((n) => n.kind === 'api' && n.id === stubSearchApiId.value)
         : undefined) ??
@@ -729,10 +843,11 @@ function locateFirstHit() {
     emit('select', hit.id)
     return
   }
-  const { methodTok, text } = parseSearchTokens(v)
+  const { methodTok, protocolTok, text } = parseSearchTokens(v)
   const hit = flattenNodes(treeData.value).find(
     (n) => {
       if (n.kind !== 'api') return false
+      if (protocolTok && normalizeProtocol(n.protocol) !== protocolTok) return false
       if (methodTok && (n.method || '').toUpperCase() !== methodTok) return false
       if (!text) return true
       return n.label.toLowerCase().includes(text) ||
@@ -848,7 +963,7 @@ async function menuCloneApi() {
   closeCtxMenu()
   if (!node || node.kind !== 'api') return
   try {
-    const { data } = await cloneApi(node.id)
+    const { data } = await cloneApi(props.projectId, node.id)
     ElMessage.success(t('workbench.clonedAs', { name: data.name || `${data.method} ${data.path}` }))
     await reload()
     emit('select', data.id)
@@ -868,9 +983,9 @@ async function menuRename() {
         (v && v.trim().length > 0) || t('workbench.nameEmpty'),
     })
     if (node.kind === 'dir') {
-      await updateDirectory(node.id, { name: value.trim() })
+      await updateDirectory(props.projectId, node.id, { name: value.trim() })
     } else {
-      await updateApi(node.id, { name: value.trim() })
+      await updateApi(props.projectId, node.id, { name: value.trim() })
       invalidateApiDetailCache(node.id)
       invalidatePreviewCacheForApi(node.id)
     }
@@ -894,11 +1009,11 @@ async function menuDelete() {
       { type: 'warning' },
     )
     if (node.kind === 'dir') {
-      await deleteDirectory(node.id)
+      await deleteDirectory(props.projectId, node.id)
       invalidateProjectApiDetailCache(props.projectId)
       invalidateProjectPreviewCache(props.projectId)
     } else {
-      await deleteApi(node.id)
+      await deleteApi(props.projectId, node.id)
       invalidateApiDetailCache(node.id)
       invalidatePreviewCacheForApi(node.id)
     }
@@ -913,7 +1028,7 @@ async function menuDelete() {
   }
 }
 
-async function promptCreateDir(parentId: number) {
+async function promptCreateDir(parentId: string | null = null) {
   if (props.readonly) return
   try {
     const { value } = await ElMessageBox.prompt(t('workbench.dirNamePrompt'), t('workbench.newDirTitle'), {
@@ -934,14 +1049,22 @@ async function promptCreateDir(parentId: number) {
 /* 新建接口对话框 ---- */
 const newApiVisible = ref(false)
 const newApiSubmitting = ref(false)
-const newApiDirectoryId = ref(0)
+const newApiDirectoryId = ref<string | null>(null)
 const newApiNameTouched = ref(false)
 /** 每次打开对话框自增：旧提交的 reload 结束后不要拽走已重开的用户。 */
 const newApiOpenSeq = ref(0)
 const newApiPathRef = ref<{ focus: () => void } | null>(null)
 const newApiNameRef = ref<{ focus: () => void } | null>(null)
 const newApiFormRef = ref<FormInstance>()
-const newApiForm = reactive({ path: '', name: '' })
+const newApiForm = reactive({
+  protocol: 'http' as ApiProtocol,
+  method: 'GET' as HttpMethod,
+  path: '',
+  name: '',
+})
+const newApiPathPlaceholder = computed(() => protocolPathPlaceholder(newApiForm.protocol))
+const newApiMethodOptions = computed(() => protocolAllowedMethods(newApiForm.protocol))
+const newApiMethodLocked = computed(() => isMethodLocked(newApiForm.protocol))
 const newApiRules = computed<FormRules>(() => ({
   path: [
     {
@@ -964,14 +1087,22 @@ const newApiRules = computed<FormRules>(() => ({
   ],
 }))
 
-function promptCreateApi(directoryId: number) {
+function promptCreateApi(directoryId: string | null = null) {
   if (props.readonly) return
   newApiOpenSeq.value++
   newApiDirectoryId.value = directoryId
+  newApiForm.protocol = 'http'
+  newApiForm.method = 'GET'
   newApiForm.path = ''
   newApiForm.name = ''
   newApiNameTouched.value = false
   newApiVisible.value = true
+}
+
+/** 切换协议时重置为协议默认方法；路径为空时占位符随协议自动变化。 */
+function onNewApiProtocolChange(p: ApiProtocol) {
+  newApiForm.protocol = normalizeProtocol(p)
+  newApiForm.method = protocolDefaultMethod(newApiForm.protocol)
 }
 
 function onNewApiOpened() {
@@ -1009,20 +1140,22 @@ async function submitNewApi() {
   newApiSubmitting.value = true
   const seq = newApiOpenSeq.value
   let p = ''
+  let match_type: 'exact' | 'template' = 'exact'
   try {
     await newApiFormRef.value?.validate()
-    p = newApiForm.path.trim()
+    const rawPath = newApiForm.path.trim()
+    // grpc 路径（pkg.Service/Method）保持原样，不强补前导 /
+    p = newApiForm.protocol !== 'grpc' && !rawPath.startsWith('/') ? `/${rawPath}` : rawPath
+    match_type = /\{[^/]+\}/.test(rawPath) ? 'template' : 'exact'
   } catch {
     newApiSubmitting.value = false
     return
   }
-  // 新建接口默认 HTTP 方法为 GET，用户可在右侧详情页修改
-  // 路径含 {x} 自动选 template；否则 exact
-  const match_type = /\{[^/]+\}/.test(p) ? 'template' : 'exact'
-  let createdId: number | null = null
+  let createdId: string | null = null
   try {
     const { data } = await createApi(props.projectId, {
-      method: 'GET',
+      protocol: newApiForm.protocol,
+      method: newApiForm.method,
       path: p,
       match_type,
       directory_id: newApiDirectoryId.value,
@@ -1055,7 +1188,7 @@ async function onNodeDrop(
     try {
       const parentNode = dropNode.parent
       const siblings = parentNode?.childNodes || []
-      const parentId = parentNode?.data?.kind === 'dir' ? parentNode.data.id : 0
+      const parentId = parentNode?.data?.kind === 'dir' ? parentNode.data.id : null
       const items = siblings.map((n: any, idx: number) => ({
         type: n.data.kind === 'dir' ? 'dir' : 'api',
         id: n.data.id,
@@ -1082,7 +1215,7 @@ async function onNodeDrop(
   // 显示精确文案而不是默认的"请求失败"。
   try {
     if (dragging.kind === 'dir') {
-      await updateDirectory(dragging.id, { parent_id: target.id }, { silent: true })
+      await updateDirectory(props.projectId, dragging.id, { parent_id: target.id }, { silent: true })
     } else {
       await batchMoveApis(
         props.projectId,
@@ -1295,11 +1428,13 @@ async function onBatchDelete() {
 .match-contains { background: var(--mp-chip-contains-solid); }
 .match-regex    { background: var(--mp-chip-regex-solid); }
 
-/* ID 标签：贴在节点右侧，方便查看 */
+/* ID 标签：贴在节点右侧，展示短 UUID 并支持点击复制 */
 .node-id {
   flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--mp-on-soft-info);
   background: var(--mp-color-primary-soft);
   border: 1px solid var(--mp-color-primary-soft);
@@ -1307,6 +1442,10 @@ async function onBatchDelete() {
   border-radius: 3px;
   line-height: 16px;
   white-space: nowrap;
+  cursor: pointer;
+}
+.node-id:hover {
+  border-color: var(--mp-color-primary);
 }
 
 .ctx-menu {
@@ -1338,5 +1477,27 @@ async function onBatchDelete() {
 
 .ctx-menu li.danger {
   color: var(--mp-chip-delete);
+}
+
+/* 新建接口对话框：路径与请求方法并排 */
+.new-api-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.new-api-path-row :deep(.el-input) {
+  flex: 1;
+  min-width: 0;
+}
+.new-api-method-select {
+  width: 112px;
+  flex: none;
+}
+.new-api-method-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--mp-color-text-secondary);
 }
 </style>

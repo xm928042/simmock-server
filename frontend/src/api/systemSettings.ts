@@ -1,15 +1,13 @@
 // frontend/src/api/systemSettings.ts
+import type { AxiosResponse } from 'axios'
 import api from './client'
 
 export interface SystemSettingItem {
   key: string
-  /** backend = 枚举型存储后端（db/local/s3），渲染为下拉而非文本框 */
   type: 'bool' | 'int' | 'str' | 'backend'
-  /** 中文文案（后端 SETTING_DEFS 的源值，AI 知识库/日志也读它） */
   label: string
   description: string
   group: string
-  /** 英文文案；后端未提供时等于中文（见 get_effective_settings 的 or 兜底） */
   label_en?: string
   description_en?: string
   group_en?: string
@@ -17,34 +15,110 @@ export interface SystemSettingItem {
   min?: number | null
   max?: number | null
   placeholder?: string
-  /** 库里存的值（未配置过则为默认值） */
   value: string
-  /** 当前实际生效值（bool/int/str 按 type 而定） */
   effective: boolean | number | string
-  /** 生效来源：db=本页配置 | env=环境变量强制 | default=默认 */
   source: 'db' | 'env' | 'default'
+  is_secret?: boolean
+  has_value?: boolean
+  masked_hint?: string | null
+  updated_by?: string | null
+  updated_at?: string
 }
 
-export function fetchSystemSettings() {
-  return api.get<{ settings: SystemSettingItem[] }>('/api/v1/system-settings')
+interface BackendSettingRow {
+  key: string
+  type?: 'bool' | 'int' | 'str' | 'backend'
+  label?: string
+  label_en?: string
+  description?: string
+  description_en?: string
+  group?: string
+  group_en?: string
+  placeholder?: string
+  placeholder_en?: string
+  min?: number | null
+  max?: number | null
+  value?: string
+  value_text: string | null
+  effective?: boolean | number | string
+  source?: 'db' | 'env' | 'default'
+  is_secret: boolean
+  has_value: boolean
+  masked_hint: string | null
+  updated_by: string | null
+  updated_at: string | null
 }
 
-export function updateSystemSetting(key: string, value: string | boolean | number) {
-  return api.put<SystemSettingItem>(`/api/v1/system-settings/${key}`, { value })
+function normalizeSetting(raw: BackendSettingRow): SystemSettingItem {
+  const val = raw.value ?? raw.value_text ?? ''
+  return {
+    key: raw.key,
+    type: raw.type ?? 'str',
+    label: raw.label ?? raw.key,
+    label_en: raw.label_en,
+    description: raw.description ?? '',
+    description_en: raw.description_en,
+    group: raw.group ?? 'general',
+    group_en: raw.group_en,
+    placeholder: raw.placeholder,
+    placeholder_en: raw.placeholder_en,
+    min: raw.min ?? null,
+    max: raw.max ?? null,
+    value: val,
+    effective: raw.effective ?? (raw.is_secret ? raw.masked_hint || '' : val),
+    source: raw.source ?? 'db',
+    is_secret: raw.is_secret,
+    has_value: raw.has_value,
+    masked_hint: raw.masked_hint,
+    updated_by: raw.updated_by,
+    updated_at: raw.updated_at ?? undefined,
+  }
 }
 
-/** S3 凭据状态：只回「是否已配置」，密文永不出接口。 */
+export async function fetchSystemSettings(): Promise<
+  AxiosResponse<{ settings: SystemSettingItem[] }>
+> {
+  const res = await api.get<{ settings?: BackendSettingRow[]; items?: BackendSettingRow[] }>(
+    '/api/system/settings',
+  )
+  const list = res.data?.settings ?? res.data?.items ?? []
+  return {
+    ...res,
+    data: {
+      settings: list.map(normalizeSetting),
+    },
+  }
+}
+
+export async function updateSystemSetting(
+  key: string,
+  value: string | boolean | number | null,
+  options?: { is_secret?: boolean; description?: string },
+): Promise<AxiosResponse<SystemSettingItem>> {
+  const res = await api.put<{ setting: BackendSettingRow }>(
+    `/api/system/settings/${encodeURIComponent(key)}`,
+    {
+      value: value === null ? null : String(value),
+      ...(options?.is_secret !== undefined ? { is_secret: options.is_secret } : {}),
+      ...(options?.description !== undefined ? { description: options.description } : {}),
+    },
+  )
+  return {
+    ...res,
+    data: normalizeSetting(res.data.setting),
+  }
+}
+
 export interface StorageCredentialsState {
   has_credentials: boolean
 }
 
 export function fetchStorageCredentials() {
-  return api.get<StorageCredentialsState>('/api/v1/admin/storage-credentials')
+  return api.get<StorageCredentialsState>('/api/admin/storage-credentials')
 }
 
-/** 写入/清空 S3 凭据。两项必须同时非空或同时为空（空 = 清除）。 */
 export function updateStorageCredentials(access_key: string, secret_key: string) {
-  return api.put<StorageCredentialsState>('/api/v1/admin/storage-credentials', {
+  return api.put<StorageCredentialsState>('/api/admin/storage-credentials', {
     access_key,
     secret_key,
   })

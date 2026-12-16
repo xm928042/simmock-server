@@ -58,8 +58,8 @@ export function hoverCacheKey(
   inner: string,
   requestCtx: unknown,
   interfaceVars: string[] | undefined,
-  projectId?: number | null,
-  apiId?: number | null,
+  projectId?: string | null,
+  apiId?: string | null,
 ): string {
   let ctxHash = '0'
   try { ctxHash = djb2(stableStringify(requestCtx || {})) } catch { ctxHash = '0' }
@@ -84,8 +84,8 @@ export function previewEntry(
   inner: string,
   requestCtx: Record<string, any> | RequestCtx | undefined,
   interfaceVars: string[] | undefined,
-  projectId?: number | null,
-  apiId?: number | null,
+  projectId?: string | null,
+  apiId?: string | null,
 ): Promise<PreviewEntryResult> {
   const key = hoverCacheKey(inner, requestCtx, interfaceVars, projectId, apiId)
   const hit = hoverCache.get(key)

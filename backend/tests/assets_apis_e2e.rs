@@ -3,10 +3,11 @@ use std::net::SocketAddr;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use bytes::Bytes;
-use http::header::{ALLOW, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, IF_MATCH};
+use http::header::{ALLOW, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tower::Service;
@@ -1489,4 +1490,331 @@ async fn directories_apis_examples_assets_and_logs_e2e() {
     let test_result = handle.await;
     db.cleanup().await;
     test_result.expect("E2E test task panicked");
+}
+
+async fn send_raw_bytes(
+    state: &AppState,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    payload_bytes: Bytes,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder
+        .body(Full::new(payload_bytes))
+        .expect("build HTTP request");
+    let mut svc = SimMockHttpService::with_peer_addr(
+        state.clone(),
+        Some(SocketAddr::from(([127, 0, 0, 1], 42425))),
+    );
+    std::future::poll_fn(|cx| svc.poll_ready(cx))
+        .await
+        .expect("service ready");
+    let resp: Response<Full<Bytes>> = svc.call(req).await.expect("infallible service");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let raw_bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect response body")
+        .to_bytes();
+    (status, headers, raw_bytes)
+}
+
+#[tokio::test]
+async fn binary_asset_upload_e2e() {
+    init_tracing();
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+
+    let handle = tokio::spawn(async move {
+        let (st, _, setup_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/auth/setup",
+            None,
+            &[],
+            Some(json!({
+                "username": "superadmin",
+                "password": "SuperAdmin!2026"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let super_jwt = setup_res["access_token"].as_str().unwrap().to_string();
+
+        let (st, _, viewer_user) = send_req(
+            &state,
+            Method::POST,
+            "/api/users",
+            Some(&super_jwt),
+            &[],
+            Some(json!({
+                "username": "viewer_u",
+                "password": "Password!2026"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let viewer_id = viewer_user["user"]["id"].as_str().unwrap().to_string();
+
+        let (st, _, viewer_login) = send_req(
+            &state,
+            Method::POST,
+            "/api/auth/login",
+            None,
+            &[],
+            Some(json!({
+                "username": "viewer_u",
+                "password": "Password!2026"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let viewer_jwt = viewer_login["access_token"].as_str().unwrap().to_string();
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects",
+            Some(&super_jwt),
+            &[],
+            Some(json!({
+                "code": "proj-upload",
+                "name": "Binary Upload Project"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/proj-upload/members",
+            Some(&super_jwt),
+            &[],
+            Some(json!({
+                "user_id": viewer_id,
+                "role": "viewer"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, _, read_tok_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects/proj-upload/tokens",
+            Some(&super_jwt),
+            &[],
+            Some(json!({ "name": "ci-read", "scope": "read" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let smp_read = read_tok_res["plaintext_token"].as_str().unwrap().to_string();
+
+        // 1. Upload 2 MiB binary `.doc` with Chinese filename and full-width parentheses (> 1 MiB JSON limit)
+        let doc_filename = "3岁以下婴幼儿健康养育照护指南（试行）.doc";
+        let doc_stem = "3岁以下婴幼儿健康养育照护指南（试行）";
+        let mut binary_doc = vec![0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        binary_doc.resize(2 * 1024 * 1024, 0x5Au8);
+        let expected_sha = hex::encode(Sha256::digest(&binary_doc));
+
+        let encoded_query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("asset_key", "care_guide_doc_1")
+            .append_pair("kind", "mock_attachment")
+            .append_pair("name", doc_stem)
+            .append_pair("filename", doc_filename)
+            .append_pair("mime_type", "application/msword")
+            .append_pair("delivery", "inline")
+            .finish();
+
+        let (st, _, resp_bytes) = send_raw_bytes(
+            &state,
+            Method::POST,
+            &format!("/api/projects/proj-upload/assets/upload?{encoded_query}"),
+            Some(&super_jwt),
+            &[(CONTENT_TYPE.as_str(), "application/octet-stream")],
+            Bytes::from(binary_doc.clone()),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CREATED,
+            "binary upload failed: {}",
+            String::from_utf8_lossy(&resp_bytes)
+        );
+        let created: Value = serde_json::from_slice(&resp_bytes).unwrap();
+        let asset_id = created["asset"]["id"].as_str().unwrap().to_string();
+        let object_id = created["asset"]["object_id"].as_str().unwrap().to_string();
+        assert_eq!(created["asset"]["filename"], doc_filename);
+        assert_eq!(created["asset"]["name"], doc_stem);
+        assert_eq!(created["asset"]["size_bytes"], 2 * 1024 * 1024);
+        assert_eq!(created["asset"]["sha256"], expected_sha);
+        assert_eq!(created["asset"]["mime_type"], "application/msword");
+
+        // Download back and verify exact bytes + RFC5987 Content-Disposition
+        let (st, hdrs, downloaded) = send_raw(
+            &state,
+            Method::GET,
+            &format!("/api/projects/proj-upload/assets/{asset_id}?download=true"),
+            Some(&viewer_jwt),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(downloaded.as_ref(), binary_doc.as_slice());
+        let disp = hdrs
+            .get(CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(disp.contains("filename*=UTF-8''"));
+        assert!(disp.contains(".doc"));
+
+        // 2. Deduplication: upload identical bytes with different name/key -> shares object_id
+        let dedup_query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("asset_key", "care_guide_doc_2")
+            .append_pair("name", "照护指南副本")
+            .append_pair("filename", "copy.doc")
+            .finish();
+        let (st, _, dedup_bytes) = send_raw_bytes(
+            &state,
+            Method::POST,
+            &format!("/api/projects/proj-upload/assets/upload?{dedup_query}"),
+            Some(&super_jwt),
+            &[(CONTENT_TYPE.as_str(), "application/msword")],
+            Bytes::from(binary_doc.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let dedup_json: Value = serde_json::from_slice(&dedup_bytes).unwrap();
+        assert_eq!(dedup_json["asset"]["object_id"], object_id);
+
+        // 3. Duplicate name in same project -> 409 Conflict
+        let dup_name_query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("asset_key", "care_guide_doc_dup_name")
+            .append_pair("name", doc_stem)
+            .append_pair("filename", doc_filename)
+            .finish();
+        let (st, _, _) = send_raw_bytes(
+            &state,
+            Method::POST,
+            &format!("/api/projects/proj-upload/assets/upload?{dup_name_query}"),
+            Some(&super_jwt),
+            &[],
+            Bytes::from_static(b"hello"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // 4. Filename with `+` and space (`%2B`, `%20`) preserved accurately
+        let plus_query = "filename=report%2Bv1%20final.doc&asset_key=plus_doc";
+        let (st, _, plus_bytes) = send_raw_bytes(
+            &state,
+            Method::POST,
+            &format!("/api/projects/proj-upload/assets/upload?{plus_query}"),
+            Some(&super_jwt),
+            &[],
+            Bytes::from_static(b"plus-space-bytes"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let plus_json: Value = serde_json::from_slice(&plus_bytes).unwrap();
+        assert_eq!(plus_json["asset"]["filename"], "report+v1 final.doc");
+        assert_eq!(plus_json["asset"]["name"], "report+v1 final");
+
+        // 5. Security & validation gates
+        // 5a. Unauthenticated -> 401
+        let (st, _, _) = send_raw_bytes(
+            &state,
+            Method::POST,
+            "/api/projects/proj-upload/assets/upload?filename=unauth.doc",
+            None,
+            &[],
+            Bytes::from_static(b"x"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 5b. Viewer JWT & read token -> 403
+        for tok in [&viewer_jwt, &smp_read] {
+            let (st, _, _) = send_raw_bytes(
+                &state,
+                Method::POST,
+                "/api/projects/proj-upload/assets/upload?filename=forbidden.doc",
+                Some(tok),
+                &[],
+                Bytes::from_static(b"x"),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+        }
+
+        // 5c. kind=url rejected -> 400
+        let (st, _, _) = send_raw_bytes(
+            &state,
+            Method::POST,
+            "/api/projects/proj-upload/assets/upload?filename=u.doc&kind=url",
+            Some(&super_jwt),
+            &[],
+            Bytes::from_static(b"x"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 5d. Path traversal filename rejected -> 400
+        let (st, _, _) = send_raw_bytes(
+            &state,
+            Method::POST,
+            "/api/projects/proj-upload/assets/upload?filename=..%2Fevil.doc",
+            Some(&super_jwt),
+            &[],
+            Bytes::from_static(b"x"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 5e. Content-Length > 32 MiB -> 413 server.payload_too_large
+        let (st, _, oversized_bytes) = send_raw_bytes(
+            &state,
+            Method::POST,
+            "/api/projects/proj-upload/assets/upload?filename=huge.doc",
+            Some(&super_jwt),
+            &[(CONTENT_LENGTH.as_str(), "33554433")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+        let oversized_json: Value = serde_json::from_slice(&oversized_bytes).unwrap();
+        assert_eq!(oversized_json["error"]["code"], "server.payload_too_large");
+
+        // 5f. GET /assets/upload -> 405 Method Not Allowed
+        let (st, hdrs, _) = send_raw_bytes(
+            &state,
+            Method::GET,
+            "/api/projects/proj-upload/assets/upload",
+            Some(&super_jwt),
+            &[],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            hdrs.get(ALLOW).and_then(|v| v.to_str().ok()),
+            Some("POST")
+        );
+    });
+
+    let test_result = handle.await;
+    db.cleanup().await;
+    test_result.expect("binary_asset_upload_e2e task panicked");
 }

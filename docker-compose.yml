@@ -32,7 +32,11 @@ services:
       SIMMOCK_MASTER_KEY: ${SIMMOCK_MASTER_KEY:?set SIMMOCK_MASTER_KEY in .env}
       SIMMOCK_STATIC_DIR: /app/static
       SIMMOCK_SERVE_STATIC: "true"
+      SIMMOCK_STORAGE_DIR: /app/.simmock-storage
       RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - simmock_storage_data:/app/.simmock-storage
 
 volumes:
   simmock_pg_data:
+  simmock_storage_data:

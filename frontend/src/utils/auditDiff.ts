@@ -29,7 +29,14 @@ import { i18n } from '../locales/index.ts'
 const tr = (key: string, named?: Record<string, unknown>): string =>
   i18n.global.t(key, named ?? {}) as string
 
-const IGNORED_KEYS = new Set(['id', 'created_at', 'updated_at', 'project_id', 'api_id'])
+const IGNORED_KEYS = new Set([
+  'id',
+  'created_at',
+  'updated_at',
+  'project_id',
+  'api_id',
+  '__truncated_fields__',
+])
 
 // 超过这个长度的字符串视为「长文本」，单独成块展示
 const LONG_STRING_THRESHOLD = 80

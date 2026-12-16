@@ -25,7 +25,7 @@ function yes(cond: boolean, label: string, detail = ''): void {
 const read = (p: string): string => readFileSync(new URL(p, import.meta.url), 'utf8')
 const VIEW = '../src/views/SystemSettingsView.vue'
 const view = read(VIEW)
-const backend = read('../../backend/app/services/system_settings.py')
+const backend = read('../../backend/src/settings_registry.rs')
 const manualZh = read('../../docs/user-manual.md')
 const manualEn = read('../../docs/user-manual.en.md')
 
@@ -55,14 +55,14 @@ const EXPECTED: [string, string, string][] = [
   ['outbound_denylist', '出站禁止名单', 'Outbound denylist'],
 ]
 function defBlock(key: string): string {
-  const m = backend.match(new RegExp(`"${key}": \\{[\\s\\S]*?\\n    \\},`))
+  const m = backend.match(new RegExp(`SettingDef\\s*\\{[\\s\\S]*?key:\\s*"${key}"[\\s\\S]*?\\n\\s*\\},`))
   return m ? m[0] : ''
 }
 for (const [key, zh, en] of EXPECTED) {
   const block = defBlock(key)
   yes(!!block, `SETTING_DEFS 有 ${key} 定义`)
-  yes(block.includes(`"label": "${zh}"`), `${key} 中文标签 = ${zh}`)
-  yes(block.includes(`"label_en": "${en}"`), `${key} 英文标签 = ${en}`)
+  yes(block.includes(`label: "${zh}"`), `${key} 中文标签 = ${zh}`)
+  yes(block.includes(`label_en: "${en}"`), `${key} 英文标签 = ${en}`)
 }
 yes(EXPECTED.map(([k]) => k).every((k) => !/私网/.test(defBlock(k))), '出站安全三项文案中不再出现“私网”')
 

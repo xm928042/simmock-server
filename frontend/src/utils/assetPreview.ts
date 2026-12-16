@@ -194,7 +194,7 @@ export function decodeTextPreview(
 }
 
 export interface DownloadNameSource {
-  id: number
+  id: string
   name: string
   filename: string
 }

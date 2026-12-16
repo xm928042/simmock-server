@@ -31,9 +31,9 @@ export default {
   assetBodyHint:
     'The body is not in asset:{\'<\'}resourceID> form, so no resource will be found after saving — use “Pick from library” or “Enter ID manually” on the card',
   assetBodyBadIdHint:
-    'The asset ID must be an integer from 1 to 2147483647, with no leading zero; the reference will not resolve after saving',
+    'The asset ID format is invalid (must be a valid UUID or asset key); the reference will not resolve after saving',
 
-  idInvalid: 'The resource ID must be a positive integer',
+  idInvalid: 'Invalid resource ID (enter a full UUID, prefix, or asset key)',
   kindAll: 'All types',
   kindUpload: 'Local upload',
   kindUrl: 'External link',

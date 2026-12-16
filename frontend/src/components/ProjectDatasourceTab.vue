@@ -128,7 +128,6 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
-import { encryptField, withFreshPubkey } from '@/api/crypto'
 import { confirmAction } from '@/utils/confirm'
 import { Check, Close, Connection, CopyDocument, Delete, Edit, Plus } from '@/components/icons'
 import {
@@ -145,7 +144,7 @@ import { loadProjectShared } from '@/utils/projectLoader'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
 
 const props = defineProps<{
-  projectId: number
+  projectId: string
   /** 只读（公开项目访客）：隐藏新建/编辑/删除，测试连接照常用 */
   readonly?: boolean
 }>()
@@ -159,9 +158,9 @@ const { t } = useI18n()
 
 const datasources = ref<DataSource[]>([])
 const saving = ref(false)
-const testingId = ref<number | null>(null)
-const togglingIds = ref<Record<number, boolean>>({})
-const defaultDatasourceId = ref<number | null>(null)
+const testingId = ref<string | null>(null)
+const togglingIds = ref<Record<string, boolean>>({})
+const defaultDatasourceId = ref<string | null>(null)
 const editingSystemRow = ref(false)
 let reloadSeq = 0
 
@@ -194,7 +193,7 @@ function dbTypeLabel(t?: string) {
 }
 
 const dsDialogVisible = ref(false)
-const dsForm = ref<Partial<DataSourcePayload> & { id?: number; isClone?: boolean; password?: string }>({})
+const dsForm = ref<Partial<DataSourcePayload> & { id?: string; isClone?: boolean; password?: string }>({})
 
 function openDsDialog(row?: DataSource) {
   editingSystemRow.value = !!row && isSystemDs(row)
@@ -269,23 +268,15 @@ async function onSaveDs() {
   saving.value = true
   try {
     const f = dsForm.value
-    // 写一次：编辑态（非复制）不再提交密码字段（后端 forbid 兜底 422）
     const isNew = !f.id || f.isClone
-    const { password: _pw, id: _id, isClone: _clone, ...rest } = f as Record<string, unknown>
-    const basePayload = { ...rest } as Record<string, unknown>
-    await withFreshPubkey(async () => {
-      const pwEnc = await encryptField(f.password)
-      if (!isNew) {
-        await updateDataSource(props.projectId, f.id!, basePayload)
-      } else if (pwEnc) {
-        const payload = { ...basePayload } as Record<string, unknown>
-        payload.password_cipher = pwEnc.cipher
-        payload.key_id = pwEnc.key_id
-        await createDataSource(props.projectId, payload as Required<DataSourcePayload>)
-      } else {
-        await createDataSource(props.projectId, f as Required<DataSourcePayload>)
-      }
-    })
+    const { id: _id, isClone: _clone, ...rest } = f as Record<string, unknown>
+    const basePayload = { ...rest } as unknown as DataSourcePayload
+    if (!isNew) {
+      const { password: _pw, ...patchPayload } = basePayload as DataSourcePayload & Record<string, unknown>
+      await updateDataSource(props.projectId, f.id!, patchPayload)
+    } else {
+      await createDataSource(props.projectId, basePayload)
+    }
     ElMessage.success(t('projects.ds.saved'))
     dsDialogVisible.value = false
     await reload()

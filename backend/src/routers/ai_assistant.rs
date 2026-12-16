@@ -26,7 +26,7 @@ use crate::routers::{escape_like_pattern, parse_uuid_param, validate_max_chars, 
 
 static X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
 
-const DEFAULT_SYSTEM_PROMPT: &str = "You are SimMock AI Assistant. Give accurate, concise engineering assistance on mock templates, scenarios, and API contracts.";
+const DEFAULT_SYSTEM_PROMPT: &str = "You are SimMock AI Assistant. Give accurate, concise engineering assistance on mock templates and API contracts.";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
 pub struct AiPermissionsDto {
@@ -141,54 +141,96 @@ struct UpdatePermissionsRequest {
 #[derive(Debug, Clone)]
 pub struct ImageRuntimeSettings {
     pub image_enabled: bool,
+    pub storage_backend: crate::settings_registry::StorageBackendKind,
     pub retention_days: i64,
+    pub cleanup_interval_h: u64,
+    pub cleanup_batch: i64,
     pub per_message_max: usize,
+    pub per_request_max: usize,
+    pub session_quota_mb: i64,
+    pub user_quota_mb: i64,
 }
 
-/// Reads platform `ai.image_*` runtime limits cleanly from `simmock_system_settings`.
+/// Reads platform `ai_image_*` runtime limits cleanly from `simmock_system_settings` (with legacy `ai.image_*` fallback).
 pub async fn load_image_runtime_settings(
     pool: &sqlx::PgPool,
 ) -> Result<ImageRuntimeSettings, ServerError> {
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT key, value_text FROM simmock_system_settings
-         WHERE key IN ('ai.image_enabled', 'ai.image_retention_days', 'ai.image_per_message_max')",
+         WHERE key IN (
+             'ai_image_enabled', 'ai.image_enabled',
+             'ai_image_storage_backend',
+             'ai_image_retention_days', 'ai.image_retention_days',
+             'ai_image_cleanup_interval_h',
+             'ai_image_cleanup_batch',
+             'ai_image_per_message_max', 'ai.image_per_message_max',
+             'ai_image_per_request_max',
+             'ai_image_session_quota_mb',
+             'ai_image_user_quota_mb'
+         )",
     )
     .fetch_all(pool)
     .await?;
 
-    let mut out = ImageRuntimeSettings {
-        image_enabled: true,
-        retention_days: 30,
-        per_message_max: 4,
-    };
-
+    let mut map = std::collections::HashMap::with_capacity(rows.len());
     for (k, v_opt) in rows {
-        let Some(raw) = v_opt.map(|s| s.trim().to_string()) else {
-            continue;
-        };
-        match k.as_str() {
-            "ai.image_enabled" => {
-                if raw.eq_ignore_ascii_case("false") || raw == "0" {
-                    out.image_enabled = false;
-                } else if raw.eq_ignore_ascii_case("true") || raw == "1" {
-                    out.image_enabled = true;
-                }
-            }
-            "ai.image_retention_days" => {
-                if let Ok(days) = raw.parse::<i64>() {
-                    out.retention_days = days.clamp(1, 365);
-                }
-            }
-            "ai.image_per_message_max" => {
-                if let Ok(n) = raw.parse::<usize>() {
-                    out.per_message_max = n.clamp(1, 10);
-                }
-            }
-            _ => {}
+        if let Some(raw) = v_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            map.insert(k, raw);
         }
     }
 
-    Ok(out)
+    let get_val = |primary: &str, fallback: Option<&str>| -> Option<&str> {
+        map.get(primary)
+            .map(String::as_str)
+            .or_else(|| fallback.and_then(|fb| map.get(fb).map(String::as_str)))
+    };
+
+    let image_enabled = get_val("ai_image_enabled", Some("ai.image_enabled"))
+        .and_then(crate::settings_registry::parse_bool_str)
+        .unwrap_or(true);
+    let storage_backend = get_val("ai_image_storage_backend", None)
+        .and_then(crate::settings_registry::StorageBackendKind::parse)
+        .unwrap_or(crate::settings_registry::StorageBackendKind::Db);
+    let retention_days = get_val("ai_image_retention_days", Some("ai.image_retention_days"))
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|v| v.clamp(1, 365))
+        .unwrap_or(7);
+    let cleanup_interval_h = get_val("ai_image_cleanup_interval_h", None)
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|v| v.clamp(1, 720))
+        .unwrap_or(24);
+    let cleanup_batch = get_val("ai_image_cleanup_batch", None)
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|v| v.clamp(1, 5000))
+        .unwrap_or(200);
+    let per_message_max = get_val("ai_image_per_message_max", Some("ai.image_per_message_max"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.clamp(1, 10))
+        .unwrap_or(4);
+    let per_request_max = get_val("ai_image_per_request_max", None)
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.clamp(1, 32))
+        .unwrap_or(8);
+    let session_quota_mb = get_val("ai_image_session_quota_mb", None)
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|v| v.clamp(1, 10240))
+        .unwrap_or(100);
+    let user_quota_mb = get_val("ai_image_user_quota_mb", None)
+        .and_then(|s| s.parse::<i64>().ok())
+        .map(|v| v.clamp(1, 51200))
+        .unwrap_or(500);
+
+    Ok(ImageRuntimeSettings {
+        image_enabled,
+        storage_backend,
+        retention_days,
+        cleanup_interval_h,
+        cleanup_batch,
+        per_message_max,
+        per_request_max,
+        session_quota_mb,
+        user_quota_mb,
+    })
 }
 
 async fn resolve_optional_project_id(
@@ -279,7 +321,10 @@ pub async fn get_assistant_config(
             "selected_config_invalid": resolved.selected_config_invalid,
             "image_enabled": img_settings.image_enabled,
             "image_retention_days": img_settings.retention_days,
-            "image_per_message_max": img_settings.per_message_max
+            "image_per_message_max": img_settings.per_message_max,
+            "image_per_request_max": img_settings.per_request_max,
+            "image_session_quota_mb": img_settings.session_quota_mb,
+            "image_user_quota_mb": img_settings.user_quota_mb
         }),
         None => json!({
             "configured": false,
@@ -292,7 +337,10 @@ pub async fn get_assistant_config(
             "selected_config_invalid": resolved.selected_config_invalid,
             "image_enabled": img_settings.image_enabled,
             "image_retention_days": img_settings.retention_days,
-            "image_per_message_max": img_settings.per_message_max
+            "image_per_message_max": img_settings.per_message_max,
+            "image_per_request_max": img_settings.per_request_max,
+            "image_session_quota_mb": img_settings.session_quota_mb,
+            "image_user_quota_mb": img_settings.user_quota_mb
         }),
     };
 
@@ -669,32 +717,45 @@ pub async fn upload_ai_image(ctx: &RequestContext) -> Result<Response<Full<Bytes
     let mime = sniff_safe_raster_image_mime(&ctx.body)?;
     let sha = sha256_hex(&ctx.body);
     let size_bytes = i64::try_from(ctx.body.len()).unwrap_or(i64::MAX);
-    let storage_key = format!("ai_image/{sha}");
+    let user_quota_bytes = img_settings.user_quota_mb.clamp(1, 51_200).saturating_mul(1_048_576);
+    let used_bytes: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(obj.size_bytes), 0)::BIGINT
+         FROM simmock_ai_images img
+         JOIN simmock_storage_objects obj ON obj.id = img.object_id
+         WHERE img.user_id = $1 AND (img.expires_at IS NULL OR img.expires_at > NOW())",
+    )
+    .bind(user.user_id)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+    if used_bytes.saturating_add(size_bytes) > user_quota_bytes {
+        return Err(ServerError::validation_failed(
+            format!(
+                "单用户 AI 图片配额已超限（已用 {} B，本次 {} B，配额 {} MB），请先清理旧图片",
+                used_bytes, size_bytes, img_settings.user_quota_mb
+            ),
+            format!(
+                "Per-user AI image quota exceeded (used {} bytes, adding {} bytes, quota {} MB); clean up old images",
+                used_bytes, size_bytes, img_settings.user_quota_mb
+            ),
+        ));
+    }
+
     let expires_at = Utc::now() + Duration::days(img_settings.retention_days);
 
     let mut tx = ctx.state.pool.begin().await?;
-    let object_id: Uuid = sqlx::query_scalar(
-        r#"
-        INSERT INTO simmock_storage_objects (
-            source, storage_key, content_bytes, mime, size_bytes, sha256, created_by
-        )
-        VALUES ('db', $1, $2, $3, $4, $5, $6)
-        ON CONFLICT (source, sha256) DO UPDATE
-            SET content_bytes = COALESCE(simmock_storage_objects.content_bytes, EXCLUDED.content_bytes),
-                size_bytes = EXCLUDED.size_bytes
-        RETURNING id
-        "#,
+    let (object_id, created_external) = crate::storage::store_object_tracked(
+        &ctx.state,
+        &mut tx,
+        img_settings.storage_backend,
+        "ai_image",
+        &sha,
+        mime,
+        &ctx.body,
+        Some(user.user_id),
     )
-    .bind(&storage_key)
-    .bind(ctx.body.as_ref())
-    .bind(mime)
-    .bind(size_bytes)
-    .bind(&sha)
-    .bind(user.user_id)
-    .fetch_one(&mut *tx)
     .await?;
 
-    let image_id: Uuid = sqlx::query_scalar(
+    let image_id: Uuid = match sqlx::query_scalar(
         r#"
         INSERT INTO simmock_ai_images (user_id, object_id, expires_at)
         VALUES ($1, $2, $3)
@@ -705,9 +766,28 @@ pub async fn upload_ai_image(ctx: &RequestContext) -> Result<Response<Full<Bytes
     .bind(object_id)
     .bind(expires_at)
     .fetch_one(&mut *tx)
-    .await?;
+    .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            if let Some((ext_backend, ref ext_key)) = created_external {
+                crate::storage::compensate_external_write(&ctx.state, ext_backend, ext_key).await;
+            }
+            return Err(ServerError::from(err));
+        }
+    };
 
-    tx.commit().await?;
+    if let Err(err) = tx.commit().await {
+        if let Some((ext_backend, ref ext_key)) = created_external {
+            crate::storage::delete_physical_object_best_effort(
+                &ctx.state,
+                ext_backend.as_str(),
+                Some(ext_key),
+            )
+            .await;
+        }
+        return Err(ServerError::from(err));
+    }
 
     Ok(json_response(
         StatusCode::CREATED,
@@ -725,6 +805,9 @@ pub async fn upload_ai_image(ctx: &RequestContext) -> Result<Response<Full<Bytes
 struct LoadedAiImageBlob {
     user_id: Uuid,
     expires_at: Option<DateTime<Utc>>,
+    size_bytes: i64,
+    source: String,
+    storage_key: Option<String>,
     content_bytes: Option<Vec<u8>>,
 }
 
@@ -738,7 +821,7 @@ pub async fn get_ai_image(
     let image_id = parse_uuid_param(image_id_raw, "图片 ID", "image_id")?;
 
     let row = sqlx::query_as::<_, LoadedAiImageBlob>(
-        "SELECT img.user_id, img.expires_at, obj.content_bytes
+        "SELECT img.user_id, img.expires_at, obj.size_bytes, obj.source, obj.storage_key, obj.content_bytes
          FROM simmock_ai_images img
          JOIN simmock_storage_objects obj ON obj.id = img.object_id
          WHERE img.id = $1",
@@ -763,7 +846,14 @@ pub async fn get_ai_image(
         ));
     }
 
-    let bytes = row.content_bytes.unwrap_or_default();
+    let bytes = crate::storage::read_storage_object(
+        &ctx.state,
+        &row.source,
+        row.storage_key.as_deref(),
+        row.content_bytes,
+    )
+    .await?
+    .unwrap_or_default();
     let safe_mime = sniff_safe_raster_image_mime(&bytes)?;
     let byte_len = bytes.len();
     let mut resp = Response::new(Full::new(Bytes::from(bytes)));
@@ -813,34 +903,79 @@ pub async fn delete_ai_image(
         .execute(&mut *tx)
         .await?;
 
-    let _locked_obj: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM simmock_storage_objects WHERE id = $1 FOR UPDATE",
+    let orphan_physical =
+        crate::storage::delete_unreferenced_storage_object_in_tx(&mut tx, object_id).await?;
+
+    tx.commit().await?;
+
+    if let Some((source, storage_key)) = orphan_physical {
+        crate::storage::delete_physical_object_best_effort(
+            &ctx.state,
+            &source,
+            storage_key.as_deref(),
+        )
+        .await;
+    }
+
+    Ok(json_response(StatusCode::OK, &json!({ "deleted": true })))
+}
+
+/// Cleans up a batch of expired `simmock_ai_images` rows and any orphaned physical storage objects.
+pub async fn cleanup_expired_ai_images(
+    state: &crate::state::AppState,
+    batch_size: i64,
+) -> Result<u64, ServerError> {
+    let limit = batch_size.clamp(1, 5000);
+    let mut tx = state.pool.begin().await?;
+    let expired_rows: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT id, object_id, thumb_object_id
+         FROM simmock_ai_images
+         WHERE expires_at IS NOT NULL AND expires_at <= NOW()
+         ORDER BY expires_at ASC
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED",
     )
-    .bind(object_id)
-    .fetch_optional(&mut *tx)
+    .bind(limit)
+    .fetch_all(&mut *tx)
     .await?;
 
-    let still_used_in_ai: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM simmock_ai_images WHERE object_id = $1 OR thumb_object_id = $1",
-    )
-    .bind(object_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let still_used_in_assets: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM simmock_assets WHERE object_id = $1")
-            .bind(object_id)
-            .fetch_one(&mut *tx)
-            .await?;
+    if expired_rows.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
 
-    if still_used_in_ai == 0 && still_used_in_assets == 0 {
-        sqlx::query("DELETE FROM simmock_storage_objects WHERE id = $1")
-            .bind(object_id)
-            .execute(&mut *tx)
-            .await?;
+    let image_ids: Vec<Uuid> = expired_rows.iter().map(|r| r.0).collect();
+    let mut candidate_obj_ids = HashSet::new();
+    for (_, oid, thumb_oid) in &expired_rows {
+        candidate_obj_ids.insert(*oid);
+        if let Some(tid) = thumb_oid {
+            candidate_obj_ids.insert(*tid);
+        }
+    }
+
+    let deleted_res = sqlx::query("DELETE FROM simmock_ai_images WHERE id = ANY($1)")
+        .bind(&image_ids)
+        .execute(&mut *tx)
+        .await?;
+    let deleted_count = deleted_res.rows_affected();
+
+    let mut physical_orphans = Vec::new();
+    for oid in candidate_obj_ids {
+        if let Some(orphan) =
+            crate::storage::delete_unreferenced_storage_object_in_tx(&mut tx, oid).await?
+        {
+            physical_orphans.push(orphan);
+        }
     }
 
     tx.commit().await?;
-    Ok(json_response(StatusCode::OK, &json!({ "deleted": true })))
+
+    for (source, storage_key) in physical_orphans {
+        crate::storage::delete_physical_object_best_effort(state, &source, storage_key.as_deref())
+            .await;
+    }
+
+    Ok(deleted_count)
 }
 
 fn sse_response(frames: String) -> Response<Full<Bytes>> {
@@ -947,9 +1082,10 @@ pub async fn stream_assistant_chat(
         }
 
         let now = Utc::now();
+        let mut new_images_total_bytes = 0_i64;
         for img_id in &unique_image_ids {
             let img_row = sqlx::query_as::<_, LoadedAiImageBlob>(
-                "SELECT img.user_id, img.expires_at, obj.content_bytes
+                "SELECT img.user_id, img.expires_at, obj.size_bytes, obj.source, obj.storage_key, obj.content_bytes
                  FROM simmock_ai_images img
                  JOIN simmock_storage_objects obj ON obj.id = img.object_id
                  WHERE img.id = $1",
@@ -972,10 +1108,50 @@ pub async fn stream_assistant_chat(
                     "Attached image has expired; please re-upload",
                 ));
             }
-            let raw = img_row.content_bytes.unwrap_or_default();
+            new_images_total_bytes = new_images_total_bytes.saturating_add(img_row.size_bytes.max(0));
+            let raw = crate::storage::read_storage_object(
+                &ctx.state,
+                &img_row.source,
+                img_row.storage_key.as_deref(),
+                img_row.content_bytes,
+            )
+            .await?
+            .unwrap_or_default();
             let safe_mime = sniff_safe_raster_image_mime(&raw)?;
             let b64 = BASE64_STANDARD.encode(&raw);
             image_data_urls.push(format!("data:{safe_mime};base64,{b64}"));
+        }
+
+        let session_quota_bytes = img_settings
+            .session_quota_mb
+            .clamp(1, 10_240)
+            .saturating_mul(1_048_576);
+        let existing_conv_bytes: i64 = if let Some(ref c) = existing_conv {
+            sqlx::query_scalar(
+                "SELECT COALESCE(SUM(obj.size_bytes), 0)::BIGINT
+                 FROM simmock_ai_images img
+                 JOIN simmock_storage_objects obj ON obj.id = img.object_id
+                 WHERE img.conversation_id = $1
+                   AND img.message_id IS NOT NULL
+                   AND (img.expires_at IS NULL OR img.expires_at > NOW())",
+            )
+            .bind(c.id)
+            .fetch_one(&ctx.state.pool)
+            .await?
+        } else {
+            0
+        };
+        if existing_conv_bytes.saturating_add(new_images_total_bytes) > session_quota_bytes {
+            return Err(ServerError::validation_failed(
+                format!(
+                    "当前会话图片存储配额已超限（已用 {} B，本次 {} B，配额 {} MB）",
+                    existing_conv_bytes, new_images_total_bytes, img_settings.session_quota_mb
+                ),
+                format!(
+                    "Per-conversation AI image quota exceeded (used {} bytes, adding {} bytes, quota {} MB)",
+                    existing_conv_bytes, new_images_total_bytes, img_settings.session_quota_mb
+                ),
+            ));
         }
     }
 
@@ -994,12 +1170,99 @@ pub async fn stream_assistant_chat(
         Vec::new()
     };
 
+    // Enforce `ai_image_per_request_max` (current message images first, remaining budget backfilled from newest history).
+    if image_data_urls.len() > img_settings.per_request_max {
+        image_data_urls.truncate(img_settings.per_request_max);
+    }
+    let mut remaining_image_budget = img_settings
+        .per_request_max
+        .saturating_sub(image_data_urls.len());
+    let mut history_images_by_msg: std::collections::HashMap<Uuid, Vec<String>> =
+        std::collections::HashMap::new();
+    if cfg.supports_vision
+        && img_settings.image_enabled
+        && remaining_image_budget > 0
+    {
+        if let Some(ref c) = existing_conv {
+            const MAX_HISTORY_IMAGE_TOTAL_BYTES: i64 = 4 * 1024 * 1024;
+            #[derive(Debug, FromRow)]
+            struct HistoryImageMetaRow {
+                message_id: Uuid,
+                object_id: Uuid,
+                size_bytes: i64,
+                source: String,
+                storage_key: Option<String>,
+            }
+            let meta_limit = i64::try_from(remaining_image_budget.saturating_mul(2).max(1)).unwrap_or(16);
+            let hist_metas = sqlx::query_as::<_, HistoryImageMetaRow>(
+                "SELECT img.message_id, img.object_id, obj.size_bytes, obj.source, obj.storage_key
+                 FROM simmock_ai_images img
+                 JOIN simmock_storage_objects obj ON obj.id = img.object_id
+                 WHERE img.conversation_id = $1
+                   AND img.message_id IS NOT NULL
+                   AND (img.expires_at IS NULL OR img.expires_at > NOW())
+                 ORDER BY img.created_at DESC
+                 LIMIT $2",
+            )
+            .bind(c.id)
+            .bind(meta_limit)
+            .fetch_all(&ctx.state.pool)
+            .await?;
+
+            let mut accumulated_bytes: i64 = 0;
+            for hmeta in hist_metas {
+                if remaining_image_budget == 0 {
+                    break;
+                }
+                if hmeta.size_bytes <= 0 || hmeta.size_bytes > MAX_AI_IMAGE_BYTES as i64 {
+                    continue;
+                }
+                if accumulated_bytes.saturating_add(hmeta.size_bytes) > MAX_HISTORY_IMAGE_TOTAL_BYTES {
+                    continue;
+                }
+                let db_bytes = if hmeta.source == "db" {
+                    sqlx::query_scalar::<_, Option<Vec<u8>>>(
+                        "SELECT content_bytes FROM simmock_storage_objects WHERE id = $1",
+                    )
+                    .bind(hmeta.object_id)
+                    .fetch_optional(&ctx.state.pool)
+                    .await?
+                    .flatten()
+                } else {
+                    None
+                };
+                if let Ok(Some(raw)) = crate::storage::read_storage_object(
+                    &ctx.state,
+                    &hmeta.source,
+                    hmeta.storage_key.as_deref(),
+                    db_bytes,
+                )
+                .await
+                {
+                    if let Ok(safe_mime) = sniff_safe_raster_image_mime(&raw) {
+                        let b64 = BASE64_STANDARD.encode(&raw);
+                        history_images_by_msg
+                            .entry(hmeta.message_id)
+                            .or_default()
+                            .push(format!("data:{safe_mime};base64,{b64}"));
+                        accumulated_bytes = accumulated_bytes.saturating_add(hmeta.size_bytes);
+                        remaining_image_budget -= 1;
+                    }
+                }
+            }
+        }
+    }
+
     let history_turns: Vec<ChatTurn> = history_rows
         .into_iter()
-        .map(|m| ChatTurn {
-            role: m.role,
-            content: m.content,
-            image_data_urls: Vec::new(),
+        .map(|m| {
+            let mut imgs = history_images_by_msg.remove(&m.id).unwrap_or_default();
+            imgs.reverse();
+            ChatTurn {
+                role: m.role,
+                content: m.content,
+                image_data_urls: imgs,
+            }
         })
         .collect();
 
@@ -1151,18 +1414,44 @@ pub async fn stream_assistant_chat(
     )
     .await?;
 
+    const MAX_SSE_ANSWER_BYTES: usize = 4 * 1024 * 1024;
+    const SSE_DELTA_CHUNK_BYTES: usize = 256;
+
     let mut frames = format_sse_event("open", &json!({ "conversation_id": conv.id }));
-    // Emit bounded UTF-8 chunks as delta events so clients observe incremental SSE framing.
-    let chars: Vec<char> = completion.text.chars().collect();
-    for chunk in chars.chunks(80) {
-        let delta: String = chunk.iter().collect();
+    let bounded_end = if completion.text.len() > MAX_SSE_ANSWER_BYTES {
+        let mut end = MAX_SSE_ANSWER_BYTES;
+        while end > 0 && !completion.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    } else {
+        completion.text.len()
+    };
+    let stream_text = &completion.text[..bounded_end];
+
+    // Emit bounded UTF-8 chunks along valid char boundaries without intermediate Vec<char>.
+    let mut offset = 0usize;
+    while offset < stream_text.len() {
+        let mut next = offset.saturating_add(SSE_DELTA_CHUNK_BYTES).min(stream_text.len());
+        while next > offset && !stream_text.is_char_boundary(next) {
+            next -= 1;
+        }
+        if next == offset {
+            next = stream_text[offset..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| offset + i)
+                .unwrap_or(stream_text.len());
+        }
+        let delta = &stream_text[offset..next];
         frames.push_str(&format_sse_event("delta", &json!({ "delta": delta })));
+        offset = next;
     }
+
     frames.push_str(&format_sse_event(
         "done",
         &json!({
             "conversation_id": conv.id,
-            "answer": completion.text,
             "ai_config_id": cfg.id,
             "model": cfg.model,
             "budget": completion.budget,

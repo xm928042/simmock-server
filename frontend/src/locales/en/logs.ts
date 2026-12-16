@@ -16,6 +16,7 @@ export default {
   method: 'Method',
   apiId: 'API ID',
   templateId: 'Template',
+  uuidPrefixPlaceholder: 'Full UUID or prefix',
   numberPlaceholder: 'Enter a number',
   selectedItems: '{n} selected',
   deleteSelected: 'Delete selected',

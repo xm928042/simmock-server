@@ -158,14 +158,8 @@ const props = defineProps<{
    * 凡引用全局变量的表达式一律报未定义 —— 与 之前那条"悬浮回显
    * 不了值"的老 bug 是同一个形状（brief 原文：本组件连 projectId 都没传）。
    */
-  projectId?: number | null
-  /**
-   * 接口 id：读**当前接口**的接口级持久值，喂 `${vars.interface.X}`。
-   * 与 projectId 并列且同一条取数链路 —— 只传 projectId 时接口级变量
-   * 恒判未定义，而真跑渲染得出（预览与真跑结论相反，用户会去"修"一个
-   * 本来正确的模板）。
-   */
-  apiId?: number | null
+  projectId?: string | null
+  apiId?: string | null
 }>()
 useAssistantOverlay(() => props.visible, 'function-library')
 const emit = defineEmits<{

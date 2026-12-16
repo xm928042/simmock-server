@@ -35,12 +35,6 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
-      path: '/ai-workflow',
-      name: 'ai-workflow',
-      component: () => import('@/views/AiWorkflowView.vue'),
-      meta: { requiresAuth: true },
-    },
-    {
       // 用户管理：全局视图，仅管理员可访问（路由守卫里按 meta.requiresAdmin 校验）
       path: '/users',
       name: 'users',
@@ -68,10 +62,6 @@ const router = createRouter({
       meta: { requiresAuth: true },
     },
     {
-      path: '/projects/:id/ai-workflow',
-      redirect: (to) => `/projects/${to.params.id}/workbench/ai-workflow`,
-    },
-    {
       path: '/projects/:id/workbench',
       name: 'project-workbench',
       component: () => import('@/views/WorkbenchView.vue'),
@@ -93,21 +83,6 @@ const router = createRouter({
           component: () => import('@/views/ProjectVarsView.vue'),
         },
         {
-          path: 'environments',
-          name: 'workbench-environments',
-          component: () => import('@/views/ProjectEnvironmentsView.vue'),
-        },
-        {
-          path: 'scenarios',
-          name: 'workbench-scenarios',
-          component: () => import('@/views/ProjectScenariosView.vue'),
-        },
-        {
-          path: 'load-reports',
-          name: 'workbench-load-reports',
-          component: () => import('@/views/LoadReportsView.vue'),
-        },
-        {
           // 资源库：上传一次、多处引用。权限走父路由的 requiresAuth，
           // 写权限由页面 inject('canEditProject') 与后端 require_member_strict 兜
           path: 'assets',
@@ -123,11 +98,6 @@ const router = createRouter({
           path: 'stats',
           name: 'workbench-stats',
           component: () => import('@/views/LogStatsView.vue'),
-        },
-        {
-          path: 'ai-workflow',
-          name: 'workbench-ai-workflow',
-          component: () => import('@/views/AiWorkflowView.vue'),
         },
       ],
     },
@@ -163,13 +133,15 @@ router.beforeEach(async (to) => {
   //    同样能防：admin 一定进得去，非 admin 只是多看一眼再被跳走。
   //    ⚠️ 用户已经点进 /users 才发现的竞态，代价远小于每次刷新都白屏。
   if (to.meta.requiresAdmin) {
+    const isAdmin = (u: { is_super_admin?: boolean; is_admin?: boolean } | null | undefined) =>
+      Boolean(u?.is_super_admin ?? u?.is_admin)
     if (!auth.user && auth.token) {
       void auth.fetchUser().then(() => {
-        if (!auth.user?.is_admin && router.currentRoute.value.meta.requiresAdmin) {
+        if (!isAdmin(auth.user) && router.currentRoute.value.meta.requiresAdmin) {
           void router.replace({ name: 'projects' })
         }
       })
-    } else if (!auth.user?.is_admin) {
+    } else if (!isAdmin(auth.user)) {
       return { name: 'projects' }
     }
   }

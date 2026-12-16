@@ -175,10 +175,10 @@ export function missingAssetName(
  * 回落顺序：第一个活跃任务 → 列表第一条 → null。
  */
 export function resolveCurrentTaskId(
-  previous: number | null,
+  previous: string | null,
   tasks: readonly Pick<V2Task, 'id' | 'status' | 'updated_at'>[],
   truncated = false,
-): number | null {
+): string | null {
   if (previous != null) {
     if (tasks.some((task) => task.id === previous)) return previous
     if (truncated) return previous
@@ -294,7 +294,7 @@ export function sortTasksForSummary<T extends Pick<V2Task, 'id' | 'status' | 'up
 ): T[] {
   return [...tasks].sort((a, b) => {
     if (a.updated_at !== b.updated_at) return a.updated_at < b.updated_at ? 1 : -1
-    return b.id - a.id
+    return b.id.localeCompare(a.id)
   })
 }
 

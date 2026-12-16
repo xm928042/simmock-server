@@ -13,8 +13,9 @@ use crate::error::ServerError;
 use crate::http_app::json_response;
 use crate::routers::examples::ExampleRecord;
 use crate::routers::{
-    deserialize_double_option, escape_like_pattern, is_foreign_key_violation, parse_uuid_param,
-    unique_violation_constraint, validate_max_chars, RequestContext,
+    deserialize_double_option, escape_like_pattern, extract_uuid_prefix_filter,
+    is_foreign_key_violation, parse_uuid_param, push_uuid_filter, unique_violation_constraint,
+    validate_max_chars, RequestContext,
 };
 
 const VALID_PROTOCOLS: &[&str] = &["http", "graphql", "sse", "websocket", "grpc"];
@@ -128,7 +129,7 @@ pub fn validate_protocol(raw: &str) -> Result<String, ServerError> {
     }
 }
 
-fn validate_match_type(raw: &str) -> Result<String, ServerError> {
+pub(crate) fn validate_match_type(raw: &str) -> Result<String, ServerError> {
     let norm = raw.trim().to_ascii_lowercase();
     if VALID_MATCH_TYPES.contains(&norm.as_str()) {
         Ok(norm)
@@ -140,7 +141,7 @@ fn validate_match_type(raw: &str) -> Result<String, ServerError> {
     }
 }
 
-fn validate_method(raw: &str) -> Result<String, ServerError> {
+pub(crate) fn validate_method(raw: &str) -> Result<String, ServerError> {
     let trimmed = raw.trim().to_ascii_uppercase();
     if trimmed.is_empty() {
         return Err(ServerError::validation_failed(
@@ -158,7 +159,22 @@ fn validate_method(raw: &str) -> Result<String, ServerError> {
     Ok(trimmed)
 }
 
-fn validate_api_path(raw: &str) -> Result<String, ServerError> {
+/// Normalizes an API path by ensuring a leading `/` for non-gRPC `exact` and `template` routes.
+#[must_use]
+pub fn normalize_api_path(raw: &str, protocol: &str, match_type: &str) -> String {
+    let trimmed = raw.trim();
+    if protocol != "grpc"
+        && matches!(match_type, "exact" | "template")
+        && !trimmed.is_empty()
+        && !trimmed.starts_with('/')
+    {
+        format!("/{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn validate_api_path(raw: &str, protocol: &str, match_type: &str) -> Result<String, ServerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ServerError::validation_failed(
@@ -172,11 +188,12 @@ fn validate_api_path(raw: &str) -> Result<String, ServerError> {
             "API `path` contains invalid control characters",
         ));
     }
-    validate_max_chars(trimmed, 512, "接口路径 path", "API `path`")?;
-    Ok(trimmed.to_string())
+    let normalized = normalize_api_path(trimmed, protocol, match_type);
+    validate_max_chars(&normalized, 512, "接口路径 path", "API `path`")?;
+    Ok(normalized)
 }
 
-fn validate_api_name(raw: &str) -> Result<String, ServerError> {
+pub(crate) fn validate_api_name(raw: &str) -> Result<String, ServerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ServerError::validation_failed(
@@ -215,7 +232,7 @@ fn validate_optional_json_object(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_api_hash(
+pub(crate) fn compute_api_hash(
     directory_id: Option<Uuid>,
     protocol: &str,
     method: &str,
@@ -248,6 +265,26 @@ fn compute_api_hash(
     simmock_protocol::canonical_sha256(&payload).map_err(|_| ServerError::internal_error())
 }
 
+pub(crate) fn api_audit_snapshot(rec: &ApiRecord) -> Value {
+    json!({
+        "id": rec.id,
+        "project_id": rec.project_id,
+        "directory_id": rec.directory_id,
+        "protocol": rec.protocol,
+        "method": rec.method,
+        "path": rec.path,
+        "match_type": rec.match_type,
+        "priority": rec.priority,
+        "sort_order": rec.sort_order,
+        "name": rec.name,
+        "description": rec.description,
+        "pre_steps": rec.pre_steps,
+        "post_steps": rec.post_steps,
+        "grpc_spec": rec.grpc_spec,
+        "assertions": rec.assertions
+    })
+}
+
 /// `GET /api/projects/{project_ref}/apis` — paginated list with optional `protocol`, `directory_id`, `q` filters.
 pub async fn list_apis(
     ctx: &RequestContext,
@@ -270,11 +307,12 @@ pub async fn list_apis(
         }
         _ => None,
     };
-    let q_filter = ctx
+    let q_raw = ctx
         .query_param("q")
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{}%", escape_like_pattern(&s)));
+        .filter(|s| !s.is_empty());
+    let q_id_filter = q_raw.as_deref().and_then(extract_uuid_prefix_filter);
+    let q_filter = q_raw.map(|s| format!("%{}%", escape_like_pattern(&s)));
 
     let mut count_qb: QueryBuilder<'_, Postgres> =
         QueryBuilder::new("SELECT COUNT(*) FROM simmock_apis WHERE project_id = ");
@@ -292,7 +330,12 @@ pub async fn list_apis(
         count_qb.push_bind(pattern);
         count_qb.push(" ESCAPE '\\' OR name ILIKE ");
         count_qb.push_bind(pattern);
-        count_qb.push(" ESCAPE '\\')");
+        count_qb.push(" ESCAPE '\\'");
+        if let Some(ref uf) = q_id_filter {
+            count_qb.push(" OR");
+            push_uuid_filter(&mut count_qb, "id", uf);
+        }
+        count_qb.push(")");
     }
 
     let total: i64 = count_qb
@@ -324,7 +367,12 @@ pub async fn list_apis(
         list_qb.push_bind(pattern);
         list_qb.push(" ESCAPE '\\' OR name ILIKE ");
         list_qb.push_bind(pattern);
-        list_qb.push(" ESCAPE '\\')");
+        list_qb.push(" ESCAPE '\\'");
+        if let Some(ref uf) = q_id_filter {
+            list_qb.push(" OR");
+            push_uuid_filter(&mut list_qb, "id", uf);
+        }
+        list_qb.push(")");
     }
     list_qb.push(" ORDER BY sort_order ASC, priority DESC, created_at DESC, id ASC LIMIT ");
     list_qb.push_bind(page_size);
@@ -363,11 +411,11 @@ pub async fn create_api(
         None => "http".to_string(),
     };
     let method = validate_method(&body.method)?;
-    let path = validate_api_path(&body.path)?;
     let match_type = match body.match_type.as_deref() {
         Some(raw) => validate_match_type(raw)?,
         None => "exact".to_string(),
     };
+    let path = validate_api_path(&body.path, &protocol, &match_type)?;
     let priority = body.priority.unwrap_or(0);
     let sort_order = body.sort_order.unwrap_or(0);
     let name = validate_api_name(&body.name)?;
@@ -384,6 +432,7 @@ pub async fn create_api(
     let grpc_spec = body.grpc_spec.filter(|v| !v.is_null());
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
 
     if let Some(dir_id) = body.directory_id {
         let dir_exists: Option<Uuid> = sqlx::query_scalar(
@@ -479,12 +528,15 @@ pub async fn create_api(
                 "path": api.path,
                 "name": api.name
             }))
+            .with_snapshot_after(Some(api_audit_snapshot(&api)))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(StatusCode::CREATED, &json!({ "api": api })))
 }
@@ -558,6 +610,7 @@ pub async fn patch_api(
     let body: PatchApiRequest = ctx.parse_json()?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
 
     // Acquire directory share lock BEFORE locking `simmock_apis` FOR UPDATE so lock order
     // matches `delete_directory` (`simmock_directories` -> ON DELETE SET NULL `simmock_apis`).
@@ -598,6 +651,8 @@ pub async fn patch_api(
     .await?
     .ok_or_else(|| ServerError::not_found("接口不存在", "API not found"))?;
 
+    let before_snapshot = api_audit_snapshot(&current);
+
     let next_directory_id = match locked_directory_id {
         Some(Some(did)) => Some(did),
         Some(None) => None,
@@ -612,13 +667,13 @@ pub async fn patch_api(
         Some(raw) => validate_method(raw)?,
         None => current.method.clone(),
     };
-    let next_path = match body.path.as_deref() {
-        Some(raw) => validate_api_path(raw)?,
-        None => current.path.clone(),
-    };
     let next_match_type = match body.match_type.as_deref() {
         Some(raw) => validate_match_type(raw)?,
         None => current.match_type.clone(),
+    };
+    let next_path = match body.path.as_deref() {
+        Some(raw) => validate_api_path(raw, &next_protocol, &next_match_type)?,
+        None => validate_api_path(&current.path, &next_protocol, &next_match_type)?,
     };
     let next_priority = body.priority.unwrap_or(current.priority);
     let next_sort_order = body.sort_order.unwrap_or(current.sort_order);
@@ -752,12 +807,15 @@ pub async fn patch_api(
                 "path": updated.path,
                 "name": updated.name
             }))
+            .with_snapshots(Some(before_snapshot), Some(api_audit_snapshot(&updated)))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(StatusCode::OK, &json!({ "api": updated })))
 }
@@ -775,12 +833,17 @@ pub async fn delete_api(
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
 
-    let deleted = sqlx::query_as::<_, (Uuid, String, String, String)>(
+    let before_api = sqlx::query_as::<_, ApiRecord>(
         r#"
-        DELETE FROM simmock_apis
+        SELECT
+            id, project_id, directory_id, protocol, method, path, match_type,
+            priority, sort_order, name, description, pre_steps, post_steps,
+            grpc_spec, assertions, canonical_hash, created_at, updated_at
+        FROM simmock_apis
         WHERE id = $1 AND project_id = $2
-        RETURNING id, protocol, method, path
+        FOR UPDATE
         "#,
     )
     .bind(api_id)
@@ -789,25 +852,139 @@ pub async fn delete_api(
     .await?
     .ok_or_else(|| ServerError::not_found("接口不存在", "API not found"))?;
 
+    let before_examples = sqlx::query_as::<_, ExampleRecord>(
+        r#"
+        SELECT
+            id, api_id, name, match_headers, match_query, match_body, match_mode,
+            match_path_params, pre_steps, status_code, response_headers, response_body,
+            response_format, asset_refs, response_delay, delay_strategy, delay_min,
+            delay_max, asset_delivery, is_recorded, is_default, sort_order,
+            sse_events, ws_rules, latest_version_no, created_at, updated_at
+        FROM simmock_api_examples
+        WHERE api_id = $1
+        ORDER BY sort_order ASC, created_at ASC
+        "#,
+    )
+    .bind(api_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut before_snapshot = api_audit_snapshot(&before_api);
+    if !before_examples.is_empty() {
+        if let Value::Object(ref mut map) = before_snapshot {
+            map.insert(
+                "examples".to_string(),
+                Value::Array(
+                    before_examples
+                        .iter()
+                        .map(crate::routers::examples::example_audit_snapshot)
+                        .collect(),
+                ),
+            );
+        }
+    }
+
+    let comment_image_oids =
+        crate::storage::collect_comment_image_objects_for_apis(&mut tx, &[api_id]).await?;
+
+    sqlx::query("DELETE FROM simmock_apis WHERE id = $1 AND project_id = $2")
+        .bind(api_id)
+        .bind(project.id)
+        .execute(&mut *tx)
+        .await?;
+
+    let pending_storage_cleanups =
+        crate::storage::reclaim_storage_objects_in_tx(&mut tx, &comment_image_oids).await?;
+
     record_audit_log(
         &mut *tx,
         AuditLogEntry::from_principal(&principal, "api.delete", "api")
             .with_project_id(Some(project.id))
-            .with_target_id(deleted.0.to_string())
+            .with_target_id(before_api.id.to_string())
             .with_detail(json!({
-                "protocol": deleted.1,
-                "method": deleted.2,
-                "path": deleted.3
+                "protocol": before_api.protocol,
+                "method": before_api.method,
+                "path": before_api.path,
+                "name": before_api.name
             }))
+            .with_snapshot_before(Some(before_snapshot))
+            .with_snapshot_encryption(&ctx.state.config.master_key)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
+
+    for (source, storage_key) in pending_storage_cleanups {
+        crate::storage::delete_physical_object_best_effort(
+            &ctx.state,
+            &source,
+            storage_key.as_deref(),
+        )
+        .await;
+    }
 
     Ok(json_response(
         StatusCode::OK,
-        &json!({ "deleted": true, "id": deleted.0 }),
+        &json!({ "deleted": true, "id": before_api.id }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_and_validate_exact_and_template_paths() {
+        assert_eq!(
+            validate_api_path("a", "http", "exact").unwrap(),
+            "/a"
+        );
+        assert_eq!(
+            validate_api_path("/a", "http", "exact").unwrap(),
+            "/a"
+        );
+        assert_eq!(
+            validate_api_path("/", "http", "exact").unwrap(),
+            "/"
+        );
+        assert_eq!(
+            validate_api_path("  foo/bar  ", "http", "exact").unwrap(),
+            "/foo/bar"
+        );
+        assert_eq!(
+            validate_api_path("users/{id}", "http", "template").unwrap(),
+            "/users/{id}"
+        );
+        assert_eq!(
+            validate_api_path("/users/{id}", "http", "template").unwrap(),
+            "/users/{id}"
+        );
+    }
+
+    #[test]
+    fn preserve_contains_regex_and_grpc_paths() {
+        assert_eq!(
+            validate_api_path("users", "http", "contains").unwrap(),
+            "users"
+        );
+        assert_eq!(
+            validate_api_path("^/orders/[0-9]+$", "http", "regex").unwrap(),
+            "^/orders/[0-9]+$"
+        );
+        assert_eq!(
+            validate_api_path("pkg.Svc/Method", "grpc", "exact").unwrap(),
+            "pkg.Svc/Method"
+        );
+    }
+
+    #[test]
+    fn reject_invalid_api_paths() {
+        assert!(validate_api_path("   ", "http", "exact").is_err());
+        assert!(validate_api_path("/a\nb", "http", "exact").is_err());
+        let too_long = "a".repeat(512);
+        assert!(validate_api_path(&too_long, "http", "exact").is_err());
+    }
 }

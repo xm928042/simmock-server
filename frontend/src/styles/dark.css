@@ -75,6 +75,17 @@
   --mp-chip-contains-solid: #1a7f37;
   --mp-chip-regex-solid: #b62324;
   --mp-on-soft-info: #a8c6e6;
+  /* 多协议徽标：与 theme.css 成对唯一真源，白字实心底保持 ≥ 4.5:1 */
+  --mp-chip-proto-http: #c9d1d9;
+  --mp-chip-proto-graphql: #f08ab8;
+  --mp-chip-proto-sse: #5eead4;
+  --mp-chip-proto-ws: #b8a0f0;
+  --mp-chip-proto-grpc: #93c5fd;
+  --mp-chip-proto-http-solid: #484f58;
+  --mp-chip-proto-graphql-solid: #8f1d4e;
+  --mp-chip-proto-sse-solid: #115e59;
+  --mp-chip-proto-ws-solid: #553894;
+  --mp-chip-proto-grpc-solid: #2b4c7e;
 
   /* ============ Element Plus：颜色 ============ */
   --el-color-primary: var(--mp-color-primary);

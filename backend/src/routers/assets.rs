@@ -14,7 +14,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::audit::{record_audit_log, AuditLogEntry};
-use crate::auth::{authorize_project_access, resolve_project, ProjectRole};
+use crate::auth::{authorize_project_access, resolve_project, AuthPrincipal, ProjectRole};
 use crate::error::ServerError;
 use crate::http_app::{json_response, MAX_BLOB_BODY_BYTES, MAX_JSON_BODY_BYTES};
 use crate::routers::{
@@ -86,6 +86,163 @@ struct AssetCanonicalPayload<'a> {
     url: Option<&'a str>,
     delivery: &'a str,
     metadata_json: &'a Value,
+}
+
+struct PersistAssetInput<'a> {
+    project_id: Uuid,
+    asset_key: &'a str,
+    kind: &'a str,
+    name: &'a str,
+    relative_path: &'a str,
+    mime_type: &'a str,
+    filename: &'a str,
+    sha256_hex: &'a str,
+    size_bytes: i64,
+    stored_url: Option<&'a str>,
+    delivery: &'a str,
+    metadata_json: &'a Value,
+    content_bytes: Option<&'a [u8]>,
+}
+
+async fn persist_asset_record(
+    ctx: &RequestContext,
+    principal: &AuthPrincipal,
+    input: PersistAssetInput<'_>,
+) -> Result<AssetRecord, ServerError> {
+    let canonical_payload = AssetCanonicalPayload {
+        asset_key: input.asset_key,
+        kind: input.kind,
+        name: input.name,
+        relative_path: input.relative_path,
+        mime_type: input.mime_type,
+        filename: input.filename,
+        sha256: input.sha256_hex,
+        size_bytes: input.size_bytes,
+        url: input.stored_url,
+        delivery: input.delivery,
+        metadata_json: input.metadata_json,
+    };
+    let canonical_hash = simmock_protocol::canonical_sha256(&canonical_payload)
+        .map_err(|_| ServerError::internal_error())?;
+
+    let creator_id = principal.as_user().map(|u| u.user_id);
+    let backend = ctx.state.settings_snapshot().asset_storage_backend;
+    let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, input.project_id).await?;
+    if input.size_bytes > 0 {
+        enforce_project_asset_quota_conn(&mut *tx, &ctx.state, input.project_id, input.size_bytes)
+            .await?;
+    }
+
+    let (object_id, created_external): (
+        Option<Uuid>,
+        Option<(crate::settings_registry::StorageBackendKind, String)>,
+    ) = if let Some(content_bytes) = input.content_bytes {
+        let (oid, ext) = crate::storage::store_object_tracked(
+            &ctx.state,
+            &mut tx,
+            backend,
+            "asset",
+            input.sha256_hex,
+            input.mime_type,
+            content_bytes,
+            creator_id,
+        )
+        .await?;
+        (Some(oid), ext)
+    } else {
+        (None, None)
+    };
+
+    let insert_res = sqlx::query_as::<_, AssetRecord>(
+        r#"
+        INSERT INTO simmock_assets (
+            project_id, asset_key, kind, name, relative_path, mime_type,
+            filename, sha256, size_bytes, object_id, url, delivery,
+            metadata_json, canonical_hash, created_by
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        RETURNING
+            id, project_id, asset_key, kind, name, relative_path, mime_type,
+            filename, sha256, size_bytes, object_id, url, delivery, metadata_json,
+            canonical_hash, created_by, created_at, updated_at
+        "#,
+    )
+    .bind(input.project_id)
+    .bind(input.asset_key)
+    .bind(input.kind)
+    .bind(input.name)
+    .bind(input.relative_path)
+    .bind(input.mime_type)
+    .bind(input.filename)
+    .bind(input.sha256_hex)
+    .bind(input.size_bytes)
+    .bind(object_id)
+    .bind(input.stored_url)
+    .bind(input.delivery)
+    .bind(input.metadata_json)
+    .bind(&canonical_hash)
+    .bind(creator_id)
+    .fetch_one(&mut *tx)
+    .await;
+
+    let asset = match insert_res {
+        Ok(rec) => rec,
+        Err(err) => {
+            if let Some((ext_backend, ref ext_key)) = created_external {
+                crate::storage::compensate_external_write(&ctx.state, ext_backend, ext_key).await;
+            }
+            if unique_violation_constraint(&err).is_some() {
+                return Err(ServerError::conflict(
+                    "同项目下已存在相同 asset_key 或 name 的资源",
+                    "An asset with this `asset_key` or `name` already exists in the project",
+                ));
+            }
+            if is_foreign_key_violation(&err) {
+                return Err(ServerError::not_found(
+                    "目标项目不存在或已被删除",
+                    "Target project does not exist or was deleted",
+                ));
+            }
+            return Err(ServerError::from(err));
+        }
+    };
+
+    if let Err(err) = record_audit_log(
+        &mut *tx,
+        AuditLogEntry::from_principal(principal, "asset.create", "asset")
+            .with_project_id(Some(input.project_id))
+            .with_target_id(asset.id.to_string())
+            .with_detail(json!({
+                "asset_key": asset.asset_key,
+                "kind": asset.kind,
+                "sha256": asset.sha256,
+                "object_id": asset.object_id
+            }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await
+    {
+        if let Some((ext_backend, ref ext_key)) = created_external {
+            crate::storage::compensate_external_write(&ctx.state, ext_backend, ext_key).await;
+        }
+        return Err(err);
+    }
+
+    if let Err(err) = tx.commit().await {
+        if let Some((ext_backend, ref ext_key)) = created_external {
+            crate::storage::delete_physical_object_best_effort(
+                &ctx.state,
+                ext_backend.as_str(),
+                Some(ext_key),
+            )
+            .await;
+        }
+        return Err(ServerError::from(err));
+    }
+    ctx.state.invalidate_gateway_cache(asset.project_id).await;
+    Ok(asset)
 }
 
 fn validate_asset_kind(raw: &str) -> Result<String, ServerError> {
@@ -211,6 +368,58 @@ fn build_content_disposition(delivery: &str, filename: &str) -> String {
     format!("{delivery}; filename=\"{safe_ascii}\"; filename*=UTF-8''{encoded}")
 }
 
+fn enforce_asset_single_file_limit(ctx: &RequestContext, byte_len: usize) -> Result<(), ServerError> {
+    let snap = ctx.state.settings_snapshot();
+    let max_file_bytes = usize::try_from(snap.asset_max_file_mb.clamp(1, 32).saturating_mul(1_048_576))
+        .unwrap_or(MAX_BLOB_BODY_BYTES)
+        .min(MAX_BLOB_BODY_BYTES);
+    if byte_len > max_file_bytes {
+        return Err(ServerError::payload_too_large(max_file_bytes));
+    }
+    Ok(())
+}
+
+async fn enforce_project_asset_quota_conn<'e, E>(
+    executor: E,
+    state: &crate::state::AppState,
+    project_id: Uuid,
+    additional_bytes: i64,
+) -> Result<(), ServerError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let snap = state.settings_snapshot();
+    let quota_bytes = snap.asset_quota_mb.clamp(1, 10_240).saturating_mul(1_048_576);
+    let used_bytes: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM simmock_assets WHERE project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_one(executor)
+    .await?;
+
+    if used_bytes.saturating_add(additional_bytes) > quota_bytes {
+        return Err(ServerError::validation_failed(
+            format!(
+                "项目资源总大小将超过系统配额上限（已用 {} B，本次 {} B，配额 {} MB）",
+                used_bytes, additional_bytes, snap.asset_quota_mb
+            ),
+            format!(
+                "Project asset quota exceeded (used {} bytes, adding {} bytes, quota {} MB)",
+                used_bytes, additional_bytes, snap.asset_quota_mb
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn enforce_project_asset_quota(
+    ctx: &RequestContext,
+    project_id: Uuid,
+    additional_bytes: i64,
+) -> Result<(), ServerError> {
+    enforce_project_asset_quota_conn(&ctx.state.pool, &ctx.state, project_id, additional_bytes).await
+}
+
 fn is_truthy_query(raw: Option<String>) -> bool {
     raw.as_deref()
         .map(str::trim)
@@ -254,7 +463,28 @@ pub async fn list_assets(
         .fetch_all(&ctx.state.pool)
         .await?;
 
-    Ok(json_response(StatusCode::OK, &json!({ "items": items })))
+    let used_bytes: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM simmock_assets WHERE project_id = $1",
+    )
+    .bind(project.id)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+    let snap = ctx.state.settings_snapshot();
+    let quota_bytes = snap.asset_quota_mb.clamp(1, 10_240).saturating_mul(1_048_576);
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "items": items,
+            "quota": {
+                "used_bytes": used_bytes,
+                "quota_bytes": quota_bytes,
+                "quota_mb": snap.asset_quota_mb,
+                "max_file_mb": snap.asset_max_file_mb,
+                "exceeded": used_bytes > quota_bytes
+            }
+        }),
+    ))
 }
 
 /// `POST /api/projects/{project_ref}/assets` — uploads/registers a content-addressed asset or URL asset.
@@ -306,8 +536,6 @@ pub async fn create_asset(
             "`metadata_json` must be a JSON object",
         ));
     }
-
-    let creator_id = principal.as_user().map(|u| u.user_id);
 
     let (sha256_hex, size_bytes, stored_url, content_bytes_opt): (
         String,
@@ -380,123 +608,153 @@ pub async fn create_asset(
             }
         };
 
+        enforce_asset_single_file_limit(ctx, bytes.len())?;
         if bytes.len() > MAX_JSON_BODY_BYTES {
             return Err(ServerError::payload_too_large(MAX_JSON_BODY_BYTES));
         }
 
         let digest = hex::encode(Sha256::digest(&bytes));
         let len_i64 = i64::try_from(bytes.len()).map_err(|_| ServerError::internal_error())?;
+        enforce_project_asset_quota(ctx, project.id, len_i64).await?;
         (digest, len_i64, None, Some(bytes))
     };
 
-    let canonical_payload = AssetCanonicalPayload {
-        asset_key: &asset_key,
-        kind: &kind,
-        name: &name,
-        relative_path: &relative_path,
-        mime_type: &mime_type,
-        filename: &filename,
-        sha256: &sha256_hex,
-        size_bytes,
-        url: stored_url.as_deref(),
-        delivery: &delivery,
-        metadata_json: &metadata_json,
-    };
-    let canonical_hash = simmock_protocol::canonical_sha256(&canonical_payload)
-        .map_err(|_| ServerError::internal_error())?;
-
-    let mut tx = ctx.state.pool.begin().await?;
-
-    let object_id: Option<Uuid> = if let Some(content_bytes) = content_bytes_opt {
-        let oid: Uuid = sqlx::query_scalar(
-            r#"
-            INSERT INTO simmock_storage_objects (source, content_bytes, mime, size_bytes, sha256, created_by)
-            VALUES ('db', $1, $2, $3, $4, $5)
-            ON CONFLICT (source, sha256) DO UPDATE
-                SET mime = simmock_storage_objects.mime
-            RETURNING id
-            "#,
-        )
-        .bind(&content_bytes)
-        .bind(&mime_type)
-        .bind(size_bytes)
-        .bind(&sha256_hex)
-        .bind(creator_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        Some(oid)
-    } else {
-        None
-    };
-
-    let insert_res = sqlx::query_as::<_, AssetRecord>(
-        r#"
-        INSERT INTO simmock_assets (
-            project_id, asset_key, kind, name, relative_path, mime_type,
-            filename, sha256, size_bytes, object_id, url, delivery,
-            metadata_json, canonical_hash, created_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-        RETURNING
-            id, project_id, asset_key, kind, name, relative_path, mime_type,
-            filename, sha256, size_bytes, object_id, url, delivery, metadata_json,
-            canonical_hash, created_by, created_at, updated_at
-        "#,
-    )
-    .bind(project.id)
-    .bind(&asset_key)
-    .bind(&kind)
-    .bind(&name)
-    .bind(&relative_path)
-    .bind(&mime_type)
-    .bind(&filename)
-    .bind(&sha256_hex)
-    .bind(size_bytes)
-    .bind(object_id)
-    .bind(&stored_url)
-    .bind(&delivery)
-    .bind(&metadata_json)
-    .bind(&canonical_hash)
-    .bind(creator_id)
-    .fetch_one(&mut *tx)
-    .await;
-
-    let asset = match insert_res {
-        Ok(rec) => rec,
-        Err(err) => {
-            if unique_violation_constraint(&err).is_some() {
-                return Err(ServerError::conflict(
-                    "同项目下已存在相同 asset_key 或 name 的资源",
-                    "An asset with this `asset_key` or `name` already exists in the project",
-                ));
-            }
-            if crate::routers::is_foreign_key_violation(&err) {
-                return Err(ServerError::not_found(
-                    "目标项目不存在或已被删除",
-                    "Target project does not exist or was deleted",
-                ));
-            }
-            return Err(ServerError::from(err));
-        }
-    };
-
-    record_audit_log(
-        &mut *tx,
-        AuditLogEntry::from_principal(&principal, "asset.create", "asset")
-            .with_project_id(Some(project.id))
-            .with_target_id(asset.id.to_string())
-            .with_detail(json!({
-                "asset_key": asset.asset_key,
-                "kind": asset.kind,
-                "sha256": asset.sha256,
-                "object_id": asset.object_id
-            }))
-            .with_request_id(Some(ctx.request_id.clone()))
-            .with_client_ip(ctx.client_ip.clone()),
+    let asset = persist_asset_record(
+        ctx,
+        &principal,
+        PersistAssetInput {
+            project_id: project.id,
+            asset_key: &asset_key,
+            kind: &kind,
+            name: &name,
+            relative_path: &relative_path,
+            mime_type: &mime_type,
+            filename: &filename,
+            sha256_hex: &sha256_hex,
+            size_bytes,
+            stored_url: stored_url.as_deref(),
+            delivery: &delivery,
+            metadata_json: &metadata_json,
+            content_bytes: content_bytes_opt.as_deref(),
+        },
     )
     .await?;
 
-    tx.commit().await?;
+    Ok(json_response(
+        StatusCode::CREATED,
+        &json!({ "asset": asset }),
+    ))
+}
+
+fn derive_name_from_filename(filename: &str) -> String {
+    match filename.rsplit_once('.') {
+        Some((stem, _ext)) if !stem.trim().is_empty() => stem.trim().to_string(),
+        _ => filename.to_string(),
+    }
+}
+
+/// `POST /api/projects/{project_ref}/assets/upload` — uploads a raw binary asset up to 32 MiB (`Member+`).
+pub async fn upload_asset(
+    ctx: &RequestContext,
+    project_ref: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
+
+    if ctx.body.len() > MAX_BLOB_BODY_BYTES {
+        return Err(ServerError::payload_too_large(MAX_BLOB_BODY_BYTES));
+    }
+    enforce_asset_single_file_limit(ctx, ctx.body.len())?;
+    let size_precheck = i64::try_from(ctx.body.len()).map_err(|_| ServerError::internal_error())?;
+    enforce_project_asset_quota(ctx, project.id, size_precheck).await?;
+
+    let raw_filename = ctx.query_param("filename").unwrap_or_default();
+    let filename = validate_filename(&raw_filename)?;
+
+    let kind = match ctx.query_param("kind") {
+        Some(raw) if !raw.trim().is_empty() => validate_asset_kind(&raw)?,
+        _ => "mock_attachment".to_string(),
+    };
+    if kind == "url" {
+        return Err(ServerError::validation_failed(
+            "二进制上传接口不支持 url 类型资源",
+            "Binary upload endpoint does not support `url` asset kind",
+        ));
+    }
+
+    let name = match ctx.query_param("name") {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
+        _ => derive_name_from_filename(&filename),
+    };
+    if name.is_empty() {
+        return Err(ServerError::validation_failed(
+            "资源名称不能为空",
+            "Asset name must not be empty",
+        ));
+    }
+    validate_max_chars(&name, 120, "资源名称", "Asset name")?;
+
+    let asset_key = match ctx.query_param("asset_key") {
+        Some(raw) if !raw.trim().is_empty() => validate_asset_key(&raw)?,
+        _ => {
+            let short = &Uuid::new_v4().simple().to_string()[..12];
+            validate_asset_key(&format!("asset_{short}"))?
+        }
+    };
+
+    let relative_path = validate_relative_path(
+        ctx.query_param("relative_path")
+            .as_deref()
+            .unwrap_or(""),
+    )?;
+    let delivery = validate_delivery(
+        ctx.query_param("delivery")
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("attachment"),
+    )?;
+
+    let header_mime = ctx
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("multipart/"));
+    let query_mime = ctx.query_param("mime_type");
+    let raw_mime = query_mime
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(header_mime)
+        .unwrap_or_else(|| default_mime_for_kind(&kind));
+    let mime_type = validate_mime_type(raw_mime)?;
+
+    let sha256_hex = hex::encode(Sha256::digest(&ctx.body));
+    let size_bytes = i64::try_from(ctx.body.len()).map_err(|_| ServerError::internal_error())?;
+    let metadata_json = json!({});
+
+    let asset = persist_asset_record(
+        ctx,
+        &principal,
+        PersistAssetInput {
+            project_id: project.id,
+            asset_key: &asset_key,
+            kind: &kind,
+            name: &name,
+            relative_path: &relative_path,
+            mime_type: &mime_type,
+            filename: &filename,
+            sha256_hex: &sha256_hex,
+            size_bytes,
+            stored_url: None,
+            delivery: &delivery,
+            metadata_json: &metadata_json,
+            content_bytes: Some(ctx.body.as_ref()),
+        },
+    )
+    .await?;
 
     Ok(json_response(
         StatusCode::CREATED,
@@ -540,20 +798,14 @@ pub async fn get_asset(
             ));
         };
 
-        let content_bytes: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT content_bytes FROM simmock_storage_objects WHERE id = $1",
-        )
-        .bind(object_id)
-        .fetch_optional(&ctx.state.pool)
-        .await?
-        .flatten();
-
-        let bytes = content_bytes.ok_or_else(|| {
-            ServerError::not_found(
-                "底层存储对象内容不存在",
-                "Stored object content not found",
-            )
-        })?;
+        let bytes = crate::storage::load_object_bytes_by_id(&ctx.state, object_id)
+            .await?
+            .ok_or_else(|| {
+                ServerError::not_found(
+                    "底层存储对象内容不存在",
+                    "Stored object content not found",
+                )
+            })?;
 
         let mut resp = Response::new(Full::new(Bytes::from(bytes)));
         *resp.status_mut() = StatusCode::OK;
@@ -575,14 +827,7 @@ pub async fn get_asset(
 
     if asset.kind == "proto" && is_truthy_query(ctx.query_param("include_content")) {
         if let Some(object_id) = asset.object_id {
-            let content_bytes: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT content_bytes FROM simmock_storage_objects WHERE id = $1",
-            )
-            .bind(object_id)
-            .fetch_optional(&ctx.state.pool)
-            .await?
-            .flatten();
-            if let Some(bytes) = content_bytes {
+            if let Some(bytes) = crate::storage::load_object_bytes_by_id(&ctx.state, object_id).await? {
                 if let Ok(text) = String::from_utf8(bytes) {
                     return Ok(json_response(
                         StatusCode::OK,
@@ -612,15 +857,22 @@ pub async fn delete_asset(
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
 
     let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
 
-    let deleted = sqlx::query_as::<_, (Uuid, String, String)>(
-        "DELETE FROM simmock_assets WHERE id = $1 AND project_id = $2 RETURNING id, asset_key, name",
+    let deleted = sqlx::query_as::<_, (Uuid, String, String, Option<Uuid>)>(
+        "DELETE FROM simmock_assets WHERE id = $1 AND project_id = $2 RETURNING id, asset_key, name, object_id",
     )
     .bind(asset_id)
     .bind(project.id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ServerError::not_found("资源不存在", "Asset not found"))?;
+
+    let orphan_physical = if let Some(oid) = deleted.3 {
+        crate::storage::delete_unreferenced_storage_object_in_tx(&mut tx, oid).await?
+    } else {
+        None
+    };
 
     record_audit_log(
         &mut *tx,
@@ -637,6 +889,16 @@ pub async fn delete_asset(
     .await?;
 
     tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
+
+    if let Some((source, storage_key)) = orphan_physical {
+        crate::storage::delete_physical_object_best_effort(
+            &ctx.state,
+            &source,
+            storage_key.as_deref(),
+        )
+        .await;
+    }
 
     Ok(json_response(
         StatusCode::OK,
@@ -654,6 +916,8 @@ struct BlobHeadRow {
 
 #[derive(Debug, FromRow)]
 struct BlobGetRow {
+    source: String,
+    storage_key: Option<String>,
     content_bytes: Option<Vec<u8>>,
     mime: String,
     filename: String,
@@ -740,7 +1004,8 @@ pub async fn head_asset_blob(
         SELECT o.size_bytes, o.mime, a.filename, a.delivery
         FROM simmock_assets a
         INNER JOIN simmock_storage_objects o ON o.id = a.object_id
-        WHERE a.project_id = $1 AND a.sha256 = $2 AND o.content_bytes IS NOT NULL
+        WHERE a.project_id = $1 AND a.sha256 = $2
+          AND (o.content_bytes IS NOT NULL OR (o.source IN ('local', 's3') AND o.storage_key IS NOT NULL))
         ORDER BY a.created_at ASC, a.id ASC
         LIMIT 1
         "#,
@@ -780,6 +1045,7 @@ pub async fn put_asset_blob(
     if ctx.body.len() > MAX_BLOB_BODY_BYTES {
         return Err(ServerError::payload_too_large(MAX_BLOB_BODY_BYTES));
     }
+    enforce_asset_single_file_limit(ctx, ctx.body.len())?;
 
     let actual_sha256 = hex::encode(Sha256::digest(&ctx.body));
     if actual_sha256 != sha256 {
@@ -791,76 +1057,96 @@ pub async fn put_asset_blob(
         ));
     }
 
-    let mime_type = match ctx.query_param("mime_type") {
-        Some(raw) if !raw.trim().is_empty() => validate_mime_type(&raw)?,
-        _ => {
-            let db_mime: Option<String> = sqlx::query_scalar(
-                "SELECT mime_type FROM simmock_assets WHERE project_id = $1 AND sha256 = $2 ORDER BY created_at ASC LIMIT 1",
-            )
-            .bind(project.id)
-            .bind(&sha256)
-            .fetch_optional(&ctx.state.pool)
-            .await?;
-            match db_mime {
-                Some(m) if !m.trim().is_empty() => validate_mime_type(&m)?,
-                _ => "application/octet-stream".to_string(),
-            }
-        }
-    };
-
     let size_bytes = i64::try_from(ctx.body.len()).map_err(|_| ServerError::internal_error())?;
-    let creator_id = principal.as_user().map(|u| u.user_id);
 
     let mut tx = ctx.state.pool.begin().await?;
-    let object_id: Uuid = sqlx::query_scalar(
+    let locked_project: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM simmock_projects WHERE id = $1 FOR UPDATE")
+            .bind(project.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if locked_project.is_none() {
+        return Err(ServerError::not_found("目标项目不存在", "Target project not found"));
+    }
+
+    let pending_rows: Vec<(Uuid, i64, String)> = sqlx::query_as(
         r#"
-        INSERT INTO simmock_storage_objects (source, content_bytes, mime, size_bytes, sha256, created_by)
-        VALUES ('db', $1, $2, $3, $4, $5)
-        ON CONFLICT (source, sha256) DO UPDATE
-            SET content_bytes = COALESCE(simmock_storage_objects.content_bytes, EXCLUDED.content_bytes),
-                size_bytes = CASE
-                    WHEN simmock_storage_objects.content_bytes IS NULL THEN EXCLUDED.size_bytes
-                    ELSE simmock_storage_objects.size_bytes
-                END
-        RETURNING id
+        SELECT id, size_bytes, mime_type
+        FROM simmock_assets
+        WHERE project_id = $1 AND sha256 = $2 AND object_id IS NULL
+        ORDER BY created_at ASC
+        FOR UPDATE
         "#,
     )
-    .bind(ctx.body.as_ref())
-    .bind(&mime_type)
-    .bind(size_bytes)
+    .bind(project.id)
     .bind(&sha256)
-    .bind(creator_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|err| {
-        if is_foreign_key_violation(&err) {
-            ServerError::not_found("目标项目或用户不存在", "Target project or user not found")
-        } else {
-            ServerError::from(err)
-        }
-    })?;
+    .fetch_all(&mut *tx)
+    .await?;
 
-    let linked_res = sqlx::query(
+    if pending_rows.is_empty() {
+        return Err(ServerError::conflict(
+            "该项目尚未登记等待该 SHA-256 内容的待上传资源清单，请先推送资源清单再上传二进制内容",
+            "No pending asset manifest referencing this SHA-256 exists in this project; sync manifest before uploading blob",
+        ));
+    }
+
+    let additional_bytes: i64 = pending_rows
+        .iter()
+        .map(|(_, declared, _)| size_bytes.saturating_sub(*declared))
+        .fold(0i64, i64::saturating_add);
+    enforce_project_asset_quota_conn(&mut *tx, &ctx.state, project.id, additional_bytes).await?;
+
+    let mime_type = match ctx.query_param("mime_type") {
+        Some(raw) if !raw.trim().is_empty() => validate_mime_type(&raw)?,
+        _ => match pending_rows.first().map(|(_, _, m)| m.as_str()) {
+            Some(m) if !m.trim().is_empty() => validate_mime_type(m)?,
+            _ => "application/octet-stream".to_string(),
+        },
+    };
+
+    let creator_id = principal.as_user().map(|u| u.user_id);
+    let backend = ctx.state.settings_snapshot().asset_storage_backend;
+
+    let (object_id, created_external) = crate::storage::store_object_tracked(
+        &ctx.state,
+        &mut tx,
+        backend,
+        "asset",
+        &sha256,
+        &mime_type,
+        &ctx.body,
+        creator_id,
+    )
+    .await?;
+
+    let linked_res = match sqlx::query(
         r#"
         UPDATE simmock_assets
-        SET object_id = $1, updated_at = NOW()
-        WHERE project_id = $2 AND sha256 = $3 AND object_id IS NULL
+        SET object_id = $1, size_bytes = $2, updated_at = NOW()
+        WHERE project_id = $3 AND sha256 = $4 AND object_id IS NULL
         "#,
     )
     .bind(object_id)
+    .bind(size_bytes)
     .bind(project.id)
     .bind(&sha256)
     .execute(&mut *tx)
     .await
-    .map_err(|err| {
-        if is_foreign_key_violation(&err) {
-            ServerError::not_found("目标项目不存在", "Target project not found")
-        } else {
-            ServerError::from(err)
+    {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some((ext_backend, ref ext_key)) = created_external {
+                crate::storage::compensate_external_write(&ctx.state, ext_backend, ext_key).await;
+            }
+            return Err(if is_foreign_key_violation(&err) {
+                ServerError::not_found("目标项目不存在", "Target project not found")
+            } else {
+                ServerError::from(err)
+            });
         }
-    })?;
+    };
 
-    record_audit_log(
+    if let Err(err) = record_audit_log(
         &mut *tx,
         AuditLogEntry::from_principal(&principal, "asset.blob_upload", "asset_blob")
             .with_project_id(Some(project.id))
@@ -874,9 +1160,26 @@ pub async fn put_asset_blob(
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
-    .await?;
+    .await
+    {
+        if let Some((ext_backend, ref ext_key)) = created_external {
+            crate::storage::compensate_external_write(&ctx.state, ext_backend, ext_key).await;
+        }
+        return Err(err);
+    }
 
-    tx.commit().await?;
+    if let Err(err) = tx.commit().await {
+        if let Some((ext_backend, ref ext_key)) = created_external {
+            crate::storage::delete_physical_object_best_effort(
+                &ctx.state,
+                ext_backend.as_str(),
+                Some(ext_key),
+            )
+            .await;
+        }
+        return Err(ServerError::from(err));
+    }
+    ctx.state.invalidate_gateway_cache(project.id).await;
 
     Ok(json_response(
         StatusCode::OK,
@@ -903,10 +1206,11 @@ pub async fn get_asset_blob(
 
     let row = sqlx::query_as::<_, BlobGetRow>(
         r#"
-        SELECT o.content_bytes, o.mime, a.filename, a.delivery
+        SELECT o.source, o.storage_key, o.content_bytes, o.mime, a.filename, a.delivery
         FROM simmock_assets a
         INNER JOIN simmock_storage_objects o ON o.id = a.object_id
-        WHERE a.project_id = $1 AND a.sha256 = $2 AND o.content_bytes IS NOT NULL
+        WHERE a.project_id = $1 AND a.sha256 = $2
+          AND (o.content_bytes IS NOT NULL OR (o.source IN ('local', 's3') AND o.storage_key IS NOT NULL))
         ORDER BY a.created_at ASC, a.id ASC
         LIMIT 1
         "#,
@@ -917,9 +1221,14 @@ pub async fn get_asset_blob(
     .await?
     .ok_or_else(|| ServerError::not_found("资源二进制内容不存在", "Asset blob not found"))?;
 
-    let bytes = row
-        .content_bytes
-        .ok_or_else(|| ServerError::not_found("资源二进制内容不存在", "Asset blob not found"))?;
+    let bytes = crate::storage::read_storage_object(
+        &ctx.state,
+        &row.source,
+        row.storage_key.as_deref(),
+        row.content_bytes,
+    )
+    .await?
+    .ok_or_else(|| ServerError::not_found("资源二进制内容不存在", "Asset blob not found"))?;
     let size_usize = bytes.len();
 
     let mut resp = Response::new(Full::new(Bytes::from(bytes)));
