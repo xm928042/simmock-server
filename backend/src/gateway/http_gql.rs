@@ -19,7 +19,7 @@ use crate::state::AppState;
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::proxy::{extract_upstream_proxy_config, handle_upstream_proxy};
 use super::{
-    bilingual_error_json, build_full_response, build_template_context, compute_delay_ms_capped,
+    AiGatewayAttribution, bilingual_error_json, build_full_response, build_template_context, compute_delay_ms_capped,
     elapsed_ms_i32, execute_pre_steps, extract_string_operator_and_value, gateway_error_status,
     json_content_type_headers, looks_like_graphql_payload, match_protocol_table,
     merge_api_scoped_vars, merge_headers, non_empty_owned, render_response_headers_async,
@@ -49,6 +49,7 @@ pub async fn handle_http_or_graphql_request(
     body_bytes: Bytes,
     client_ip: Option<String>,
     started_at: Instant,
+    ai_attribution: Option<&AiGatewayAttribution>,
 ) -> http::Response<BoxBody> {
     let request_text = String::from_utf8_lossy(&body_bytes).into_owned();
     let body_json: Option<Value> = serde_json::from_slice(&body_bytes).ok();
@@ -78,6 +79,7 @@ pub async fn handle_http_or_graphql_request(
                 route_match.path_params,
                 client_ip,
                 started_at,
+                ai_attribution,
             )
             .await;
         }
@@ -114,6 +116,7 @@ pub async fn handle_http_or_graphql_request(
                 &mut vars,
                 client_ip,
                 started_at,
+                ai_attribution,
             )
             .await;
         }
@@ -136,6 +139,7 @@ pub async fn handle_http_or_graphql_request(
                 request_text,
                 client_ip,
                 started_at,
+                ai_attribution,
             )
             .await;
         }
@@ -153,6 +157,8 @@ pub async fn handle_http_or_graphql_request(
     persist_gateway_log(
         &state,
         GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
             project_id: Some(data.project.id),
             api_id: None,
             example_id: None,
@@ -175,7 +181,8 @@ pub async fn handle_http_or_graphql_request(
             client_ip,
             matched_rule: Some("miss".to_string()),
             steps_detail: None,
-        },
+        }
+            .with_ai_attribution(ai_attribution),
         &data.secret_values,
     )
     .await;
@@ -200,6 +207,7 @@ async fn execute_http_stub(
     vars: &mut BTreeMap<String, Value>,
     client_ip: Option<String>,
     started_at: Instant,
+    ai_attribution: Option<&AiGatewayAttribution>,
 ) -> http::Response<BoxBody> {
     let stub = &ex_entry.stub;
     let faker_locale = non_empty_owned(&data.project.faker_locale);
@@ -243,6 +251,8 @@ async fn execute_http_stub(
                 persist_gateway_log(
                     &state,
                     GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
                         project_id: Some(data.project.id),
                         api_id: Some(api_entry.id),
                         example_id: Some(ex_entry.id),
@@ -268,7 +278,8 @@ async fn execute_http_stub(
                         client_ip,
                         matched_rule: Some("stub_error".to_string()),
                         steps_detail: None,
-                    },
+                    }
+            .with_ai_attribution(ai_attribution),
                     &data.secret_values,
                 )
                 .await;
@@ -370,6 +381,8 @@ async fn execute_http_stub(
                     persist_gateway_log(
                         &state,
                         GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
                             project_id: Some(data.project.id),
                             api_id: Some(api_entry.id),
                             example_id: Some(ex_entry.id),
@@ -392,7 +405,8 @@ async fn execute_http_stub(
                             client_ip,
                             matched_rule: Some("stub".to_string()),
                             steps_detail,
-                        },
+                        }
+            .with_ai_attribution(ai_attribution),
                         &data.secret_values,
                     )
                     .await;
@@ -430,6 +444,8 @@ async fn execute_http_stub(
             persist_gateway_log(
                 &state,
                 GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
                     project_id: Some(data.project.id),
                     api_id: Some(api_entry.id),
                     example_id: Some(ex_entry.id),
@@ -455,7 +471,8 @@ async fn execute_http_stub(
                     client_ip,
                     matched_rule: Some("stub_error".to_string()),
                     steps_detail,
-                },
+                }
+            .with_ai_attribution(ai_attribution),
                 &data.secret_values,
             )
             .await;
@@ -490,6 +507,8 @@ async fn execute_http_stub(
     persist_gateway_log(
         &state,
         GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
             project_id: Some(data.project.id),
             api_id: Some(api_entry.id),
             example_id: Some(ex_entry.id),
@@ -512,7 +531,8 @@ async fn execute_http_stub(
             client_ip,
             matched_rule: Some("stub".to_string()),
             steps_detail,
-        },
+        }
+            .with_ai_attribution(ai_attribution),
         &data.secret_values,
     )
     .await;
@@ -562,6 +582,7 @@ async fn handle_graphql(
     path_params: BTreeMap<String, String>,
     client_ip: Option<String>,
     started_at: Instant,
+    ai_attribution: Option<&AiGatewayAttribution>,
 ) -> http::Response<BoxBody> {
     let api_entry = &data.apis[api_index];
     let mut vars = merge_api_scoped_vars(&data, api_entry.id);
@@ -587,6 +608,8 @@ async fn handle_graphql(
         persist_gateway_log(
             &state,
             GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
                 project_id: Some(data.project.id),
                 api_id: Some(api_entry.id),
                 example_id: None,
@@ -609,7 +632,8 @@ async fn handle_graphql(
                 client_ip,
                 matched_rule: Some("miss".to_string()),
                 steps_detail: None,
-            },
+            }
+            .with_ai_attribution(ai_attribution),
             &data.secret_values,
         )
         .await;
@@ -669,6 +693,8 @@ async fn handle_graphql(
                 persist_gateway_log(
                     &state,
                     GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
                         project_id: Some(data.project.id),
                         api_id: Some(api_entry.id),
                         example_id: Some(ex_entry.id),
@@ -694,7 +720,8 @@ async fn handle_graphql(
                         client_ip,
                         matched_rule: Some("stub_error".to_string()),
                         steps_detail: None,
-                    },
+                    }
+            .with_ai_attribution(ai_attribution),
                     &data.secret_values,
                 )
                 .await;
@@ -757,6 +784,8 @@ async fn handle_graphql(
             persist_gateway_log(
                 &state,
                 GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
                     project_id: Some(data.project.id),
                     api_id: Some(api_entry.id),
                     example_id: Some(ex_entry.id),
@@ -782,7 +811,8 @@ async fn handle_graphql(
                     client_ip,
                     matched_rule: Some("stub_error".to_string()),
                     steps_detail,
-                },
+                }
+            .with_ai_attribution(ai_attribution),
                 &data.secret_values,
             )
             .await;
@@ -818,6 +848,8 @@ async fn handle_graphql(
     persist_gateway_log(
         &state,
         GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
             project_id: Some(data.project.id),
             api_id: Some(api_entry.id),
             example_id: Some(ex_entry.id),
@@ -840,7 +872,8 @@ async fn handle_graphql(
             client_ip,
             matched_rule: Some("stub".to_string()),
             steps_detail,
-        },
+        }
+            .with_ai_attribution(ai_attribution),
         &data.secret_values,
     )
     .await;

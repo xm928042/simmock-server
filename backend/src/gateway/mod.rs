@@ -367,6 +367,13 @@ fn extract_grpc_project_code(parts: &Parts) -> Option<String> {
     None
 }
 
+/// Attribution metadata attached to in-process gateway calls initiated by AI workflow steps.
+#[derive(Debug, Clone)]
+pub struct AiGatewayAttribution {
+    pub step_id: Uuid,
+    pub actor: String,
+}
+
 /// Top-level public Mock Gateway entrypoint (no user JWT required).
 pub async fn handle_gateway_request(
     state: AppState,
@@ -376,6 +383,26 @@ pub async fn handle_gateway_request(
     on_upgrade: Option<OnUpgrade>,
     request_id: String,
 ) -> Response<BoxBody> {
+    handle_gateway_request_with_attribution(
+        state, peer_addr, parts, body_bytes, on_upgrade, request_id, None,
+    )
+    .await
+}
+
+/// Top-level Mock Gateway entrypoint with optional internal AI workflow attribution.
+///
+/// External callers must use [`handle_gateway_request`]; attribution is never derived from
+/// untrusted request headers.
+pub async fn handle_gateway_request_with_attribution(
+    state: AppState,
+    peer_addr: Option<SocketAddr>,
+    parts: Parts,
+    body_bytes: Bytes,
+    on_upgrade: Option<OnUpgrade>,
+    request_id: String,
+    ai_attribution: Option<AiGatewayAttribution>,
+) -> Response<BoxBody> {
+    let ai_attribution = ai_attribution.as_ref();
     let started_at = Instant::now();
     let raw_path = parts.uri.path().to_string();
     let raw_query = parts.uri.query().map(str::to_owned);
@@ -421,6 +448,7 @@ pub async fn handle_gateway_request(
             client_ip,
             request_id,
             started_at,
+            ai_attribution,
         )
         .await;
     }
@@ -474,6 +502,7 @@ pub async fn handle_gateway_request(
                     client_ip,
                     request_id,
                     started_at,
+                    ai_attribution,
                 )
                 .await
             }
@@ -504,6 +533,7 @@ pub async fn handle_gateway_request(
             on_upgrade,
             client_ip,
             started_at,
+            ai_attribution,
         )
         .await
     } else if is_sse_accept(&headers_map)
@@ -520,6 +550,7 @@ pub async fn handle_gateway_request(
             body_bytes,
             client_ip,
             started_at,
+            ai_attribution,
         )
         .await
     } else {
@@ -535,6 +566,7 @@ pub async fn handle_gateway_request(
             body_bytes,
             client_ip,
             started_at,
+            ai_attribution,
         )
         .await
     };

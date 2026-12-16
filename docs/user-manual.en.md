@@ -3467,9 +3467,11 @@ Quoted example utterances, menu paths and server-supplied group names are explan
 
 - **Manual Q&A**: ask something like "how do I configure pre-steps" and the answer carries manual anchors — click one to open that section.
 - **Find projects / APIs**: "which projects do I have", "which APIs are in this project" — only what you are allowed to see.
+- **Multi-protocol planning and preview**: AI planning and step preview cover all five protocols: HTTP, GraphQL, SSE, WebSocket and gRPC. API steps can generate `protocol` / `method` / `path` / `grpc_spec`; response-example steps can generate `sse_events` frame sequences and three-part `ws_rules`, and the approval preview shows read-only protocol summaries (SSE frame count, WS rule count, gRPC service / method and `.proto` asset) before backend pre-validation.
 - **Navigation**: say "open the audit log" or "go to settings" and the assistant takes you there instead of handing you a link.
 - **Call-log diagnosis**: aggregate API calls, 5xx / 4xx, unmatched requests, slow requests and recent anomalies across projects;
   the window defaults to the last 24 hours and no project or API selection is required first.
+  Ask by protocol (`http` / `graphql` / `sse` / `websocket` / `grpc`) and counts, rankings and anomaly classification are filtered to that protocol first; protocol and status-code filters can be combined.
   Anomalies include 4xx / 5xx, failed render / pre-step / post-step, and unmatched requests (a successful upstream fallback does not count);
   when the result is too long, rankings and other details are trimmed first and anomaly records last.
   Before any model is configured, log questions still return a factual summary.
@@ -3492,13 +3494,13 @@ Quoted example utterances, menu paths and server-supplied group names are explan
   response failed), so "upstream is slow" and "upstream unreachable" are answered apart. A 401 / 402 / 504
   configured by an API example can only be located by API, example and time — the assistant will not invent a
   business reason.
-  The assistant also groups anomalies by evidence (match failure, execution failure, upstream failure,
-  statuses configured by an example, statuses without a failure rule, unattributed logs, missing log
-  fields, slow requests): each kind lists its count, share, status codes, rules, and first/last
-  occurrence; when a list is trimmed, the answer says only the first few are shown. Rule-based
-  kinds (match failure, execution failure, upstream failure, project state, security reject) also
-  list the top 3 APIs of that kind by count, answering which API concentrates the failures; a
-  trimmed API list says only the first few are shown.
+  The assistant also groups anomalies by evidence (unmatched requests, execution failures,
+  upstream request timeouts, upstream connection failures, statuses configured by an example,
+  statuses without a recorded failure rule, slow requests): each kind lists its count, share,
+  status codes, rules, and first/last occurrence; when a list is trimmed, the answer says only
+  the first few are shown. Every kind except unmatched requests also lists the top 3 APIs of
+  that kind by count, answering which API concentrates the failures; a trimmed API list says
+  only the first few are shown.
   "Status configured by an example" requires example evidence in the log, may be intentional, and is
   never reported as a platform failure. A status with no failure rule and no example evidence is
   reported as "status without a failure rule" and left for investigation — the assistant will not
@@ -3519,13 +3521,13 @@ Nothing is written until you approve it. Every send goes through the multi-stage
 
 - **Live planning progress**: while planning runs, the assistant bubble streams stage updates (inspecting projects and data sources, drafting the outline, verifying mock template syntax, and checking requirement coverage) instead of showing a static spinner.
 - **Two-stage outline confirmation**: complex, cross-domain, batch, or manual-handoff requests first present a "Confirm execution outline" card showing what AI will run automatically, what manual action is needed, and default assumptions. You can add notes and click "Revise outline", or click "Confirm & compile steps" to generate detailed executable steps. While confirming or revising, the card switches to the same blue live-progress pill used when sending a new message (with SSE stage updates and keepalive protection for complex tasks). Simple single-domain requests bypass this card and go straight to step approval.
-- **Manual handoff checkpoints**: when a multi-step request includes an action without an AI write tool (such as configuring a database data source or uploading a local binary file), AI runs the preceding executable steps first and pauses at a manual checkpoint with a direct button to "Project settings → Data Sources" or Asset Library. Click "Done, continue" after completing it so AI detects the new resource and compiles the remaining steps automatically, or click "Skip & continue" to proceed with non-dependent steps.
+- **Manual handoff checkpoints**: when a multi-step request includes an action without an AI write tool (such as configuring a database data source or uploading a `.proto` contract for a gRPC API), AI runs the preceding executable steps first and pauses at a manual checkpoint with a direct button to "Project settings → Data Sources" or Asset Library. After uploading the `.proto` in the Asset Library, click "Done, continue" so AI re-probes the library, binds the new `.proto` asset to `grpc_spec.proto_asset_key` and compiles the remaining steps automatically, or click "Skip & continue" to proceed with non-dependent steps.
 
 - **One focus at a time**: the task card highlights exactly one current focus step; other steps collapse into a read-only summary, so only one step expands its write actions at a time.
 - **Plan first, then approve**: the task card lists the steps, their status and the impact scope. A step in "Awaiting approval" runs only after you press "Approve step";
   while its dependencies are unfinished the button is disabled and the card says "This step can be approved only after its dependencies complete."
   When a task has more than one step, both "Approve step" and "Report a problem" include a dropdown caret to switch between single-step mode (default) and batch mode: "Approve all" sequentially approves and runs non-delete steps and automatically pauses at any irreversible delete step for individual impact review; "Reject all" cancels the entire task card. Single-step tasks do not show the caret.
-- **Try It execution and AI attribution**: the assistant can send in-process "Try It" mock requests (`api.try_send`) after task-card approval, running real matching, pre/post steps and template rendering, and tagging the resulting call log with an "AI" badge and the triggering username (also shown under Source in the log detail drawer). Write operations executed by the AI assistant also display an "AI" badge next to the actor in Audit Logs.
+- **Try It execution and AI attribution**: the assistant can send in-process "Try It" mock requests (`api.try_send`) after task-card approval across all five protocols: HTTP and GraphQL run real matching, pre/post steps and template rendering; SSE collects event frames in a bounded window (at most 50 frames or 10 seconds); WebSocket performs the handshake and collects `on_connect` / `on_message` frames from `ws_rules` (at most 5 seconds or 20 frames); gRPC validates the `.proto` and `grpc_spec` contract and returns a copyable standard `grpcurl -plaintext` command (the browser does not send HTTP/2 binary frames). The resulting call log carries an "AI" badge and the triggering username (also shown under Source in the log detail drawer). Write operations executed by the AI assistant also display an "AI" badge next to the actor in Audit Logs.
 - **Approval carries the grant**: approving automatically registers the step's authorization, except for `per_action` steps (deletions, for example), which must be approved individually every time.
 - **View or edit before approving**: "View or edit" (read-only steps show "View details") opens a read-only list of the fields this step will write, laid out as field sub-headings with indented body text, and multi-line descriptions render as markdown; press "Edit" inside the panel to change them. On a step awaiting approval, edits are submitted together with "Approve step"; blocked / failed steps use "Save changes" first. Changed fields are marked "AI original description, edited".
 - **Follow up on an API you just created**: in the same conversation and project, ask the assistant to update that API or add a response example. If no API is selected from the page or context tray, the assistant uses a completed creation task only when it identifies exactly one API you can still edit. Otherwise, attach the target API to the context tray and send the request again. The step still requires approval.

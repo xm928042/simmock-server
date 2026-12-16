@@ -18,7 +18,7 @@ use crate::state::AppState;
 
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
-    bilingual_error_json, build_full_response, elapsed_ms_i32, extract_non_secret_env_vars,
+    AiGatewayAttribution, bilingual_error_json, build_full_response, elapsed_ms_i32, extract_non_secret_env_vars,
     is_hop_by_hop_header, json_content_type_headers, scrub_bilingual_error, BoxBody,
     GatewayProjectData,
 };
@@ -184,6 +184,7 @@ pub async fn handle_upstream_proxy(
     request_text: String,
     client_ip: Option<String>,
     started_at: Instant,
+    ai_attribution: Option<&AiGatewayAttribution>,
 ) -> Response<BoxBody> {
     let base_url = match resolve_proxy_base_url(&data, &proxy_cfg) {
         Ok(u) => u,
@@ -199,6 +200,7 @@ pub async fn handle_upstream_proxy(
                 &err,
                 client_ip,
                 started_at,
+                ai_attribution,
             )
             .await;
         }
@@ -218,6 +220,7 @@ pub async fn handle_upstream_proxy(
                 &err,
                 client_ip,
                 started_at,
+                ai_attribution,
             )
             .await;
         }
@@ -247,6 +250,7 @@ pub async fn handle_upstream_proxy(
             &hop_err,
             client_ip,
             started_at,
+            ai_attribution,
         )
         .await;
     }
@@ -295,6 +299,7 @@ pub async fn handle_upstream_proxy(
                 &mapped,
                 client_ip,
                 started_at,
+                ai_attribution,
             )
             .await;
         }
@@ -353,6 +358,8 @@ pub async fn handle_upstream_proxy(
     persist_gateway_log(
         &state,
         GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
             project_id: Some(data.project.id),
             api_id,
             example_id,
@@ -378,7 +385,8 @@ pub async fn handle_upstream_proxy(
             client_ip,
             matched_rule: Some(matched_rule.to_string()),
             steps_detail: None,
-        },
+        }
+            .with_ai_attribution(ai_attribution),
         &data.secret_values,
     )
     .await;
@@ -566,6 +574,7 @@ async fn finish_proxy_error(
     err: &BilingualError,
     client_ip: Option<String>,
     started_at: Instant,
+    ai_attribution: Option<&AiGatewayAttribution>,
 ) -> Response<BoxBody> {
     let safe_err = scrub_bilingual_error(err.clone(), &data.secret_values);
     let resp_body = scrub_text_with_secret_values(
@@ -578,6 +587,8 @@ async fn finish_proxy_error(
     persist_gateway_log(
         state,
         GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
             project_id: Some(data.project.id),
             api_id: None,
             example_id: None,
@@ -600,7 +611,8 @@ async fn finish_proxy_error(
             client_ip,
             matched_rule: Some("proxy_error".to_string()),
             steps_detail: None,
-        },
+        }
+            .with_ai_attribution(ai_attribution),
         &data.secret_values,
     )
     .await;

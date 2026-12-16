@@ -2,7 +2,7 @@
 
 > **功能标识**：`ai-assistant-orchestration-and-multiproto`  
 > **创建日期**：`2026-12-16`  
-> **状态**：`待评审`  
+> **状态**：`已锁版`  
 > **涉及仓库**：`simmock-server`（复用上游 `simmock-core` 既有契约与校验能力，零修改）  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)
 

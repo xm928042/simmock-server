@@ -27,7 +27,7 @@ use crate::state::AppState;
 
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
-    bilingual_error_json, build_full_response, build_template_context, elapsed_ms_i32,
+    AiGatewayAttribution, bilingual_error_json, build_full_response, build_template_context, elapsed_ms_i32,
     execute_pre_steps, extract_string_operator_and_value, gateway_error_status,
     json_content_type_headers, match_protocol_table, merge_api_scoped_vars, merge_headers,
     non_empty_owned, render_text_async, scrub_bilingual_error, scrub_headers_map, BoxBody,
@@ -49,6 +49,7 @@ pub async fn handle_ws_request(
     on_upgrade: Option<OnUpgrade>,
     client_ip: Option<String>,
     started_at: Instant,
+    ai_attribution: Option<&AiGatewayAttribution>,
 ) -> Response<BoxBody> {
     let Some((effective_path, route_match)) =
         match_protocol_table(&data.ws_table, &method, stripped_path.as_deref())
@@ -62,6 +63,8 @@ pub async fn handle_ws_request(
         persist_gateway_log(
             &state,
             GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
                 project_id: Some(data.project.id),
                 api_id: None,
                 example_id: None,
@@ -84,7 +87,8 @@ pub async fn handle_ws_request(
                 client_ip,
                 matched_rule: Some("miss".to_string()),
                 steps_detail: None,
-            },
+            }
+            .with_ai_attribution(ai_attribution),
             &data.secret_values,
         )
         .await;
@@ -119,6 +123,8 @@ pub async fn handle_ws_request(
         persist_gateway_log(
             &state,
             GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
                 project_id: Some(data.project.id),
                 api_id: Some(api_entry.id),
                 example_id: None,
@@ -141,7 +147,8 @@ pub async fn handle_ws_request(
                 client_ip,
                 matched_rule: Some("miss".to_string()),
                 steps_detail: None,
-            },
+            }
+            .with_ai_attribution(ai_attribution),
             &data.secret_values,
         )
         .await;
@@ -209,6 +216,8 @@ pub async fn handle_ws_request(
                 persist_gateway_log(
                     &state,
                     GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
                         project_id: Some(data.project.id),
                         api_id: Some(api_entry.id),
                         example_id: Some(ex_entry.id),
@@ -234,7 +243,8 @@ pub async fn handle_ws_request(
                         client_ip,
                         matched_rule: Some("stub_error".to_string()),
                         steps_detail: None,
-                    },
+                    }
+            .with_ai_attribution(ai_attribution),
                     &data.secret_values,
                 )
                 .await;
@@ -411,6 +421,8 @@ pub async fn handle_ws_request(
     persist_gateway_log(
         &state,
         GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
             project_id: Some(data.project.id),
             api_id: Some(api_entry.id),
             example_id: Some(ex_entry.id),
@@ -433,7 +445,8 @@ pub async fn handle_ws_request(
             client_ip,
             matched_rule: Some("stub".to_string()),
             steps_detail,
-        },
+        }
+            .with_ai_attribution(ai_attribution),
         &data.secret_values,
     )
     .await;

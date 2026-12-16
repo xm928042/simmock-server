@@ -1,5 +1,13 @@
 pub mod actions;
+pub mod compiler;
+pub mod forms;
+pub mod log_analyzer;
+pub mod manual_rag;
+pub mod planner;
+pub mod probe;
 pub mod provider;
+pub mod stream;
+pub mod try_send;
 pub mod workflow;
 
 use std::collections::BTreeSet;

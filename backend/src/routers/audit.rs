@@ -115,6 +115,8 @@ struct AuditLogResponseItem {
     has_snapshots: bool,
     resource_name: Option<String>,
     can_restore: bool,
+    ai_step_id: Option<String>,
+    ai_actor: Option<String>,
 }
 
 fn extract_audit_resource_name(
@@ -168,6 +170,14 @@ impl AuditLogRow {
         let actor_label = crypto::scrub_secrets(&self.actor_label);
         let target_id = self.target_id.map(|s| crypto::scrub_secrets(&s));
         let detail = crypto::scrub_json_secrets(&self.detail);
+        let ai_step_id = detail
+            .get("ai_step_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let ai_actor = detail
+            .get("ai_actor")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let snapshot_before = self.snapshot_before.as_ref().map(crypto::scrub_json_secrets);
         let snapshot_after = self.snapshot_after.as_ref().map(crypto::scrub_json_secrets);
         let has_snapshots = snapshot_before.is_some() || snapshot_after.is_some();
@@ -204,6 +214,8 @@ impl AuditLogRow {
             has_snapshots,
             resource_name,
             can_restore,
+            ai_step_id,
+            ai_actor,
         }
     }
 }
@@ -213,6 +225,14 @@ impl AuditLogSummaryRow {
         let actor_label = crypto::scrub_secrets(&self.actor_label);
         let target_id = self.target_id.map(|s| crypto::scrub_secrets(&s));
         let detail = crypto::scrub_json_secrets(&self.detail);
+        let ai_step_id = detail
+            .get("ai_step_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let ai_actor = detail
+            .get("ai_actor")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let resource_name = self
             .resource_name
             .map(|s| crypto::scrub_secrets(&s))
@@ -236,6 +256,8 @@ impl AuditLogSummaryRow {
             has_snapshots: self.has_snapshots,
             resource_name,
             can_restore: self.can_restore,
+            ai_step_id,
+            ai_actor,
         }
     }
 }

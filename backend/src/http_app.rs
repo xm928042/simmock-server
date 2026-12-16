@@ -17,6 +17,7 @@ use serde_json::Value;
 use tower::Service;
 use uuid::Uuid;
 
+use crate::ai::stream::collect_box_body_to_full;
 use crate::ai::MAX_AI_IMAGE_BYTES;
 use crate::error::ServerError;
 use crate::gateway::{self, BoxBody};
@@ -249,6 +250,86 @@ fn max_body_bytes_for_request(method: &Method, raw_path: &str) -> usize {
     MAX_JSON_BODY_BYTES
 }
 
+enum AiStreamRoute {
+    Assistant,
+    WorkflowPlan,
+    OutlineConfirm(String),
+    OutlineRevise(String),
+}
+
+fn match_ai_stream_route(method: &Method, raw_path: &str) -> Option<AiStreamRoute> {
+    if *method != Method::POST {
+        return None;
+    }
+    let segments = decode_path_segments(raw_path).ok()?;
+    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["api", "ai", "assistant", "stream"] => Some(AiStreamRoute::Assistant),
+        ["api", "ai", "workflows", "plan", "stream"] => Some(AiStreamRoute::WorkflowPlan),
+        ["api", "ai", "workflows", "tasks", task_id, "outline", "confirm", "stream"] => {
+            Some(AiStreamRoute::OutlineConfirm((*task_id).to_string()))
+        }
+        ["api", "ai", "workflows", "tasks", task_id, "outline", "revise", "stream"] => {
+            Some(AiStreamRoute::OutlineRevise((*task_id).to_string()))
+        }
+        _ => None,
+    }
+}
+
+async fn dispatch_ai_stream_route(
+    state: AppState,
+    peer_addr: Option<SocketAddr>,
+    parts: http::request::Parts,
+    body_bytes: Bytes,
+    request_id: String,
+    route: AiStreamRoute,
+) -> Response<BoxBody> {
+    let client_ip = extract_client_ip(&parts.headers, peer_addr, &state.config.trusted_proxies);
+    let query_raw = parts.uri.query().unwrap_or_default().to_string();
+    let ctx = RequestContext {
+        state,
+        request_id: request_id.clone(),
+        client_ip,
+        headers: parts.headers,
+        query_raw,
+        body: body_bytes,
+    };
+    let result: Result<Response<BoxBody>, ServerError> = match route {
+        AiStreamRoute::Assistant => ai_assistant::stream_assistant_chat_box(&ctx).await,
+        AiStreamRoute::WorkflowPlan => ai_workflows::plan_workflow_stream_box(&ctx).await,
+        AiStreamRoute::OutlineConfirm(task_id) => {
+            ai_workflows::confirm_outline_stream_box(&ctx, &task_id).await
+        }
+        AiStreamRoute::OutlineRevise(task_id) => {
+            ai_workflows::revise_outline_stream_box(&ctx, &task_id).await
+        }
+    };
+    let mut resp = match result {
+        Ok(resp) => resp,
+        Err(err) => error_response_with_request_id(err, &request_id).map(|body| body.boxed()),
+    };
+    gateway::attach_request_id_box(&mut resp, &request_id);
+    resp
+}
+
+fn log_http_completed(
+    method: &Method,
+    raw_path: &str,
+    status: StatusCode,
+    request_id: &str,
+    started_at: Instant,
+) {
+    let latency_ms = started_at.elapsed().as_millis();
+    tracing::info!(
+        method = %method,
+        path = %raw_path,
+        status = status.as_u16(),
+        request_id = %request_id,
+        latency_ms = %latency_ms,
+        "HTTP request completed"
+    );
+}
+
 async fn precheck_jwt_upload(
     state: &AppState,
     headers: &HeaderMap,
@@ -358,8 +439,7 @@ impl SimMockHttpService {
     ) -> Response<Full<Bytes>> {
         let started_at = Instant::now();
         let request_id = resolve_request_id(&parts.headers);
-        let client_ip = extract_client_ip(&parts.headers, peer_addr, &state.config.trusted_proxies);
-        let method = parts.method;
+        let method = parts.method.clone();
         let raw_path = parts.uri.path().to_string();
         let query_raw = parts.uri.query().unwrap_or_default().to_string();
         let max_body_bytes = max_body_bytes_for_request(&method, &raw_path);
@@ -371,48 +451,54 @@ impl SimMockHttpService {
             );
         }
 
-        let ctx = RequestContext {
-            state,
-            request_id: request_id.clone(),
-            client_ip,
-            headers: parts.headers,
-            query_raw,
-            body: body_bytes,
-        };
-
-        let timeout_secs = if raw_path.starts_with("/api/ai/") {
-            200
+        let mut resp = if let Some(route) = match_ai_stream_route(&method, &raw_path) {
+            let box_resp = dispatch_ai_stream_route(
+                state,
+                peer_addr,
+                parts,
+                body_bytes,
+                request_id.clone(),
+                route,
+            )
+            .await;
+            collect_box_body_to_full(box_resp).await
         } else {
-            60
-        };
-        let mut resp = match tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            route_request(&ctx, &method, &raw_path),
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(_) => error_response_with_request_id(
-                ServerError::new(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "server.request_timeout",
-                    format!("请求处理超时（超过 {timeout_secs} 秒）"),
-                    format!("Request processing timed out after {timeout_secs}s"),
+            let client_ip =
+                extract_client_ip(&parts.headers, peer_addr, &state.config.trusted_proxies);
+            let ctx = RequestContext {
+                state,
+                request_id: request_id.clone(),
+                client_ip,
+                headers: parts.headers,
+                query_raw,
+                body: body_bytes,
+            };
+
+            let timeout_secs = if raw_path.starts_with("/api/ai/") {
+                200
+            } else {
+                60
+            };
+            match tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                route_request(&ctx, &method, &raw_path),
+            )
+            .await
+            {
+                Ok(resp) => resp,
+                Err(_) => error_response_with_request_id(
+                    ServerError::new(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "server.request_timeout",
+                        format!("请求处理超时（超过 {timeout_secs} 秒）"),
+                        format!("Request processing timed out after {timeout_secs}s"),
+                    ),
+                    &request_id,
                 ),
-                &request_id,
-            ),
+            }
         };
         attach_request_id_header(&mut resp, &request_id);
-
-        let latency_ms = started_at.elapsed().as_millis();
-        tracing::info!(
-            method = %method,
-            path = %raw_path,
-            status = resp.status().as_u16(),
-            request_id = %request_id,
-            latency_ms = %latency_ms,
-            "HTTP request completed"
-        );
+        log_http_completed(&method, &raw_path, resp.status(), &request_id, started_at);
         resp
     }
 }
@@ -509,6 +595,7 @@ pub async fn handle_incoming_request(
     peer_addr: Option<SocketAddr>,
     req: Request<Incoming>,
 ) -> Result<Response<BoxBody>, Infallible> {
+    let started_at = Instant::now();
     let request_id = resolve_request_id(req.headers());
     let max_body_bytes = max_body_bytes_for_request(req.method(), req.uri().path());
 
@@ -598,6 +685,22 @@ pub async fn handle_incoming_request(
             request_id,
         )
         .await);
+    }
+
+    if let Some(route) = match_ai_stream_route(&parts.method, parts.uri.path()) {
+        let method = parts.method.clone();
+        let raw_path = parts.uri.path().to_string();
+        let resp = dispatch_ai_stream_route(
+            state,
+            peer_addr,
+            parts,
+            body_bytes,
+            request_id.clone(),
+            route,
+        )
+        .await;
+        log_http_completed(&method, &raw_path, resp.status(), &request_id, started_at);
+        return Ok(resp);
     }
 
     Ok(SimMockHttpService::dispatch_parts(state, peer_addr, parts, body_bytes)
@@ -1292,6 +1395,20 @@ async fn route_request(
             Method::POST => ai_workflows::run_workflow_step(ctx, task_id).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
+        ["api", "ai", "workflows", "tasks", task_id, "checkpoints", step_key, "continue"] => {
+            match *method {
+                Method::POST => {
+                    ai_workflows::continue_workflow_checkpoint(ctx, task_id, step_key).await
+                }
+                _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+            }
+        }
+        ["api", "ai", "workflows", "tasks", task_id, "checkpoints", step_key, "skip"] => {
+            match *method {
+                Method::POST => ai_workflows::skip_workflow_checkpoint(ctx, task_id, step_key).await,
+                _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+            }
+        }
         ["api", "ai", "workflows", "tasks", task_id, "reconcile"] => match *method {
             Method::POST => ai_workflows::reconcile_workflow_task(ctx, task_id).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),

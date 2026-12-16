@@ -20,7 +20,7 @@ use crate::state::AppState;
 
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
-    attach_request_id_box, build_template_context, compute_delay_ms_capped, elapsed_ms_i32,
+    AiGatewayAttribution, attach_request_id_box, build_template_context, compute_delay_ms_capped, elapsed_ms_i32,
     execute_pre_steps, get_or_compile_proto_registry, gateway_error_status,
     grpc_api_normalized_path, merge_api_scoped_vars, merge_headers, non_empty_owned,
     render_json_value_async, render_response_headers_async, scrub_bilingual_error,
@@ -42,6 +42,7 @@ pub async fn handle_grpc_request(
     client_ip: Option<String>,
     request_id: String,
     started_at: Instant,
+    ai_attribution: Option<&AiGatewayAttribution>,
 ) -> Response<BoxBody> {
     let raw_frames = match decode_grpc_frames(&body_bytes) {
         Ok(frames) => frames,
@@ -61,6 +62,7 @@ pub async fn handle_grpc_request(
                 client_ip,
                 &request_id,
                 started_at,
+                ai_attribution,
             )
             .await;
         }
@@ -92,6 +94,7 @@ pub async fn handle_grpc_request(
             client_ip,
             &request_id,
             started_at,
+            ai_attribution,
         )
         .await;
     };
@@ -114,6 +117,7 @@ pub async fn handle_grpc_request(
                 client_ip,
                 &request_id,
                 started_at,
+                ai_attribution,
             )
             .await;
         }
@@ -133,6 +137,7 @@ pub async fn handle_grpc_request(
                 client_ip,
                 &request_id,
                 started_at,
+                ai_attribution,
             )
             .await;
         }
@@ -156,6 +161,7 @@ pub async fn handle_grpc_request(
                 client_ip,
                 &request_id,
                 started_at,
+                ai_attribution,
             )
             .await;
         }
@@ -183,6 +189,7 @@ pub async fn handle_grpc_request(
                     client_ip,
                     &request_id,
                     started_at,
+                    ai_attribution,
                 )
                 .await;
             }
@@ -234,6 +241,7 @@ pub async fn handle_grpc_request(
             client_ip,
             &request_id,
             started_at,
+            ai_attribution,
         )
         .await;
     };
@@ -289,6 +297,7 @@ pub async fn handle_grpc_request(
                     client_ip,
                     &request_id,
                     started_at,
+                    ai_attribution,
                 )
                 .await;
             }
@@ -379,6 +388,7 @@ pub async fn handle_grpc_request(
                     client_ip,
                     &request_id,
                     started_at,
+                    ai_attribution,
                 )
                 .await;
             }
@@ -407,6 +417,7 @@ pub async fn handle_grpc_request(
                         client_ip,
                         &request_id,
                         started_at,
+                        ai_attribution,
                     )
                     .await;
                 }
@@ -422,6 +433,8 @@ pub async fn handle_grpc_request(
     persist_gateway_log(
         &state,
         GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
             project_id: Some(data.project.id),
             api_id: Some(api_entry.id),
             example_id: Some(ex_entry.id),
@@ -447,7 +460,8 @@ pub async fn handle_grpc_request(
             client_ip,
             matched_rule: Some("stub".to_string()),
             steps_detail,
-        },
+        }
+            .with_ai_attribution(ai_attribution),
         &data.secret_values,
     )
     .await;
@@ -493,7 +507,7 @@ fn build_grpc_template_ctx(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn render_grpc_response_messages(
+pub(crate) async fn render_grpc_response_messages(
     stub: &ExampleStub,
     call_type: GrpcCallType,
     method: &str,
@@ -598,7 +612,7 @@ async fn render_grpc_response_messages(
     }
 }
 
-fn select_grpc_stub<'a>(
+pub(crate) fn select_grpc_stub<'a>(
     api: &'a GatewayApiEntry,
     grpc_req: &GrpcRequest,
     call_type: GrpcCallType,
@@ -699,6 +713,7 @@ async fn finish_grpc_error(
     client_ip: Option<String>,
     request_id: &str,
     started_at: Instant,
+    ai_attribution: Option<&AiGatewayAttribution>,
 ) -> Response<BoxBody> {
     let mut resp_headers = BTreeMap::new();
     resp_headers.insert("content-type".to_owned(), "application/grpc".to_owned());
@@ -714,6 +729,8 @@ async fn finish_grpc_error(
     persist_gateway_log(
         state,
         GatewayLogEntry {
+            ai_step_id: None,
+            ai_actor: None,
             project_id: Some(data.project.id),
             api_id,
             example_id,
@@ -739,7 +756,8 @@ async fn finish_grpc_error(
             client_ip,
             matched_rule: Some("miss".to_string()),
             steps_detail: None,
-        },
+        }
+            .with_ai_attribution(ai_attribution),
         &data.secret_values,
     )
     .await;

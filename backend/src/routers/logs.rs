@@ -36,6 +36,8 @@ struct RequestLogSummary {
     total_ms: Option<i32>,
     client_ip: Option<String>,
     matched_rule: Option<String>,
+    ai_step_id: Option<Uuid>,
+    ai_actor: Option<String>,
     created_at: DateTime<Utc>,
 }
 
@@ -243,7 +245,7 @@ pub async fn list_logs(
         SELECT
             id, project_id, api_id, example_id, protocol, api_name, example_name,
             request_method, request_path, response_status, latency_ms, delay_ms,
-            total_ms, client_ip, matched_rule, created_at
+            total_ms, client_ip, matched_rule, ai_step_id, ai_actor, created_at
         FROM simmock_request_logs
         WHERE project_id = 
         "#,

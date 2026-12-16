@@ -17,8 +17,16 @@ use simmock_server::routers::logs::cleanup_all_expired_logs;
 use simmock_server::state::AppState;
 use simmock_server::storage::cleanup_orphan_local_objects;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 8 MiB worker stacks keep debug builds safe for deep in-process gateway + template try_send futures.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
 
     let cfg = ServerConfig::from_env()?;

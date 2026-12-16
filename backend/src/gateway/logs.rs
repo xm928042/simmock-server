@@ -34,6 +34,20 @@ pub struct GatewayLogEntry {
     pub client_ip: Option<String>,
     pub matched_rule: Option<String>,
     pub steps_detail: Option<Value>,
+    pub ai_step_id: Option<Uuid>,
+    pub ai_actor: Option<String>,
+}
+
+impl GatewayLogEntry {
+    /// Attaches workflow AI attribution (`ai_step_id` / `ai_actor`) when a log originates from AI execution.
+    #[must_use]
+    pub fn with_ai_attribution(mut self, attr: Option<&super::AiGatewayAttribution>) -> Self {
+        if let Some(attr) = attr {
+            self.ai_step_id = Some(attr.step_id);
+            self.ai_actor = Some(attr.actor.clone());
+        }
+        self
+    }
 }
 
 fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
@@ -140,6 +154,7 @@ pub async fn persist_gateway_log(
         scrub_json_with_secret_values(&mut v, secret_values);
         v
     });
+    let ai_actor_safe = truncate_opt_chars(entry.ai_actor.as_deref(), 64);
 
     let res = sqlx::query(
         r#"
@@ -147,15 +162,15 @@ pub async fn persist_gateway_log(
             project_id, api_id, example_id, protocol, api_name, example_name,
             request_method, request_path, request_headers, request_query, request_body,
             response_status, response_headers, response_body, response_body_raw,
-            match_diagnostics, latency_ms, delay_ms, total_ms, client_ip,
-            matched_rule, steps_detail, created_at
+            match_diagnostics, ai_step_id, ai_actor, latency_ms, delay_ms, total_ms,
+            client_ip, matched_rule, steps_detail, created_at
         )
         VALUES (
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9, $10, $11,
             $12, $13, $14, $15,
-            $16, $17, $18, $19, $20,
-            $21, $22, $23
+            $16, $17, $18, $19, $20, $21,
+            $22, $23, $24, $25
         )
         "#,
     )
@@ -175,6 +190,8 @@ pub async fn persist_gateway_log(
     .bind(&resp_body_scrubbed)
     .bind(&resp_body_raw_scrubbed)
     .bind(&diag_scrubbed)
+    .bind(entry.ai_step_id)
+    .bind(&ai_actor_safe)
     .bind(entry.latency_ms)
     .bind(entry.delay_ms)
     .bind(entry.total_ms)
