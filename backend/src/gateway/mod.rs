@@ -2,6 +2,7 @@ pub mod grpc;
 pub mod http_gql;
 pub mod logs;
 pub mod proxy;
+pub mod reflection;
 pub mod sse;
 pub mod ws;
 
@@ -241,7 +242,16 @@ pub fn is_grpc_headers(headers: &HeaderMap) -> bool {
     headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/grpc"))
+        .is_some_and(|ct| {
+            let lower = ct.trim().to_ascii_lowercase();
+            lower
+                .strip_prefix("application/grpc")
+                .is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.starts_with(';')
+                        || rest.starts_with('+')
+                })
+        })
 }
 
 #[must_use]
@@ -333,8 +343,17 @@ fn parse_mock_path(raw_path: &str) -> Result<(String, String), ServerError> {
 }
 
 fn extract_grpc_project_code(parts: &Parts) -> Option<String> {
-    if let Some(raw) = parts
-        .headers
+    extract_grpc_project_code_from_headers_uri(&parts.headers, &parts.uri)
+}
+
+/// Resolves the gRPC project code from `x-simmock-project` metadata or the
+/// `<project_code>.grpc.<domain>` authority/Host form.
+#[must_use]
+pub(crate) fn extract_grpc_project_code_from_headers_uri(
+    headers: &HeaderMap,
+    uri: &http::Uri,
+) -> Option<String> {
+    if let Some(raw) = headers
         .get(&X_SIMMOCK_PROJECT_HEADER)
         .and_then(|v| v.to_str().ok())
     {
@@ -344,11 +363,10 @@ fn extract_grpc_project_code(parts: &Parts) -> Option<String> {
         }
     }
 
-    let authority_str = parts
-        .uri
+    let authority_str = uri
         .authority()
         .map(|a| a.as_str())
-        .or_else(|| parts.headers.get(HOST).and_then(|v| v.to_str().ok()));
+        .or_else(|| headers.get(HOST).and_then(|v| v.to_str().ok()));
 
     if let Some(raw_host) = authority_str {
         let trimmed = raw_host.trim();
@@ -2053,16 +2071,29 @@ pub fn merge_api_scoped_vars(
 }
 
 #[must_use]
-pub fn looks_like_graphql_payload(method: &str, body_json: Option<&Value>) -> bool {
+pub fn looks_like_graphql_payload(
+    method: &str,
+    body_json: Option<&Value>,
+    query: &BTreeMap<String, String>,
+) -> bool {
+    let query_has_gql = ["query", "operationName", "operation_name"]
+        .iter()
+        .any(|key| query.get(*key).is_some_and(|v| !v.trim().is_empty()));
+    if method.eq_ignore_ascii_case("GET") {
+        return query_has_gql;
+    }
     if !method.eq_ignore_ascii_case("POST") {
         return false;
     }
-    let Some(Value::Object(obj)) = body_json else {
-        return false;
-    };
-    obj.contains_key("query")
-        || obj.contains_key("operationName")
-        || obj.contains_key("operation_name")
+    if let Some(Value::Object(obj)) = body_json {
+        if obj.contains_key("query")
+            || obj.contains_key("operationName")
+            || obj.contains_key("operation_name")
+        {
+            return true;
+        }
+    }
+    query_has_gql
 }
 
 #[must_use]
@@ -2267,5 +2298,20 @@ mod tests {
                 "ip": "203.0.113.9"
             })
         );
+    }
+
+    #[test]
+    fn is_grpc_headers_rejects_grpc_web_and_accepts_standard_variants() {
+        let mut h = HeaderMap::new();
+        h.insert(CONTENT_TYPE, "application/grpc".parse().unwrap());
+        assert!(is_grpc_headers(&h));
+        h.insert(CONTENT_TYPE, "application/grpc+proto".parse().unwrap());
+        assert!(is_grpc_headers(&h));
+        h.insert(CONTENT_TYPE, "application/grpc; charset=utf-8".parse().unwrap());
+        assert!(is_grpc_headers(&h));
+        h.insert(CONTENT_TYPE, "application/grpc-web".parse().unwrap());
+        assert!(!is_grpc_headers(&h));
+        h.insert(CONTENT_TYPE, "application/grpc-web-text".parse().unwrap());
+        assert!(!is_grpc_headers(&h));
     }
 }

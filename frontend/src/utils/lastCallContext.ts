@@ -156,7 +156,9 @@ export function undefinedVariableKind(
   } | null | undefined,
   state: UndefinedAttributionState,
 ): UndefinedAttributionKind {
-  if (err?.code !== 'undefined_variable') return 'other'
+  if (!err) return 'other'
+  const code = err.code ?? ''
+  if (code !== 'undefined_variable' && code !== 'template.undefined_variable') return 'other'
   // 变量名不翻译，中英文 message 带的是同一个 `request.xxx`。
   const named = `${err.message ?? ''} ${err.message_en ?? ''}`.match(/request\.[a-z_]+/)
   if (!named) return 'other'

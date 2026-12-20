@@ -394,6 +394,16 @@ onMounted(async () => {
         'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
       fontSize: 12.5,
       minimap: { enabled: false },
+      // 滚动条对齐全站 webkit 滚动条（theme.css 的 ::-webkit-scrollbar）：
+      // 10px 热区居中 6px 滑块（左右各留 2px），颜色走 monacoThemes.ts 的
+      // scrollbarSlider.*（与 --code-scroll-thumb / hover 同值）；圆角由
+      // theme.css 的 .monaco-editor ... .slider 规则补上。
+      scrollbar: {
+        verticalScrollbarSize: 10,
+        horizontalScrollbarSize: 10,
+        verticalSliderSize: 6,
+        horizontalSliderSize: 6,
+      },
       scrollBeyondLastLine: false,
       smoothScrolling: true,
       tabSize: 2,

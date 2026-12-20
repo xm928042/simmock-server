@@ -41,6 +41,9 @@ export default {
   noPathParams: 'This API has no path parameters',
   hiddenPathWarn: 'This API’s path has no {param} placeholder, so {n} Path conditions here will never match',
   hiddenBodyWarn: 'A {method} request usually has no body, so {n} Body conditions here will never match',
+  grpcMetadataHint: 'gRPC Header conditions match request metadata (e.g. x-caller)',
+  grpcPathIgnoredWarn: 'gRPC does not support Path match conditions; these {n} Path conditions have no effect and can be deleted',
+  grpcQueryIgnoredWarn: 'gRPC does not support Query match conditions; these {n} Query conditions have no effect and can be deleted',
 
   // ---- Response card ----
   respTab: 'Response',
@@ -73,7 +76,7 @@ export default {
   previewNoCallTitle: 'Preview is missing request parameters',
   previewCallLoadFailedTitle: 'Could not load the call record',
   previewCallLoadFailedHint: 'The preview is missing request parameters, and the call record for this API could not be loaded this time. Click "Try It" in the top-right corner and send once to preview with that request.',
-  previewNoCallHint: 'This API has never been called, so the preview uses an empty request; even a correctly spelled variable cannot be resolved. Click "Try It" in the top-right corner and send once; the preview will then use that request.',
+  previewNoCallHint: 'This API has never been called, so the preview uses a sample request built from match conditions and template references. If a variable is still unresolved, fill it in under "Try It" in the top-right corner and send once; the preview will then use that request.',
   previewMissingParamTitle: 'The latest call did not include this parameter',
   previewMissingParamHint: 'The preview uses the request parameters from the latest call to this API ({time}); that request did not include this value, so even a correctly spelled variable cannot be resolved. To use different values, fill them in under "Try It" and send once.',
   previewPathParamTitle: 'Path parameters cannot be restored from the call record',

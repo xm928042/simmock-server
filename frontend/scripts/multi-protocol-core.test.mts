@@ -9,16 +9,19 @@
 import { readFileSync } from 'node:fs'
 import {
   PROTOCOL_OPTIONS,
+  buildMatchBodyPayload,
   buildProtocolCopyCommand,
   isMethodLocked,
+  matchConditionString,
   normalizeProtocol,
   protocolAllowedMethods,
   protocolBadgeText,
   protocolDefaultMethod,
   protocolPathPlaceholder,
+  resolvePathParamsInUrl,
   shellSingleQuote,
 } from '../src/utils/protocolMeta.ts'
-import { buildProtocolBaseUrl, buildProtocolMockUrl } from '../src/utils/mockUrl.ts'
+import { buildGrpcEndpointUrl, buildProtocolBaseUrl, buildProtocolMockUrl } from '../src/utils/mockUrl.ts'
 import { createSseStreamParser, formatSseWirePreview } from '../src/utils/sseParser.ts'
 
 let pass = 0
@@ -137,6 +140,9 @@ console.log('\n== 2) buildProtocolMockUrl / buildProtocolBaseUrl ==')
     '无 origin（测试/SSR）时 websocket 路径原样保留',
   )
   eq(buildProtocolMockUrl(null, '/ws/chat', 'websocket'), '', 'project 为空返回空串')
+  eq(buildGrpcEndpointUrl('http://localhost:5173'), 'localhost:5173', 'grpc 端点取 host:port（dev 5173）')
+  eq(buildGrpcEndpointUrl('https://mock.example.com'), 'mock.example.com', 'grpc 端点取 host:port（https 去 scheme）')
+  eq(buildGrpcEndpointUrl(''), '127.0.0.1:8000', 'grpc 端点无 origin 回退 127.0.0.1:8000')
 }
 
 /* ============ 3) 复制命令生成与单引号转义 ============ */
@@ -179,9 +185,22 @@ console.log('\n== 3) buildProtocolCopyCommand ==')
     method: 'POST',
     url: 'http://localhost:5173/mock/demo/graphql',
     graphqlOperation: 'GetUser',
+    graphqlVariables: { id: '42' },
   })
-  yes(graphqlOp.includes(`-d '{"query":"query { hello }","operationName":"GetUser","variables":{}}'`),
-    'graphql operationName 进入 body')
+  yes(
+    graphqlOp.includes(`-d '{"query":"query GetUser { hello }","operationName":"GetUser","variables":{"id":"42"}}'`),
+    'graphql operationName 与模板 variables 条件进入 body（复制 cURL 可直接命中示例桩）',
+  )
+  const graphqlNamedOnly = buildProtocolCopyCommand({
+    protocol: 'graphql',
+    method: 'POST',
+    url: 'http://localhost:5173/mock/demo/graphql',
+    graphqlOperation: 'ListOrders',
+  })
+  yes(
+    graphqlNamedOnly.includes(`-d '{"query":"query ListOrders { hello }","operationName":"ListOrders","variables":{}}'`),
+    'graphql 仅 operationName 条件时也生成合法命名操作',
+  )
 
   const graphqlGet = buildProtocolCopyCommand({
     protocol: 'graphql',
@@ -192,8 +211,19 @@ console.log('\n== 3) buildProtocolCopyCommand ==')
   })
   eq(
     graphqlGet,
-    "curl -i -G 'http://localhost:5173/mock/demo/graphql' -H 'X-Token: abc' --data-urlencode 'query=query { hello }' --data-urlencode 'operationName=GetUser'",
+    "curl -i -G 'http://localhost:5173/mock/demo/graphql' -H 'X-Token: abc' --data-urlencode 'query=query GetUser { hello }' --data-urlencode 'operationName=GetUser'",
     'graphql GET 使用 -G 与 --data-urlencode 携带查询参数',
+  )
+  const graphqlGetVars = buildProtocolCopyCommand({
+    protocol: 'graphql',
+    method: 'GET',
+    url: 'http://localhost:5173/mock/demo/graphql',
+    graphqlOperation: 'GetUser',
+    graphqlVariables: { id: '42' },
+  })
+  yes(
+    graphqlGetVars.includes("--data-urlencode 'variables={\"id\":\"42\"}'"),
+    'graphql GET variables 条件进入查询串',
   )
   const graphqlGetNoOp = buildProtocolCopyCommand({
     protocol: 'graphql',
@@ -205,6 +235,89 @@ console.log('\n== 3) buildProtocolCopyCommand ==')
       && !graphqlGetNoOp.includes('operationName='),
     'graphql GET 未填 operationName 时只携带 query 参数',
   )
+
+  eq(
+    JSON.stringify(buildMatchBodyPayload({
+      'jsonpath:$.user.id': '42',
+      name: 'demo',
+      '$.items[0].sku': 'A1',
+      'jsonpath:$.nested.flag': { operator: 'equalTo', value: true },
+      'jsonpath:$.ignored': { operator: 'absent' },
+    })),
+    '{"user":{"id":"42"},"name":"demo","items":[{"sku":"A1"}],"nested":{"flag":true}}',
+    'match_body 条件还原为可命中的嵌套 JSON 请求体（jsonpath / 数组下标 / 运算符）',
+  )
+  eq(matchConditionString({ operator: 'exists' }), '', 'exists 条件生成空值占位（保留键存在）')
+  eq(matchConditionString({ operator: 'absent' }), undefined, 'absent 条件不生成参数')
+  eq(matchConditionString({ operator: 'contains', value: 'price' }), 'price', 'contains 条件用原值即可命中')
+  eq(matchConditionString({ operator: 'matches', value: '^A[0-9]{3}$' }), 'A000', 'matches 正则生成可命中样例')
+  eq(matchConditionString({ operator: 'notEqual', value: 'v1' }), 'v1_ne', 'notEqual 条件生成不同值')
+  eq(matchConditionString('plain'), 'plain', '纯字符串条件原样返回')
+  eq(
+    JSON.stringify(buildMatchBodyPayload({
+      'jsonpath:$.page': { operator: 'equalTo', value: 2 },
+      'jsonpath:$.sku': { operator: 'matches', value: '^A[0-9]{3}$' },
+    })),
+    '{"page":2,"sku":"A000"}',
+    'buildMatchBodyPayload 保留数字类型并为正则算子生成样例',
+  )
+  eq(
+    resolvePathParamsInUrl('/mock/demo/users/{id}/{slug}', {
+      id: { operator: 'equalTo', value: 'a b' },
+      slug: 'x',
+    }),
+    '/mock/demo/users/a%20b/x',
+    'match_path_params 条件替换模板路径占位并 URL 编码',
+  )
+  eq(
+    resolvePathParamsInUrl('/mock/demo/users/{missing}', {}),
+    '/mock/demo/users/1',
+    '无 match_path_params 时路径占位仍回退 1',
+  )
+  const graphqlQueryOverride = buildProtocolCopyCommand({
+    protocol: 'graphql',
+    method: 'POST',
+    url: 'http://localhost:5173/mock/demo/graphql',
+    graphqlOperation: 'GetUser',
+    graphqlQuery: 'query GetUser($id: ID!) { user(id: $id) { id } }',
+    graphqlVariables: { id: '42' },
+  })
+  yes(
+    graphqlQueryOverride.includes('query GetUser($id: ID!) { user(id: $id) { id } }')
+      && graphqlQueryOverride.includes('"operationName":"GetUser"')
+      && graphqlQueryOverride.includes('"variables":{"id":"42"}'),
+    'graphql 复制命令使用模板 query 条件',
+  )
+  const httpPostBody = buildProtocolCopyCommand({
+    protocol: 'http',
+    method: 'POST',
+    url: 'http://localhost:5173/mock/demo/orders',
+    requestBody: { orderId: '42', items: [{ sku: 'A1' }] },
+  })
+  yes(
+    httpPostBody.includes(`-d '{"orderId":"42","items":[{"sku":"A1"}]}'`),
+    'http POST 复制命令使用 match_body 还原的请求体',
+  )
+  const ssePostBody = buildProtocolCopyCommand({
+    protocol: 'sse',
+    method: 'POST',
+    url: 'http://localhost:5173/mock/demo/events',
+    requestBody: { topic: 'orders' },
+  })
+  yes(ssePostBody.includes(`-d '{"topic":"orders"}'`), 'sse POST 复制命令使用 match_body 还原的请求体')
+  const grpcBody = buildProtocolCopyCommand({
+    protocol: 'grpc',
+    method: 'POST',
+    url: 'http://localhost:8000/mock/demo/x',
+    grpcSpec: {
+      proto_asset_key: 'asset-1',
+      service: 'demo.Greeter',
+      method_name: 'SayHello',
+      call_type: 'unary',
+    },
+    requestBody: { name: 'demo' },
+  })
+  yes(grpcBody.includes(`-d '{"name":"demo"}'`), 'grpcurl 复制命令使用 match_body 还原的 ProtoJSON 请求体')
 
   const sseGet = buildProtocolCopyCommand({
     protocol: 'sse',
@@ -258,7 +371,7 @@ console.log('\n== 3) buildProtocolCopyCommand ==')
   })
   eq(
     grpc,
-    "grpcurl -plaintext -H 'x-simmock-project: demo' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'",
+    "grpcurl -plaintext -H 'x-simmock-project:demo' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'",
     'grpc 从 grpcSpec 取 service/method 与 host:port，并从 URL 推导 x-simmock-project',
   )
   eq(
@@ -272,7 +385,7 @@ console.log('\n== 3) buildProtocolCopyCommand ==')
       method: 'POST',
       url: 'http://127.0.0.1:8000/mock/demo/chat.ChatService/StreamChat',
     }),
-    "grpcurl -plaintext -H 'x-simmock-project: demo' -d '{}' '127.0.0.1:8000' 'chat.ChatService/StreamChat'",
+    "grpcurl -plaintext -H 'x-simmock-project:demo' -d '{}' '127.0.0.1:8000' 'chat.ChatService/StreamChat'",
     'grpc 无 grpcSpec 时从 URL path 末两段推导，并自动带上路由头',
   )
   eq(
@@ -289,7 +402,7 @@ console.log('\n== 3) buildProtocolCopyCommand ==')
         call_type: 'server_streaming',
       },
     }),
-    "grpcurl -plaintext -H 'x-simmock-project: proj-x' -H 'X-Token: abc' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'",
+    "grpcurl -plaintext -H 'x-simmock-project:proj-x' -H 'X-Token:abc' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'",
     'grpc 显式 projectCode 优先并透传额外请求头',
   )
   eq(
@@ -306,8 +419,58 @@ console.log('\n== 3) buildProtocolCopyCommand ==')
         call_type: 'server_streaming',
       },
     }),
-    "grpcurl -plaintext -H 'X-Simmock-Project: custom' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'",
+    "grpcurl -plaintext -H 'X-Simmock-Project:custom' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'",
     'grpc 已有大小写无关 x-simmock-project 头时不重复添加',
+  )
+  const grpcWithProto = buildProtocolCopyCommand({
+    protocol: 'grpc',
+    method: 'POST',
+    url: 'http://localhost:8000/mock/demo/x',
+    grpcSpec: {
+      proto_asset_key: 'asset-1',
+      service: 'chat.ChatService',
+      method_name: 'StreamChat',
+      call_type: 'server_streaming',
+    },
+    protoFileName: 'greeter.proto',
+  })
+  eq(
+    grpcWithProto,
+    "grpcurl -plaintext -proto 'greeter.proto' -H 'x-simmock-project:demo' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'",
+    'grpc 传入 protoFileName 时在 -plaintext 后输出 -proto',
+  )
+  eq(
+    buildProtocolCopyCommand({
+      protocol: 'grpc',
+      method: 'POST',
+      url: 'http://localhost:8000/mock/demo/x',
+      grpcSpec: {
+        proto_asset_key: 'asset-1',
+        service: 'chat.ChatService',
+        method_name: 'StreamChat',
+        call_type: 'server_streaming',
+      },
+      protoFileName: "my proto'x.proto",
+    }),
+    "grpcurl -plaintext -proto 'my proto'\\''x.proto' -H 'x-simmock-project:demo' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'",
+    'grpc -proto 文件名按 POSIX 单引号转义',
+  )
+  eq(
+    buildProtocolCopyCommand({
+      protocol: 'grpc',
+      method: 'POST',
+      url: 'http://localhost:8000/mock/demo/x',
+      grpcSpec: {
+        proto_asset_key: 'asset-1',
+        service: 'chat.ChatService',
+        method_name: 'StreamChat',
+        call_type: 'server_streaming',
+      },
+      projectCode: '  demo  ',
+      headers: [['X-Token', ' abc ']],
+    }),
+    "grpcurl -plaintext -H 'x-simmock-project:demo' -H 'X-Token:abc' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'",
+    'grpc 头输出 Key:Value 且裁掉首尾空格（避免 Postman Metadata 值带入前导空格）',
   )
   const injected = buildProtocolCopyCommand({
     protocol: 'http',
@@ -473,6 +636,13 @@ console.log('\n== 8) ApiDetailView / GrpcSpecBar 契约 ==')
   yes(applyBody.includes('protocol: normalizeProtocol(api.protocol)'), 'applyApiToForm 写回 protocol')
   yes(applyBody.includes('grpc_spec:') && applyBody.includes('api.grpc_spec'), 'applyApiToForm 写回 grpc_spec')
   yes(detailSrc.includes('buildProtocolMockUrl'), 'ApiDetailView.vue 使用 buildProtocolMockUrl')
+  yes(detailSrc.includes('buildMatchBodyPayload') && detailSrc.includes('resolvePathParamsInUrl'),
+    'ApiDetailView.vue 复制命令还原 match_body 与 match_path_params')
+  yes(detailSrc.includes('graphqlVariablesFromExample') && detailSrc.includes('graphqlVariables:'),
+    'ApiDetailView.vue 从 match_body 重建 GraphQL variables 并传给复制命令')
+  yes(detailSrc.includes('buildGrpcEndpointUrl') && detailSrc.includes('mockCallDisplay')
+    && detailSrc.includes('{{ mockCallDisplay }}'),
+    'ApiDetailView.vue 对 gRPC 展示 host:port 端点而非 /mock URL')
   yes(detailSrc.includes('buildProtocolCopyCommand'), 'ApiDetailView.vue 使用 buildProtocolCopyCommand')
   yes(/import\s+GrpcSpecBar\s+from/.test(detailSrc), 'ApiDetailView.vue 引入 GrpcSpecBar')
   yes(/<grpc-spec-bar\b/.test(detailSrc), 'ApiDetailView.vue 模板渲染 grpc-spec-bar')
@@ -489,7 +659,6 @@ console.log('\n== 8) ApiDetailView / GrpcSpecBar 契约 ==')
   const grpcSrc = read('src/components/workbench/GrpcSpecBar.vue')
   yes(grpcSrc.includes('proto_asset_key'), 'GrpcSpecBar.vue 含 proto_asset_key')
   yes(grpcSrc.includes('call_type'), 'GrpcSpecBar.vue 含 call_type')
-  yes(grpcSrc.includes('use_reflection'), 'GrpcSpecBar.vue 含 use_reflection')
   yes(grpcSrc.includes('listAssets') && grpcSrc.includes('.proto'), 'GrpcSpecBar.vue 拉取并过滤 .proto 资产')
   yes(grpcSrc.includes("'sync-path'"), 'GrpcSpecBar.vue 声明 sync-path 事件')
   yes(grpcSrc.includes("router.push({ name: 'workbench-assets', params: { id: props.projectId } })"),
@@ -500,13 +669,47 @@ console.log('\n== 8) ApiDetailView / GrpcSpecBar 契约 ==')
     'GrpcSpecBar.vue 使用响应式 4 列 grid')
   yes(/<el-select\b[^>]*\bv-model="callType"/.test(grpcSrc),
     'GrpcSpecBar.vue 调用模式使用 el-select')
-  yes(grpcSrc.includes('gsb-head-actions') && grpcSrc.includes('protocol.grpcUseReflection'),
-    'GrpcSpecBar.vue 反射开关收纳到头部动作区')
-  yes(grpcSrc.includes('protocol.grpcReflectionConfigOnlyTip'),
-    'GrpcSpecBar.vue 反射开关提示仅保存配置、网关暂未开启在线反射')
+  yes(grpcSrc.includes('use_reflection'), 'GrpcSpecBar.vue 含 use_reflection')
+  yes(grpcSrc.includes('gsb-head-actions') && grpcSrc.includes('protocol.grpcUseReflection')
+    && grpcSrc.includes('protocol.grpcReflectionTip'),
+    'GrpcSpecBar.vue 头部动作区展示允许服务端反射开关与说明提示')
+  yes(detailSrc.includes('grpcProtoFilename') && detailSrc.includes(':proto-filename="grpcProtoFilename"'),
+    'ApiDetailView.vue 解析 proto 文件名并下传给 ExampleEditor')
   yes(!/#[0-9a-fA-F]{3,6}\b/.test(grpcSrc), 'GrpcSpecBar.vue 不写死颜色字面量（全走主题 token）')
 }
 
+
+/* ============ 8b) 匹配条件按协议支持矩阵守卫 ============ */
+console.log('\n== 8b) 匹配条件按协议支持矩阵 ==')
+{
+  const read = (rel: string): string => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')
+  const editor = read('src/components/workbench/ExampleEditor.vue')
+  yes(/protocol === 'graphql' \|\| protocol === 'grpc'[\s\S]{0,120}return true/.test(editor),
+    'GraphQL GET 与 gRPC 的 Body 匹配条件仍展示（不再被 GET 方法隐藏）')
+  yes(editor.includes('grpcMetadataHint'), 'gRPC Header 条件展示 metadata 匹配说明')
+  yes(editor.includes("isGrpc ? 'Metadata' : 'Header'"), 'gRPC 的 Header 页签标签改为 Metadata')
+  yes(/isGrpc && o\.value === 'query'\) return o\.count > 0/.test(editor)
+    && /isGrpc && o\.value === 'path'\) return o\.count > 0/.test(editor),
+    'gRPC 无存量条件时隐藏 Query/Path 页签（有存量才保留用于删除）')
+  yes(editor.includes('applySmartPreviewDefaults') && editor.includes('smartFillCtx(requestCtx.value, makeFillInput())')
+    && /applySmartPreviewDefaults\(\)\n(?:\s*hydratePreviewFromCache\(\)\n)?\s*schedulePreview\(/.test(editor),
+    '实时预览默认使用与试一试同源的智能预填示例上下文（而非空请求直接报错）')
+  yes(/if \(!ctxUserTouched\.value\) applySmartPreviewDefaults\(\)/.test(editor),
+    '有最近调用记录时也补齐模板引用的缺失字段（空 body 不再报错）')
+  yes(/currentProtocol === 'grpc' && matchConditions\.query\.length/.test(editor)
+    && editor.includes('grpcQueryIgnoredWarn'), 'gRPC 存量 Query 条件提示不生效')
+  yes(/currentProtocol === 'grpc' && matchConditions\.path\.length/.test(editor)
+    && editor.includes('grpcPathIgnoredWarn'), 'gRPC 存量 Path 条件提示不生效且可删')
+  yes(!/size="small" class="ee-match-add" @click="addMatchCondition\('query'\)"[^>]*v-if="!readonly"/.test(editor)
+    && /!readonly && currentProtocol !== 'grpc'[^>]*@click="addMatchCondition\('query'\)"/.test(editor),
+    'gRPC 隐藏「添加 Query 条件」按钮')
+  yes(/!readonly && hasPathParams && currentProtocol !== 'grpc'[^>]*@click="addMatchCondition\('path'\)"/.test(editor),
+    'gRPC 隐藏「添加 Path 条件」按钮')
+  const zhLoc = read('src/locales/zh-CN/exampleEditor.ts')
+  const enLoc = read('src/locales/en/exampleEditor.ts')
+  yes(zhLoc.includes('grpcPathIgnoredWarn') && enLoc.includes('grpcPathIgnoredWarn'),
+    'gRPC Path 条件不支持说明中英文齐全')
+}
 
 /* ============ 9) 多协议编辑器与 ExampleEditor 接线契约 ============ */
 console.log('\n== 9) 多协议编辑器与 ExampleEditor 接线契约 ==')
@@ -740,8 +943,9 @@ console.log('\n== 10) TryRunner 多协议在线调试组件契约 ==')
   const grpcSrc = read('src/components/workbench/TryGrpcCard.vue')
   yes(grpcSrc.includes('buildProtocolCopyCommand')
     && grpcSrc.includes("protocol: 'grpc'")
+    && grpcSrc.includes('protoFileName')
     && grpcSrc.includes('copyToClipboard'),
-    'TryGrpcCard.vue 生成并复制 grpcurl 命令')
+    'TryGrpcCard.vue 生成并复制带 -proto 的 grpcurl 命令')
   yes(grpcSrc.includes('protocol.tryGrpcNoticeTitle') && grpcSrc.includes('protocol.tryGrpcNoticeBody'),
     'TryGrpcCard.vue 展示中性引导标题与说明')
   yes(grpcSrc.includes('var(--mp-color-bg-soft)') && grpcSrc.includes('var(--mp-color-border)'),

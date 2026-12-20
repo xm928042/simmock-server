@@ -891,6 +891,33 @@ input[type='password']::placeholder {
   background: var(--code-scroll-thumb-hover);
   background-clip: padding-box;
 }
+/* dark.css 的全局 `:root[data-theme="dark"] ::-webkit-scrollbar-thumb`（#30363d）
+   权重高于上面单类规则，会把 --code-scroll-thumb 的深色值（#4a4a4a）盖掉。
+   深色下补更高权重的代码面规则，让 token 真正生效，并与 Monaco 的
+   scrollbarSlider.* 保持一致。 */
+:root[data-theme="dark"] .op-code-input::-webkit-scrollbar-thumb,
+:root[data-theme="dark"] .mp-body-box::-webkit-scrollbar-thumb,
+:root[data-theme="dark"] .jtree::-webkit-scrollbar-thumb,
+:root[data-theme="dark"] .jtree-body::-webkit-scrollbar-thumb,
+:root[data-theme="dark"] .jtree-fallback::-webkit-scrollbar-thumb {
+  background: var(--code-scroll-thumb);
+  background-clip: padding-box;
+}
+:root[data-theme="dark"] .op-code-input::-webkit-scrollbar-thumb:hover,
+:root[data-theme="dark"] .mp-body-box::-webkit-scrollbar-thumb:hover,
+:root[data-theme="dark"] .jtree::-webkit-scrollbar-thumb:hover,
+:root[data-theme="dark"] .jtree-body::-webkit-scrollbar-thumb:hover,
+:root[data-theme="dark"] .jtree-fallback::-webkit-scrollbar-thumb:hover {
+  background: var(--code-scroll-thumb-hover);
+  background-clip: padding-box;
+}
+
+/* Monaco 的滚动条是 JS 自绘 div（不是 webkit 伪元素）：颜色与 10px 热区 / 6px
+   滑块由 monacoThemes.ts 与 TemplateEditor 的 scrollbar 选项控制，这里只补
+   与 ::-webkit-scrollbar-thumb 同款的 8px 圆角胶囊。 */
+.monaco-editor .monaco-scrollable-element > .scrollbar > .slider {
+  border-radius: 8px;
+}
 
 /* =========================================================================
  * Dialog / Modal motion（来源：ui-skills · jakubantalik/transitions-dev · 06-modal）
@@ -2814,3 +2841,8 @@ a:not([class]):visited,
 .proto-sse { background: var(--mp-chip-proto-sse-solid); }
 .proto-websocket { background: var(--mp-chip-proto-ws-solid); }
 .proto-grpc { background: var(--mp-chip-proto-grpc-solid); }
+
+/* 确保 MessageBox 确认弹窗高于任务取消弹窗 (:z-index="3200") */
+.el-overlay.is-message-box {
+  z-index: 3250 !important;
+}

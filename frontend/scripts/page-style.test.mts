@@ -2325,7 +2325,6 @@ console.log('\n== 3b) 标题字号与副标题的层级 ==')
     'components/workbench/BankOpDialog.vue': new Set([
       '.op-code-card :deep(.cc-run.el-button:hover:not(.is-disabled))',
       '.op-code-card :deep(.cc-run.el-button:active:not(.is-disabled))',
-      '.op-code-card :deep(.cc-run-write.el-button:hover:not(.is-disabled))',
       '.op-native-sel:hover:not(:disabled)',
       '.op-native-input:hover:not(:disabled)',
       '.op-fmt-btn:first-child',
@@ -2458,7 +2457,6 @@ console.log('\n== 3b) 标题字号与副标题的层级 ==')
     'components/workbench/ApiStepsPane.vue:.ad-steps-iconbtn--danger:not(:disabled):hover': 'a50d7fb62738c855',
     'components/workbench/ApiStepsPane.vue:.ad-steps-iconbtn:not(:disabled):hover': 'efe2400a5c601d61',
     'components/workbench/ApiStepsPane.vue:.ad-steps-preview-item:first-of-type': '933ce697c8f5fdf2',
-    'components/workbench/BankOpDialog.vue:.op-code-card :deep(.cc-run-write.el-button:hover:not(.is-disabled))': 'f74be4c60c1e1731',
     'components/workbench/BankOpDialog.vue:.op-code-card :deep(.cc-run.el-button:active:not(.is-disabled))': '9fc46ce439d81c13',
     'components/workbench/BankOpDialog.vue:.op-code-card :deep(.cc-run.el-button:hover:not(.is-disabled))': '259d7443a36e72f0',
     'components/workbench/BankOpDialog.vue:.op-fmt-btn:first-child': '2513d719b9791edc',

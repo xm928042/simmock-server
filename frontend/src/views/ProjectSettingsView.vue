@@ -460,7 +460,7 @@
           >
             <el-option :label="t('projects.audit.all')" value="" />
             <el-option :label="t('projects.audit.project')" value="project" />
-            <el-option label="API" value="api" />
+            <el-option :label="t('audit.resourceApi')" value="api" />
             <el-option :label="t('projects.audit.example')" value="example" />
             <el-option :label="t('projects.audit.directory')" value="directory" />
             <el-option :label="t('projects.audit.environment')" value="environment" />
@@ -490,6 +490,7 @@
         <el-table
           v-loading="auditLoading"
           :data="auditLogs"
+          row-key="id"
           :empty-text="t('projects.audit.empty')"
           class="audit-table"
           @expand-change="onAuditExpand"
@@ -512,7 +513,7 @@
               </div>
             </template>
           </el-table-column>
-          <el-table-column :label="t('projects.audit.action')" width="100">
+          <el-table-column :label="t('projects.audit.action')" width="120">
             <template #default="{ row }">
               <el-tag
                 :type="actionTagType(row.action)"
@@ -528,7 +529,15 @@
               <div class="audit-resource-cell">
                 <span class="audit-resource">
                   <span class="audit-resource-type">{{ resourceTypeLabel(row.resource_type) }}</span>
+                  <button
+                    v-if="auditJumpCandidate(row)"
+                    type="button"
+                    class="audit-resource-name audit-resource-link"
+                    :title="t('audit.openResource')"
+                    @click.stop="openAuditTarget(row)"
+                  >{{ isUuid(row.resource_name) ? formatHashId(row.resource_name) : (row.resource_name || '—') }}</button>
                   <span
+                    v-else
                     class="audit-resource-name"
                     :title="row.resource_name || undefined"
                   >{{ isUuid(row.resource_name) ? formatHashId(row.resource_name) : (row.resource_name || '—') }}</span>
@@ -820,7 +829,16 @@ import {
   type ProjectToken,
 } from '@/api/project-tokens'
 import { snapshotPayloadEqual, summarizeAuditDiff } from '@/utils/auditDiff'
-import { canRestoreAuditEntry, normalizeActionKind } from '@/utils/auditHelpers'
+import {
+  auditActionLabelKey,
+  auditResourceTypeLabelKey,
+  canRestoreAuditEntry,
+  normalizeActionKind,
+  resolveAuditJumpCandidate,
+  resolveAuditJumpTarget,
+  type AuditJumpTarget,
+} from '@/utils/auditHelpers'
+import { globalSearch } from '@/api/search'
 import { listFakerLocales, type FakerLocale } from '@/api/template'
 import { defaultFakerLocale } from '@/api/projects'
 import {
@@ -1701,31 +1719,73 @@ function actionTagType(action: string) {
 }
 
 function actionLabel(action: string) {
-  const kind = normalizeActionKind(action)
-  if (kind === 'create') return t('projects.audit.create')
-  if (kind === 'update') return t('projects.audit.update')
-  if (kind === 'delete') return t('projects.audit.delete')
-  if (kind === 'restore') return t('projects.audit.restoreOp')
-  if (kind === 'rollback') return t('projects.audit.rollback')
-  return action
+  const key = auditActionLabelKey(action)
+  return key ? t(key) : action
 }
 
 function resourceTypeLabel(type: string) {
-  const map: Record<string, string> = {
-    project: t('projects.audit.project'),
-    api: 'API',
-    example: t('projects.audit.example'),
-    directory: t('projects.audit.directory'),
-    environment: t('projects.audit.environment'),
-    member: t('projects.audit.member'),
-    ai_user_grant: t('projects.audit.aiGrant'),
-    ds_grant: t('projects.audit.dsGrant'),
-  }
-  return map[type] || type
+  const key = auditResourceTypeLabelKey(type)
+  return key ? t(key) : type
 }
 
 function changeSummary(row: AuditLogEntry): string {
   return summarizeAuditDiff(row.snapshot_before, row.snapshot_after)
+}
+
+/** 接口 / 响应模板审计行 → 工作台对应页面；删除类与其它类型返回 null */
+function jumpRow(row: AuditLogEntry) {
+  return { ...row, project_id: row.project_id ?? projectId.value }
+}
+
+function auditJumpCandidate(row: AuditLogEntry) {
+  return resolveAuditJumpCandidate(jumpRow(row))
+}
+
+async function resolveJumpTargetBySearch(row: AuditLogEntry): Promise<AuditJumpTarget | null> {
+  const candidate = auditJumpCandidate(row)
+  if (!candidate || candidate.kind === 'directory') return null
+  const queryId = candidate.exampleId ?? candidate.apiId
+  if (!queryId) return null
+  try {
+    const { data } = await globalSearch(queryId, { silent: true })
+    if (candidate.kind === 'example') {
+      const hit = data.examples?.find((e) => e.id === candidate.exampleId)
+      const projectId = candidate.projectId ?? hit?.project_id ?? null
+      if (!hit?.api_id || !projectId) return null
+      return { projectId, apiId: hit.api_id, exampleId: hit.id }
+    }
+    const hit = data.apis?.find((a) => a.id === candidate.apiId)
+    const projectId = candidate.projectId ?? hit?.project_id ?? null
+    if (!hit || !projectId) return null
+    return { projectId, apiId: hit.id }
+  } catch {
+    return null
+  }
+}
+
+let jumpSeq = 0
+async function openAuditTarget(row: AuditLogEntry) {
+  const seq = ++jumpSeq
+  const source = jumpRow(row)
+  let target = resolveAuditJumpTarget(source) ?? await resolveJumpTargetBySearch(row)
+  if (seq !== jumpSeq) return
+  if (!target) {
+    ElMessage.warning(t('audit.openResourceMissing'))
+    return
+  }
+  if (target.directoryId) {
+    router.push({
+      name: 'workbench-home',
+      params: { id: target.projectId },
+      query: { dirId: target.directoryId },
+    })
+    return
+  }
+  router.push({
+    name: 'workbench-api',
+    params: { id: target.projectId, apiId: target.apiId },
+    ...(target.exampleId ? { query: { exampleId: target.exampleId } } : {}),
+  })
 }
 
 const auditExpandingIds = ref<Record<string, boolean>>({})
@@ -2212,6 +2272,24 @@ useAssistantOverlay(() => tokenDialogVisible.value || addMembersVisible.value ||
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.audit-resource-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  line-height: inherit;
+  text-align: left;
+  color: var(--mp-color-primary);
+  cursor: pointer;
+}
+.audit-resource-link:hover {
+  text-decoration: underline;
+}
+.audit-resource-link:focus-visible {
+  outline: 2px solid var(--mp-color-primary);
+  outline-offset: 2px;
+  border-radius: 3px;
 }
 .audit-change-summary {
   font-size: 12px;

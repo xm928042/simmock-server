@@ -460,6 +460,10 @@ export function runOperation(
     request_ctx?: Record<string, unknown> | null
     write_project_vars?: boolean
     api_id?: string | null
+    /** 只写这一行的变量（行内「立即写入」）；不传 = 按勾选批量写。 */
+    target_var?: string
+    /** 目标变量的作用域；与 target_var 配套，避免同名跨作用域歧义。 */
+    target_scope?: 'global' | 'interface'
     variables?: Record<string, unknown>
     params?: unknown[]
   },
@@ -470,6 +474,8 @@ export function runOperation(
   if (options?.request_ctx) body.request_ctx = options.request_ctx
   if (options?.write_project_vars) body.write_project_vars = true
   if (options?.api_id) body.api_id = options.api_id
+  if (options?.target_var) body.target_var = options.target_var
+  if (options?.target_scope) body.target_scope = options.target_scope
   return api.post<OperationRunResult>(
     `/api/projects/${projectId}/bank-operations/${id}/execute`,
     Object.keys(body).length ? body : {},

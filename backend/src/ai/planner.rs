@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use http::StatusCode;
 use regex::Regex;
@@ -7,9 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use crate::ai::compiler::{
-    compile_and_validate_steps, CompileIssue, CompiledStepMeta,
-};
+use crate::ai::compiler::{compile_and_validate_steps, CompileIssue, CompiledStepMeta};
+use crate::ai::guide::{self, GuideIntent};
 use crate::ai::probe::{self, FastPathIntent};
 use crate::ai::provider::{
     self, extract_json_value, invoke_provider_messages, AiConfigRow, ProviderJsonOrToolOutput,
@@ -571,22 +571,41 @@ async fn resolve_config_opt(
     Ok(resolution.config)
 }
 
-fn tool_contract_prompt() -> String {
+fn build_planner_guide_intent(text: &str, values: &[&Value]) -> GuideIntent {
+    let mut protocols = guide::detect_protocols_from_text(text);
+    let mut include_data_bank = guide::detect_data_bank_intent(text, None);
+    for val in values {
+        protocols.extend(guide::detect_protocols_from_value(val));
+        if guide::detect_data_bank_intent("", Some(val)) {
+            include_data_bank = true;
+        }
+    }
+    GuideIntent {
+        include_template_syntax: true,
+        include_orchestration: true,
+        include_log_diagnosis: false,
+        include_data_bank,
+        protocols,
+    }
+}
+
+fn tool_contract_prompt(intent: &GuideIntent) -> String {
     format!(
-        "可用写工具（必须严格使用这些 tool_name）：\n- create_project / update_project / delete_project\n- create_directory / update_directory / delete_directory\n- create_api / update_api / delete_api（支持 protocol: http/graphql/sse/websocket/grpc，字段含 method/path/match_type/priority/name/description/pre_steps/post_steps/grpc_spec/assertions；gRPC 需 grpc_spec.service/method_name/call_type/proto_asset_key）\n- create_example / update_example / delete_example（字段含 match_headers/match_query/match_body/match_mode/match_path_params/pre_steps/status_code/response_headers/response_body/response_format/asset_refs/response_delay/delay_strategy/delay_min/delay_max/asset_delivery/is_recorded/is_default/sort_order/sse_events/ws_rules）\n- create_bank_operation / update_bank_operation / delete_bank_operation（字段含 operation_id/name/datasource_id/sql_text/timeout_ms/max_rows/description/capture_rules/prefill_mode；sql_text 必须是只读查询；页面弹窗为数据银行 bank_op 且仅预填表单时 prefill_mode=true，不落库）\n- upsert_project_variable / delete_project_variable（字段含 variable_id/scope=global|api/name/value/description/api_id；禁止设置 is_secret=true 或覆盖已有 Secret 变量）\n- register_asset_url（字段含 asset_key/name/url/filename/delivery/metadata_json；仅登记 http/https 链接，不抓取远端字节）\n- try_send（字段含 api_id/headers/query/body/ws_messages；在进程内调用 Mock 网关试运行 HTTP/GraphQL/SSE/WebSocket/gRPC 接口并写入调用日志与 AI 归因，需先明确目标 api_id）\n- workflow.manual_checkpoint（人工检查点，字段含 title/instruction/action_kind=configure_datasource|upload_asset|external_setup|manual_verify|other/resume_goal/skippable；用于用户需先在界面配置数据源或上传 .proto 等人工配合环节）\n\n约束：\n1. 跨步骤引用使用 `$ref:<step_key>.output.<field>`（例如前置步骤输出 api_id/project_id/example_id/operation_id/variable_id/asset_id），并写入 depends_on。\n2. 输出稳定的 step_key（仅字母、数字、下划线、连字符），不要臆造未探查到的 UUID。\n3. sse_events 每帧 delay_ms 必须在 0..=30000；ws_rules 的 reply_delay_ms 0..=30000、interval_ms 10..=30000，binary 帧 `base64:` 后必须是合法 Base64。\n4. 所有响应模板（response_body、sse_events[].data、ws_rules 帧 payload）必须符合 SimMock 模板语法（${{...}}、$if/$switch/$set/$raw、faker.* 等）。\n5. 每个步骤必须给出中文 title、preview、rationale，禁止把内部 tool_name 当作步骤标题。\n6. 可用只读探查工具：{}。最多进行 {} 轮只读探查，禁止编造探查结果。",
+        "可用写工具（必须严格使用这些 tool_name）：\n- create_project / update_project / delete_project（create_project 必填 code 与 name）\n- create_directory / update_directory / delete_directory（create_directory 必填非空 path 如 \"/wms\" 与中文 name）\n- create_api / update_api / delete_api（支持 protocol: http/graphql/sse/websocket/grpc，字段含 method/path/match_type/priority/name/description/pre_steps/post_steps/grpc_spec/assertions）\n- create_example / update_example / delete_example（create_example 必填唯一中文 name 与 api_id；字段含 name/api_id/match_headers/match_query/match_body/match_mode/match_path_params/pre_steps/status_code/response_headers/response_body/response_format/asset_refs/response_delay/delay_strategy/delay_min/delay_max/asset_delivery/is_recorded/is_default/sort_order/sse_events/ws_rules）\n- create_bank_operation / update_bank_operation / delete_bank_operation（字段含 operation_id/name/datasource_id/sql_text/timeout_ms/max_rows/description/capture_rules/prefill_mode）\n- upsert_project_variable / delete_project_variable（字段含 variable_id/scope=global|api/name/value/description/api_id）\n- register_asset_url（字段含 asset_key/name/url/filename/delivery/metadata_json；仅登记 http/https 链接）\n- try_send（字段含 api_id/headers/query/body/ws_messages；在进程内调用 Mock 网关试运行接口并写入日志）\n- workflow.manual_checkpoint（人工检查点，字段含 title/instruction/action_kind=configure_datasource|upload_asset|external_setup|manual_verify|other/resume_goal/skippable）\n\n可用只读探查工具：{}。最多进行 {} 轮只读探查，禁止编造探查结果。\n\n## 生效中的开发与协议规范（按需注入）\n{}",
         probe::probe_tool_schemas()
             .iter()
             .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("、"),
-        MAX_PROBE_ROUNDS
+        MAX_PROBE_ROUNDS,
+        guide::assemble_ai_guides(intent)
     )
 }
 
-fn planner_system_prompt() -> String {
+fn planner_system_prompt(intent: &GuideIntent) -> String {
     format!(
-        "你是 SimMock AI 工作流规划器。请根据用户需求、页面上下文与只读探查结果，输出严格 JSON（不要输出 Markdown 解释）。\n{}\n输出 JSON 结构：{{\"goal\":\"中文目标\",\"summary\":\"中文摘要\",\"kind\":\"write|answer\",\"outline\":{{\"goal\":\"...\",\"summary\":\"...\",\"can_auto_steps\":[{{\"title\":\"...\",\"description\":\"...\",\"tool_hint\":\"...\"}}],\"manual_checkpoints\":[],\"assumptions\":[],\"questions\":[]}},\"clarifications\":[],\"steps\":[{{\"step_key\":\"...\",\"tool_name\":\"...\",\"input\":{{}},\"depends_on\":[],\"title\":\"中文标题\",\"preview\":\"中文影响预览\",\"rationale\":\"中文理由\"}}]}}。\n若用户仅在咨询用法、概念、配置方法、语法或故障原理而未要求创建/修改/删除/试运行任何资源，必须返回 {{\"goal\":\"回答用户问题\",\"summary\":\"转由问答与手册检索回答\",\"kind\":\"answer\",\"clarifications\":[],\"steps\":[]}}。\n简单单域任务可不输出 outline；复杂任务（>=3 步、跨资源域或含人工配合）请输出中文 outline。",
-        tool_contract_prompt()
+        "你是 SimMock AI 工作流规划器。请根据用户需求、页面上下文与只读探查结果，输出严格 JSON（不要输出 Markdown 解释）。\n{}\n输出 JSON 结构：{{\"goal\":\"中文目标\",\"summary\":\"中文摘要\",\"kind\":\"write|answer\",\"outline\":{{\"goal\":\"...\",\"summary\":\"...\",\"can_auto_steps\":[{{\"title\":\"...\",\"description\":\"...\",\"tool_hint\":\"...\"}}],\"manual_checkpoints\":[],\"assumptions\":[],\"questions\":[]}},\"clarifications\":[],\"steps\":[{{\"step_key\":\"...\",\"tool_name\":\"...\",\"input\":{{}},\"depends_on\":[],\"title\":\"中文标题\",\"preview\":\"中文影响预览\",\"rationale\":\"中文理由\"}}]}}。\n简单单域任务可不输出 outline；复杂任务（>=3 步、跨资源域或含人工配合）请输出中文 outline。",
+        tool_contract_prompt(intent)
     )
 }
 
@@ -835,10 +854,12 @@ fn default_step_rationale(tool_name: &str) -> String {
 fn collect_ref_keys(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::String(text) if text.starts_with("$ref:") => {
-            let expr = text.trim_start_matches("$ref:");
+            let expr = text.strip_prefix("$ref:").unwrap_or_default();
             if let Some(key) = expr.split('.').next() {
-                let key = key.trim();
-                if !key.is_empty() && !out.iter().any(|item| item == key) {
+                if !key.is_empty()
+                    && key.trim() == key
+                    && !out.iter().any(|item| item == key)
+                {
                     out.push(key.to_string());
                 }
             }
@@ -1116,7 +1137,6 @@ fn normalize_plan_value(
         let title = if title_raw.is_empty()
             || title_raw == tool_name
             || title_raw == step_key
-            || !title_raw.is_ascii()
         {
             default_step_title(&tool_name, &input)
         } else {
@@ -1164,7 +1184,26 @@ fn normalize_plan_value(
             .or_else(|| source.get("manual_checkpoints"))
             .or_else(|| root.get("manual_checkpoints")),
     );
-    let clarifications = normalize_clarifications(source);
+    let mut clarifications = normalize_clarifications(source);
+    if !steps.is_empty() {
+        let step_keys: HashSet<&str> = steps.iter().map(|step| step.step_key.as_str()).collect();
+        for clarification in &mut clarifications {
+            let missing_step = clarification
+                .step_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|sid| !step_keys.contains(sid));
+            let missing_field_path = clarification
+                .field_path
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if missing_step || missing_field_path {
+                clarification.required = false;
+            }
+        }
+    }
     let assumptions = string_array(
         raw_outline
             .as_ref()
@@ -1473,18 +1512,45 @@ fn evaluate_plan_permissions(
     (actions, denied_keys)
 }
 
-fn parse_provider_output(output: &ProviderJsonOrToolOutput) -> Result<Value, ServerError> {
+fn parse_provider_output(
+    output: &ProviderJsonOrToolOutput,
+    max_tokens: Option<i32>,
+) -> Result<Value, ServerError> {
     if let Some(value) = output.json.as_ref() {
         if value.is_object() || value.is_array() {
             return Ok(value.clone());
         }
     }
-    extract_json_value(&output.text).map_err(|_| {
-        invalid_plan_error(
-            "AI 模型返回内容无法解析为有效的工作流 JSON",
-            "AI provider output could not be parsed as workflow JSON",
-        )
-    })
+    if let Ok(value) = extract_json_value(&output.text) {
+        return Ok(value);
+    }
+    if let Some(reason) = output.finish_reason.as_deref() {
+        let normalized = reason.trim().to_ascii_lowercase();
+        if matches!(normalized.as_str(), "length" | "max_tokens" | "incomplete") {
+            let budget_zh = max_tokens.map_or_else(
+                || "未设置（使用模型默认上限）".to_string(),
+                |v| format!("{v} tokens"),
+            );
+            let budget_en = max_tokens.map_or_else(
+                || "unset (model default)".to_string(),
+                |v| format!("{v} tokens"),
+            );
+            return Err(ServerError::new(
+                StatusCode::BAD_GATEWAY,
+                "server.ai_truncated_by_max_tokens",
+                format!(
+                    "AI 回复因 max_tokens 上限被截断（finish_reason={reason}），当前配置预算：{budget_zh}；请在 AI 配置中留空 Token 预算（不限制）或调大上限后重试"
+                ),
+                format!(
+                    "AI response was truncated by the max_tokens limit (finish_reason={reason}); current configured budget: {budget_en}. Clear the Token budget in AI settings (unlimited) or increase the limit and retry."
+                ),
+            ));
+        }
+    }
+    Err(invalid_plan_error(
+        "AI 模型返回内容无法解析为有效的工作流 JSON",
+        "AI provider output could not be parsed as workflow JSON",
+    ))
 }
 
 async fn run_probe_loop(
@@ -1493,6 +1559,7 @@ async fn run_probe_loop(
     principal: &AuthPrincipal,
     conversation_id: Option<Uuid>,
     initial_messages: Vec<Value>,
+    mut active_intent: GuideIntent,
     sse: Option<&SseFrameSender>,
 ) -> Result<(Value, Vec<Value>), ServerError> {
     let schemas = probe::probe_tool_schemas();
@@ -1515,7 +1582,17 @@ async fn run_probe_loop(
         } else {
             None
         };
+        let invoke_started = Instant::now();
         let output = invoke_provider_messages(state, cfg, &messages, tools, !allow_tools).await?;
+        tracing::info!(
+            stage = "probe",
+            round,
+            elapsed_ms = u64::try_from(invoke_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            finish_reason = output.finish_reason.as_deref().unwrap_or(""),
+            tool_calls = output.tool_calls.len(),
+            text_len = output.text.len(),
+            "AI planner provider call completed"
+        );
         if allow_tools && !output.tool_calls.is_empty() {
             let tool_calls: Vec<Value> = output
                 .tool_calls
@@ -1551,7 +1628,42 @@ async fn run_probe_loop(
                 )
                 .await;
                 let content = match tool_result {
-                    Ok(value) => value.to_string(),
+                    Ok(value) => {
+                        if (active_intent.include_template_syntax || active_intent.include_orchestration)
+                            && !matches!(call.name.as_str(), "get_project_overview" | "list_projects")
+                        {
+                            let mut delta_protocols = BTreeSet::new();
+                            for proto in guide::detect_protocols_from_value(&value) {
+                                if active_intent.protocols.insert(proto) {
+                                    delta_protocols.insert(proto);
+                                }
+                            }
+                            let delta_bank = !active_intent.include_data_bank
+                                && guide::detect_data_bank_intent("", Some(&value));
+                            if delta_bank {
+                                active_intent.include_data_bank = true;
+                            }
+                            if (!delta_protocols.is_empty() || delta_bank) && !messages.is_empty() {
+                                let extra = guide::assemble_ai_guides(&GuideIntent {
+                                    include_template_syntax: false,
+                                    include_orchestration: false,
+                                    include_log_diagnosis: false,
+                                    include_data_bank: delta_bank,
+                                    protocols: delta_protocols,
+                                });
+                                if !extra.is_empty() {
+                                    if let Some(sys) = messages[0]
+                                        .get("content")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                    {
+                                        messages[0]["content"] = json!(format!("{sys}\n\n{extra}"));
+                                    }
+                                }
+                            }
+                        }
+                        value.to_string()
+                    }
                     Err(error) => json!({ "error": error }).to_string(),
                 };
                 messages.push(json!({
@@ -1563,9 +1675,12 @@ async fn run_probe_loop(
             }
             continue;
         }
-        match parse_provider_output(&output) {
+        match parse_provider_output(&output, cfg.max_tokens) {
             Ok(value) => return Ok((value, messages)),
             Err(err) => {
+                if err.code == "server.ai_truncated_by_max_tokens" {
+                    return Err(err);
+                }
                 if allow_tools {
                     messages.push(json!({ "role": "assistant", "content": output.text }));
                     messages.push(json!({
@@ -1618,7 +1733,16 @@ async fn compile_with_repair(
         return Ok(normalized);
     }
     for repair_round in 0..=MAX_REPAIR_ROUNDS {
-        match compile_and_validate_steps(&normalized.steps, &normalized.step_meta) {
+        let compile_result = compile_and_validate_steps(&normalized.steps, &normalized.step_meta);
+        if let Err(issues) = &compile_result {
+            tracing::info!(
+                stage = "compile",
+                round = repair_round,
+                issues_len = issues.len(),
+                "AI planner compile validation failed"
+            );
+        }
+        match compile_result {
             Ok(()) => return Ok(normalized),
             Err(issues) if repair_round == MAX_REPAIR_ROUNDS => {
                 return Err(plan_compile_error(&issues));
@@ -1642,8 +1766,18 @@ async fn compile_with_repair(
                         serde_json::to_string_pretty(&issues).unwrap_or_default()
                     )
                 }));
+                let invoke_started = Instant::now();
                 let output = invoke_provider_messages(state, cfg, &messages, None, true).await?;
-                let next_value = parse_provider_output(&output)?;
+                tracing::info!(
+                    stage = "compile",
+                    round = repair_round,
+                    elapsed_ms = u64::try_from(invoke_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    finish_reason = output.finish_reason.as_deref().unwrap_or(""),
+                    tool_calls = output.tool_calls.len(),
+                    text_len = output.text.len(),
+                    "AI planner provider call completed"
+                );
+                let next_value = parse_provider_output(&output, cfg.max_tokens)?;
                 normalized = normalize_plan_value(&next_value, default_goal, default_summary)?;
                 if skip_empty_steps
                     && normalized.steps.is_empty()
@@ -1658,8 +1792,56 @@ async fn compile_with_repair(
     Err(plan_compile_error(&[]))
 }
 
-/// Marks bank-operation steps as prefill-only when the user is on a data bank operation dialog.
+fn collect_referenced_step_keys_from_val(val: &Value, out: &mut HashSet<String>) {
+    match val {
+        Value::String(s) if s.starts_with("$ref:") => {
+            if let Some(target_key) = s.trim_start_matches("$ref:").split('.').next() {
+                let key = target_key.trim();
+                if !key.is_empty() {
+                    out.insert(key.to_string());
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_referenced_step_keys_from_val(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_referenced_step_keys_from_val(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_referenced_step_keys(steps: &[PlannedStepInput]) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for step in steps {
+        collect_referenced_step_keys_from_val(&step.input, &mut keys);
+    }
+    keys
+}
+
+/// Marks bank-operation steps as prefill-only when the user is on a data bank operation dialog,
+/// unless downstream steps reference this step's output via `$ref:`.
 pub fn apply_page_state_prefill_mode(steps: &mut [PlannedStepInput], page_state: Option<&Value>) {
+    let referenced = collect_referenced_step_keys(steps);
+    for step in steps.iter_mut() {
+        if matches!(
+            step.tool_name.as_str(),
+            "create_bank_operation" | "update_bank_operation"
+        ) && referenced.contains(&step.step_key)
+        {
+            if let Some(obj) = step.input.as_object_mut() {
+                if obj.get("prefill_mode").and_then(Value::as_bool) == Some(true) {
+                    obj.remove("prefill_mode");
+                }
+            }
+        }
+    }
+
     let Some(state) = page_state else {
         return;
     };
@@ -1683,6 +1865,9 @@ pub fn apply_page_state_prefill_mode(steps: &mut [PlannedStepInput], page_state:
             step.tool_name.as_str(),
             "create_bank_operation" | "update_bank_operation"
         ) {
+            continue;
+        }
+        if referenced.contains(&step.step_key) {
             continue;
         }
         let Some(obj) = step.input.as_object_mut() else {
@@ -1820,16 +2005,27 @@ pub async fn orchestrate_workflow_plan(
     let perms = load_user_ai_permissions(&state.pool, user.user_id).await?;
     let snapshot = probe::seed_project_snapshot(&state.pool, principal, req.project_id).await;
 
+    let ctx_val = req.context.clone().unwrap_or(Value::Null);
+    let page_val = req.page_state.clone().unwrap_or(Value::Null);
+    let active_intent = build_planner_guide_intent(&req.message, &[&ctx_val, &page_val]);
     let messages = vec![
-        json!({ "role": "system", "content": planner_system_prompt() }),
+        json!({ "role": "system", "content": planner_system_prompt(&active_intent) }),
         json!({
             "role": "user",
             "content": build_planner_user_prompt(req, &snapshot, &perms)
         }),
     ];
     emit_progress(sse, "plan", "正在拆解执行方案…", None).await;
-    let (plan_value, conversation_messages) =
-        run_probe_loop(state, &cfg, principal, req.conversation_id, messages, sse).await?;
+    let (plan_value, conversation_messages) = run_probe_loop(
+        state,
+        &cfg,
+        principal,
+        req.conversation_id,
+        messages,
+        active_intent,
+        sse,
+    )
+    .await?;
     let default_goal = clip_text(&req.message, 200);
     emit_progress(sse, "compile", "正在校验响应模板与协议参数…", None).await;
     let mut normalized = compile_with_repair(
@@ -1936,10 +2132,10 @@ pub async fn orchestrate_workflow_plan(
     })))
 }
 
-fn outline_compiler_system_prompt() -> String {
+fn outline_compiler_system_prompt(intent: &GuideIntent) -> String {
     format!(
-        "你是 SimMock AI 工作流步骤编译器。请根据已确认的中文大纲与用户补充条件，将方案编译为可执行的严格 JSON 步骤。\n{}\n输出 JSON 结构：{{\"goal\":\"...\",\"summary\":\"...\",\"clarifications\":[],\"steps\":[{{\"step_key\":\"...\",\"tool_name\":\"...\",\"input\":{{}},\"depends_on\":[],\"title\":\"中文标题\",\"preview\":\"中文预览\",\"rationale\":\"中文理由\"}}]}}。",
-        tool_contract_prompt()
+        "你是 SimMock AI 工作流步骤编译器。请根据已确认的中文大纲与用户补充条件，将方案编译为可执行的严格 JSON 步骤。\n规则：已确认大纲并已生成完整可执行 steps 时，clarifications 必须为空数组 []，切勿将假设、建议或说明性备注填入 clarifications；仅当存在阻塞执行且同时明确绑定既有步骤 step_key（写入 step_id）与具体字段路径（field_path）的缺失必填参数时，才可填写 clarifications。\n{}\n输出 JSON 结构：{{\"goal\":\"...\",\"summary\":\"...\",\"clarifications\":[],\"steps\":[{{\"step_key\":\"...\",\"tool_name\":\"...\",\"input\":{{}},\"depends_on\":[],\"title\":\"中文标题\",\"preview\":\"中文预览\",\"rationale\":\"中文理由\"}}]}}。",
+        tool_contract_prompt(intent)
     )
 }
 
@@ -1981,16 +2177,27 @@ pub async fn compile_outline_with_llm(
         .get("goal")
         .and_then(Value::as_str)
         .unwrap_or("执行已确认方案");
+    let feedback_text = feedback.unwrap_or("");
+    let combined_text = format!("{fallback_goal}\n{feedback_text}");
+    let active_intent = build_planner_guide_intent(&combined_text, &[outline]);
     let messages = vec![
-        json!({ "role": "system", "content": outline_compiler_system_prompt() }),
+        json!({ "role": "system", "content": outline_compiler_system_prompt(&active_intent) }),
         json!({
             "role": "user",
             "content": build_outline_compile_prompt(outline, feedback, &snapshot, &perms, locale)
         }),
     ];
     emit_progress(sse, "plan", "正在拆解执行方案…", None).await;
-    let (value, conversation_messages) =
-        run_probe_loop(state, cfg, principal, conversation_id, messages, sse).await?;
+    let (value, conversation_messages) = run_probe_loop(
+        state,
+        cfg,
+        principal,
+        conversation_id,
+        messages,
+        active_intent,
+        sse,
+    )
+    .await?;
     emit_progress(sse, "compile", "正在校验响应模板与协议参数…", None).await;
     let normalized = compile_with_repair(
         state,
@@ -2003,18 +2210,29 @@ pub async fn compile_outline_with_llm(
         false,
     )
     .await?;
-    let (denied_actions, _) = evaluate_plan_permissions(&perms, &normalized.steps);
+    let (denied_actions, denied_keys) = evaluate_plan_permissions(&perms, &normalized.steps);
+    let (steps_out, meta_out) = if denied_keys.is_empty() {
+        (normalized.steps.clone(), normalized.step_meta.clone())
+    } else {
+        let pruned = prune_denied_steps(&normalized.steps, &denied_keys);
+        let kept = meta_by_key(&normalized.step_meta);
+        let meta_pruned = pruned
+            .iter()
+            .filter_map(|step| kept.get(&step.step_key).cloned())
+            .collect();
+        (pruned, meta_pruned)
+    };
     let permission_message = if denied_actions.is_empty() {
         None
     } else {
         Some(permission_denied_message(&denied_actions))
     };
-    let domains = plan_domains(&normalized.steps);
+    let domains = plan_domains(&steps_out);
     let outline_value = normalize_outline(
         outline,
         &normalized.goal,
         &normalized.summary,
-        &normalized.step_meta,
+        &meta_out,
         &domains,
         &normalized.manual_checkpoints,
         &normalized.assumptions,
@@ -2026,8 +2244,8 @@ pub async fn compile_outline_with_llm(
     Ok(CompiledOutlineResult {
         goal: normalized.goal,
         summary: normalized.summary,
-        steps: normalized.steps,
-        step_meta: normalized.step_meta,
+        steps: steps_out,
+        step_meta: meta_out,
         outline: outline_value,
         clarifications: normalized.clarifications,
         permission_denied: denied_actions,
@@ -2042,12 +2260,14 @@ pub struct CheckpointResumeResult {
     pub summary: String,
     pub steps: Vec<PlannedStepInput>,
     pub step_meta: Vec<CompiledStepMeta>,
+    pub permission_denied: Vec<String>,
+    pub permission_message: Option<String>,
 }
 
-fn checkpoint_resume_system_prompt() -> String {
+fn checkpoint_resume_system_prompt(intent: &GuideIntent) -> String {
     format!(
         "你是 SimMock AI 工作流人工检查点续编器。用户已完成人工配合步骤（例如新建数据库数据源或上传 .proto 契约资源）。请基于最新探查到的项目资源与用户补充说明，续编检查点之后仍需执行的步骤，绝不修改或重复已完成步骤，输出严格 JSON（不要输出 Markdown 解释）。\n{}\n输出 JSON 结构：{{\"goal\":\"中文目标\",\"summary\":\"中文摘要\",\"steps\":[{{\"step_key\":\"...\",\"tool_name\":\"...\",\"input\":{{}},\"depends_on\":[],\"title\":\"中文标题\",\"preview\":\"中文影响预览\",\"rationale\":\"中文理由\"}}]}}。只输出检查点之后仍需执行的完整剩余步骤；新发现的 datasource_id / proto_asset_key 请直接绑定到对应步骤 input。",
-        tool_contract_prompt()
+        tool_contract_prompt(intent)
     )
 }
 
@@ -2094,6 +2314,7 @@ pub async fn resume_after_checkpoint_with_llm(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("无");
+    let remaining_val = Value::Array(remaining_steps);
     let prompt = format!(
         "任务目标：{}\n用户原始需求：{}\n人工检查点（{}）：{}\n用户补充说明：{}\n续编目标 resume_goal：{}\n最新探查资源（数据源与资源库，含 .proto）：{}\n项目只读快照：{}\n当前剩余步骤：{}\n语言：{}\n当前权限状态：{}\n\n请先按需只读探查，再输出检查点之后完整可执行步骤 JSON。",
         clip_text(&task.goal, 1000),
@@ -2104,16 +2325,35 @@ pub async fn resume_after_checkpoint_with_llm(
         resume_goal,
         clip_text(&discovered_resources.to_string(), MAX_CONTEXT_CHARS * 2),
         clip_text(&snapshot.to_string(), MAX_CONTEXT_CHARS * 2),
-        clip_text(&Value::Array(remaining_steps).to_string(), MAX_CONTEXT_CHARS * 2),
+        clip_text(&remaining_val.to_string(), MAX_CONTEXT_CHARS * 2),
         locale.unwrap_or("zh-CN"),
         permission_state(&perms)
     );
+    let resume_text = format!(
+        "{}\n{}\n{}\n{}",
+        task.goal,
+        task.request_text,
+        resume_goal,
+        note.unwrap_or("")
+    );
+    let active_intent = build_planner_guide_intent(
+        &resume_text,
+        &[checkpoint_output, discovered_resources, &remaining_val],
+    );
     let messages = vec![
-        json!({ "role": "system", "content": checkpoint_resume_system_prompt() }),
+        json!({ "role": "system", "content": checkpoint_resume_system_prompt(&active_intent) }),
         json!({ "role": "user", "content": prompt }),
     ];
-    let (value, conversation_messages) =
-        run_probe_loop(state, cfg, principal, task.conversation_id, messages, None).await?;
+    let (value, conversation_messages) = run_probe_loop(
+        state,
+        cfg,
+        principal,
+        task.conversation_id,
+        messages,
+        active_intent,
+        None,
+    )
+    .await?;
     let normalized = compile_with_repair(
         state,
         cfg,
@@ -2125,7 +2365,12 @@ pub async fn resume_after_checkpoint_with_llm(
         false,
     )
     .await?;
-    let (_, denied_keys) = evaluate_plan_permissions(&perms, &normalized.steps);
+    let (denied_actions, denied_keys) = evaluate_plan_permissions(&perms, &normalized.steps);
+    let permission_message = if denied_actions.is_empty() {
+        None
+    } else {
+        Some(permission_denied_message(&denied_actions))
+    };
     let (steps_out, meta_out) = if denied_keys.is_empty() {
         (normalized.steps.clone(), normalized.step_meta.clone())
     } else {
@@ -2142,6 +2387,8 @@ pub async fn resume_after_checkpoint_with_llm(
         summary: normalized.summary,
         steps: steps_out,
         step_meta: meta_out,
+        permission_denied: denied_actions,
+        permission_message,
     })
 }
 
@@ -2179,8 +2426,16 @@ pub async fn revise_outline_with_llm(
             )
         }),
     ];
-    let (value, _) =
-        run_probe_loop(state, cfg, principal, conversation_id, messages, sse).await?;
+    let (value, _) = run_probe_loop(
+        state,
+        cfg,
+        principal,
+        conversation_id,
+        messages,
+        GuideIntent::default(),
+        sse,
+    )
+    .await?;
     let raw_outline = value
         .get("outline")
         .filter(|v| v.is_object())
@@ -2219,10 +2474,10 @@ pub async fn revise_outline_with_llm(
     ))
 }
 
-fn replan_system_prompt() -> String {
+fn replan_system_prompt(intent: &GuideIntent) -> String {
     format!(
         "你是 SimMock AI 工作流重排器。用户对当前计划提出了修改意见。请保留所有已完成步骤（其 key、tool_name、input、depends_on 必须原样保留，不要修改或删除），只调整未完成步骤并输出严格 JSON 提案。\n{}\n输出 JSON 结构：{{\"goal\":\"...\",\"summary\":\"中文修订说明\",\"outline\":{{...}},\"clarifications\":[],\"steps\":[{{\"step_key\":\"...\",\"tool_name\":\"...\",\"input\":{{}},\"depends_on\":[],\"title\":\"中文标题\",\"preview\":\"中文预览\",\"rationale\":\"中文理由\",\"change\":\"new|changed|kept\"}}]}}。",
-        tool_contract_prompt()
+        tool_contract_prompt(intent)
     )
 }
 
@@ -2287,7 +2542,8 @@ fn merge_replan_steps(
 ) -> (Vec<PlannedStepInput>, Vec<CompiledStepMeta>, Vec<Value>) {
     let llm_meta_map = meta_by_key(llm_meta);
     let llm_map: HashMap<String, PlannedStepInput> = llm_steps
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|step| (step.step_key.clone(), step))
         .collect();
     let existing_by_key: HashMap<&str, &WorkflowStepRow> = existing_steps
@@ -2338,7 +2594,8 @@ fn merge_replan_steps(
         }));
     }
 
-    for (key, llm_step) in llm_map {
+    for llm_step in llm_steps {
+        let key = llm_step.step_key.clone();
         if used_llm_keys.contains(&key) || existing_by_key.contains_key(key.as_str()) {
             continue;
         }
@@ -2457,8 +2714,17 @@ pub async fn replan_task_with_llm(
             })
         })
         .collect();
+    let existing_val = json!(existing_json);
+    let outline_val = task.plan_json.get("outline").cloned().unwrap_or(Value::Null);
+    let replan_text = format!(
+        "{}\n{}\n{}",
+        task.request_text,
+        task.goal,
+        feedback.unwrap_or("").trim()
+    );
+    let active_intent = build_planner_guide_intent(&replan_text, &[&existing_val, &outline_val]);
     let messages = vec![
-        json!({ "role": "system", "content": replan_system_prompt() }),
+        json!({ "role": "system", "content": replan_system_prompt(&active_intent) }),
         json!({
             "role": "user",
             "content": format!(
@@ -2466,18 +2732,26 @@ pub async fn replan_task_with_llm(
                 task.request_text,
                 task.goal,
                 task.summary,
-                task.plan_json.get("outline").cloned().unwrap_or(Value::Null),
+                outline_val,
                 feedback.unwrap_or("").trim(),
                 target_key.unwrap_or(""),
                 permission_state(&perms),
-                clip_text(&json!(existing_json).to_string(), MAX_CONTEXT_CHARS * 3),
+                clip_text(&existing_val.to_string(), MAX_CONTEXT_CHARS * 3),
                 clip_text(&snapshot.to_string(), MAX_CONTEXT_CHARS * 2),
                 locale.unwrap_or("zh-CN")
             )
         }),
     ];
-    let (initial_value, mut conversation_messages) =
-        run_probe_loop(state, cfg, principal, task.conversation_id, messages, sse).await?;
+    let (initial_value, mut conversation_messages) = run_probe_loop(
+        state,
+        cfg,
+        principal,
+        task.conversation_id,
+        messages,
+        active_intent,
+        sse,
+    )
+    .await?;
     let mut current_value = initial_value;
     let default_goal = if task.goal.trim().is_empty() {
         clip_text(&task.request_text, 200)
@@ -2497,7 +2771,16 @@ pub async fn replan_task_with_llm(
             normalized.steps.clone(),
             &normalized.step_meta,
         );
-        match compile_and_validate_steps(&merged_steps, &merged_meta) {
+        let compile_result = compile_and_validate_steps(&merged_steps, &merged_meta);
+        if let Err(issues) = &compile_result {
+            tracing::info!(
+                stage = "replan",
+                round = repair_round,
+                issues_len = issues.len(),
+                "AI planner compile validation failed"
+            );
+        }
+        match compile_result {
             Ok(()) => {
                 last_merged = Some((merged_steps, merged_meta, changes));
                 break;
@@ -2524,6 +2807,7 @@ pub async fn replan_task_with_llm(
                         serde_json::to_string_pretty(&issues).unwrap_or_default()
                     )
                 }));
+                let invoke_started = Instant::now();
                 let output = invoke_provider_messages(
                     state,
                     cfg,
@@ -2532,7 +2816,16 @@ pub async fn replan_task_with_llm(
                     true,
                 )
                 .await?;
-                current_value = parse_provider_output(&output)?;
+                tracing::info!(
+                    stage = "replan",
+                    round = repair_round,
+                    elapsed_ms = u64::try_from(invoke_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    finish_reason = output.finish_reason.as_deref().unwrap_or(""),
+                    tool_calls = output.tool_calls.len(),
+                    text_len = output.text.len(),
+                    "AI planner provider call completed"
+                );
+                current_value = parse_provider_output(&output, cfg.max_tokens)?;
                 normalized = normalize_plan_value(&current_value, &default_goal, None)?;
             }
         }
@@ -2540,7 +2833,18 @@ pub async fn replan_task_with_llm(
     let Some((merged_steps, merged_meta, changes)) = last_merged else {
         return Err(plan_compile_error(&[]));
     };
-    let (denied_actions, _) = evaluate_plan_permissions(&perms, &merged_steps);
+    let (denied_actions, denied_keys) = evaluate_plan_permissions(&perms, &merged_steps);
+    let (merged_steps, merged_meta) = if denied_keys.is_empty() {
+        (merged_steps, merged_meta)
+    } else {
+        let pruned = prune_denied_steps(&merged_steps, &denied_keys);
+        let kept = meta_by_key(&merged_meta);
+        let meta_pruned = pruned
+            .iter()
+            .filter_map(|step| kept.get(&step.step_key).cloned())
+            .collect();
+        (pruned, meta_pruned)
+    };
     let permission_message = if denied_actions.is_empty() {
         None
     } else {
@@ -2632,6 +2936,74 @@ mod tests {
     }
 
     #[test]
+    fn downgrades_unbound_clarifications_when_steps_are_present() {
+        let value = json!({
+            "goal": "创建项目并补充参数",
+            "steps": [
+                {
+                    "step_key": "create_proj",
+                    "tool_name": "create_project",
+                    "input": { "code": "clarify-demo", "name": "澄清演示" }
+                }
+            ],
+            "clarifications": [
+                {
+                    "key": "unbound",
+                    "prompt": "没有绑定任何步骤",
+                    "required": true
+                },
+                {
+                    "key": "missing_step",
+                    "prompt": "绑定了不存在的步骤",
+                    "required": true,
+                    "step_id": "ghost_step",
+                    "field_path": "name"
+                },
+                {
+                    "key": "missing_field",
+                    "prompt": "缺少字段路径",
+                    "required": true,
+                    "step_id": "create_proj",
+                    "field_path": "   "
+                },
+                {
+                    "key": "bound",
+                    "prompt": "补充项目名称",
+                    "required": true,
+                    "step_id": "create_proj",
+                    "field_path": "name"
+                }
+            ]
+        });
+        let normalized = normalize_plan_value(&value, "默认目标", None).unwrap();
+        let required_by_key: HashMap<&str, bool> = normalized
+            .clarifications
+            .iter()
+            .map(|item| (item.key.as_str(), item.required))
+            .collect();
+        assert_eq!(required_by_key.get("unbound"), Some(&false));
+        assert_eq!(required_by_key.get("missing_step"), Some(&false));
+        assert_eq!(required_by_key.get("missing_field"), Some(&false));
+        assert_eq!(required_by_key.get("bound"), Some(&true));
+
+        // 0 步纯澄清场景保持原有 required 语义。
+        let zero_steps = json!({
+            "goal": "仅需澄清",
+            "steps": [],
+            "clarifications": [
+                {
+                    "key": "plain",
+                    "prompt": "请补充项目用途",
+                    "required": true
+                }
+            ]
+        });
+        let normalized_zero = normalize_plan_value(&zero_steps, "默认目标", None).unwrap();
+        assert_eq!(normalized_zero.clarifications.len(), 1);
+        assert!(normalized_zero.clarifications[0].required);
+    }
+
+    #[test]
     fn permission_precheck_collects_action_names() {
         let perms = AiPermissionsDto::default();
         let steps = vec![
@@ -2651,5 +3023,93 @@ mod tests {
         let (actions, denied) = evaluate_plan_permissions(&perms, &steps);
         assert_eq!(actions, vec!["create".to_string(), "datasource_query".to_string()]);
         assert_eq!(denied.len(), 2);
+    }
+
+    #[test]
+    fn parse_provider_output_reports_truncation_with_budget() {
+        let output = ProviderJsonOrToolOutput {
+            text: "{\"goal\":\"demo\",\"steps\":[{\"step_key\":\"a\",\"tool_name\":\"create_project\"".to_string(),
+            json: None,
+            tool_calls: Vec::new(),
+            message: Value::Null,
+            finish_reason: Some("length".to_string()),
+            prompt_tokens: 10,
+            completion_tokens: 8192,
+            total_tokens: 8202,
+            cost_usd: None,
+            budget: crate::ai::ContextBudgetReport {
+                context_window: 128_000,
+                reserved_output_tokens: 8192,
+                available_input_tokens: 119_808,
+                estimated_input_tokens: 10,
+                trimmed_messages: 0,
+            },
+        };
+        let err = parse_provider_output(&output, Some(8192)).expect_err("truncated output must fail");
+        assert_eq!(err.code, "server.ai_truncated_by_max_tokens");
+        assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+        assert!(err.message_zh.contains("finish_reason=length"), "{}", err.message_zh);
+        assert!(err.message_zh.contains("8192"), "{}", err.message_zh);
+        assert!(err.message_en.contains("8192"), "{}", err.message_en);
+    }
+
+    #[test]
+    fn apply_page_state_prefill_mode_skips_and_strips_when_downstream_references_output() {
+        let bank_page_state = json!({ "kind": "bank_op", "page_token": "tok-1" });
+
+        // 1. Standalone bank operation with open bank_op page state gets prefill_mode=true.
+        let mut standalone = vec![PlannedStepInput {
+            step_key: "op1".to_string(),
+            tool_name: "create_bank_operation".to_string(),
+            input: json!({ "name": "Standalone SQL" }),
+            depends_on: Vec::new(),
+        }];
+        apply_page_state_prefill_mode(&mut standalone, Some(&bank_page_state));
+        assert_eq!(standalone[0].input.get("prefill_mode"), Some(&json!(true)));
+        assert_eq!(standalone[0].input.get("page_token_hint"), Some(&json!("tok-1")));
+
+        // 2. Referenced bank operation keeps persisted execution even with bank_op page state,
+        //    and strips prefill_mode=true if already set.
+        let mut linked = vec![
+            PlannedStepInput {
+                step_key: "op1".to_string(),
+                tool_name: "create_bank_operation".to_string(),
+                input: json!({ "name": "Linked SQL", "prefill_mode": true }),
+                depends_on: Vec::new(),
+            },
+            PlannedStepInput {
+                step_key: "api1".to_string(),
+                tool_name: "update_api".to_string(),
+                input: json!({
+                    "api_id": "58890d66-f782-4a67-9c8f-30e07d86ada0",
+                    "pre_steps": [{ "id": "s1", "kind": "bank_op", "operation_id": "$ref:op1.output.operation_id" }]
+                }),
+                depends_on: vec!["op1".to_string()],
+            },
+        ];
+        apply_page_state_prefill_mode(&mut linked, Some(&bank_page_state));
+        assert!(linked[0].input.get("prefill_mode").is_none());
+    }
+
+    #[test]
+    fn normalize_plan_value_preserves_chinese_step_title() {
+        let raw = json!({
+            "goal": "创建订单接口",
+            "summary": "新增一个订单查询接口",
+            "steps": [{
+                "step_key": "step_1",
+                "tool_name": "create_api",
+                "title": "创建分页查询订单列表接口",
+                "input": {
+                    "project_id": "11111111-1111-1111-1111-111111111111",
+                    "name": "查询订单列表",
+                    "protocol": "http",
+                    "method": "POST",
+                    "path": "/orders/list"
+                }
+            }]
+        });
+        let normalized = normalize_plan_value(&raw, "创建订单接口", None).expect("normalize");
+        assert_eq!(normalized.step_meta[0].title, "创建分页查询订单列表接口");
     }
 }

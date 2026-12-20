@@ -30,6 +30,8 @@ export interface TaskProgressDiff {
   enteredCompleted: boolean
   /** 本次进入 failed / blocked 终态。 */
   enteredFailed: boolean
+  /** 本次因撤回/取消回滚从 completed 退回非 completed 的步骤 key（仅非空时附带）。 */
+  revertedStepKeys?: string[]
 }
 
 const EMPTY: TaskProgressDiff = {
@@ -67,12 +69,25 @@ export function diffTaskProgress(
     .filter((step) => step.status === 'completed' && !before.has(step.step_key))
     .map((step) => step.step_key)
 
-  return {
+  const nextByKey = new Map((next.steps ?? []).map((step) => [step.step_key, step.status]))
+  const revertedStepKeys = (prev.steps ?? [])
+    .filter((step) => {
+      if (step.status !== 'completed') return false
+      const nextStatus = nextByKey.get(step.step_key)
+      return nextStatus !== undefined && nextStatus !== 'completed'
+    })
+    .map((step) => step.step_key)
+
+  const diff: TaskProgressDiff = {
     newlyCompletedStepKeys,
     enteredCompleted: prev.status !== 'completed' && next.status === 'completed',
     enteredFailed:
       !FAILED_STATUSES.has(prev.status) && FAILED_STATUSES.has(next.status),
   }
+  if (revertedStepKeys.length > 0) {
+    diff.revertedStepKeys = revertedStepKeys
+  }
+  return diff
 }
 
 /**
@@ -90,6 +105,7 @@ export function shouldNotifyTaskProgress(
   diff: TaskProgressDiff,
   steps?: readonly (TaskProgressStep | { step_key: string; status: string; output?: Record<string, unknown> | null })[] | null,
 ): boolean {
+  if ((diff.revertedStepKeys?.length ?? 0) > 0) return true
   if (steps != null) {
     const visible = visibleCompletedStepKeys(diff, steps)
     if (visible.length > 0) return true

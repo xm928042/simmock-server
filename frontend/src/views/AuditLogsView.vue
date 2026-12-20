@@ -85,7 +85,7 @@
                 class="page-filter-input"
               >
                 <el-option :label="t('audit.resourceProject')" value="project" />
-                <el-option label="API" value="api" />
+                <el-option :label="t('audit.resourceApi')" value="api" />
                 <el-option :label="t('audit.resourceExample')" value="example" />
                 <el-option :label="t('audit.resourceDirectory')" value="directory" />
                 <el-option :label="t('audit.resourceEnvironment')" value="environment" />
@@ -177,6 +177,7 @@
       <el-table
         ref="tableRef"
         :data="logs"
+        row-key="id"
         stripe
         :empty-text="t('audit.empty')"
         size="small"
@@ -216,7 +217,7 @@
           修— 原先两列同名，表头出现两个「操作」，
           用户分不清哪列是操作类型、哪列是按钮。
         -->
-        <el-table-column :label="t('audit.colAction')" width="90" resizable>
+        <el-table-column :label="t('audit.colAction')" width="120" resizable>
           <template #default="{ row }">
             <el-tag
               :type="actionTagType(row.action)"
@@ -232,7 +233,15 @@
             <div class="audit-resource-cell">
               <span class="audit-resource">
                 <span class="audit-resource-type">{{ resourceTypeLabel(row.resource_type) }}</span>
+                <button
+                  v-if="auditJumpCandidate(row)"
+                  type="button"
+                  class="audit-resource-name audit-resource-link"
+                  :title="t('audit.openResource')"
+                  @click.stop="openAuditTarget(row)"
+                >{{ isUuid(row.resource_name) ? formatHashId(row.resource_name) : (row.resource_name || '—') }}</button>
                 <span
+                  v-else
                   class="audit-resource-name"
                   :title="row.resource_name || undefined"
                 >{{ isUuid(row.resource_name) ? formatHashId(row.resource_name) : (row.resource_name || '—') }}</span>
@@ -316,7 +325,16 @@ import { confirmAction } from '@/utils/confirm'
 import { fetchAllAuditLogs, getGlobalAuditLogDetail, exportAuditLogs, cleanExpiredAudits, restoreAuditLog, type AuditLogEntry } from '@/api/audit'
 import { listProjects, type Project } from '@/api/projects'
 import { snapshotPayloadEqual, summarizeAuditDiff } from '@/utils/auditDiff'
-import { canRestoreAuditEntry, normalizeActionKind } from '@/utils/auditHelpers'
+import {
+  auditActionLabelKey,
+  auditResourceTypeLabelKey,
+  canRestoreAuditEntry,
+  normalizeActionKind,
+  resolveAuditJumpCandidate,
+  resolveAuditJumpTarget,
+  type AuditJumpTarget,
+} from '@/utils/auditHelpers'
+import { globalSearch } from '@/api/search'
 import { formatTime, utcTitle } from '@/utils/datetime'
 import { makeRowIndex } from '@/utils/rowIndex'
 import { formatHashId, isUuid } from '@/utils/shortId'
@@ -524,30 +542,69 @@ function actionTagType(action: string) {
 }
 
 function actionLabel(action: string) {
-  const kind = normalizeActionKind(action)
-  if (kind === 'create') return t('audit.opCreate')
-  if (kind === 'update') return t('audit.opUpdate')
-  if (kind === 'delete') return t('audit.opDelete')
-  if (kind === 'restore') return t('audit.opRestore')
-  if (kind === 'rollback') return t('audit.opRollback')
-  if (kind === 'takeover') return t('audit.opTakeover')
-  return action
+  const key = auditActionLabelKey(action)
+  return key ? t(key) : action
 }
 
 function resourceTypeLabel(type: string) {
-  const map: Record<string, string> = {
-    project: t('audit.resourceProject'),
-    api: 'API',
-    example: t('audit.resourceExample'),
-    directory: t('audit.resourceDirectory'),
-    environment: t('audit.resourceEnvironment'),
-    member: t('audit.resourceMember'),
-  }
-  return map[type] || type
+  const key = auditResourceTypeLabelKey(type)
+  return key ? t(key) : type
 }
 
 function changeSummary(row: AuditLogEntry): string {
   return summarizeAuditDiff(row.snapshot_before, row.snapshot_after)
+}
+
+/** 接口 / 响应模板审计行 → 工作台对应页面；删除类与其它类型返回 null */
+function auditJumpCandidate(row: AuditLogEntry) {
+  return resolveAuditJumpCandidate(row)
+}
+
+/** 按资源 id 反查所属接口 / 项目（AI 工作流审计行 detail 里常缺 api_id） */
+async function resolveJumpTargetBySearch(row: AuditLogEntry): Promise<AuditJumpTarget | null> {
+  const candidate = auditJumpCandidate(row)
+  if (!candidate || candidate.kind === 'directory') return null
+  const queryId = candidate.exampleId ?? candidate.apiId
+  if (!queryId) return null
+  try {
+    const { data } = await globalSearch(queryId, { silent: true })
+    if (candidate.kind === 'example') {
+      const hit = data.examples?.find((e) => e.id === candidate.exampleId)
+      const projectId = candidate.projectId ?? hit?.project_id ?? null
+      if (!hit?.api_id || !projectId) return null
+      return { projectId, apiId: hit.api_id, exampleId: hit.id }
+    }
+    const hit = data.apis?.find((a) => a.id === candidate.apiId)
+    const projectId = candidate.projectId ?? hit?.project_id ?? null
+    if (!hit || !projectId) return null
+    return { projectId, apiId: hit.id }
+  } catch {
+    return null
+  }
+}
+
+let jumpSeq = 0
+async function openAuditTarget(row: AuditLogEntry) {
+  const seq = ++jumpSeq
+  let target = resolveAuditJumpTarget(row) ?? await resolveJumpTargetBySearch(row)
+  if (seq !== jumpSeq) return
+  if (!target) {
+    ElMessage.warning(t('audit.openResourceMissing'))
+    return
+  }
+  if (target.directoryId) {
+    router.push({
+      name: 'workbench-home',
+      params: { id: target.projectId },
+      query: { dirId: target.directoryId },
+    })
+    return
+  }
+  router.push({
+    name: 'workbench-api',
+    params: { id: target.projectId, apiId: target.apiId },
+    ...(target.exampleId ? { query: { exampleId: target.exampleId } } : {}),
+  })
 }
 
 const expandingIds = ref<Record<string, boolean>>({})
@@ -698,6 +755,24 @@ onMounted(async () => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.audit-resource-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  line-height: inherit;
+  text-align: left;
+  color: var(--mp-color-primary);
+  cursor: pointer;
+}
+.audit-resource-link:hover {
+  text-decoration: underline;
+}
+.audit-resource-link:focus-visible {
+  outline: 2px solid var(--mp-color-primary);
+  outline-offset: 2px;
+  border-radius: 3px;
 }
 .audit-change-summary {
   font-size: 12px;

@@ -98,6 +98,7 @@ docker run -d \
 | `SIMMOCK_TRUSTED_PROXIES` | 可选 | 空 | 逗号分隔可信反代 IP/CIDR（仅来自可信代理才读取 `Forwarded`/`X-Forwarded-For`） |
 | `SIMMOCK_STATIC_DIR` | 可选 | 未设置（镜像内置 `/app/static`） | Vue 3 构建产物 `dist/` 只读托管目录 |
 | `SIMMOCK_SERVE_STATIC` | 可选 | `true` | 是否托管前端静态 SPA（设为 `false`/`0` 关闭；开启时严格放行 `/api/*` 与 `/mock/*` 并拦截路径穿越） |
+| `SIMMOCK_PUBLIC_LLMS_TXT` | 可选 | `true` | 是否公开 `/llms.txt`、`/llms-full.txt` 与 `/llms/guides/*` 外部 LLM 规范端点（设为 `false`/`0` 关闭并返回 404） |
 | `SIMMOCK_JWT_TTL_SECS` | 可选 | `86400` | 登录会话 JWT 有效期（秒） |
 | `SIMMOCK_MAX_DB_CONNECTIONS` | 可选 | `20` | PostgreSQL 连接池最大连接数 |
 | `RUST_LOG` | 可选 | `info` | `tracing` 日志级别过滤 |
@@ -111,6 +112,26 @@ docker run -d \
 2. 对 SSE 流式接口（`/api/ai/assistant/stream`、`/api/ai/workflows/*/stream` 与 `/mock/...` SSE）关闭代理缓冲：`proxy_buffering off;`；
 3. 若通过同端口对外暴露 HTTP/2 gRPC Mock（`<project_code>.grpc.<domain>` 或 `x-simmock-project` Metadata），请启用下游 HTTP/2（`grpc_pass` 或 L4/ALPN h2 透传）；
 4. 资产库单文件 Blob 上传与 AI 图片上传上限分别为 32 MiB 与 10 MiB，建议同步放宽反代 `client_max_body_size 40m;`。
+
+**gRPC Mock 反代示例**：Docker Compose 默认把单容器的 `:8000` 直接映射到宿主机（`SIMMOCK_PORT`），Postman / grpcurl 直连 `host:8000` 并关闭 TLS 即可走明文 h2c，无需反代。若前置 Nginx 提供 HTTPS，`grpc_pass` 不能与普通 `proxy_pass` 混用在同一 location，请为 gRPC 单独开一个 HTTP/2 server（例如 `8443`）：
+
+```nginx
+server {
+    listen 8443 ssl;
+    http2 on;                       # Nginx < 1.25 使用 listen 8443 ssl http2;
+    server_name simmock.example.com;
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+    location / {
+        grpc_pass grpc://127.0.0.1:8000;
+        grpc_read_timeout 3600s;
+        grpc_send_timeout 3600s;
+        grpc_socket_keepalive on;
+    }
+}
+```
+
+页面 / API 仍由原有 `proxy_pass http://127.0.0.1:8000` 的 server 提供；gRPC 客户端连接 `simmock.example.com:8443`（TLS 打开）并在 Metadata 带 `x-simmock-project: <project_code>`。Caddy 为上游启用 h2c：`reverse_proxy 127.0.0.1:8000 { transport http { versions h2c 2 } }`；支持 L4 TLS 透传的负载均衡器也可直接把 TCP 透传到 `:8000`。
 
 ---
 

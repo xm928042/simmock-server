@@ -252,7 +252,7 @@ cd frontend && npm run test:canonical-gate     # 或 node --experimental-strip-t
 **连不上后端就退出码 2，不跳过** —— 静默跳过的门禁等于没有门禁。
 
 环境变量（都有默认值）：`CF_GATE_BASE`（默认 `http://localhost:8000`）、
-`CF_GATE_USER` / `CF_GATE_PASS`（默认 `admin` / `admin123`）、
+`CF_GATE_USER` / `CF_GATE_PASS`（默认 `admin` / `SimMockDev!2026`）、
 `CF_GATE_DB`（默认 `/tmp/cf6-fixed-point.db`）、`CF_GATE_MYSQL_DS` /
 `CF_GATE_MYSQL_PROJECT` / `CF_GATE_SQLITE_DS` / `CF_GATE_PROJECT`。
 不设时它自建项目（描述 `cf-fixed-point-gate`）+ sqlite 源，并在项目里认出名为

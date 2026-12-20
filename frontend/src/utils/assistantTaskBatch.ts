@@ -7,14 +7,16 @@ export type BatchNextResult =
   | { kind: 'paused_delete'; step: V2Step }
   | { kind: 'done' }
 
-/** 删除等高危步骤（需逐项核对影响范围）永不参与自动批量批准。 */
+/** 删除等高危步骤（需逐项核对影响范围）永不参与自动批量批准；普通 update_* 步可正常批量推进。 */
 export function isHighRiskDeleteStep(
   step: Pick<V2Step, 'tool_name' | 'grant_mode' | 'impact'>,
 ): boolean {
+  const name = (step.tool_name || '').trim().toLowerCase()
   return (
     step.grant_mode === 'per_action'
-    || step.impact != null
-    || step.tool_name.endsWith('.delete')
+    || name.startsWith('delete_')
+    || name.endsWith('.delete')
+    || name.endsWith('_delete')
   )
 }
 

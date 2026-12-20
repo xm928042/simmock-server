@@ -394,6 +394,16 @@
                 :aria-controls="contentOpen[step.step_key] ? detailId(step) : undefined"
                 @click="toggleDetail(step)"
               />
+              <el-button
+                v-if="step.step_key !== focusedStepKey && canUndoStep(step)"
+                size="small"
+                link
+                class="tsc-undo-step"
+                :loading="undoingStepKey === step.step_key"
+                :disabled="undoingStepKey !== null || batchApproving"
+                :icon="RefreshLeft"
+                @click="undoStep(step)"
+              >{{ t('aiAssistant.v2UndoStep') }}</el-button>
               <el-button v-if="step.step_key !== focusedStepKey" size="small" link class="tsc-switch-step" :icon="ArrowRight" @click="focusStep(step)">{{ t('aiAssistant.v2SwitchStep') }}</el-button>
             </div>
           <small v-if="step.depends_on.length" class="tsc-muted">{{ t('aiAssistant.v2DependsOn') }}: {{ dependencyTitles(step).join(', ') }}</small>
@@ -658,6 +668,14 @@
                     :icon="Check"
                   >{{ t('aiAssistant.v2Approve') }}</el-button>
                 </template>
+                <el-button
+                  v-if="canUndoStep(step)"
+                  size="small"
+                  :loading="undoingStepKey === step.step_key"
+                  :disabled="undoingStepKey !== null || batchApproving || cancellingMode !== null"
+                  :icon="RefreshLeft"
+                  @click="undoStep(step)"
+                >{{ t('aiAssistant.v2UndoStep') }}</el-button>
               </div>
             </div>
             <!-- 说明问题：与「查看与修改」面板同一文档块语言——小标题 + 缩进正文，
@@ -702,6 +720,54 @@
       </div>
       </template>
     </template>
+    <el-dialog
+      v-model="cancelDialogOpen"
+      :title="t('aiAssistant.v2CancelDialogTitle')"
+      width="440px"
+      append-to-body
+      :z-index="3200"
+      :close-on-click-modal="cancellingMode === null"
+      :close-on-press-escape="cancellingMode === null"
+      :show-close="cancellingMode === null"
+    >
+      <div class="tsc-cancel-body">
+        <p class="tsc-cancel-desc">{{ t('aiAssistant.v2CancelDialogDesc') }}</p>
+        <div v-if="rollbackStepItems.length" class="tsc-cancel-list-wrap">
+          <strong class="tsc-cancel-list-title">{{ t('aiAssistant.v2CancelDialogRollbackList', { n: rollbackStepItems.length }) }}</strong>
+          <ul class="tsc-cancel-list">
+            <li v-for="item in rollbackStepItems" :key="item.step_key">{{ item.title }}</li>
+          </ul>
+        </div>
+        <p v-if="rollbackSkippedStepItems.length" class="tsc-cancel-note">
+          {{ t('aiAssistant.v2CancelDialogSkippedHint', { n: rollbackSkippedStepItems.length }) }}
+        </p>
+        <p v-if="rollbackBlockedMessage" class="tsc-cancel-blocked">{{ rollbackBlockedMessage }}</p>
+      </div>
+      <template #footer>
+        <div class="tsc-cancel-footer">
+          <el-button
+            size="small"
+            :icon="ArrowLeft"
+            :disabled="cancellingMode !== null"
+            @click="cancelDialogOpen = false"
+          >{{ t('aiAssistant.v2CancelBack') }}</el-button>
+          <el-button
+            size="small"
+            :icon="Close"
+            :loading="cancellingMode === 'keep'"
+            :disabled="cancellingMode !== null"
+            @click="executeCancel(false, true)"
+          >{{ t('aiAssistant.v2CancelKeepChanges') }}</el-button>
+          <el-button
+            size="small"
+            :icon="RefreshLeft"
+            :loading="cancellingMode === 'rollback'"
+            :disabled="cancellingMode !== null || Boolean(rollbackBlockedMessage) || rollbackStepItems.length === 0"
+            @click="executeCancel(true, true)"
+          >{{ t('aiAssistant.v2CancelAndRollback', { n: rollbackStepItems.length }) }}</el-button>
+        </div>
+      </template>
+    </el-dialog>
   </article>
 </template>
 
@@ -713,7 +779,7 @@ import {
   answerV2Clarifications, approveV2Step, cancelV2Task, confirmV2Replan,
   continueV2Checkpoint, getV2StepBody, getV2Task, grantV2Step, patchV2StepInput, pauseV2Task,
   rejectV2Replan, rejectV2Step, resumeV2Task, retryV2Step, runV2Replan,
-  runV2TaskStep, skipV2Checkpoint,
+  runV2TaskStep, skipV2Checkpoint, undoV2Effect,
   type V2FormField, type V2Clarification, type V2Step, type V2StepImpact, type V2Task,
 } from '@/api/aiAssistantV2'
 import StepInputForm from '@/components/assistant/StepInputForm.vue'
@@ -752,6 +818,7 @@ import {
 // 运行时由 ESM 去重，不会加载两份。
 import { emitAssistantApplied } from '@/utils/assistantApplied'
 import { appliedDetailForStep } from '@/utils/assistantApplied'
+import { revertedDetailsForSteps } from '@/utils/assistantApplied'
 import {
   foldCode, isCodeCollapsible, isStepFieldChanged, optionLabel, optionValue,
 } from '@/utils/stepInputValue'
@@ -1262,12 +1329,63 @@ function canApproveStep(step: V2Step): boolean {
     && canTask('approve')
 }
 
-/** 动作行是否渲染：只剩驳回与审批两个动作。 */
+const cancelDialogOpen = ref(false)
+const cancellingMode = ref<'keep' | 'rollback' | null>(null)
+const undoingStepKey = ref<string | null>(null)
+
+const rollbackPreview = computed(() => task.value?.rollback_preview ?? null)
+
+const rollbackStepItems = computed(() => {
+  const keys = rollbackPreview.value?.undoable_step_keys ?? []
+  const steps = task.value?.steps ?? []
+  return keys.map((key) => {
+    const step = steps.find((s) => s.step_key === key)
+    return {
+      step_key: key,
+      title: step ? stepTitle(step) : key,
+    }
+  })
+})
+
+const rollbackSkippedStepItems = computed(() => {
+  const keys = rollbackPreview.value?.non_undoable_step_keys ?? []
+  const steps = task.value?.steps ?? []
+  return keys.map((key) => {
+    const step = steps.find((s) => s.step_key === key)
+    return step ? stepTitle(step) : key
+  })
+})
+
+const rollbackBlockedMessage = computed(() => {
+  const reason = rollbackPreview.value?.blocked_reason
+  if (!reason) return ''
+  if (reason === 'active_effect') return t('aiAssistant.v2CancelDialogBlockedActive')
+  return reason === 'missing_snapshot'
+    ? t('aiAssistant.v2CancelDialogBlockedSnapshot')
+    : t('aiAssistant.v2CancelDialogBlockedScope')
+})
+
+const hasRollbackSteps = computed(
+  () => rollbackStepItems.value.length > 0 || Boolean(rollbackPreview.value?.blocked_reason),
+)
+
+/** 单步 LIFO 撤回：只对后端标明 `can_undo` 且有 `latest_effect_id` 的已完成步骤展示。 */
+function canUndoStep(step: V2Step): boolean {
+  return step.status === 'completed'
+    && step.can_undo === true
+    && Boolean(step.latest_effect_id)
+    && canTask('undo_effect')
+    && !batchApproving.value
+    && cancellingMode.value === null
+}
+
+/** 动作行是否渲染：驳回、审批或单步撤回。 */
 function showStepActions(step: V2Step): boolean {
-  // 「查看/收起内容」已移到步骤标题行，动作行只剩驳回与批准。
-  // 不能再拿「有字段」当条件，否则补充信息 / 已完成等无审批动作的步骤会
+  // 「查看/收起内容」已移到步骤标题行，动作行只保留驳回、批准与单步撤回。
+  // 不能再拿「有字段」当条件，否则补充信息 / 已完成等无动作步骤会
   // 留下一条空的 8px 动作条。
   return canApproveStep(step)
+    || canUndoStep(step)
     || (canRejectStep(step) && task.value?.status !== 'needs_clarification')
 }
 
@@ -1851,6 +1969,9 @@ async function applyTask(next: V2Task): Promise<void> {
         example_id: null,
       })
     }
+    if (diff.revertedStepKeys?.length) {
+      appliedDetails.push(...revertedDetailsForSteps(previousTask?.steps, diff.revertedStepKeys, appliedProjectId ?? previousTask?.project_id ?? null))
+    }
     // 单一广播调用点（旧守卫钉死「恰一次」）：运行时按可见步骤逐条发。
     for (const detail of appliedDetails) emitAssistantApplied(detail)
   }
@@ -2189,10 +2310,67 @@ async function continueTask(from?: V2Task): Promise<V2Task | null> {
 async function pause() { if (task.value) { try { void applyTask(await pauseV2Task(task.value.id)) } catch { /* API interceptor */ } } }
 async function resume() { if (task.value) { try { void applyTask(await resumeV2Task(task.value.id)) } catch { /* API interceptor */ } } }
 async function retry(step: V2Step) { if (task.value) { try { void applyTask(await retryV2Step(task.value.id, step.step_key)) } catch { /* API interceptor */ } } }
-async function cancel() {
+async function undoStep(step: V2Step): Promise<void> {
+  if (!task.value || !step.latest_effect_id || undoingStepKey.value !== null) return
+  const targetTaskId = task.value.id
+  undoingStepKey.value = step.step_key
+  try {
+    const updated = await undoV2Effect(targetTaskId, step.latest_effect_id)
+    if (unmounted || task.value?.id !== targetTaskId) return
+    focusedStepKeyOverride.value = null
+    await applyTask(updated)
+    ElMessage.success(t('aiAssistant.v2StepUndone'))
+  } catch { /* API interceptor displays the error */ } finally {
+    if (task.value?.id === targetTaskId) undoingStepKey.value = null
+  }
+}
+
+async function cancel(): Promise<void> {
+  if (!task.value) return
+  if (!hasRollbackSteps.value) {
+    await executeCancel(false, false)
+    return
+  }
+  cancelDialogOpen.value = true
+}
+
+async function executeCancel(rollback: boolean, fromDialog: boolean): Promise<void> {
+  if (!task.value || cancellingMode.value !== null) return
+  const targetTaskId = task.value.id
   batchStopped = true
   continueRunSeq += 1
-  if (task.value) { try { void applyTask(await cancelV2Task(task.value.id)) } catch { /* API interceptor */ } }
+  cancellingMode.value = rollback ? 'rollback' : 'keep'
+  try {
+    const updated = await cancelV2Task(targetTaskId, rollback ? { rollback: true } : undefined)
+    if (unmounted || task.value?.id !== targetTaskId) return
+    cancelDialogOpen.value = false
+    await applyTask(updated)
+    if (rollback) {
+      const rb = updated.rollback
+      if (rb?.skipped?.length) {
+        ElMessage.success(t('aiAssistant.v2CancelledRolledBackWithSkipped', {
+          n: rb.undone_count,
+          skipped: rb.skipped.length,
+        }))
+      } else {
+        ElMessage.success(t('aiAssistant.v2CancelledRolledBack', {
+          n: rb?.undone_count ?? 0,
+        }))
+      }
+    } else if (fromDialog) {
+      ElMessage.info(t('aiAssistant.v2CancelledKept'))
+    }
+  } catch {
+    // 并发冲突或权限变更时立即刷新最新状态；若已不可取消则收起弹窗。
+    if (!unmounted && task.value?.id === targetTaskId) {
+      const latest = await refreshTask()
+      if (latest && !(latest.allowed_actions ?? []).includes('cancel')) {
+        cancelDialogOpen.value = false
+      }
+    }
+  } finally {
+    if (task.value?.id === targetTaskId) cancellingMode.value = null
+  }
 }
 
 function statusLabel(value: string) {
@@ -2242,6 +2420,9 @@ watch(() => props.taskId, () => {
   batchApproving.value = false
   approvingStepKey.value = null
   continuingTask.value = false
+  cancelDialogOpen.value = false
+  cancellingMode.value = null
+  undoingStepKey.value = null
   approveMode.value = 'single'
   rejectMode.value = 'single'
   focusedStepKeyOverride.value = null
@@ -2393,6 +2574,16 @@ watch(() => props.authoritativeTask, (next) => {
 .tsc-step.is-current .tsc-step-no { color:#2563eb; }
 .tsc-step-title { flex:1; min-width:0; color:var(--mp-color-text-primary); font-size:13px; font-weight:600; line-height:1.55; overflow-wrap:anywhere; }
 .tsc-switch-step { min-height:24px; padding:4px 6px; }
+.tsc-undo-step { min-height:24px; padding:4px 6px; }
+.tsc-cancel-body { display:flex; flex-direction:column; gap:10px; }
+.tsc-cancel-desc { margin:0; color:var(--mp-color-text-regular); font-size:13px; line-height:1.55; }
+.tsc-cancel-list-wrap { display:flex; flex-direction:column; gap:4px; padding:8px 10px; border-radius:8px; background:var(--mp-color-bg-soft); border:1px solid var(--mp-color-border-light); }
+.tsc-cancel-list-title { color:var(--mp-color-text-primary); font-size:12px; font-weight:600; }
+.tsc-cancel-list { margin:0; padding-left:1.3em; color:var(--mp-color-text-regular); font-size:12px; line-height:1.6; max-height:180px; overflow-y:auto; }
+.tsc-cancel-note { margin:0; color:var(--mp-color-text-secondary); font-size:12px; line-height:1.5; }
+.tsc-cancel-blocked { margin:0; padding:8px 10px; border-radius:8px; background:var(--mp-color-warning-soft); color:var(--mp-color-warning); font-size:12px; line-height:1.5; }
+.tsc-cancel-footer { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; }
+.tsc-cancel-footer :deep(.el-button + .el-button) { margin-left:0; }
 /* 内容面板开关（标题行）：与翻页箭头同规格的图标按钮；全文案在 title/aria-label。 */
 .tsc-detail-toggle { flex:0 0 auto; min-height:24px; padding:4px 6px; }
 .tsc-muted { color:#8a97aa; font-size:10px; }

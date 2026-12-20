@@ -1,28 +1,32 @@
 <!--
-  变更详情 — 字段级 diff 视图
+  变更详情 — 唯一的审计详情视图（字段级 diff）
   渲染 computeAuditDiff 产出的字段变更列表：
   短字符串 / 数字 / 布尔：单行 key: before → after
   长文本 / JSON：单独成块，上下展示 before / after，红绿底色区分
-  create / delete：单值展示（新增绿色 / 删除红色）
-  只展示变更字段；底部提供「查看完整 JSON」开关作为兜底
+  create / delete：一句话说明 + 新增/删除字段列表
+  无快照：只显示一行「无快照数据」
+  ⚠️ 不再额外提供「查看完整 JSON」的原始快照开关：它与字段级 diff 同源
+  （都来自 snapshot_before/after），且无快照时会并列出现多条空提示。
   无 props 副作用，纯展示组件。
 -->
 <template>
   <div class="audit-diff">
-    <!-- 删除：不逐字段列"删除 method/path/..."，只给一句话提示。
-         完整删除前内容可点下方"查看完整 JSON"。 -->
-    <div v-if="isDelete" class="ad-notice ad-notice-delete">
-      {{ t('audit.deletedResource') }}
-    </div>
-    <!-- 新建：同理给一句话提示 -->
-    <div v-else-if="isCreate" class="ad-notice ad-notice-create">
-      {{ t('audit.createdResource') }}
-    </div>
+    <!-- 无快照（如评论、日志清理等非资源型动作）：只给一句空态，
+         不再并列显示「无字段级变更」+「完整 JSON 开关」+「无快照数据」。 -->
+    <div v-if="!hasSnapshot" class="ad-empty">{{ t('audit.noSnapshot') }}</div>
 
     <template v-else>
-      <div v-if="diffs.length === 0" class="ad-empty">{{ t('audit.noFieldDiff') }}</div>
+      <!-- 删除 / 新建：先给一句话说明，再列出删除/新增的字段（computeAuditDiff 已算好） -->
+      <div v-if="isDelete" class="ad-notice ad-notice-delete">
+        {{ t('audit.deletedResource') }}
+      </div>
+      <div v-else-if="isCreate" class="ad-notice ad-notice-create">
+        {{ t('audit.createdResource') }}
+      </div>
 
-      <ul v-else class="ad-list">
+      <div v-if="diffs.length === 0 && !isCreate && !isDelete" class="ad-empty">{{ t('audit.noFieldDiff') }}</div>
+
+      <ul v-else-if="diffs.length" class="ad-list">
         <li v-for="d in diffs" :key="d.key" class="ad-item" :class="`kind-${d.kind}`">
           <div class="ad-field">
             <span class="ad-key">{{ d.key }}</span>
@@ -58,31 +62,12 @@
         </li>
       </ul>
     </template>
-
-    <!-- 完整 JSON 兜底 -->
-    <div class="ad-raw">
-      <el-button link type="primary" size="small" :icon="Document" @click="showRaw = !showRaw">
-        {{ showRaw ? t('audit.hideRaw') : t('audit.showRaw') }}
-      </el-button>
-      <div v-if="showRaw" class="ad-raw-pair">
-        <div v-if="before" class="ad-raw-col">
-          <div class="ad-raw-label">{{ t('audit.before') }}</div>
-          <body-preview-box :text="prettyValue(before)" format="auto" max-height="360px" />
-        </div>
-        <div v-if="after" class="ad-raw-col">
-          <div class="ad-raw-label">{{ t('audit.after') }}</div>
-          <body-preview-box :text="prettyValue(after)" format="auto" max-height="360px" />
-        </div>
-        <div v-if="!before && !after" class="ad-empty">{{ t('audit.noSnapshot') }}</div>
-      </div>
-    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Document } from '@/components/icons'
 import {
   computeAuditDiff,
   formatValue,
@@ -97,11 +82,12 @@ const props = defineProps<{
 }>()
 
 const { t } = useI18n()
-const showRaw = ref(false)
 
-// delete = 只有 before；create = 只有 after。两者不逐字段展开。
-const isDelete = computed(() => !!props.before && !props.after)
-const isCreate = computed(() => !props.before && !!props.after)
+// 无任何快照（非资源型动作）：只显示一行空态
+const hasSnapshot = computed(() => Boolean(props.before || props.after))
+// delete = 只有 before；create = 只有 after
+const isDelete = computed(() => Boolean(props.before) && !props.after)
+const isCreate = computed(() => !props.before && Boolean(props.after))
 
 const diffs = computed<FieldDiff[]>(() =>
   computeAuditDiff(props.before, props.after),
@@ -141,6 +127,7 @@ function prettyValue(value: unknown): string {
   padding: 8px 12px;
   border-radius: 6px;
   display: inline-block;
+  margin-bottom: 10px;
 }
 .ad-notice-delete {
   background: rgba(245, 108, 108, 0.1);
@@ -254,24 +241,4 @@ function prettyValue(value: unknown): string {
   color: var(--mp-color-success);
 }
 
-.ad-raw {
-  margin-top: 12px;
-  border-top: 1px dashed var(--mp-color-border-light);
-  padding-top: 8px;
-}
-.ad-raw-pair {
-  display: flex;
-  gap: 16px;
-  margin-top: 8px;
-}
-.ad-raw-col {
-  flex: 1;
-  min-width: 0;
-}
-.ad-raw-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--mp-color-text-secondary);
-  margin-bottom: 6px;
-}
 </style>

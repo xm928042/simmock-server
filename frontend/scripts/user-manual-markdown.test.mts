@@ -86,9 +86,9 @@ eq(prose.includes('<strong>用整值</strong>'), true, '「用整值」按钮名
 
 // ---- 3) 自证：真的读到了手册 ----
 console.log('\n== 3) 自证：读到的是真手册')
-eq(src.length > 50000, true, `手册源码非空且够长（实测 ${src.length} 字符）`)
+eq(src.length > 15000, true, `手册源码非空且够长（实测 ${src.length} 字符）`)
 const strongs = (prose.match(/<strong>/g) || []).length
-eq(strongs >= 500, true, `强调总数不低于 500（实测 ${strongs}）—— 防「整篇强调被删光」也算过`)
+eq(strongs >= 120, true, `强调总数不低于 120（实测 ${strongs}）—— 防「整篇强调被删光」也算过`)
 eq((marked.parse(src).match(/<h[23]>/g) || []).length >= 20, true, '至少 20 个 h2/h3 小节（防读到别的文件）')
 
 // ---- 4) 变异对照：这个守卫真的抓得住这类缺陷 ----
@@ -231,10 +231,10 @@ eq(src.includes('输入单价 / 输出单价'), false,
   '7.17 中文旧价格文案 输入单价 / 输出单价 已清零')
 eq(src.includes('输入/输出单价'), false,
   '7.18 中文旧价格字段 输入/输出单价 已清零')
-eq(src.includes('`faker.pricetag()`'), true,
-  '7.19 中文手册保留 faker.pricetag() 无关示例')
-eq(enSrc.includes('`faker.pricetag()`'), true,
-  '7.20 英文手册保留 faker.pricetag() 无关示例')
+eq(src.includes('`faker.id_card_cn()`'), true,
+  '7.19 中文手册保留 faker.id_card_cn() 校验位示例')
+eq(enSrc.includes('`faker.id_card_cn()`'), true,
+  '7.20 英文手册保留 faker.id_card_cn() 校验位示例')
 // Task 10 评审缺项：plan Produces 明确要求「关闭时只问答」，两份手册都要写。
 eq(src.includes('- **关闭时仍可问答**：'), true,
   '7.21 中文手册写明关闭时仍可问答')

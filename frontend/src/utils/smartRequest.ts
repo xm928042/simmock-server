@@ -22,6 +22,7 @@ export interface SmartFillInput {
   matchHeaders?: Record<string, unknown> | null
   matchQuery?: Record<string, unknown> | null
   matchBody?: Record<string, unknown> | null
+  matchPathParams?: Record<string, unknown> | null
   template?: string | null
 }
 
@@ -59,7 +60,9 @@ interface MinimalCtx {
 /** 条件对象/字符串简写 → (operator, value)；不可还原返回 null */
 function restoreCondition(cond: unknown): { op: string; value: string } | null {
   if (cond == null) return null
-  if (typeof cond === 'string') return { op: 'equalTo', value: cond }
+  if (typeof cond === 'string' || typeof cond === 'number' || typeof cond === 'boolean') {
+    return { op: 'equalTo', value: String(cond) }
+  }
   if (typeof cond === 'object') {
     const c = cond as Record<string, unknown>
     const op = typeof c.operator === 'string' ? c.operator : 'equalTo'
@@ -89,9 +92,22 @@ export function typedValue(s: string): unknown {
   return s
 }
 
+/** 把匹配条件的 body 路径（`jsonpath:$.a.b` / `$.a.b` / `a.b` / `$['a']`）归一成 dot-path */
+export function normalizeMatchBodyPath(path: string): string {
+  let clean = path.trim()
+  if (clean.startsWith('jsonpath:')) clean = clean.slice('jsonpath:'.length).trim()
+  if (clean.startsWith('$')) clean = clean.slice(1)
+  clean = clean.replace(/^\$\./, '').replace(/^\./, '')
+  clean = clean.replace(/\[\s*['"]([^'"]+)['"]\s*\]/g, '.$1')
+  return clean.replace(/^\.+/, '')
+}
+
+const UNSAFE_DEEP_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const MAX_DEEP_ARRAY_INDEX = 64
+
 /** dot-path（a.b[0].c）写值；沿途对象/数组自动创建 */
 function setDeepPath(obj: Record<string, unknown>, path: string, value: unknown): void {
-  const clean = path.replace(/^[$@.]+/, '')
+  const clean = normalizeMatchBodyPath(path)
   if (!clean) return
   const segs = clean.split('.')
   let cur: Record<string, unknown> | unknown[] = obj
@@ -102,8 +118,9 @@ function setDeepPath(obj: Record<string, unknown>, path: string, value: unknown)
     if (m) {
       const key = m[1]
       const idx = Number(m[2])
+      if (UNSAFE_DEEP_KEYS.has(key) || !Number.isInteger(idx) || idx < 0 || idx > MAX_DEEP_ARRAY_INDEX) return
       const host = cur as Record<string, unknown>
-      if (!Array.isArray(host[key])) host[key] = []
+      if (!Object.prototype.hasOwnProperty.call(host, key) || !Array.isArray(host[key])) host[key] = []
       const arr = host[key] as unknown[]
       while (arr.length <= idx) arr.push(null)
       if (isLast) { arr[idx] = value; return }
@@ -111,9 +128,12 @@ function setDeepPath(obj: Record<string, unknown>, path: string, value: unknown)
       cur = arr[idx] as Record<string, unknown>
       continue
     }
+    if (UNSAFE_DEEP_KEYS.has(seg)) return
     const host = cur as Record<string, unknown>
     if (isLast) { host[seg] = value; return }
-    if (host[seg] == null || typeof host[seg] !== 'object') host[seg] = {}
+    if (!Object.prototype.hasOwnProperty.call(host, seg) || host[seg] == null || typeof host[seg] !== 'object') {
+      host[seg] = {}
+    }
     cur = host[seg] as Record<string, unknown>
   }
 }
@@ -159,13 +179,66 @@ export function scanTemplateBodyRefs(template: string): Record<string, unknown> 
   return out
 }
 
+function literalFromGroups(
+  strD: string | undefined,
+  strS: string | undefined,
+  num: string | undefined,
+  bool: string | undefined,
+): unknown {
+  if (num !== undefined) return Number(num)
+  if (bool !== undefined) return bool === 'true'
+  return strD ?? strS ?? ''
+}
+
+/** 从模板扫描 request.query.* 引用（default 默认值优先） */
+export function scanTemplateQueryRefs(template: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (!template) return out
+  const defRe =
+    /default\(\s*(?:request|req)\.query(?:\.([A-Za-z_]\w*)|\[\s*['"]([^'"]+)['"]\s*\])\s*,\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?)|(true|false))\s*\)/g
+  for (const m of template.matchAll(defRe)) {
+    const key = m[1] ?? m[2]
+    out[key] = literalFromGroups(m[3], m[4], m[5], m[6])
+  }
+  const refRe = /(?:request|req)\.query(?:\.([A-Za-z_]\w*)|\[\s*['"]([^'"]+)['"]\s*\])/g
+  for (const m of template.matchAll(refRe)) {
+    const key = m[1] ?? m[2]
+    if (key in out) continue
+    out[key] = guessByName(key)
+  }
+  return out
+}
+
+/** 从模板扫描 request.headers.* / request.metadata.* 引用（default 默认值优先） */
+export function scanTemplateHeaderRefs(template: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (!template) return out
+  const defRe =
+    /default\(\s*(?:request|req)\.(?:headers|metadata)(?:\.([A-Za-z_][\w-]*)|\[\s*['"]([^'"]+)['"]\s*\])\s*,\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?)|(true|false))\s*\)/g
+  for (const m of template.matchAll(defRe)) {
+    const key = m[1] ?? m[2]
+    out[key] = literalFromGroups(m[3], m[4], m[5], m[6])
+  }
+  const refRe = /(?:request|req)\.(?:headers|metadata)(?:\.([A-Za-z_][\w-]*)|\[\s*['"]([^'"]+)['"]\s*\])/g
+  for (const m of template.matchAll(refRe)) {
+    const key = m[1] ?? m[2]
+    if (key in out) continue
+    out[key] = guessByName(key)
+  }
+  return out
+}
+
 /** 根据 API 信息 + 匹配条件 + 模板引用构造"建议请求" */
 export function buildSmartRequest(input: SmartFillInput): SmartRequest {
   const method = (input.apiMethod || 'GET').toUpperCase()
   const path = input.apiPath || '/'
-  // path_params：/orders/{id} → {id: '1'} 占位
+  // path_params：/orders/{id} → {id: '1'} 占位，match_path_params 条件优先覆盖
   const path_params: Record<string, string> = {}
   for (const m of path.matchAll(/\{(\w+)\}/g)) path_params[m[1]] = '1'
+  for (const [k, cond] of Object.entries(input.matchPathParams || {})) {
+    const v = conditionToValue(cond)
+    if (v !== null) path_params[k] = v
+  }
 
   const headers: Record<string, string> = {}
   for (const [k, cond] of Object.entries(input.matchHeaders || {})) {
@@ -177,13 +250,28 @@ export function buildSmartRequest(input: SmartFillInput): SmartRequest {
     const v = conditionToValue(cond)
     if (v !== null) query[k] = v
   }
+  // 模板引用补缺：如 gRPC `${request.metadata['x-caller']}`、WS/SSE `${request.query.user}`
+  const headerKeys = new Set(Object.keys(headers).map((k) => k.toLowerCase()))
+  for (const [k, v] of Object.entries(scanTemplateHeaderRefs(input.template || ''))) {
+    if (!headerKeys.has(k.toLowerCase())) {
+      headers[k] = String(v)
+      headerKeys.add(k.toLowerCase())
+    }
+  }
+  for (const [k, v] of Object.entries(scanTemplateQueryRefs(input.template || ''))) {
+    if (!(k in query)) query[k] = String(v)
+  }
 
   // body：match_body（命中必要条件）优先，模板引用补缺
   const bodyObj: Record<string, unknown> = {}
   for (const [k, cond] of Object.entries(input.matchBody || {})) {
     const r = restoreCondition(cond)
     if (!r) continue
-    if (r.op === 'equalTo' || r.op === 'contains') setDeepPath(bodyObj, k, typedValue(r.value))
+    const normalized = normalizeMatchBodyPath(k)
+    // GraphQL variables 条件按原字符串还原（如 id="42" 不能被 typedValue 变成数字 42，
+    // 否则与 match_body 里的字符串条件严格比较不上）
+    const matchedValue = /^variables\./.test(normalized) ? r.value : typedValue(r.value)
+    if (r.op === 'equalTo' || r.op === 'contains') setDeepPath(bodyObj, k, matchedValue)
     else if (r.op === 'exists') setDeepPath(bodyObj, k, 'value')
   }
   const existing = new Set(flattenKeys(bodyObj))

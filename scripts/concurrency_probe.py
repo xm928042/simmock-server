@@ -47,7 +47,7 @@ async def main():
         while not stop.is_set():
             t0 = time.perf_counter()
             try:
-                r = await client.get(f"{BASE}/api/v1/projects", headers=headers)
+                r = await client.get(f"{BASE}/api/projects", headers=headers)
                 poll_lat.append((time.perf_counter() - t0) * 1000)
                 if r.status_code != 200:
                     poll_err.append(r.status_code)
@@ -60,7 +60,7 @@ async def main():
         t0 = time.perf_counter()
         try:
             r = await client.post(
-                f"{BASE}/api/v1/template/preview",
+                f"{BASE}/api/template/preview",
                 headers=headers,
                 json={"template": tpl, "mode": "text",
                       "request": {"method": "GET", "path": "/"},
@@ -87,7 +87,7 @@ async def main():
         await pt
         # 结束后探活
         try:
-            alive = (await client.get(f"{BASE}/api/v1/projects", headers=headers)).status_code
+            alive = (await client.get(f"{BASE}/api/projects", headers=headers)).status_code
         except Exception as e:
             alive = type(e).__name__
 
@@ -98,7 +98,7 @@ async def main():
     print(f"\n预览请求: 墙钟 {wall:.2f}s")
     print("  结果分布:", kinds)
     print(f"  延迟 p50={pct(lat,50):.0f}ms p95={pct(lat,95):.0f}ms max={max(lat):.0f}ms")
-    print(f"\n并发轮询 /api/v1/projects（每 {args.poll_ms}ms）: {len(poll_lat)} 次, 失败 {len(poll_err)}")
+    print(f"\n并发轮询 /api/projects（每 {args.poll_ms}ms）: {len(poll_lat)} 次, 失败 {len(poll_err)}")
     print(f"  延迟 p50={pct(poll_lat,50):.0f}ms p95={pct(poll_lat,95):.0f}ms max={max(poll_lat) if poll_lat else 0:.0f}ms")
     print(f"  >1000ms 的次数: {sum(1 for x in poll_lat if x > 1000)}")
     print(f"\n结束后探活: {alive}")

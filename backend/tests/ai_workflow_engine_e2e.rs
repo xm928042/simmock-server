@@ -4279,3 +4279,829 @@ async fn phase2_multiproto_try_send_and_dual_attribution_e2e() {
     db.cleanup().await;
     res.expect("Phase 2 multi-protocol try_send attribution E2E test panicked");
 }
+
+#[tokio::test]
+async fn grant_step_resolves_cross_step_project_ref_e2e() {
+    init_tracing();
+    let db = TempPgDb::create().await;
+    let state = build_local_ai_state(&db);
+    let pool = db.pool.clone();
+
+    let handle = tokio::spawn(async move {
+        let token = setup_superadmin_token(&state).await;
+        enable_all_ai_permissions(&state, &token).await;
+
+        let (st, _, conv_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/ai/assistant/conversations",
+            Some(&token),
+            &[],
+            Some(json!({ "title": "grant-ref-regression" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create conversation: {conv_res}");
+        let conv_id = conv_res["id"].as_str().unwrap().to_string();
+
+        // Task has no initial project_id: step 1 creates one, step 2 references it.
+        let (st, _, plan_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/ai/workflows/plan",
+            Some(&token),
+            &[],
+            Some(json!({
+                "message": "创建项目并通过 $ref 写入项目变量",
+                "conversation_id": conv_id,
+                "two_stage": false,
+                "steps": [
+                    {
+                        "step_key": "create_proj",
+                        "tool_name": "create_project",
+                        "input": { "code": "grant-ref-proj", "name": "Grant Ref Project" },
+                        "depends_on": []
+                    },
+                    {
+                        "step_key": "upsert_var",
+                        "tool_name": "upsert_project_variable",
+                        "input": {
+                            "project_id": "$ref:create_proj.output.project_id",
+                            "scope": "global",
+                            "name": "grant_ref_var",
+                            "value": "hello"
+                        },
+                        "depends_on": ["create_proj"]
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create task: {plan_res}");
+        let task = plan_res["task"].clone();
+        assert!(
+            task["project_id"].is_null(),
+            "task must not have an initial project_id: {task}"
+        );
+        assert_eq!(task["status"], "awaiting_approval");
+        let task_id = task["id"].as_str().unwrap().to_string();
+
+        // Before step 1 completes, step 2's $ref is unresolved -> conflict.
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task_id}/steps/upsert_var/grant"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        let after_step1 = approve_and_run_step(&state, &token, &task_id, "create_proj").await;
+        let created_step = find_step(&after_step1, "create_proj");
+        assert_eq!(created_step["status"], "completed", "step1: {created_step}");
+        let project_id = created_step["output"]["project_id"]
+            .as_str()
+            .expect("create_project output.project_id")
+            .to_string();
+
+        // Granting step 2 must resolve the $ref and return 200 OK.
+        let (st, _, granted) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task_id}/steps/upsert_var/grant"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "grant step 2: {granted}");
+
+        let grant_project_ids: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT project_id FROM simmock_ai_capability_grants
+             WHERE conversation_id = $1
+               AND capability = 'upsert_project_variable'
+               AND action = 'update'",
+        )
+        .bind(Uuid::parse_str(&conv_id).unwrap())
+        .fetch_all(&pool)
+        .await
+        .expect("query capability grants");
+        assert_eq!(grant_project_ids.len(), 1);
+        assert_eq!(
+            grant_project_ids[0],
+            Some(Uuid::parse_str(&project_id).unwrap()),
+            "grant row must bind the resolved effective project_id"
+        );
+
+        let after_step2 = approve_and_run_step(&state, &token, &task_id, "upsert_var").await;
+        assert_eq!(after_step2["status"], "completed");
+        let upserted = find_step(&after_step2, "upsert_var");
+        assert_eq!(upserted["status"], "completed", "step2: {upserted}");
+        assert_eq!(upserted["output"]["name"], "grant_ref_var");
+        assert_eq!(upserted["output"]["value"], "hello");
+    });
+
+    let res = handle.await;
+    db.cleanup().await;
+    res.expect("grant cross-step $ref E2E test panicked");
+}
+
+#[tokio::test]
+async fn ai_workflow_cancel_with_rollback_and_undo_e2e() {
+    init_tracing();
+    let db = TempPgDb::create().await;
+    let state = build_local_ai_state(&db);
+    let pool = db.pool.clone();
+
+    let handle = tokio::spawn(async move {
+        let token = setup_superadmin_token(&state).await;
+        enable_all_ai_permissions(&state, &token).await;
+
+        let (st, _, proj_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects",
+            Some(&token),
+            &[],
+            Some(json!({ "code": "rb-proj", "name": "Rollback Test Project" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create project: {proj_res}");
+        let proj_id = proj_res["project"]["id"].as_str().unwrap().to_string();
+
+        let (st, _, conv_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/ai/assistant/conversations",
+            Some(&token),
+            &[],
+            Some(json!({ "title": "cancel-rollback-e2e" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create conv: {conv_res}");
+        let conv_id = conv_res["id"].as_str().unwrap().to_string();
+
+        // 1. Multi-step create_api -> update_api -> create_example -> try_send -> pending delete_api
+        let (st, _, plan_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/ai/workflows/plan",
+            Some(&token),
+            &[],
+            Some(json!({
+                "message": "创建并更新接口、创建示例、试发请求并待删",
+                "project_id": proj_id,
+                "conversation_id": conv_id,
+                "two_stage": false,
+                "steps": [
+                    {
+                        "step_key": "s1",
+                        "tool_name": "create_api",
+                        "input": { "project_id": proj_id, "method": "GET", "path": "/rb-orders", "name": "RB Orders" },
+                        "depends_on": []
+                    },
+                    {
+                        "step_key": "s2",
+                        "tool_name": "update_api",
+                        "input": {
+                            "project_id": proj_id,
+                            "api_id": "$ref:s1.output.api_id",
+                            "name": "RB Orders Updated",
+                            "description": "updated once"
+                        },
+                        "depends_on": ["s1"]
+                    },
+                    {
+                        "step_key": "s3",
+                        "tool_name": "create_example",
+                        "input": {
+                            "project_id": proj_id,
+                            "api_id": "$ref:s1.output.api_id",
+                            "name": "Success 200",
+                            "status_code": 200,
+                            "response_body": "{\"ok\":true}",
+                            "is_default": true
+                        },
+                        "depends_on": ["s2"]
+                    },
+                    {
+                        "step_key": "s4",
+                        "tool_name": "try_send",
+                        "input": {
+                            "project_id": proj_id,
+                            "api_id": "$ref:s1.output.api_id",
+                            "protocol": "http",
+                            "method": "GET",
+                            "path": "/rb-orders"
+                        },
+                        "depends_on": ["s3"]
+                    },
+                    {
+                        "step_key": "s5",
+                        "tool_name": "delete_api",
+                        "input": {
+                            "project_id": proj_id,
+                            "api_id": "$ref:s1.output.api_id"
+                        },
+                        "depends_on": ["s4"]
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "plan 1: {plan_res}");
+        let task1_id = plan_res["task"]["id"].as_str().unwrap().to_string();
+
+        for key in ["s1", "s2", "s3"] {
+            let (st, _, gr) = send_req(
+                &state,
+                Method::POST,
+                &format!("/api/ai/workflows/tasks/{task1_id}/steps/{key}/grant"),
+                Some(&token),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "grant {key}: {gr}");
+            let updated = approve_and_run_step(&state, &token, &task1_id, key).await;
+            assert_eq!(find_step(&updated, key)["status"], "completed");
+        }
+
+        // Right after s3 completes, only s3 is LIFO-undoable.
+        let (st, _, before_try) = send_req(
+            &state,
+            Method::GET,
+            &format!("/api/ai/workflows/tasks/{task1_id}"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(find_step(&before_try, "s3")["can_undo"], true);
+        assert_eq!(find_step(&before_try, "s2")["can_undo"], false);
+        assert_eq!(find_step(&before_try, "s1")["can_undo"], false);
+        let api_id_str = find_step(&before_try, "s1")["output"]["api_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let api_uuid = Uuid::parse_str(&api_id_str).unwrap();
+
+        let (st, _, gr4) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task1_id}/steps/s4/grant"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "grant s4: {gr4}");
+        let after_s4 = approve_and_run_step(&state, &token, &task1_id, "s4").await;
+        assert_eq!(find_step(&after_s4, "s4")["status"], "completed");
+        assert_eq!(after_s4["rollback_preview"]["can_rollback"], true);
+        assert_eq!(
+            after_s4["rollback_preview"]["undoable_step_keys"],
+            json!(["s3", "s2", "s1"])
+        );
+        assert_eq!(
+            after_s4["rollback_preview"]["non_undoable_step_keys"],
+            json!(["s4"])
+        );
+        assert!(after_s4["rollback_preview"]["blocked_reason"].is_null());
+
+        // Cancel with rollback -> reverses s4 (skipped) -> s3 -> s2 -> s1 atomically!
+        let (st, _, cancelled_rb) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task1_id}/cancel"),
+            Some(&token),
+            &[],
+            Some(json!({ "rollback": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "cancel rollback: {cancelled_rb}");
+        assert_eq!(cancelled_rb["status"], "cancelled");
+        assert_eq!(cancelled_rb["rollback"]["requested"], true);
+        assert_eq!(cancelled_rb["rollback"]["undone_count"], 3);
+        assert_eq!(
+            cancelled_rb["rollback"]["undone_step_keys"],
+            json!(["s3", "s2", "s1"])
+        );
+        assert_eq!(cancelled_rb["rollback"]["skipped"].as_array().unwrap().len(), 1);
+        assert_eq!(cancelled_rb["rollback"]["skipped"][0]["step_key"], "s4");
+        assert_eq!(cancelled_rb["effect_scopes"][0]["epoch"], 0);
+        for key in ["s1", "s2", "s3", "s4"] {
+            assert_eq!(find_step(&cancelled_rb, key)["status"], "undone");
+        }
+        assert_eq!(find_step(&cancelled_rb, "s5")["status"], "awaiting_approval");
+
+        let api_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM simmock_apis WHERE id = $1")
+            .bind(api_uuid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(api_count, 0, "API must be rolled back completely");
+
+        // 2. External modification conflict aborts cancel-with-rollback atomically, then empty-body cancel keeps changes.
+        let (st, _, plan2) = send_req(
+            &state,
+            Method::POST,
+            "/api/ai/workflows/plan",
+            Some(&token),
+            &[],
+            Some(json!({
+                "message": "创建接口并等待第二步",
+                "project_id": proj_id,
+                "conversation_id": conv_id,
+                "two_stage": false,
+                "steps": [
+                    {
+                        "step_key": "a1",
+                        "tool_name": "create_api",
+                        "input": { "project_id": proj_id, "method": "GET", "path": "/rb-conflict", "name": "RB Conflict" },
+                        "depends_on": []
+                    },
+                    {
+                        "step_key": "a2",
+                        "tool_name": "create_example",
+                        "input": {
+                            "project_id": proj_id,
+                            "api_id": "$ref:a1.output.api_id",
+                            "name": "Ex",
+                            "status_code": 200,
+                            "response_body": "{}"
+                        },
+                        "depends_on": ["a1"]
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "plan 2: {plan2}");
+        let task2_id = plan2["task"]["id"].as_str().unwrap().to_string();
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task2_id}/steps/a1/grant"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let after_a1 = approve_and_run_step(&state, &token, &task2_id, "a1").await;
+        let conflict_api_id = find_step(&after_a1, "a1")["output"]["api_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Externally modify the API via project API route.
+        let (st, _, _) = send_req(
+            &state,
+            Method::PATCH,
+            &format!("/api/projects/rb-proj/apis/{conflict_api_id}"),
+            Some(&token),
+            &[],
+            Some(json!({ "name": "Externally Edited API" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Rollback cancel MUST return 409 and leave task uncancelled.
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task2_id}/cancel"),
+            Some(&token),
+            &[],
+            Some(json!({ "rollback": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        let (st, _, task2_after_conflict) = send_req(
+            &state,
+            Method::GET,
+            &format!("/api/ai/workflows/tasks/{task2_id}"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(task2_after_conflict["status"], "awaiting_approval");
+
+        // Plain cancel (no body) MUST succeed and keep the API intact.
+        let (st, _, task2_cancelled) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task2_id}/cancel"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(task2_cancelled["status"], "cancelled");
+
+        // 3. Completed task rejects cancel-with-rollback (409) and allows single-step LIFO undo.
+        let (st, _, plan3) = send_req(
+            &state,
+            Method::POST,
+            "/api/ai/workflows/plan",
+            Some(&token),
+            &[],
+            Some(json!({
+                "message": "两步完成并单步撤回",
+                "project_id": proj_id,
+                "conversation_id": conv_id,
+                "two_stage": false,
+                "steps": [
+                    {
+                        "step_key": "c1",
+                        "tool_name": "create_api",
+                        "input": { "project_id": proj_id, "method": "GET", "path": "/rb-single", "name": "RB Single" },
+                        "depends_on": []
+                    },
+                    {
+                        "step_key": "c2",
+                        "tool_name": "create_example",
+                        "input": {
+                            "project_id": proj_id,
+                            "api_id": "$ref:c1.output.api_id",
+                            "name": "Ex2",
+                            "status_code": 200,
+                            "response_body": "{}"
+                        },
+                        "depends_on": ["c1"]
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "plan 3: {plan3}");
+        let task3_id = plan3["task"]["id"].as_str().unwrap().to_string();
+        for key in ["c1", "c2"] {
+            let (st, _, _) = send_req(
+                &state,
+                Method::POST,
+                &format!("/api/ai/workflows/tasks/{task3_id}/steps/{key}/grant"),
+                Some(&token),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let _ = approve_and_run_step(&state, &token, &task3_id, key).await;
+        }
+        let (st, _, task3_done) = send_req(
+            &state,
+            Method::GET,
+            &format!("/api/ai/workflows/tasks/{task3_id}"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(task3_done["status"], "completed");
+        assert_eq!(task3_done["rollback_preview"]["can_rollback"], false);
+        assert_eq!(find_step(&task3_done, "c2")["can_undo"], true);
+        assert_eq!(find_step(&task3_done, "c1")["can_undo"], false);
+        let eff_c2 = find_step(&task3_done, "c2")["latest_effect_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task3_id}/cancel"),
+            Some(&token),
+            &[],
+            Some(json!({ "rollback": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        let (st, _, task3_undone_c2) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task3_id}/effects/{eff_c2}/undo"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "undo c2: {task3_undone_c2}");
+        assert_eq!(task3_undone_c2["status"], "awaiting_approval");
+        assert_eq!(find_step(&task3_undone_c2, "c2")["status"], "awaiting_approval");
+        assert_eq!(find_step(&task3_undone_c2, "c1")["can_undo"], true);
+
+        // 4. Cross-scope create_project + create_api + pending example -> cancel with rollback cleans new project!
+        let (st, _, plan4) = send_req(
+            &state,
+            Method::POST,
+            "/api/ai/workflows/plan",
+            Some(&token),
+            &[],
+            Some(json!({
+                "message": "新建项目并在其中建接口再取消回滚",
+                "conversation_id": conv_id,
+                "two_stage": false,
+                "steps": [
+                    {
+                        "step_key": "p1",
+                        "tool_name": "create_project",
+                        "input": { "code": "rb-cross-proj", "name": "RB Cross Project" },
+                        "depends_on": []
+                    },
+                    {
+                        "step_key": "p2",
+                        "tool_name": "create_api",
+                        "input": { "project_id": "$ref:p1.output.project_id", "method": "GET", "path": "/cross", "name": "Cross API" },
+                        "depends_on": ["p1"]
+                    },
+                    {
+                        "step_key": "p3",
+                        "tool_name": "create_example",
+                        "input": {
+                            "project_id": "$ref:p1.output.project_id",
+                            "api_id": "$ref:p2.output.api_id",
+                            "name": "Ex3",
+                            "status_code": 200,
+                            "response_body": "{}"
+                        },
+                        "depends_on": ["p2"]
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "plan 4: {plan4}");
+        let task4_id = plan4["task"]["id"].as_str().unwrap().to_string();
+        for key in ["p1", "p2"] {
+            let (st, _, _) = send_req(
+                &state,
+                Method::POST,
+                &format!("/api/ai/workflows/tasks/{task4_id}/steps/{key}/grant"),
+                Some(&token),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let _ = approve_and_run_step(&state, &token, &task4_id, key).await;
+        }
+        // Dependent cross-scope step p2 is completed -> upstream p1 MUST NOT be individually undoable.
+        let (st, _, task4_before_rb) = send_req(
+            &state,
+            Method::GET,
+            &format!("/api/ai/workflows/tasks/{task4_id}"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(find_step(&task4_before_rb, "p1")["can_undo"], false);
+        assert_eq!(find_step(&task4_before_rb, "p2")["can_undo"], true);
+        let eff_p1 = find_step(&task4_before_rb, "p1")["latest_effect_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task4_id}/effects/{eff_p1}/undo"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "undoing upstream cross-scope p1 while dependent p2 is completed must fail 409"
+        );
+        let (st, _, task4_rb) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/ai/workflows/tasks/{task4_id}/cancel"),
+            Some(&token),
+            &[],
+            Some(json!({ "rollback": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "cross-scope rollback: {task4_rb}");
+        assert_eq!(task4_rb["status"], "cancelled");
+        assert_eq!(task4_rb["rollback"]["undone_count"], 2);
+        assert_eq!(task4_rb["rollback"]["undone_step_keys"], json!(["p2", "p1"]));
+        let cross_proj_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM simmock_projects WHERE code = 'rb-cross-proj'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(cross_proj_count, 0, "new project must be rolled back");
+    });
+
+    let res = handle.await;
+    db.cleanup().await;
+    res.expect("AI workflow cancel rollback & undo E2E test panicked");
+}
+
+#[tokio::test]
+async fn ai_workflow_cross_project_idor_blocked_e2e() {
+    init_tracing();
+    let db = TempPgDb::create().await;
+    let state = build_local_ai_state(&db);
+
+    let handle = tokio::spawn(async move {
+        let admin_token = setup_superadmin_token(&state).await;
+        enable_all_ai_permissions(&state, &admin_token).await;
+
+        let (st, _, victim_proj) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects",
+            Some(&admin_token),
+            &[],
+            Some(json!({ "code": "idor-victim", "name": "Victim Project" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "victim project: {victim_proj}");
+        let victim_pid = victim_proj["project"]["id"].as_str().unwrap().to_string();
+
+        let (st, _, own_proj) = send_req(
+            &state,
+            Method::POST,
+            "/api/projects",
+            Some(&admin_token),
+            &[],
+            Some(json!({ "code": "idor-own", "name": "Attacker Own Project" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "own project: {own_proj}");
+        let own_pid = own_proj["project"]["id"].as_str().unwrap().to_string();
+
+        let (st, _, attacker_user) = send_req(
+            &state,
+            Method::POST,
+            "/api/users",
+            Some(&admin_token),
+            &[],
+            Some(json!({ "username": "idorattacker", "password": "AttackerUser!2026" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "attacker user: {attacker_user}");
+        let attacker_id = attacker_user["user"]["id"].as_str().unwrap().to_string();
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            &format!("/api/projects/{own_pid}/members"),
+            Some(&admin_token),
+            &[],
+            Some(json!({ "user_id": attacker_id, "role": "member" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, _, login_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/auth/login",
+            None,
+            &[],
+            Some(json!({ "username": "idorattacker", "password": "AttackerUser!2026" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let attacker_token = login_res["access_token"].as_str().unwrap().to_string();
+
+        let (st, _, conv_res) = send_req(
+            &state,
+            Method::POST,
+            "/api/ai/assistant/conversations",
+            Some(&attacker_token),
+            &[],
+            Some(json!({ "title": "idor-conv" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let conv_id = conv_res["id"].as_str().unwrap().to_string();
+
+        // 1. Explicit steps targeting victim project must be rejected (403 or anti-enumeration 404)
+        let (st, _, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/ai/workflows/plan",
+            Some(&attacker_token),
+            &[],
+            Some(json!({
+                "message": "cross project step",
+                "project_id": own_pid,
+                "conversation_id": conv_id,
+                "two_stage": false,
+                "steps": [{
+                    "step_key": "s1",
+                    "tool_name": "create_api",
+                    "input": {
+                        "project_id": victim_pid,
+                        "name": "evil",
+                        "protocol": "http",
+                        "method": "GET",
+                        "path": "/evil"
+                    },
+                    "depends_on": []
+                }]
+            })),
+        )
+        .await;
+        assert!(
+            matches!(st, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+            "plan targeting victim project must be blocked (403/404), got {st}"
+        );
+
+        // 2. Create a valid task in own_pid, then try replace_task_plan and patch_step_input targeting victim_pid
+        let (st, _, own_plan) = send_req(
+            &state,
+            Method::POST,
+            "/api/ai/workflows/plan",
+            Some(&attacker_token),
+            &[],
+            Some(json!({
+                "message": "own project step",
+                "project_id": own_pid,
+                "conversation_id": conv_id,
+                "two_stage": false,
+                "steps": [{
+                    "step_key": "s1",
+                    "tool_name": "create_api",
+                    "input": {
+                        "project_id": own_pid,
+                        "name": "ok",
+                        "protocol": "http",
+                        "method": "GET",
+                        "path": "/ok"
+                    },
+                    "depends_on": []
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "own plan: {own_plan}");
+        let task_id = own_plan["task"]["id"].as_str().unwrap().to_string();
+        let revision = own_plan["task"]["revision"].as_i64().unwrap();
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::PUT,
+            &format!("/api/ai/workflows/tasks/{task_id}/plan"),
+            Some(&attacker_token),
+            &[],
+            Some(json!({
+                "revision": revision,
+                "steps": [{
+                    "step_key": "s1",
+                    "tool_name": "create_api",
+                    "input": {
+                        "project_id": victim_pid,
+                        "name": "evil",
+                        "protocol": "http",
+                        "method": "GET",
+                        "path": "/evil"
+                    },
+                    "depends_on": []
+                }]
+            })),
+        )
+        .await;
+        assert!(
+            matches!(st, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+            "replace_task_plan targeting victim project must be blocked (403/404), got {st}"
+        );
+
+        let (st, _, _) = send_req(
+            &state,
+            Method::PATCH,
+            &format!("/api/ai/workflows/tasks/{task_id}/steps/s1/input"),
+            Some(&attacker_token),
+            &[],
+            Some(json!({
+                "revision": revision,
+                "input": { "project_id": victim_pid }
+            })),
+        )
+        .await;
+        assert!(
+            matches!(st, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+            "patch_step_input targeting victim project must be blocked (403/404), got {st}"
+        );
+    });
+
+    let res = handle.await;
+    db.cleanup().await;
+    res.expect("AI workflow cross-project IDOR E2E test panicked");
+}

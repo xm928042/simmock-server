@@ -204,6 +204,7 @@
                 @update:model-value="onWsSubprotocolInput"
               />
             </div>
+            <div v-if="currentProtocol === 'grpc'" class="ee-match-empty">{{ t('exampleEditor.grpcMetadataHint') }}</div>
             <div v-if="!matchConditions.headers.length" class="ee-match-empty">{{ t('exampleEditor.emptyHeaders') }}</div>
             <table v-else class="ee-match-tbl">
               <colgroup>
@@ -240,6 +241,9 @@
           :aria-labelledby="`ee-match-tab-query`"
         >
           <div class="ee-match-group">
+            <div v-if="currentProtocol === 'grpc' && matchConditions.query.length" class="ee-body-hidden-warn">
+              <span>{{ t('exampleEditor.grpcQueryIgnoredWarn', { n: matchConditions.query.length }) }}</span>
+            </div>
             <div v-if="!matchConditions.query.length" class="ee-match-empty">{{ t('exampleEditor.emptyQuery') }}</div>
             <table v-else class="ee-match-tbl">
               <colgroup>
@@ -265,7 +269,7 @@
                 />
               </tbody>
             </table>
-            <el-button v-if="!readonly" size="small" class="ee-match-add" @click="addMatchCondition('query')" :icon="Plus">{{ t('exampleEditor.addRow') }}</el-button>
+            <el-button v-if="!readonly && currentProtocol !== 'grpc'" size="small" class="ee-match-add" @click="addMatchCondition('query')" :icon="Plus">{{ t('exampleEditor.addRow') }}</el-button>
           </div>
           </div>
 
@@ -274,7 +278,10 @@
           v-show="activeMatch === 'path'" :id="`ee-match-pane-path`" role="tabpanel"
           :aria-labelledby="`ee-match-tab-path`"
         >
-          <div v-if="hasPathParams" class="ee-match-group">
+          <div v-if="hasPathParams || matchConditions.path.length" class="ee-match-group">
+            <div v-if="currentProtocol === 'grpc' && matchConditions.path.length" class="ee-body-hidden-warn">
+              <span>{{ t('exampleEditor.grpcPathIgnoredWarn', { n: matchConditions.path.length }) }}</span>
+            </div>
             <div v-if="!matchConditions.path.length" class="ee-match-empty">{{ t('exampleEditor.emptyPath', { list: apiPathParams.join(t('common.sep.list')) }) }}</div>
             <table v-else class="ee-match-tbl">
               <colgroup>
@@ -301,11 +308,11 @@
                 />
               </tbody>
             </table>
-            <el-button v-if="!readonly" size="small" class="ee-match-add" @click="addMatchCondition('path')" :icon="Plus">{{ t('exampleEditor.addRow') }}</el-button>
+            <el-button v-if="!readonly && hasPathParams && currentProtocol !== 'grpc'" size="small" class="ee-match-add" @click="addMatchCondition('path')" :icon="Plus">{{ t('exampleEditor.addRow') }}</el-button>
           </div>
           <div v-else class="ee-match-empty">{{ t('exampleEditor.noPathParams') }}</div>
           <!-- Path 组隐藏但有存量条件：只提示不生效（不自动删，防误伤；逐条用行尾删除键清理） -->
-          <div v-show="hasHiddenPathConditions" class="ee-body-hidden-warn">
+          <div v-show="hasHiddenPathConditions && currentProtocol !== 'grpc'" class="ee-body-hidden-warn">
             <span>{{ t('exampleEditor.hiddenPathWarn', { param: '{param}', n: matchConditions.path.length }) }}</span>
           </div>
           </div>
@@ -1115,6 +1122,7 @@
       :api-id="props.modelValue?.api_id"
       :api-protocol="currentProtocol"
       :api-grpc-spec="props.apiGrpcSpec ?? null"
+      :proto-filename="props.protoFilename || ''"
       :risks="tryRisks"
       :project-id="props.projectId || ''"
       :project-code="props.projectCode || ''"
@@ -1230,7 +1238,7 @@ import KvEditor from './KvEditor.vue'
 import MatchCondRow from './MatchCondRow.vue'
 import GraphqlMatchHelper from './GraphqlMatchHelper.vue'
 import SseEventsEditor from './SseEventsEditor.vue'
-import WsRulesEditor from './WsRulesEditor.vue'
+import WsRulesEditor, { validateWsRules } from './WsRulesEditor.vue'
 import { type MatchCond as MatchCondition, countEnabledConds } from '@/utils/matchOps'
 import { normalizeProtocol } from '@/utils/protocolMeta'
 import { formatSseWirePreview } from '@/utils/sseParser'
@@ -1322,6 +1330,8 @@ const props = defineProps<{
   apiProtocol?: ApiProtocol
   /** 当前 API 的 gRPC 规范（仅 protocol === 'grpc' 时存在） */
   apiGrpcSpec?: GrpcMethodSpec | null
+  /** 当前 gRPC 接口所选 .proto 资产的文件名（grpcurl -proto 用） */
+  protoFilename?: string
   /** 只读（公开项目访客）：表单禁用 + 隐藏写操作按钮，试一试/AI 生成等照常用 */
   readonly?: boolean
   /** 接口级前后置步骤（ApiDetailView 透传，与 form.pre_steps/post_steps 同引用，原地编辑） */
@@ -2327,9 +2337,13 @@ function removeMatchCondition(type: MatchGroup, idx: number) {
  * 按接口请求方法裁剪匹配条件组：GET / HEAD / DELETE / OPTIONS 一般不带 body，
  * 不展示 Body 匹配（存量数据保留，切回 POST 等方法仍在）。
  */
-const canHaveBody = computed(() =>
-  !['GET', 'HEAD', 'DELETE', 'OPTIONS'].includes((props.apiMethod || 'GET').toUpperCase()),
-)
+const canHaveBody = computed(() => {
+  const protocol = currentProtocol.value
+  // GraphQL 的 operationName / variables / query 条件在 GET（query string）同样生效；
+  // gRPC 方法固定 POST，条件匹配 ProtoJSON 请求体。
+  if (protocol === 'graphql' || protocol === 'grpc') return true
+  return !['GET', 'HEAD', 'DELETE', 'OPTIONS'].includes((props.apiMethod || 'GET').toUpperCase())
+})
 /** Body 组被隐藏但还有存量条件：提示不生效（不自动删，需逐条清理） */
 const hasHiddenBodyConditions = computed(() =>
   !canHaveBody.value && condCount(matchConditions.value.body) > 0,
@@ -2407,13 +2421,16 @@ const respHeaderCount = computed(() => countEnabledHeaders(form.response_headers
  */
 const matchSegOptions = computed<{ label: string; count: number; value: 'headers' | 'query' | 'path' | 'body' }[]>(() => {
   const isTemplate = (props.apiMatchType || 'exact') === 'template'
+  const isGrpc = currentProtocol.value === 'grpc'
   const all: { label: string; count: number; value: 'headers' | 'query' | 'path' | 'body' }[] = [
-    { label: 'Header', count: condCount(matchConditions.value.headers), value: 'headers' },
+    { label: isGrpc ? 'Metadata' : 'Header', count: condCount(matchConditions.value.headers), value: 'headers' },
     { label: 'Query', count: condCount(matchConditions.value.query), value: 'query' },
     { label: 'Path', count: condCount(matchConditions.value.path), value: 'path' },
     { label: 'Body', count: condCount(matchConditions.value.body), value: 'body' },
   ]
   return all.filter((o) => {
+    if (isGrpc && o.value === 'query') return o.count > 0
+    if (isGrpc && o.value === 'path') return o.count > 0
     if (o.value === 'path') return isTemplate || o.count > 0
     if (o.value === 'body') return canHaveBody.value || o.count > 0
     return true
@@ -2598,7 +2615,8 @@ watch([() => props.apiMethod, () => props.apiPath], ([m, p]) => {
  * - 跨人、跨设备（服务端调用日志），只读、已脱敏（敏感值为 ***）。
  * - 只回填一次：用户一旦打开/改动「试一试」，后续预览一律用当前上下文，
  *   迟到的日志响应不再覆盖。
- * - 无记录时保留空上下文，由预览错误区走「还没有调用记录」的提示。
+ * - 无论有没有最近调用，都用与「试一试」同源的智能预填补齐模板引用但上下文缺失的字段
+ *   （applySmartPreviewDefaults 只补缺不覆盖），仍缺变量时才走预览错误区提示。
  */
 const lastCallCtx = ref<LastRequestContext | null>(null)
 const lastCallLoading = ref(false)
@@ -2656,18 +2674,20 @@ async function loadLastCallContext(abortExisting = false) {
     lastCallLoading.value = false
     lastCallCtx.value = null
     lastCallLoadFailed.value = false
+    applySmartPreviewDefaults()
     if (form.response_body?.trim() && preview.value == null && !previewTimer && previewInFlight.value === 0) {
       schedulePreview(0)
     }
     return
   }
-  // 访客不发（403 静默但白发）：预览走空上下文；名单未回先不发，watch 补发。
+  // 访客不发（403 静默但白发）：预览走默认示例上下文；名单未回先不发，watch 补发。
   // 该请求已 silent（P3-7），这里省的是无谓的请求与「加载中」态。
   if (isStrictMember.value === false) {
     lastCallSeq += 1
     lastCallLoading.value = false
     lastCallCtx.value = null
     lastCallLoadFailed.value = false
+    applySmartPreviewDefaults()
     if (form.response_body?.trim() && preview.value == null && !previewTimer && previewInFlight.value === 0) {
       schedulePreview(0)
     }
@@ -2704,6 +2724,9 @@ async function loadLastCallContext(abortExisting = false) {
   } finally {
     if (seq !== lastCallSeq) return
     lastCallLoading.value = false
+    // 即使有最近一次调用，也把模板引用的缺失字段（如 request.body.name）按
+    // 智能预填补齐：最近调用可能是空 body，不该让预览继续报「没有这个参数」。
+    if (!ctxUserTouched.value) applySmartPreviewDefaults()
     const stillNeedsReqCtx = templateNeedsRequestContext(
       form.response_body,
       form.response_headers as Record<string, unknown> | null,
@@ -2820,8 +2843,23 @@ function makeFillInput() {
     matchHeaders: (form.match_headers as any) || null,
     matchQuery: (form.match_query as any) || null,
     matchBody: (form.match_body as any) || null,
+    matchPathParams: (form.match_path_params as any) || null,
     template: form.response_body,
   }
+}
+
+/**
+ * 预览默认上下文：没有最近调用记录时，用与「试一试」同一套 smartFillCtx 从
+ * 匹配条件 + 模板里的 request.body.* 引用生成示例请求（如 `name` → "demo"），
+ * 避免 gRPC/HTTP 模板一打开就因 `request.body.x` 未定义而预览失败。
+ * 用户一旦接管「试一试」（ctxUserTouched），不再自动改动预览上下文。
+ */
+function applySmartPreviewDefaults(): void {
+  if (ctxUserTouched.value) return
+  const next = smartFillCtx(requestCtx.value, makeFillInput())
+  requestCtx.value = next
+  lastSyncedMethod = next.method
+  lastSyncedPath = next.path
 }
 
 /**
@@ -4028,6 +4066,13 @@ async function onSave(opts: { silent?: boolean; source?: 'manual' | 'ai_apply' }
     ElMessage.warning(t('exampleEditor.readonlyMember'))
     return
   }
+  if (currentProtocol.value === 'websocket') {
+    const wsErrKey = validateWsRules(form.ws_rules)
+    if (wsErrKey) {
+      ElMessage.warning(t(wsErrKey))
+      return
+    }
+  }
   saving.value = true
   try {
     // 保存前自动格式化（静默）：JSON 美化缩进；含 ${} 模板表达式
@@ -4202,6 +4247,7 @@ function hydratePreviewFromCache(): boolean {
 
 // 第一次进编辑器：先尝试命中内存预览缓存（秒开），同时不依赖 request 上下文时 0ms 并发复验；依赖时留短窗口给 last-request 接管
 syncFormatFromHeaders()
+applySmartPreviewDefaults()
 hydratePreviewFromCache()
 schedulePreview(
   templateNeedsRequestContext(
@@ -4306,6 +4352,7 @@ watch(
     }
     normalizeDelayFields(form)
     if (currentProtocol.value === 'websocket') form.status_code = 101
+    if (next.id !== prev?.id) applySmartPreviewDefaults()
     // 所有 form 修改完成后再取 snapshot，作为新的干净基线
     savedSnapshot = snapshotOf(toRaw(form))
   },

@@ -46,7 +46,9 @@
         </el-button>
       </el-tooltip>
     </div>
-    <p class="grpc-proto-hint">{{ t('protocol.tryGrpcProtoHint') }}</p>
+    <p class="grpc-proto-hint">
+      {{ props.protoFilename ? t('protocol.tryGrpcProtoHint') : t('protocol.tryGrpcProtoHintNoFile') }}
+    </p>
   </section>
 </template>
 
@@ -64,6 +66,7 @@ const props = defineProps<{
   apiPath?: string
   grpcSpec?: GrpcMethodSpec | null
   projectCode?: string
+  protoFilename?: string
 }>()
 
 const { t } = useI18n()
@@ -92,6 +95,7 @@ const command = computed(() =>
     method: 'POST',
     url: props.mockUrl || '',
     grpcSpec: props.grpcSpec,
+    protoFileName: props.protoFilename || '',
     projectCode: props.projectCode,
   }),
 )

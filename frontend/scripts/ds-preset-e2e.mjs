@@ -51,7 +51,7 @@ async function api(method, path, body) {
 }
 
 {
-  const list = await api('GET', '/api/v1/projects?page_size=200')
+  const list = await api('GET', '/api/projects?page_size=200')
   const items = list.items || list || []
   const target = items.find((x) => x.name === (process.env.E2E_PROJECT_NAME || '订单中心'))
   if (target) PROJECT_ID = target.id
@@ -73,16 +73,16 @@ let origAllowPrivate = null
 let origAllowlist = null
 try {
   // dev 库在 127.0.0.1：临时打开统一出站内网开关并加入允许名单，跑完恢复。
-  const settings = await api('GET', '/api/v1/system-settings')
+  const settings = await api('GET', '/api/system-settings')
   const priv = settings.settings.find((x) => x.key === 'outbound_allow_private')
   const allow = settings.settings.find((x) => x.key === 'outbound_allowlist')
   origAllowPrivate = priv?.value ?? 'false'
   origAllowlist = allow?.value ?? ''
   if (origAllowPrivate !== 'true') {
-    await api('PUT', '/api/v1/system-settings/outbound_allow_private', { value: 'true' })
+    await api('PUT', '/api/system-settings/outbound_allow_private', { value: 'true' })
   }
   if (!String(origAllowlist).split(',').map((v) => v.trim()).includes('127.0.0.1')) {
-    await api('PUT', '/api/v1/system-settings/outbound_allowlist', { value: '127.0.0.1' })
+    await api('PUT', '/api/system-settings/outbound_allowlist', { value: '127.0.0.1' })
   }
   // ---- 1) 新建预设（UI） ----
   await page.goto(`${WEB}/settings`, { waitUntil: 'networkidle' })
@@ -116,7 +116,7 @@ try {
   await page.waitForTimeout(500)
   ok(await row.getByText('已测通').isVisible(), '列表显示「已测通」')
 
-  const presets = await api('GET', '/api/v1/datasource-presets')
+  const presets = await api('GET', '/api/datasource-presets')
   presetId = presets.find((p) => p.name === NAME)?.id ?? null
   ok(!!presetId, '预设已落库且 has_password=true', String(presetId))
 
@@ -148,18 +148,18 @@ try {
   ok(await viewDlg.locator('input').first().isDisabled(), '系统行连接字段禁用')
   await viewDlg.getByRole('button', { name: '取消' }).click()
 
-  const projDs = await api('GET', `/api/v1/projects/${PROJECT_ID}/datasources`)
+  const projDs = await api('GET', `/api/projects/${PROJECT_ID}/datasources`)
   const sys = projDs.find((d) => d.preset_id === presetId)
   ok(sys?.source === 'system', 'API 列表 source=system', JSON.stringify(sys ?? null))
   dsId = sys?.id ?? null
 
   // ---- 5) 建操作 + 设默认，再撤销授权（UI），验证解绑 ----
   if (dsId) {
-    const op = await api('POST', `/api/v1/projects/${PROJECT_ID}/bank-operations`, {
+    const op = await api('POST', `/api/projects/${PROJECT_ID}/bank-operations`, {
       name: `E2E 操作 ${Date.now()}`, op_type: 'db_query', datasource_id: dsId, sql_text: 'SELECT 1',
     })
     opId = op.id
-    await api('PUT', `/api/v1/projects/${PROJECT_ID}`, { default_datasource_id: dsId })
+    await api('PUT', `/api/projects/${PROJECT_ID}`, { default_datasource_id: dsId })
   }
   await page.goto(`${WEB}/settings`, { waitUntil: 'networkidle' })
   await page.getByRole('tab', { name: '数据源' }).click()
@@ -176,14 +176,14 @@ try {
   await revokeToast.waitFor({ timeout: 10000 })
   ok((await revokeToast.innerText()).includes('移除 1 个系统数据源'), '撤销提示使用影响面计数', await revokeToast.innerText())
 
-  const after = await api('GET', `/api/v1/projects/${PROJECT_ID}/datasources`)
+  const after = await api('GET', `/api/projects/${PROJECT_ID}/datasources`)
   ok(!after.some((d) => d.preset_id === presetId), '撤销后项目里没有系统数据源')
   if (opId) {
-    const ops = await api('GET', `/api/v1/projects/${PROJECT_ID}/bank-operations?page_size=200`)
+    const ops = await api('GET', `/api/projects/${PROJECT_ID}/bank-operations?page_size=200`)
     const mine = (ops.items ?? ops).find((o) => o.id === opId)
     ok(mine?.datasource_id == null, '引用操作已解绑', JSON.stringify(mine?.datasource_id))
   }
-  const proj = await api('GET', `/api/v1/projects/${PROJECT_ID}`)
+  const proj = await api('GET', `/api/projects/${PROJECT_ID}`)
   ok(proj.default_datasource_id == null, '项目默认数据源已清空', String(proj.default_datasource_id))
 
   // ---- 6) 项目新建数据源弹窗无系统预设选项（UI） ----
@@ -200,11 +200,11 @@ try {
   console.error(`✗ E2E 异常：${e?.stack || e}`)
 } finally {
   // 清理：删预设（会再走一次清理）、删操作
-  try { if (origAllowlist !== null) await api('PUT', '/api/v1/system-settings/outbound_allowlist', { value: origAllowlist }) } catch {}
-  try { if (origAllowPrivate !== null) await api('PUT', '/api/v1/system-settings/outbound_allow_private', { value: origAllowPrivate }) } catch {}
-  try { if (opId) await api('DELETE', `/api/v1/projects/${PROJECT_ID}/bank-operations/${opId}`) } catch {}
-  try { if (presetId) await api('DELETE', `/api/v1/datasource-presets/${presetId}`) } catch {}
-  try { if (dsId) await api('DELETE', `/api/v1/projects/${PROJECT_ID}/datasources/${dsId}`) } catch {}
+  try { if (origAllowlist !== null) await api('PUT', '/api/system-settings/outbound_allowlist', { value: origAllowlist }) } catch {}
+  try { if (origAllowPrivate !== null) await api('PUT', '/api/system-settings/outbound_allow_private', { value: origAllowPrivate }) } catch {}
+  try { if (opId) await api('DELETE', `/api/projects/${PROJECT_ID}/bank-operations/${opId}`) } catch {}
+  try { if (presetId) await api('DELETE', `/api/datasource-presets/${presetId}`) } catch {}
+  try { if (dsId) await api('DELETE', `/api/projects/${PROJECT_ID}/datasources/${dsId}`) } catch {}
   await browser.close()
 }
 

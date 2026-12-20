@@ -39,7 +39,7 @@ async def main():
                 await asyncio.sleep(0.15)
         p = asyncio.create_task(probe())
         results = await asyncio.gather(*(
-            c.post("http://127.0.0.1:8000/api/v1/template/preview", headers=h,
+            c.post("http://127.0.0.1:8000/api/template/preview", headers=h,
                    json={"template": tpl, "mode": "text", "project_id": 2,
                          "request": {"method": "GET", "path": "/"}})
             for _ in range(N)), return_exceptions=True)

@@ -65,6 +65,8 @@ export interface V2Step {
   impact?: V2StepImpact | null
   grant_mode?: string | null
   attempts: number
+  latest_effect_id?: string | null
+  can_undo?: boolean
   form?: V2StepForm | null
 }
 
@@ -122,6 +124,27 @@ export interface V2PlanProgressEvent {
   attempt?: number | null
 }
 
+export interface V2RollbackSkippedItem {
+  step_key: string
+  tool_name: string
+  reason: string
+  reason_en: string
+}
+
+export interface V2RollbackSummary {
+  requested: boolean
+  undone_count: number
+  undone_step_keys: string[]
+  skipped: V2RollbackSkippedItem[]
+}
+
+export interface V2RollbackPreview {
+  can_rollback: boolean
+  undoable_step_keys: string[]
+  non_undoable_step_keys: string[]
+  blocked_reason: string | null
+}
+
 export interface V2Task {
   id: string
   request_text: string
@@ -137,6 +160,8 @@ export interface V2Task {
   revision?: number
   plan_version?: number
   allowed_actions?: string[]
+  rollback_preview?: V2RollbackPreview | null
+  rollback?: V2RollbackSummary | null
   outline?: V2PlanOutline | null
   proposed_plan?: Record<string, unknown> | null
   replan_feedback?: string | null
@@ -163,8 +188,22 @@ export async function getV2Task(id: string, options?: { silent?: boolean }): Pro
   return (await api.get<V2Task>(`${BASE}/${id}`, { silent: options?.silent })).data
 }
 
-export async function cancelV2Task(id: string): Promise<V2Task> {
+export async function cancelV2Task(
+  id: string,
+  options?: { rollback?: boolean },
+): Promise<V2Task> {
+  if (options?.rollback) {
+    return (await api.post<V2Task>(`${BASE}/${id}/cancel`, { rollback: true })).data
+  }
   return (await api.post<V2Task>(`${BASE}/${id}/cancel`)).data
+}
+
+export async function undoV2Effect(taskId: string, effectId: string): Promise<V2Task> {
+  return (
+    await api.post<V2Task>(
+      `${BASE}/${taskId}/effects/${encodeURIComponent(effectId)}/undo`,
+    )
+  ).data
 }
 
 export async function approveV2Step(

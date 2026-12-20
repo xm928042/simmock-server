@@ -525,18 +525,30 @@ pub fn compute_allowed_actions(
         push_unique("retry");
     }
 
-    // Undo available if top-of-epoch succeeded effect exists with unlocked scope.
-    let scope_epochs: HashMap<&str, (i32, Option<Uuid>)> = scopes
-        .iter()
-        .map(|s| (s.effect_scope_key.as_str(), (s.epoch, s.active_effect_id)))
-        .collect();
-    if effects.iter().any(|e| {
-        e.state == "succeeded"
-            && scope_epochs
-                .get(e.effect_scope_key.as_str())
-                .is_some_and(|(ep, active)| active.is_none() && *ep == e.scope_epoch)
-    }) {
-        push_unique("undo_effect");
+    // Undo available if task is in an undoable state and top-of-epoch succeeded effect exists with unlocked scope.
+    let task_blocks_undo = matches!(
+        task.status.as_str(),
+        "cancelled"
+            | "cancelled_with_effect"
+            | "awaiting_reconciliation"
+            | "awaiting_reconcile"
+            | "running"
+            | "queued"
+            | "cancelling"
+    );
+    if !task_blocks_undo {
+        let scope_epochs: HashMap<&str, (i32, Option<Uuid>)> = scopes
+            .iter()
+            .map(|s| (s.effect_scope_key.as_str(), (s.epoch, s.active_effect_id)))
+            .collect();
+        if effects.iter().any(|e| {
+            e.state == "succeeded"
+                && scope_epochs
+                    .get(e.effect_scope_key.as_str())
+                    .is_some_and(|(ep, active)| active.is_none() && *ep > 0 && *ep == e.scope_epoch)
+        }) {
+            push_unique("undo_effect");
+        }
     }
     actions
 }
@@ -1161,9 +1173,11 @@ pub fn resolve_step_refs(
 ) -> Result<Value, ServerError> {
     match val {
         Value::String(s) if s.starts_with("$ref:") => {
-            let expr = s.trim_start_matches("$ref:");
+            let expr = s.strip_prefix("$ref:").unwrap_or_default();
             let parts: Vec<&str> = expr.split('.').collect();
-            if parts.len() < 2 {
+            if parts.len() < 2
+                || parts.iter().any(|p| p.is_empty() || p.trim() != *p)
+            {
                 return Err(ServerError::validation_failed(
                     format!("无效的步骤引用语法 `{s}`"),
                     format!("Invalid step reference syntax `{s}`"),
@@ -4459,7 +4473,11 @@ pub async fn execute_workflow_tool_tx(
             Ok((
                 "example".to_string(),
                 Some(ex_id),
-                json!({ "deleted_example_id": ex_id, "project_id": pid }),
+                json!({
+                    "deleted_example_id": ex_id,
+                    "api_id": row_json.get("api_id").and_then(Value::as_str),
+                    "project_id": pid
+                }),
                 json!({
                     "kind": "delete_example",
                     "example_id": ex_id,
@@ -4715,6 +4733,8 @@ pub async fn undo_workflow_effect_tx(
                 ));
             }
             let owner_id = snap_uuid(snapshot_before, "owner_id")?;
+            let restored_updated_at =
+                snap_datetime(snapshot_before, "updated_at").unwrap_or_else(Utc::now);
             sqlx::query(
                 r#"
                 UPDATE simmock_projects
@@ -4722,7 +4742,7 @@ pub async fn undo_workflow_effect_tx(
                     default_port = $6, global_headers = $7, cors_origins = $8,
                     upstream_proxy = $9, default_datasource_id = $10, owner_id = $11,
                     is_public = $12, is_disabled = $13, record_misses = $14,
-                    log_retention_days = $15, updated_at = NOW()
+                    log_retention_days = $15, updated_at = $16
                 WHERE id = $1
                 "#,
             )
@@ -4741,6 +4761,7 @@ pub async fn undo_workflow_effect_tx(
             .bind(snap_bool(snapshot_before, "is_disabled", false))
             .bind(snap_bool(snapshot_before, "record_misses", false))
             .bind(snap_opt_i32(snapshot_before, "log_retention_days"))
+            .bind(restored_updated_at)
             .execute(&mut **tx)
             .await?;
         }
@@ -4858,11 +4879,13 @@ pub async fn undo_workflow_effect_tx(
                     "Target directory was modified after this effect; cannot undo",
                 ));
             }
+            let restored_updated_at =
+                snap_datetime(snapshot_before, "updated_at").unwrap_or_else(Utc::now);
             sqlx::query(
                 r#"
                 UPDATE simmock_directories
                 SET parent_id = $2, path = $3, name = $4, sort_order = $5,
-                    canonical_hash = $6, updated_at = NOW()
+                    canonical_hash = $6, updated_at = $7
                 WHERE id = $1
                 "#,
             )
@@ -4872,6 +4895,7 @@ pub async fn undo_workflow_effect_tx(
             .bind(snap_str(snapshot_before, "name", "Restored Directory"))
             .bind(snap_i32(snapshot_before, "sort_order", 0))
             .bind(snap_str(snapshot_before, "canonical_hash", ""))
+            .bind(restored_updated_at)
             .execute(&mut **tx)
             .await
             .map_err(|err| {
@@ -4946,6 +4970,8 @@ pub async fn undo_workflow_effect_tx(
                 .get("grpc_spec")
                 .cloned()
                 .filter(|v| !v.is_null());
+            let restored_updated_at =
+                snap_datetime(snapshot_before, "updated_at").unwrap_or_else(Utc::now);
             sqlx::query(
                 r#"
                 UPDATE simmock_apis
@@ -4953,7 +4979,7 @@ pub async fn undo_workflow_effect_tx(
                     match_type = $6, priority = $7, sort_order = $8, name = $9,
                     description = $10, pre_steps = $11, post_steps = $12,
                     grpc_spec = $13, assertions = $14, canonical_hash = $15,
-                    updated_at = NOW()
+                    updated_at = $16
                 WHERE id = $1
                 "#,
             )
@@ -4972,6 +4998,7 @@ pub async fn undo_workflow_effect_tx(
             .bind(grpc_spec)
             .bind(snap_json_or(snapshot_before, "assertions", json!([])))
             .bind(snap_str(snapshot_before, "canonical_hash", ""))
+            .bind(restored_updated_at)
             .execute(&mut **tx)
             .await
             .map_err(|err| {
@@ -5110,6 +5137,8 @@ pub async fn undo_workflow_effect_tx(
                 .get("ws_rules")
                 .cloned()
                 .filter(|v| !v.is_null());
+            let restored_updated_at =
+                snap_datetime(snapshot_before, "updated_at").unwrap_or_else(Utc::now);
             sqlx::query(
                 r#"
                 UPDATE simmock_api_examples
@@ -5120,7 +5149,7 @@ pub async fn undo_workflow_effect_tx(
                     delay_strategy = $15, delay_min = $16, delay_max = $17,
                     asset_delivery = $18, is_recorded = $19, is_default = $20,
                     sort_order = $21, sse_events = $22, ws_rules = $23,
-                    latest_version_no = latest_version_no + 1, updated_at = NOW()
+                    latest_version_no = latest_version_no + 1, updated_at = $24
                 WHERE id = $1
                 "#,
             )
@@ -5147,6 +5176,7 @@ pub async fn undo_workflow_effect_tx(
             .bind(snap_i32(snapshot_before, "sort_order", 0))
             .bind(sse_events)
             .bind(ws_rules)
+            .bind(restored_updated_at)
             .execute(&mut **tx)
             .await
             .map_err(|err| {

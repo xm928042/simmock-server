@@ -6,7 +6,7 @@
 ## 前置条件
 
 1. 服务已启动：项目根目录执行 `./dev-start.sh`（前端 `:5173`、后端 `:8000`、MySQL `:13306`）。
-2. 后端可用管理员登录（默认 `admin / admin123`）。
+2. 后端可用管理员登录（默认 `admin / SimMockDev!2026`）。
 3. 录制账号能创建项目、接口、Stub、SQLite 数据源和数据银行操作。
 4. 本机装有 Playwright（`frontend/node_modules`，`npm install` 后自带 Chromium 与 ffmpeg）。
 5. 构建依赖：Node ≥ 18、Python 3.13 环境里的 Pillow，以及可用的 CJK 字体。

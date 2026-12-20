@@ -322,7 +322,7 @@ console.log('\n== 3) TryRequestCard / BodyKvRows 接入变量输入 ==')
     'headers 文本换成 VarTextArea')
   yes(/<var-text-area[\s\S]{0,300}?local\.body/.test(CARD) || /local\.body[\s\S]{0,300}?<var-text-area/.test(CARD),
     'raw body 换成 VarTextArea')
-  yes(CARD.includes('apiId?: number'), 'TryRequestCard 新增 apiId prop')
+  yes(CARD.includes('apiId?: string | null'), 'TryRequestCard 新增 apiId prop')
   yes(CARD.includes('varErrors'), 'TryRequestCard 接收 varErrors')
   yes(/vars-enabled|varsEnabled/.test(CARD) && /body-kv-rows[\s\S]{0,400}?vars-enabled/.test(CARD),
     'params/urlencoded/form-data 的 BodyKvRows 打开 varsEnabled')

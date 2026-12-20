@@ -3,7 +3,7 @@
  *
  * 缺陷：刷新任意页面时，main.ts（首屏并行拉用户）与路由守卫
  * （requiresAdmin 分支）会同时调 auth.fetchUser() → 网络面板里 2 个
- * GET /api/v1/users/me。实测 /settings 首屏 8 个 API 里就有 1 个是重复的。
+ * GET /api/users/me。实测 /settings 首屏 8 个 API 里就有 1 个是重复的。
  *
  * 修法：store 内共享在途 Promise，请求结束立即清空 —— 显式刷新（改资料后
  * 的 fetchUser）仍会真请求，不会读到旧快照。

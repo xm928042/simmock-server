@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Instant;
 
 use bytes::Bytes;
 use http::{Response, StatusCode};
@@ -627,6 +628,230 @@ async fn load_owned_writable_task(
     load_owned_task_with_role(pool, task_id, principal, ProjectRole::Member).await
 }
 
+fn is_non_mutating_step(step: &WorkflowStepRow) -> bool {
+    matches!(
+        step.tool_name.as_str(),
+        "try_send" | "workflow.manual_checkpoint"
+    ) || step
+        .output_json
+        .as_ref()
+        .and_then(|out| out.get("prefill"))
+        .is_some_and(|val| !val.is_null())
+}
+
+fn step_action_id(step: &WorkflowStepRow) -> Option<Uuid> {
+    step.output_json
+        .as_ref()
+        .and_then(|out| out.get("action_id"))
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+}
+
+fn non_mutating_skip_reason(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "try_send" => (
+            "试一试调用记录不参与自动回滚",
+            "Try It call logs are not rolled back automatically",
+        ),
+        "bank_operation_prefill" => (
+            "仅预填表单未写入数据，无需回滚",
+            "Prefill only did not write data; no rollback needed",
+        ),
+        "workflow.manual_checkpoint" => (
+            "人工检查点未产生自动写入，已跳过回滚",
+            "Manual checkpoint had no automatic write to roll back",
+        ),
+        _ => (
+            "非写库步骤已跳过回滚",
+            "Non-mutating step skipped rollback",
+        ),
+    }
+}
+
+fn task_status_blocks_undo(status: &str) -> bool {
+    matches!(
+        status,
+        "cancelled"
+            | "cancelled_with_effect"
+            | "awaiting_reconciliation"
+            | "awaiting_reconcile"
+            | "running"
+            | "queued"
+            | "cancelling"
+    )
+}
+
+fn order_succeeded_effects_lifo<'a>(
+    effects: &'a [WorkflowEffectRow],
+    steps: &[WorkflowStepRow],
+) -> Vec<&'a WorkflowEffectRow> {
+    let succeeded: Vec<&WorkflowEffectRow> =
+        effects.iter().filter(|e| e.state == "succeeded").collect();
+    if succeeded.len() <= 1 {
+        return succeeded;
+    }
+
+    let step_order: HashMap<&str, usize> = steps
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (s.step_key.as_str(), idx))
+        .collect();
+    let step_deps: HashMap<&str, Vec<&str>> = steps
+        .iter()
+        .map(|s| {
+            let deps = s
+                .dependency_keys
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            (s.step_key.as_str(), deps)
+        })
+        .collect();
+
+    // Reverse topological + per-scope LIFO ordering using Kahn's algorithm with priority tie-break.
+    let n = succeeded.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indegree: Vec<usize> = vec![0; n];
+    let mut added: HashSet<(usize, usize)> = HashSet::new();
+    let mut add_edge = |before: usize, after: usize| {
+        if before != after && added.insert((before, after)) {
+            adj[before].push(after);
+            indegree[after] += 1;
+        }
+    };
+
+    // Constraint A: within the same scope, higher scope_epoch must undo before lower scope_epoch.
+    let mut by_scope: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, eff) in succeeded.iter().enumerate() {
+        by_scope.entry(eff.effect_scope_key.as_str()).or_default().push(idx);
+    }
+    for mut idxs in by_scope.into_values() {
+        idxs.sort_by(|&a, &b| {
+            succeeded[b]
+                .scope_epoch
+                .cmp(&succeeded[a].scope_epoch)
+                .then_with(|| succeeded[b].effect_ordinal.cmp(&succeeded[a].effect_ordinal))
+        });
+        for pair in idxs.windows(2) {
+            add_edge(pair[0], pair[1]);
+        }
+    }
+
+    // Constraint B: if step_b depends (directly or transitively) on step_a, undo step_b's effects before step_a's.
+    let mut by_step: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, eff) in succeeded.iter().enumerate() {
+        by_step.entry(eff.step_key.as_str()).or_default().push(idx);
+    }
+    let depends_on = |later: &str, earlier: &str| -> bool {
+        let mut stack: Vec<&str> = step_deps
+            .get(later)
+            .cloned()
+            .unwrap_or_default();
+        let mut visited: HashSet<&str> = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == earlier {
+                return true;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(next_deps) = step_deps.get(cur) {
+                stack.extend(next_deps.iter().copied());
+            }
+        }
+        false
+    };
+    for (later_key, later_idxs) in &by_step {
+        for (earlier_key, earlier_idxs) in &by_step {
+            if later_key != earlier_key && depends_on(later_key, earlier_key) {
+                for &b in later_idxs {
+                    for &a in earlier_idxs {
+                        add_edge(b, a);
+                    }
+                }
+            }
+        }
+    }
+
+    let priority_cmp = |&a: &usize, &b: &usize| {
+        let ea = succeeded[a];
+        let eb = succeeded[b];
+        let a_ts = ea.finished_at.unwrap_or(ea.created_at);
+        let b_ts = eb.finished_at.unwrap_or(eb.created_at);
+        b_ts.cmp(&a_ts)
+            .then_with(|| eb.created_at.cmp(&ea.created_at))
+            .then_with(|| eb.scope_epoch.cmp(&ea.scope_epoch))
+            .then_with(|| {
+                let a_pos = step_order.get(ea.step_key.as_str()).copied().unwrap_or(0);
+                let b_pos = step_order.get(eb.step_key.as_str()).copied().unwrap_or(0);
+                b_pos.cmp(&a_pos)
+            })
+            .then_with(|| eb.effect_ordinal.cmp(&ea.effect_ordinal))
+    };
+
+    let mut ready: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+    let mut ordered: Vec<&WorkflowEffectRow> = Vec::with_capacity(n);
+    let mut emitted = vec![false; n];
+    while !ready.is_empty() {
+        ready.sort_by(priority_cmp);
+        let pick = ready.remove(0);
+        emitted[pick] = true;
+        ordered.push(succeeded[pick]);
+        for &next in &adj[pick] {
+            indegree[next] -= 1;
+            if indegree[next] == 0 {
+                ready.push(next);
+            }
+        }
+    }
+
+    // Fallback for any unexpected cycle (DAG validation prevents this in normal tasks).
+    if ordered.len() < n {
+        let mut rest: Vec<usize> = (0..n).filter(|&i| !emitted[i]).collect();
+        rest.sort_by(priority_cmp);
+        for idx in rest {
+            ordered.push(succeeded[idx]);
+        }
+    }
+    ordered
+}
+
+fn has_completed_dependent_step(steps: &[WorkflowStepRow], target_step_key: &str) -> bool {
+    let step_deps: HashMap<&str, Vec<&str>> = steps
+        .iter()
+        .map(|s| {
+            let deps = s
+                .dependency_keys
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            (s.step_key.as_str(), deps)
+        })
+        .collect();
+    for step in steps {
+        if step.status != "completed" || step.step_key == target_step_key {
+            continue;
+        }
+        let mut stack: Vec<&str> = step_deps
+            .get(step.step_key.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let mut visited: HashSet<&str> = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == target_step_key {
+                return true;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(next_deps) = step_deps.get(cur) {
+                stack.extend(next_deps.iter().copied());
+            }
+        }
+    }
+    false
+}
+
 async fn assemble_task_payload(
     pool: &sqlx::PgPool,
     principal: &AuthPrincipal,
@@ -658,6 +883,22 @@ async fn assemble_task_payload(
 
     let allowed_actions = compute_allowed_actions(task, &steps, &effects, &scopes);
 
+    let scope_map: HashMap<&str, (i32, Option<Uuid>)> = scopes
+        .iter()
+        .map(|s| (s.effect_scope_key.as_str(), (s.epoch, s.active_effect_id)))
+        .collect();
+    let step_by_key: HashMap<&str, &WorkflowStepRow> = steps
+        .iter()
+        .map(|s| (s.step_key.as_str(), s))
+        .collect();
+    let mut latest_succeeded_by_step: HashMap<&str, &WorkflowEffectRow> = HashMap::new();
+    for eff in &effects {
+        if eff.state == "succeeded" {
+            latest_succeeded_by_step.insert(eff.step_key.as_str(), eff);
+        }
+    }
+    let blocks_undo = task_status_blocks_undo(&task.status);
+
     let mut outputs_by_key: HashMap<String, Value> = HashMap::new();
     for step in &steps {
         if step.status == "completed" {
@@ -676,10 +917,28 @@ async fn assemble_task_payload(
             _ => step.input_json.clone(),
         };
         let step_pid = resolve_step_project_id(pool, task.project_id, &resolved_input).await?;
+        let step_authorized = if let Some(pid) = step_pid {
+            match resolve_project(pool, &pid.to_string()).await {
+                Ok(proj) => authorize_project_access(pool, principal, &proj, ProjectRole::Viewer)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            }
+        } else {
+            true
+        };
         let mut resolved_step = step.clone();
         resolved_step.input_json = resolved_input.clone();
-        let form = forms::build_step_form(pool, step_pid, &resolved_step, Some(&meta)).await;
-        let impact = forms::compute_step_impact(pool, step_pid, &resolved_step).await;
+        let form = if step_authorized {
+            forms::build_step_form(pool, step_pid, &resolved_step, Some(&meta)).await
+        } else {
+            Value::Null
+        };
+        let impact = if step_authorized {
+            forms::compute_step_impact(pool, step_pid, &resolved_step).await
+        } else {
+            None
+        };
         let stored_digest = step.approval_digest.clone().filter(|v| !v.is_empty());
         let approval_digest = if step.status == "awaiting_approval" {
             match compute_step_four_digests(
@@ -703,6 +962,20 @@ async fn assemble_task_payload(
         } else {
             "session_grantable"
         };
+        let latest_eff = latest_succeeded_by_step.get(step.step_key.as_str()).copied();
+        let latest_effect_id = latest_eff.map(|e| e.id);
+        let can_undo = !blocks_undo
+            && step.status == "completed"
+            && !is_non_mutating_step(step)
+            && step_action_id(step).is_some()
+            && !has_completed_dependent_step(&steps, &step.step_key)
+            && latest_eff.is_some_and(|e| {
+                scope_map
+                    .get(e.effect_scope_key.as_str())
+                    .is_some_and(|(ep, active)| {
+                        active.is_none() && *ep > 0 && *ep == e.scope_epoch
+                    })
+            });
         step_json.push(json!({
             "id": step.id,
             "step_key": step.step_key,
@@ -724,10 +997,76 @@ async fn assemble_task_payload(
             "impact_digest": step.impact_digest.clone().filter(|v| !v.is_empty()),
             "grant_mode": grant_mode,
             "has_body": step.body_text.is_some(),
+            "latest_effect_id": latest_effect_id,
+            "can_undo": can_undo,
             "form": form,
             "impact": impact
         }));
     }
+
+    let rollback_preview = if matches!(
+        task.status.as_str(),
+        "completed"
+            | "cancelled"
+            | "cancelled_with_effect"
+            | "awaiting_reconciliation"
+            | "awaiting_reconcile"
+    ) {
+        json!({
+            "can_rollback": false,
+            "undoable_step_keys": [],
+            "non_undoable_step_keys": [],
+            "blocked_reason": Value::Null
+        })
+    } else if effects
+        .iter()
+        .any(|e| matches!(e.state.as_str(), "prepared" | "dispatched" | "ambiguous"))
+    {
+        json!({
+            "can_rollback": false,
+            "undoable_step_keys": [],
+            "non_undoable_step_keys": [],
+            "blocked_reason": "active_effect"
+        })
+    } else {
+        let succeeded_effects = order_succeeded_effects_lifo(&effects, &steps);
+        let mut sim_epochs = scope_map.clone();
+        let mut undoable_step_keys: Vec<String> = Vec::new();
+        let mut non_undoable_step_keys: Vec<String> = Vec::new();
+        let mut blocked_reason: Option<&'static str> = None;
+
+        for eff in succeeded_effects {
+            let Some((ep, active)) = sim_epochs.get_mut(eff.effect_scope_key.as_str()) else {
+                blocked_reason = Some("scope_conflict");
+                break;
+            };
+            if active.is_some() || *ep <= 0 || *ep != eff.scope_epoch {
+                blocked_reason = Some("scope_conflict");
+                break;
+            }
+            let Some(step) = step_by_key.get(eff.step_key.as_str()).copied() else {
+                blocked_reason = Some("missing_snapshot");
+                break;
+            };
+            if step_action_id(step).is_none() {
+                blocked_reason = Some("missing_snapshot");
+                break;
+            }
+            *ep -= 1;
+            if is_non_mutating_step(step) {
+                non_undoable_step_keys.push(eff.step_key.clone());
+            } else {
+                undoable_step_keys.push(eff.step_key.clone());
+            }
+        }
+        let can_rollback = blocked_reason.is_none() && !undoable_step_keys.is_empty();
+        json!({
+            "can_rollback": can_rollback,
+            "undoable_step_keys": undoable_step_keys,
+            "non_undoable_step_keys": non_undoable_step_keys,
+            "blocked_reason": blocked_reason
+        })
+    };
 
     let mut plan_value = task.plan_json.clone();
     let payload_steps = build_plan_payload_steps(&task.plan_json, &steps);
@@ -787,6 +1126,7 @@ async fn assemble_task_payload(
         "replan_error": task.replan_error_json,
         "replan_target_key": task.replan_target_key,
         "allowed_actions": allowed_actions,
+        "rollback_preview": rollback_preview,
         "steps": step_json,
         "effects": effects,
         "effect_scopes": scopes,
@@ -906,6 +1246,25 @@ async fn persist_fallback_messages(
     Ok(())
 }
 
+async fn authorize_steps_project_access(
+    pool: &sqlx::PgPool,
+    principal: &AuthPrincipal,
+    task_project_id: Option<Uuid>,
+    steps: &[PlannedStepInput],
+    required_role: ProjectRole,
+) -> Result<(), ServerError> {
+    let mut checked: HashSet<Uuid> = HashSet::new();
+    for step in steps {
+        if let Some(pid) = resolve_step_project_id(pool, task_project_id, &step.input).await? {
+            if checked.insert(pid) {
+                let proj = resolve_project(pool, &pid.to_string()).await?;
+                authorize_project_access(pool, principal, &proj, required_role).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn execute_plan_request(
     ctx: &RequestContext,
     prepared: PreparedPlanRequest,
@@ -937,6 +1296,14 @@ async fn execute_plan_request(
                 .await;
         }
         validate_step_dag(&explicit_steps)?;
+        authorize_steps_project_access(
+            &ctx.state.pool,
+            &principal,
+            project_id,
+            &explicit_steps,
+            ProjectRole::Member,
+        )
+        .await?;
         let goal: String = request_text.chars().take(200).collect();
         let summary = format!("已编译 {} 个确定性工作流步骤", explicit_steps.len());
         let clarifications = body.clarifications.clone().unwrap_or_default();
@@ -1100,11 +1467,19 @@ async fn execute_plan_request(
 pub async fn plan_workflow(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
     let prepared = prepare_plan_request(ctx).await?;
     let owned_ctx = ctx.clone();
-    let (status, payload) = tokio::spawn(async move {
-        execute_plan_request(&owned_ctx, prepared, None).await
-    })
+    let (status, payload) = tokio::time::timeout(
+        std::time::Duration::from_secs(600),
+        execute_plan_request(&owned_ctx, prepared, None),
+    )
     .await
-    .map_err(|_| ServerError::internal_error())??;
+    .map_err(|_| {
+        ServerError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "server.request_timeout",
+            "工作流规划超时（超过 600 秒）",
+            "Workflow planning timed out after 600s",
+        )
+    })??;
     Ok(json_response(status, &payload))
 }
 
@@ -1114,11 +1489,27 @@ pub async fn plan_workflow_stream_box(
     let prepared = prepare_plan_request(ctx).await?;
     let owned_ctx = ctx.clone();
     Ok(spawn_sse_stream(move |tx| async move {
+        let started_at = Instant::now();
         match execute_plan_request(&owned_ctx, prepared, Some(&tx)).await {
             Ok((_status, payload)) => {
+                let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                tracing::info!(
+                    request_id = %owned_ctx.request_id,
+                    elapsed_ms,
+                    "AI workflow SSE stream completed"
+                );
                 let _ = tx.send_event("done", &payload).await;
             }
             Err(err) => {
+                let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                tracing::warn!(
+                    request_id = %owned_ctx.request_id,
+                    code = %err.code,
+                    status = err.status.as_u16(),
+                    elapsed_ms,
+                    message_zh = %err.message_zh,
+                    "AI workflow SSE stream failed"
+                );
                 let _ = tx.send_event("error", &stream_error_event(&err)).await;
             }
         }
@@ -1548,13 +1939,29 @@ pub async fn confirm_outline_stream_box(
     let (principal, body, task) = prepare_outline_action(ctx, task_id, false).await?;
     let owned_ctx = ctx.clone();
     Ok(spawn_sse_stream(move |tx| async move {
+        let started_at = Instant::now();
         match execute_confirm_outline(&owned_ctx, task_id, &principal, &body, &task, Some(&tx))
             .await
         {
             Ok(full) => {
+                let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                tracing::info!(
+                    request_id = %owned_ctx.request_id,
+                    elapsed_ms,
+                    "AI workflow SSE stream completed"
+                );
                 let _ = tx.send_event("done", &full).await;
             }
             Err(err) => {
+                let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                tracing::warn!(
+                    request_id = %owned_ctx.request_id,
+                    code = %err.code,
+                    status = err.status.as_u16(),
+                    elapsed_ms,
+                    message_zh = %err.message_zh,
+                    "AI workflow SSE stream failed"
+                );
                 let _ = tx.send_event("error", &stream_error_event(&err)).await;
             }
         }
@@ -1769,13 +2176,29 @@ pub async fn revise_outline_stream_box(
     let (principal, body, task) = prepare_outline_action(ctx, task_id, true).await?;
     let owned_ctx = ctx.clone();
     Ok(spawn_sse_stream(move |tx| async move {
+        let started_at = Instant::now();
         match execute_revise_outline(&owned_ctx, task_id, &principal, &body, &task, Some(&tx))
             .await
         {
             Ok(full) => {
+                let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                tracing::info!(
+                    request_id = %owned_ctx.request_id,
+                    elapsed_ms,
+                    "AI workflow SSE stream completed"
+                );
                 let _ = tx.send_event("done", &full).await;
             }
             Err(err) => {
+                let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                tracing::warn!(
+                    request_id = %owned_ctx.request_id,
+                    code = %err.code,
+                    status = err.status.as_u16(),
+                    elapsed_ms,
+                    message_zh = %err.message_zh,
+                    "AI workflow SSE stream failed"
+                );
                 let _ = tx.send_event("error", &stream_error_event(&err)).await;
             }
         }
@@ -1799,7 +2222,7 @@ pub async fn replace_task_plan(
     let principal = ctx.authenticate().await?;
     let _user = require_user_principal(&principal)?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
-    let _ = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
+    let owned_task = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
     let body: ReplacePlanRequest = ctx.parse_json()?;
     if let Some(ref g) = body.goal {
         validate_max_chars(g.trim(), 1000, "计划目标 (goal)", "Plan goal")?;
@@ -1808,6 +2231,14 @@ pub async fn replace_task_plan(
         validate_max_chars(s.trim(), 2000, "计划摘要 (summary)", "Plan summary")?;
     }
     validate_step_dag(&body.steps)?;
+    authorize_steps_project_access(
+        &ctx.state.pool,
+        &principal,
+        owned_task.project_id,
+        &body.steps,
+        ProjectRole::Member,
+    )
+    .await?;
 
     let mut tx = ctx.state.pool.begin().await?;
     let task = sqlx::query_as::<_, WorkflowTaskRow>(
@@ -2111,6 +2542,12 @@ pub async fn patch_step_input(
         merged.insert(k, v);
     }
     let merged_val = Value::Object(merged);
+    if let Some(pid) =
+        resolve_step_project_id(&ctx.state.pool, task.project_id, &merged_val).await?
+    {
+        let proj = resolve_project(&ctx.state.pool, &pid.to_string()).await?;
+        authorize_project_access(&ctx.state.pool, &principal, &proj, ProjectRole::Member).await?;
+    }
     let body_text = merged_val
         .get("response_body")
         .and_then(Value::as_str)
@@ -2204,6 +2641,29 @@ pub async fn get_step_body(
     ))
 }
 
+fn resolve_step_input_for_approval(
+    input: &Value,
+    outputs_by_key: &HashMap<String, Value>,
+) -> Result<Value, ServerError> {
+    match resolve_step_refs(input, outputs_by_key) {
+        Ok(val) if !contains_unresolved_ref(&val) => Ok(val),
+        Err(err) if err.code == "server.validation_failed" => Err(ServerError::validation_failed(
+            format!(
+                "{}（前置步骤已完成但未产出该字段，常见原因是前置步骤仅代填了表单未落库；请点击「说明问题」重排，或手动保存后修改此步骤参数）",
+                err.message_zh
+            ),
+            format!(
+                "{} (Predecessor step completed without emitting this field, e.g. form prefill only; report a problem to replan or edit this step's parameter manually.)",
+                err.message_en
+            ),
+        )),
+        _ => Err(ServerError::conflict(
+            "步骤参数包含未解析的 $ref 引用，请先执行前置依赖步骤后再审批",
+            "Step input contains unresolved $ref placeholder; execute prerequisite steps before approving",
+        )),
+    }
+}
+
 /// `POST /api/ai/workflows/tasks/{task_id}/steps/{step_key}/grant`
 pub async fn grant_workflow_step(
     ctx: &RequestContext,
@@ -2215,20 +2675,33 @@ pub async fn grant_workflow_step(
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
     let task = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
 
-    let step = sqlx::query_as::<_, WorkflowStepRow>(
+    let all_steps = sqlx::query_as::<_, WorkflowStepRow>(
         "SELECT id, task_id, step_key, tool_name, input_json, dependency_keys, status,
                 TRIM(approval_digest) AS approval_digest, approved_at, output_json,
                 error_code, error_detail, attempts, idempotency_key,
                 TRIM(impact_digest) AS impact_digest, body_text, started_at, finished_at,
                 created_at, updated_at
          FROM simmock_ai_workflow_steps
-         WHERE task_id = $1 AND step_key = $2",
+         WHERE task_id = $1
+         ORDER BY created_at ASC, step_key ASC",
     )
     .bind(task_id)
-    .bind(step_key_raw.trim())
-    .fetch_optional(&ctx.state.pool)
-    .await?
-    .ok_or_else(|| ServerError::not_found("工作流步骤不存在", "Workflow step not found"))?;
+    .fetch_all(&ctx.state.pool)
+    .await?;
+
+    let mut outputs_by_key: HashMap<String, Value> = HashMap::new();
+    for s in &all_steps {
+        if s.status == "completed" {
+            if let Some(ref out) = s.output_json {
+                outputs_by_key.insert(s.step_key.clone(), out.clone());
+            }
+        }
+    }
+
+    let step = all_steps
+        .into_iter()
+        .find(|s| s.step_key == step_key_raw.trim())
+        .ok_or_else(|| ServerError::not_found("工作流步骤不存在", "Workflow step not found"))?;
 
     if is_delete_tool(&step.tool_name) {
         return Err(ServerError::validation_failed(
@@ -2237,21 +2710,24 @@ pub async fn grant_workflow_step(
         ));
     }
 
-    let _pid = check_step_permissions_resolved(
+    let resolved_input = resolve_step_input_for_approval(&step.input_json, &outputs_by_key)?;
+
+    let effective_pid = check_step_permissions_resolved(
         &ctx.state.pool,
         &principal,
         task.project_id,
         &step.tool_name,
-        Some(&step.input_json),
+        Some(&resolved_input),
     )
     .await?;
     if let Some(cid) = task.conversation_id {
         let action = crate::ai::workflow::tool_required_permission_action(&step.tool_name);
         if matches!(action, "create" | "update") {
+            let grant_project_id = effective_pid.or(task.project_id);
             let scope_key = crate::ai::actions::compute_grant_scope_key(
                 user.user_id,
                 cid,
-                task.project_id,
+                grant_project_id,
                 &step.tool_name,
                 action,
             );
@@ -2264,7 +2740,7 @@ pub async fn grant_workflow_step(
             )
             .bind(user.user_id)
             .bind(cid)
-            .bind(task.project_id)
+            .bind(grant_project_id)
             .bind(&step.tool_name)
             .bind(action)
             .bind(&scope_key)
@@ -2388,15 +2864,7 @@ pub async fn approve_workflow_step(
         .await?;
     }
 
-    let resolved_input = match resolve_step_refs(&step.input_json, &outputs_by_key) {
-        Ok(val) if !contains_unresolved_ref(&val) => val,
-        _ => {
-            return Err(ServerError::conflict(
-                "步骤参数包含未解析的 $ref 引用，请先执行前置依赖步骤后再审批",
-                "Step input contains unresolved $ref placeholder; execute prerequisite steps before approving",
-            ));
-        }
-    };
+    let resolved_input = resolve_step_input_for_approval(&step.input_json, &outputs_by_key)?;
 
     let step_pid = check_step_permissions_resolved(
         &ctx.state.pool,
@@ -3480,73 +3948,79 @@ pub async fn continue_workflow_checkpoint(
     let body: CheckpointContinueRequest = ctx.parse_json()?;
     let step_key = step_key_raw.trim();
 
-    let mut tx = ctx.state.pool.begin().await?;
-    let task = lock_task_for_update(&mut tx, task_id).await?;
-    if task.revision != body.revision {
-        return Err(ServerError::conflict(
-            "工作流任务版本已变更 (revision mismatch)，请刷新后重试",
-            "Workflow task revision mismatch; refresh and try again",
-        ));
-    }
-    if task.status != "awaiting_checkpoint" {
-        return Err(ServerError::conflict(
-            "仅处于待人工检查点 (awaiting_checkpoint) 状态的任务可继续",
-            "Only `awaiting_checkpoint` tasks can continue from a checkpoint",
-        ));
-    }
-    let steps = sqlx::query_as::<_, WorkflowStepRow>(
-        "SELECT id, task_id, step_key, tool_name, input_json, dependency_keys, status,
-                TRIM(approval_digest) AS approval_digest, approved_at, output_json,
-                error_code, error_detail, attempts, idempotency_key,
-                TRIM(impact_digest) AS impact_digest, body_text, started_at, finished_at,
-                created_at, updated_at
-         FROM simmock_ai_workflow_steps
-         WHERE task_id = $1
-         ORDER BY created_at ASC, step_key ASC
-         FOR UPDATE",
-    )
-    .bind(task_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let checkpoint = steps
-        .iter()
-        .find(|step| step.step_key == step_key)
-        .cloned()
-        .ok_or_else(|| {
-            ServerError::not_found("人工检查点步骤不存在", "Manual checkpoint step not found")
-        })?;
-    if checkpoint.tool_name != "workflow.manual_checkpoint" {
-        return Err(ServerError::validation_failed(
-            "指定步骤不是人工检查点",
-            "Specified step is not a manual checkpoint",
-        ));
-    }
-    if checkpoint.status != "waiting_manual" {
-        return Err(ServerError::conflict(
-            "人工检查点当前不处于等待人工处理状态",
-            "Manual checkpoint is not waiting for manual action",
-        ));
-    }
-    let mut outputs_by_key = HashMap::new();
-    for step in &steps {
-        if step.status == "completed" {
-            if let Some(ref output) = step.output_json {
-                outputs_by_key.insert(step.step_key.clone(), output.clone());
+    // Release read snapshot before calling the LLM so no DB row lock is held across network I/O.
+    let (task_snapshot, steps_snapshot, checkpoint_snapshot, resolved_input, checkpoint_output, project_id) = {
+        let mut tx = ctx.state.pool.begin().await?;
+        let task = lock_task_for_update(&mut tx, task_id).await?;
+        if task.revision != body.revision {
+            return Err(ServerError::conflict(
+                "工作流任务版本已变更 (revision mismatch)，请刷新后重试",
+                "Workflow task revision mismatch; refresh and try again",
+            ));
+        }
+        if task.status != "awaiting_checkpoint" {
+            return Err(ServerError::conflict(
+                "仅处于待人工检查点 (awaiting_checkpoint) 状态的任务可继续",
+                "Only `awaiting_checkpoint` tasks can continue from a checkpoint",
+            ));
+        }
+        let steps = sqlx::query_as::<_, WorkflowStepRow>(
+            "SELECT id, task_id, step_key, tool_name, input_json, dependency_keys, status,
+                    TRIM(approval_digest) AS approval_digest, approved_at, output_json,
+                    error_code, error_detail, attempts, idempotency_key,
+                    TRIM(impact_digest) AS impact_digest, body_text, started_at, finished_at,
+                    created_at, updated_at
+             FROM simmock_ai_workflow_steps
+             WHERE task_id = $1
+             ORDER BY created_at ASC, step_key ASC
+             FOR UPDATE",
+        )
+        .bind(task_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let checkpoint = steps
+            .iter()
+            .find(|step| step.step_key == step_key)
+            .cloned()
+            .ok_or_else(|| {
+                ServerError::not_found("人工检查点步骤不存在", "Manual checkpoint step not found")
+            })?;
+        if checkpoint.tool_name != "workflow.manual_checkpoint" {
+            return Err(ServerError::validation_failed(
+                "指定步骤不是人工检查点",
+                "Specified step is not a manual checkpoint",
+            ));
+        }
+        if checkpoint.status != "waiting_manual" {
+            return Err(ServerError::conflict(
+                "人工检查点当前不处于等待人工处理状态",
+                "Manual checkpoint is not waiting for manual action",
+            ));
+        }
+        let mut outputs_by_key = HashMap::new();
+        for step in &steps {
+            if step.status == "completed" {
+                if let Some(ref output) = step.output_json {
+                    outputs_by_key.insert(step.step_key.clone(), output.clone());
+                }
             }
         }
-    }
-    let resolved_input = resolve_step_refs(&checkpoint.input_json, &outputs_by_key)?;
-    let checkpoint_output = checkpoint
-        .output_json
-        .clone()
-        .filter(|value| value.is_object())
-        .unwrap_or_else(|| json!({}));
-    let project_id = checkpoint_output
-        .get("project_id")
-        .and_then(Value::as_str)
-        .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
-        .or_else(|| effective_project_id(task.project_id, &resolved_input))
-        .or(task.project_id);
+        let resolved_input = resolve_step_refs(&checkpoint.input_json, &outputs_by_key)?;
+        let checkpoint_output = checkpoint
+            .output_json
+            .clone()
+            .filter(|value| value.is_object())
+            .unwrap_or_else(|| json!({}));
+        let project_id = checkpoint_output
+            .get("project_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+            .or_else(|| effective_project_id(task.project_id, &resolved_input))
+            .or(task.project_id);
+        tx.commit().await?;
+        (task, steps, checkpoint, resolved_input, checkpoint_output, project_id)
+    };
+    let _ = &resolved_input;
 
     let (datasource_items, asset_items, proto_items) = if let Some(pid) = project_id {
         let datasources_json =
@@ -3584,8 +4058,8 @@ pub async fn continue_workflow_checkpoint(
         .and_then(Value::as_str)
         .map(str::trim)
         .is_some_and(|value| !value.is_empty());
-    let has_followup = steps.iter().any(|step| {
-        step.step_key != checkpoint.step_key
+    let has_followup = steps_snapshot.iter().any(|step| {
+        step.step_key != checkpoint_snapshot.step_key
             && !matches!(step.status.as_str(), "completed" | "skipped")
     });
     let mut resumed = None;
@@ -3593,28 +4067,82 @@ pub async fn continue_workflow_checkpoint(
         if let Ok(cfg) = resolve_task_planner_config(
             ctx,
             &principal,
-            &task,
+            &task_snapshot,
             body.selected_config_id,
         )
         .await
         {
-            let locale = body.locale.clone().or_else(|| task_locale(&task));
-            let result = Box::pin(planner::resume_after_checkpoint_with_llm(
-                &ctx.state,
-                &principal,
-                &cfg,
-                &task,
-                project_id,
-                &steps,
-                step_key,
-                &checkpoint_output,
-                &discovered,
-                body.note.as_deref(),
-                locale.as_deref(),
-            ))
-            .await?;
+            let locale = body.locale.clone().or_else(|| task_locale(&task_snapshot));
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(600),
+                Box::pin(planner::resume_after_checkpoint_with_llm(
+                    &ctx.state,
+                    &principal,
+                    &cfg,
+                    &task_snapshot,
+                    project_id,
+                    &steps_snapshot,
+                    step_key,
+                    &checkpoint_output,
+                    &discovered,
+                    body.note.as_deref(),
+                    locale.as_deref(),
+                )),
+            )
+            .await
+            .map_err(|_| {
+                ServerError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "server.request_timeout",
+                    "人工检查点续编超时（超过 600 秒）",
+                    "Checkpoint resume planning timed out after 600s",
+                )
+            })??;
             resumed = Some(result);
         }
+    }
+
+    // Re-open short write transaction and verify revision/status have not changed during LLM call.
+    let mut tx = ctx.state.pool.begin().await?;
+    let task = lock_task_for_update(&mut tx, task_id).await?;
+    if task.revision != body.revision {
+        return Err(ServerError::conflict(
+            "工作流任务版本已变更 (revision mismatch)，请刷新后重试",
+            "Workflow task revision mismatch; refresh and try again",
+        ));
+    }
+    if task.status != "awaiting_checkpoint" {
+        return Err(ServerError::conflict(
+            "仅处于待人工检查点 (awaiting_checkpoint) 状态的任务可继续",
+            "Only `awaiting_checkpoint` tasks can continue from a checkpoint",
+        ));
+    }
+    let steps = sqlx::query_as::<_, WorkflowStepRow>(
+        "SELECT id, task_id, step_key, tool_name, input_json, dependency_keys, status,
+                TRIM(approval_digest) AS approval_digest, approved_at, output_json,
+                error_code, error_detail, attempts, idempotency_key,
+                TRIM(impact_digest) AS impact_digest, body_text, started_at, finished_at,
+                created_at, updated_at
+         FROM simmock_ai_workflow_steps
+         WHERE task_id = $1
+         ORDER BY created_at ASC, step_key ASC
+         FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let checkpoint = steps
+        .iter()
+        .find(|step| step.step_key == step_key)
+        .cloned()
+        .ok_or_else(|| {
+            ServerError::not_found("人工检查点步骤不存在", "Manual checkpoint step not found")
+        })?;
+    if checkpoint.status != "waiting_manual" {
+        return Err(ServerError::conflict(
+            "人工检查点当前不处于等待人工处理状态",
+            "Manual checkpoint is not waiting for manual action",
+        ));
     }
 
     let mut output_map = checkpoint_output.as_object().cloned().unwrap_or_default();
@@ -3659,7 +4187,77 @@ pub async fn continue_workflow_checkpoint(
     .execute(&mut *tx)
     .await?;
 
+    let mut updated_plan_json = task.plan_json.clone();
+    let mut all_remaining_denied = false;
     if let Some(resume) = resumed {
+        let resume_keys: HashSet<&str> = resume
+            .steps
+            .iter()
+            .map(|s| s.step_key.as_str())
+            .collect();
+        if !resume.permission_denied.is_empty() {
+            if let Some(obj) = updated_plan_json.as_object_mut() {
+                obj.insert(
+                    "permission_denied".to_string(),
+                    json!(resume.permission_denied),
+                );
+                obj.insert(
+                    "permission_message".to_string(),
+                    resume
+                        .permission_message
+                        .clone()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+            }
+            if resume.steps.is_empty() {
+                all_remaining_denied = true;
+            }
+        }
+        // Validate merged DAG combining protected existing steps + resumed steps.
+        let mut merged_dag: Vec<PlannedStepInput> = steps
+            .iter()
+            .filter(|s| {
+                s.step_key == checkpoint.step_key
+                    || matches!(
+                        s.status.as_str(),
+                        "completed" | "skipped" | "waiting_manual" | "running" | "ambiguous"
+                    )
+            })
+            .map(|s| PlannedStepInput {
+                step_key: s.step_key.clone(),
+                tool_name: s.tool_name.clone(),
+                input: s.input_json.clone(),
+                depends_on: serde_json::from_value(s.dependency_keys.clone()).unwrap_or_default(),
+            })
+            .collect();
+        let protected_keys: HashSet<String> =
+            merged_dag.iter().map(|s| s.step_key.clone()).collect();
+        for s in &resume.steps {
+            if !protected_keys.contains(&s.step_key) {
+                merged_dag.push(s.clone());
+            }
+        }
+        validate_step_dag(&merged_dag)?;
+
+        // Delete superseded unexecuted steps not present in resume.steps.
+        for existing in &steps {
+            if existing.step_key == checkpoint.step_key
+                || matches!(
+                    existing.status.as_str(),
+                    "completed" | "skipped" | "waiting_manual" | "running" | "ambiguous"
+                )
+            {
+                continue;
+            }
+            if !resume_keys.contains(existing.step_key.as_str()) {
+                sqlx::query("DELETE FROM simmock_ai_workflow_steps WHERE id = $1")
+                    .bind(existing.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
         for step in &resume.steps {
             if step.step_key == checkpoint.step_key {
                 continue;
@@ -3719,6 +4317,25 @@ pub async fn continue_workflow_checkpoint(
                 .await?;
             }
         }
+        if let Some(obj) = updated_plan_json.as_object_mut() {
+            let synced_meta: Vec<CompiledStepMeta> = merged_dag
+                .iter()
+                .map(|step| {
+                    resume
+                        .step_meta
+                        .iter()
+                        .find(|m| m.step_key == step.step_key)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            fallback_step_meta(&step.step_key, &step.tool_name, &step.input)
+                        })
+                })
+                .collect();
+            obj.insert(
+                "steps".to_string(),
+                json!(enriched_steps_json(&merged_dag, &synced_meta)),
+            );
+        }
     }
 
     sqlx::query(
@@ -3743,24 +4360,10 @@ pub async fn continue_workflow_checkpoint(
     .bind(task_id)
     .fetch_one(&mut *tx)
     .await?;
-    let updated = if remaining_incomplete == 0 {
+    let updated = if all_remaining_denied {
         sqlx::query_as::<_, WorkflowTaskRow>(
             "UPDATE simmock_ai_workflow_tasks
-             SET status = 'completed', completed_at = NOW(), revision = revision + 1, updated_at = NOW()
-             WHERE id = $1
-             RETURNING id, user_id, conversation_id, project_id, request_text, context_json,
-                       goal, summary, plan_json, plan_version, status, cancel_requested,
-                       pause_requested, revision, proposed_plan_json, proposed_revision,
-                       replan_feedback, replan_error_json, replan_target_key, completed_at,
-                       created_at, updated_at",
-        )
-        .bind(task_id)
-        .fetch_one(&mut *tx)
-        .await?
-    } else {
-        sqlx::query_as::<_, WorkflowTaskRow>(
-            "UPDATE simmock_ai_workflow_tasks
-             SET status = 'awaiting_approval', completed_at = NULL,
+             SET status = 'failed', plan_json = $2, completed_at = NULL,
                  revision = revision + 1, updated_at = NOW()
              WHERE id = $1
              RETURNING id, user_id, conversation_id, project_id, request_text, context_json,
@@ -3770,6 +4373,38 @@ pub async fn continue_workflow_checkpoint(
                        created_at, updated_at",
         )
         .bind(task_id)
+        .bind(&updated_plan_json)
+        .fetch_one(&mut *tx)
+        .await?
+    } else if remaining_incomplete == 0 {
+        sqlx::query_as::<_, WorkflowTaskRow>(
+            "UPDATE simmock_ai_workflow_tasks
+             SET status = 'completed', plan_json = $2, completed_at = NOW(), revision = revision + 1, updated_at = NOW()
+             WHERE id = $1
+             RETURNING id, user_id, conversation_id, project_id, request_text, context_json,
+                       goal, summary, plan_json, plan_version, status, cancel_requested,
+                       pause_requested, revision, proposed_plan_json, proposed_revision,
+                       replan_feedback, replan_error_json, replan_target_key, completed_at,
+                       created_at, updated_at",
+        )
+        .bind(task_id)
+        .bind(&updated_plan_json)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        sqlx::query_as::<_, WorkflowTaskRow>(
+            "UPDATE simmock_ai_workflow_tasks
+             SET status = 'awaiting_approval', plan_json = $2, completed_at = NULL,
+                 revision = revision + 1, updated_at = NOW()
+             WHERE id = $1
+             RETURNING id, user_id, conversation_id, project_id, request_text, context_json,
+                       goal, summary, plan_json, plan_version, status, cancel_requested,
+                       pause_requested, revision, proposed_plan_json, proposed_revision,
+                       replan_feedback, replan_error_json, replan_target_key, completed_at,
+                       created_at, updated_at",
+        )
+        .bind(task_id)
+        .bind(&updated_plan_json)
         .fetch_one(&mut *tx)
         .await?
     };
@@ -4201,6 +4836,132 @@ pub async fn reconcile_workflow_task(
     Ok(json_response(StatusCode::OK, &full))
 }
 
+struct UndoneEffectOutcome {
+    kind: String,
+    tool_name: String,
+    action_project_id: Option<Uuid>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn undo_single_effect_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    principal: &AuthPrincipal,
+    task_id: Uuid,
+    effect: &WorkflowEffectRow,
+    scope: &mut EffectScopeRow,
+    next_step_status: &str,
+    request_id: &str,
+    client_ip: Option<&str>,
+) -> Result<UndoneEffectOutcome, ServerError> {
+    if scope.active_effect_id.is_some() {
+        return Err(ServerError::conflict(
+            "作用域当前有活跃或未核对副作用，禁止撤回",
+            "Effect scope has an active effect; undo blocked",
+        ));
+    }
+
+    // Strict LIFO invariant: only the latest epoch effect can be undone!
+    if effect.scope_epoch != scope.epoch || scope.epoch <= 0 {
+        return Err(ServerError::conflict(
+            "必须按 LIFO 后进先出顺序撤回该作用域的最近一次副作用 (epoch 不匹配)",
+            "Out-of-order effect undo rejected: must undo latest scope epoch first (LIFO)",
+        ));
+    }
+
+    let step_out: Option<(Uuid, String, Option<Value>)> = sqlx::query_as(
+        "SELECT id, tool_name, output_json FROM simmock_ai_workflow_steps WHERE task_id = $1 AND step_key = $2",
+    )
+    .bind(task_id)
+    .bind(&effect.step_key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let (step_id, step_tool_name, step_output) = step_out.ok_or_else(|| {
+        ServerError::conflict(
+            "该副作用对应的步骤不存在，不支持自动撤回",
+            "Workflow step for this effect no longer exists; cannot undo",
+        )
+    })?;
+    let action_id = step_output
+        .and_then(|v| v.get("action_id").and_then(Value::as_str).map(str::to_string))
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+        .ok_or_else(|| {
+            ServerError::conflict(
+                "该副作用缺少本地快照动作记录（如通过人工核对 mark_succeeded 完成），不支持自动撤回",
+                "Effect has no local undoable action snapshot",
+            )
+        })?;
+
+    let action_row: (Option<Value>, Option<Value>, Option<Uuid>) = sqlx::query_as(
+        "SELECT snapshot_before, snapshot_after, project_id FROM simmock_ai_actions WHERE id = $1 FOR UPDATE",
+    )
+    .bind(action_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let snap_before = action_row.0.unwrap_or(Value::Null);
+    let snap_after = action_row.1.unwrap_or(Value::Null);
+    let action_project_id = action_row.2;
+    let kind = snap_after
+        .get("kind")
+        .or_else(|| snap_before.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    undo_workflow_effect_tx(
+        tx,
+        principal,
+        &snap_before,
+        &snap_after,
+        step_id,
+        request_id,
+        client_ip,
+    )
+    .await?;
+
+    sqlx::query(
+        "UPDATE simmock_ai_actions SET action_type = 'undone', status = 'undone', undone_at = NOW() WHERE id = $1",
+    )
+    .bind(action_id)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE simmock_ai_workflow_effects SET state = 'undone', updated_at = NOW() WHERE id = $1",
+    )
+    .bind(effect.id)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE simmock_ai_workflow_effect_scopes
+         SET epoch = epoch - 1, state_version = state_version + 1, updated_at = NOW()
+         WHERE id = $1",
+    )
+    .bind(scope.id)
+    .execute(&mut **tx)
+    .await?;
+    scope.epoch -= 1;
+    scope.state_version += 1;
+
+    sqlx::query(
+        "UPDATE simmock_ai_workflow_steps
+         SET status = $3, approval_digest = NULL, approved_at = NULL, updated_at = NOW()
+         WHERE task_id = $1 AND step_key = $2",
+    )
+    .bind(task_id)
+    .bind(&effect.step_key)
+    .bind(next_step_status)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(UndoneEffectOutcome {
+        kind,
+        tool_name: effect.tool_name.clone().unwrap_or(step_tool_name),
+        action_project_id,
+    })
+}
+
 /// `POST /api/ai/workflows/tasks/{task_id}/effects/{effect_id}/undo` — strict LIFO epoch-guarded undo.
 pub async fn undo_workflow_effect(
     ctx: &RequestContext,
@@ -4213,10 +4974,76 @@ pub async fn undo_workflow_effect(
     let effect_id = parse_uuid_param(effect_id_raw, "副作用 ID", "effect_id")?;
     let task_meta = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
 
+    // Collect candidate project IDs touched by this effect (handles cross-project steps like create_project).
+    let mut candidate_pids: BTreeSet<Uuid> = BTreeSet::new();
+    if let Some(pid) = task_meta.project_id {
+        candidate_pids.insert(pid);
+    }
+    let eff_step_key: Option<String> = sqlx::query_scalar(
+        "SELECT step_key FROM simmock_ai_workflow_effects WHERE id = $1 AND task_id = $2",
+    )
+    .bind(effect_id)
+    .bind(task_id)
+    .fetch_optional(&ctx.state.pool)
+    .await?;
+    if let Some(step_key) = eff_step_key {
+        let step_out: Option<Value> = sqlx::query_scalar(
+            "SELECT output_json FROM simmock_ai_workflow_steps WHERE task_id = $1 AND step_key = $2",
+        )
+        .bind(task_id)
+        .bind(&step_key)
+        .fetch_optional(&ctx.state.pool)
+        .await?
+        .flatten();
+        if let Some(out) = step_out {
+            if let Some(pid) = out
+                .get("project_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+            {
+                candidate_pids.insert(pid);
+            }
+            if let Some(aid) = out
+                .get("action_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+            {
+                let action_pid: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT project_id FROM simmock_ai_actions WHERE id = $1",
+                )
+                .bind(aid)
+                .fetch_optional(&ctx.state.pool)
+                .await?
+                .flatten();
+                if let Some(pid) = action_pid {
+                    candidate_pids.insert(pid);
+                }
+            }
+        }
+    }
+    for pid in &candidate_pids {
+        let found: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM simmock_projects WHERE id = $1")
+                .bind(*pid)
+                .fetch_optional(&ctx.state.pool)
+                .await?;
+        if found.is_some() {
+            let proj = resolve_project(&ctx.state.pool, &pid.to_string()).await?;
+            authorize_project_access(&ctx.state.pool, &principal, &proj, ProjectRole::Member)
+                .await?;
+        }
+    }
+
     // Canonical lock order: projects -> tasks -> steps -> effects -> scopes (P1-7, P1-18).
     let mut tx = ctx.state.pool.begin().await?;
-    if let Some(pid) = task_meta.project_id {
-        crate::routers::lock_project_for_update(&mut *tx, pid).await?;
+    let pid_list: Vec<Uuid> = candidate_pids.iter().copied().collect();
+    if !pid_list.is_empty() {
+        let _locked_pids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM simmock_projects WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE",
+        )
+        .bind(&pid_list)
+        .fetch_all(&mut *tx)
+        .await?;
     }
     let locked_task_status: String = sqlx::query_scalar(
         "SELECT status FROM simmock_ai_workflow_tasks WHERE id = $1 FOR UPDATE",
@@ -4224,18 +5051,23 @@ pub async fn undo_workflow_effect(
     .bind(task_id)
     .fetch_one(&mut *tx)
     .await?;
-    if matches!(
-        locked_task_status.as_str(),
-        "cancelled" | "awaiting_reconciliation"
-    ) {
+    if task_status_blocks_undo(&locked_task_status) {
         return Err(ServerError::conflict(
-            "已取消或待核对的任务状态不允许直接撤回副作用",
-            "Effect undo is blocked when task is `cancelled` or `awaiting_reconciliation`",
+            "当前任务状态不允许直接撤回副作用（仅非运行且非取消/待核对态支持单步撤回）",
+            "Effect undo is blocked for the current task status",
         ));
     }
 
-    let _all_steps_locked: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM simmock_ai_workflow_steps WHERE task_id = $1 ORDER BY created_at ASC, step_key ASC FOR UPDATE",
+    let locked_steps = sqlx::query_as::<_, WorkflowStepRow>(
+        "SELECT id, task_id, step_key, tool_name, input_json, dependency_keys, status,
+                TRIM(approval_digest) AS approval_digest, approved_at, output_json,
+                error_code, error_detail, attempts, idempotency_key,
+                TRIM(impact_digest) AS impact_digest, body_text, started_at, finished_at,
+                created_at, updated_at
+         FROM simmock_ai_workflow_steps
+         WHERE task_id = $1
+         ORDER BY created_at ASC, step_key ASC
+         FOR UPDATE",
     )
     .bind(task_id)
     .fetch_all(&mut *tx)
@@ -4263,7 +5095,14 @@ pub async fn undo_workflow_effect(
         ));
     }
 
-    let scope = sqlx::query_as::<_, EffectScopeRow>(
+    if has_completed_dependent_step(&locked_steps, &effect.step_key) {
+        return Err(ServerError::conflict(
+            "请先按倒序撤回依赖本步骤的后续已完成步骤",
+            "Undo completed dependent steps first before undoing this step",
+        ));
+    }
+
+    let mut scope = sqlx::query_as::<_, EffectScopeRow>(
         "SELECT id, user_id, effect_scope_key, active_effect_id, epoch, state_version, updated_at
          FROM simmock_ai_workflow_effect_scopes
          WHERE user_id = $1 AND effect_scope_key = $2
@@ -4274,95 +5113,16 @@ pub async fn undo_workflow_effect(
     .fetch_one(&mut *tx)
     .await?;
 
-    if scope.active_effect_id.is_some() {
-        return Err(ServerError::conflict(
-            "作用域当前有活跃或未核对副作用，禁止撤回",
-            "Effect scope has an active effect; undo blocked",
-        ));
-    }
-
-    // Strict LIFO invariant: only the latest epoch effect can be undone!
-    if effect.scope_epoch != scope.epoch || scope.epoch <= 0 {
-        return Err(ServerError::conflict(
-            "必须按 LIFO 后进先出顺序撤回该作用域的最近一次副作用 (epoch 不匹配)",
-            "Out-of-order effect undo rejected: must undo latest scope epoch first (LIFO)",
-        ));
-    }
-
-    let step_out: Option<(Uuid, Option<Value>)> = sqlx::query_as(
-        "SELECT id, output_json FROM simmock_ai_workflow_steps WHERE task_id = $1 AND step_key = $2",
-    )
-    .bind(task_id)
-    .bind(&effect.step_key)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let (step_id, step_output) = step_out.ok_or_else(|| {
-        ServerError::conflict(
-            "该副作用对应的步骤不存在，不支持自动撤回",
-            "Workflow step for this effect no longer exists; cannot undo",
-        )
-    })?;
-    let action_id = step_output
-        .and_then(|v| v.get("action_id").and_then(Value::as_str).map(str::to_string))
-        .and_then(|s| Uuid::parse_str(&s).ok())
-        .ok_or_else(|| {
-            ServerError::conflict(
-                "该副作用缺少本地快照动作记录（如通过人工核对 mark_succeeded 完成），不支持自动撤回",
-                "Effect has no local undoable action snapshot",
-            )
-        })?;
-
-    let action_row: (Option<Value>, Option<Value>) = sqlx::query_as(
-        "SELECT snapshot_before, snapshot_after FROM simmock_ai_actions WHERE id = $1 FOR UPDATE",
-    )
-    .bind(action_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    let snap_before = action_row.0.unwrap_or(Value::Null);
-    let snap_after = action_row.1.unwrap_or(Value::Null);
-    undo_workflow_effect_tx(
+    let outcome = undo_single_effect_in_tx(
         &mut tx,
         &principal,
-        &snap_before,
-        &snap_after,
-        step_id,
+        task_id,
+        &effect,
+        &mut scope,
+        "awaiting_approval",
         &ctx.request_id,
         ctx.client_ip.as_deref(),
     )
-    .await?;
-
-    sqlx::query(
-        "UPDATE simmock_ai_actions SET action_type = 'undone', status = 'undone', undone_at = NOW() WHERE id = $1",
-    )
-    .bind(action_id)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "UPDATE simmock_ai_workflow_effects SET state = 'undone', updated_at = NOW() WHERE id = $1",
-    )
-    .bind(effect.id)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "UPDATE simmock_ai_workflow_effect_scopes
-         SET epoch = epoch - 1, state_version = state_version + 1, updated_at = NOW()
-         WHERE id = $1",
-    )
-    .bind(scope.id)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "UPDATE simmock_ai_workflow_steps
-         SET status = 'awaiting_approval', approval_digest = NULL, approved_at = NULL, updated_at = NOW()
-         WHERE task_id = $1 AND step_key = $2",
-    )
-    .bind(task_id)
-    .bind(&effect.step_key)
-    .execute(&mut *tx)
     .await?;
 
     let updated = sqlx::query_as::<_, WorkflowTaskRow>(
@@ -4380,7 +5140,11 @@ pub async fn undo_workflow_effect(
     .await?;
 
     tx.commit().await?;
-    if let Some(pid) = task_meta.project_id {
+    let mut invalidate_pids = candidate_pids;
+    if let Some(pid) = outcome.action_project_id {
+        invalidate_pids.insert(pid);
+    }
+    for pid in invalidate_pids {
         ctx.state.invalidate_gateway_cache(pid).await;
     }
     let full = assemble_task_payload(&ctx.state.pool, &principal, &updated).await?;
@@ -5127,16 +5891,132 @@ pub async fn resume_workflow_task(
     Ok(json_response(StatusCode::OK, &full))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct CancelWorkflowTaskRequest {
+    #[serde(default)]
+    rollback: bool,
+}
+
 /// `POST /api/ai/workflows/tasks/{task_id}/cancel`
 pub async fn cancel_workflow_task(
     ctx: &RequestContext,
     task_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
+    let user = require_user_principal(&principal)?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
-    let _ = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
+    let task_meta = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
 
+    let req: CancelWorkflowTaskRequest = if ctx.body.iter().all(|b| b.is_ascii_whitespace()) {
+        CancelWorkflowTaskRequest::default()
+    } else {
+        serde_json::from_slice(&ctx.body).map_err(|_| {
+            ServerError::bad_request(
+                "请求体 JSON 格式或字段类型无效",
+                "Invalid JSON request body or field type",
+            )
+        })?
+    };
+
+    if !req.rollback {
+        let mut tx = ctx.state.pool.begin().await?;
+        let current_status: String = sqlx::query_scalar(
+            "SELECT status FROM simmock_ai_workflow_tasks WHERE id = $1 FOR UPDATE",
+        )
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if matches!(
+            current_status.as_str(),
+            "awaiting_reconciliation" | "awaiting_reconcile"
+        ) {
+            return Err(ServerError::conflict(
+                "任务处于待核对 (awaiting_reconciliation) 状态，禁止直接取消，请先完成 Reconcile",
+                "Task is awaiting reconcile and cannot be cancelled until reconciled",
+            ));
+        }
+
+        let updated = sqlx::query_as::<_, WorkflowTaskRow>(
+            "UPDATE simmock_ai_workflow_tasks
+             SET cancel_requested = CASE WHEN status = 'completed' THEN cancel_requested ELSE TRUE END,
+                 status = CASE WHEN status = 'completed' THEN status ELSE 'cancelled' END,
+                 updated_at = NOW()
+             WHERE id = $1
+             RETURNING id, user_id, conversation_id, project_id, request_text, context_json,
+                       goal, summary, plan_json, plan_version, status, cancel_requested,
+                       pause_requested, revision, proposed_plan_json, proposed_revision,
+                       replan_feedback, replan_error_json, replan_target_key, completed_at,
+                       created_at, updated_at",
+        )
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        let full = assemble_task_payload(&ctx.state.pool, &principal, &updated).await?;
+        return Ok(json_response(StatusCode::OK, &full));
+    }
+
+    // Collect candidate project IDs touched by this task so cross-project steps (e.g. create_project)
+    // undergo Member authorization and canonical row locking before transaction work starts.
+    let mut candidate_pids: BTreeSet<Uuid> = BTreeSet::new();
+    if let Some(pid) = task_meta.project_id {
+        candidate_pids.insert(pid);
+    }
+    let step_snapshots = fetch_task_steps(&ctx.state.pool, task_id).await?;
+    let mut action_ids: Vec<Uuid> = Vec::new();
+    for s in &step_snapshots {
+        if let Some(pid) = s
+            .output_json
+            .as_ref()
+            .and_then(|o| o.get("project_id"))
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw.trim()).ok())
+        {
+            candidate_pids.insert(pid);
+        }
+        if let Some(aid) = step_action_id(s) {
+            action_ids.push(aid);
+        }
+    }
+    if !action_ids.is_empty() {
+        let action_pids: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT project_id FROM simmock_ai_actions WHERE id = ANY($1)",
+        )
+        .bind(&action_ids)
+        .fetch_all(&ctx.state.pool)
+        .await?;
+        for pid in action_pids.into_iter().flatten() {
+            candidate_pids.insert(pid);
+        }
+    }
+    for pid in &candidate_pids {
+        let found: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM simmock_projects WHERE id = $1")
+                .bind(*pid)
+                .fetch_optional(&ctx.state.pool)
+                .await?;
+        if found.is_some() {
+            let proj = resolve_project(&ctx.state.pool, &pid.to_string()).await?;
+            authorize_project_access(&ctx.state.pool, &principal, &proj, ProjectRole::Member)
+                .await?;
+        }
+    }
+
+    // Canonical lock order: projects -> tasks -> steps -> effects -> scopes.
     let mut tx = ctx.state.pool.begin().await?;
+    let pid_list: Vec<Uuid> = candidate_pids.iter().copied().collect();
+    if !pid_list.is_empty() {
+        let _locked_pids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM simmock_projects WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE",
+        )
+        .bind(&pid_list)
+        .fetch_all(&mut *tx)
+        .await?;
+    }
+
     let current_status: String = sqlx::query_scalar(
         "SELECT status FROM simmock_ai_workflow_tasks WHERE id = $1 FOR UPDATE",
     )
@@ -5144,18 +6024,146 @@ pub async fn cancel_workflow_task(
     .fetch_one(&mut *tx)
     .await?;
 
-    if current_status == "awaiting_reconciliation" {
+    if matches!(
+        current_status.as_str(),
+        "awaiting_reconciliation" | "awaiting_reconcile"
+    ) {
         return Err(ServerError::conflict(
             "任务处于待核对 (awaiting_reconciliation) 状态，禁止直接取消，请先完成 Reconcile",
             "Task is awaiting reconcile and cannot be cancelled until reconciled",
         ));
     }
+    if current_status == "completed" {
+        return Err(ServerError::conflict(
+            "已完成的任务不支持取消回滚，请直接在步骤卡按倒序单步撤回",
+            "Completed tasks cannot be cancelled with rollback; undo individual steps in reverse order instead",
+        ));
+    }
+    if matches!(
+        current_status.as_str(),
+        "cancelled" | "cancelled_with_effect"
+    ) {
+        return Err(ServerError::conflict(
+            "任务已取消，无法再执行取消回滚",
+            "Task is already cancelled and cannot be rolled back again",
+        ));
+    }
+
+    let locked_steps = sqlx::query_as::<_, WorkflowStepRow>(
+        "SELECT id, task_id, step_key, tool_name, input_json, dependency_keys, status,
+                TRIM(approval_digest) AS approval_digest, approved_at, output_json,
+                error_code, error_detail, attempts, idempotency_key,
+                TRIM(impact_digest) AS impact_digest, body_text, started_at, finished_at,
+                created_at, updated_at
+         FROM simmock_ai_workflow_steps
+         WHERE task_id = $1
+         ORDER BY created_at ASC, step_key ASC
+         FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let active_effect_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_ai_workflow_effects
+         WHERE task_id = $1 AND state IN ('prepared', 'dispatched', 'ambiguous')",
+    )
+    .bind(task_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active_effect_count > 0 {
+        return Err(ServerError::conflict(
+            "任务仍有正在执行或待核对的副作用，无法执行取消回滚",
+            "Task still has active or ambiguous effects; cannot cancel with rollback",
+        ));
+    }
+
+    let locked_effects = sqlx::query_as::<_, WorkflowEffectRow>(
+        "SELECT id, effect_identity, task_id, step_key, effect_ordinal, generation, tool_name,
+                TRIM(input_digest) AS input_digest, state, attempt_no, scope_epoch,
+                reconcile_kind, approval_record_id, effect_scope_key, user_id, conversation_id,
+                dispatched_at, finished_at, created_at, updated_at
+         FROM simmock_ai_workflow_effects
+         WHERE task_id = $1 AND state = 'succeeded'
+         ORDER BY COALESCE(finished_at, created_at) DESC, created_at DESC, scope_epoch DESC, effect_ordinal DESC
+         FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let scope_keys: Vec<String> = locked_effects
+        .iter()
+        .map(|e| e.effect_scope_key.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut scopes_by_key: HashMap<String, EffectScopeRow> = HashMap::new();
+    if !scope_keys.is_empty() {
+        let locked_scopes = sqlx::query_as::<_, EffectScopeRow>(
+            "SELECT id, user_id, effect_scope_key, active_effect_id, epoch, state_version, updated_at
+             FROM simmock_ai_workflow_effect_scopes
+             WHERE user_id = $1 AND effect_scope_key = ANY($2)
+             ORDER BY effect_scope_key ASC
+             FOR UPDATE",
+        )
+        .bind(user.user_id)
+        .bind(&scope_keys)
+        .fetch_all(&mut *tx)
+        .await?;
+        for sc in locked_scopes {
+            scopes_by_key.insert(sc.effect_scope_key.clone(), sc);
+        }
+    }
+
+    let ordered_effects = order_succeeded_effects_lifo(&locked_effects, &locked_steps);
+
+    let mut undone_step_keys: Vec<String> = Vec::new();
+    let mut undone_count: usize = 0;
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut invalidate_pids = candidate_pids;
+
+    for eff in ordered_effects {
+        let Some(scope) = scopes_by_key.get_mut(&eff.effect_scope_key) else {
+            return Err(ServerError::conflict(
+                format!("步骤 `{}` 所在作用域状态缺失，无法回滚，请选择仅取消任务", eff.step_key),
+                format!("Scope missing for step `{}`; rollback blocked, cancel without rollback instead", eff.step_key),
+            ));
+        };
+        let outcome = undo_single_effect_in_tx(
+            &mut tx,
+            &principal,
+            task_id,
+            eff,
+            scope,
+            "undone",
+            &ctx.request_id,
+            ctx.client_ip.as_deref(),
+        )
+        .await?;
+        if let Some(pid) = outcome.action_project_id {
+            invalidate_pids.insert(pid);
+        }
+        if matches!(
+            outcome.kind.as_str(),
+            "bank_operation_prefill" | "workflow.manual_checkpoint" | "try_send"
+        ) {
+            let (reason, reason_en) = non_mutating_skip_reason(&outcome.kind);
+            skipped.push(json!({
+                "step_key": eff.step_key,
+                "tool_name": outcome.tool_name,
+                "reason": reason,
+                "reason_en": reason_en
+            }));
+        } else {
+            undone_count += 1;
+            undone_step_keys.push(eff.step_key.clone());
+        }
+    }
 
     let updated = sqlx::query_as::<_, WorkflowTaskRow>(
         "UPDATE simmock_ai_workflow_tasks
-         SET cancel_requested = CASE WHEN status = 'completed' THEN cancel_requested ELSE TRUE END,
-             status = CASE WHEN status = 'completed' THEN status ELSE 'cancelled' END,
-             updated_at = NOW()
+         SET cancel_requested = TRUE, status = 'cancelled', completed_at = NULL, updated_at = NOW()
          WHERE id = $1
          RETURNING id, user_id, conversation_id, project_id, request_text, context_json,
                    goal, summary, plan_json, plan_version, status, cancel_requested,
@@ -5167,8 +6175,40 @@ pub async fn cancel_workflow_task(
     .fetch_one(&mut *tx)
     .await?;
 
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry::from_principal(&principal, "ai_workflow.cancel_rollback", "ai_workflow_task")
+            .with_project_id(updated.project_id)
+            .with_target_id(task_id.to_string())
+            .with_detail(json!({
+                "task_id": task_id,
+                "undone_count": undone_count,
+                "undone_step_keys": &undone_step_keys,
+                "skipped_count": skipped.len(),
+                "ai_actor": principal.actor_label()
+            }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
     tx.commit().await?;
 
-    let full = assemble_task_payload(&ctx.state.pool, &principal, &updated).await?;
+    for pid in invalidate_pids {
+        ctx.state.invalidate_gateway_cache(pid).await;
+    }
+
+    let mut full = assemble_task_payload(&ctx.state.pool, &principal, &updated).await?;
+    if let Some(obj) = full.as_object_mut() {
+        obj.insert(
+            "rollback".to_string(),
+            json!({
+                "requested": true,
+                "undone_count": undone_count,
+                "undone_step_keys": undone_step_keys,
+                "skipped": skipped
+            }),
+        );
+    }
     Ok(json_response(StatusCode::OK, &full))
 }

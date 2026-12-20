@@ -1,11 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use simmock_matcher::{compile_linear_regex, eval_jsonpath, MatchOperator};
+use simmock_protocol::{ScenarioStepKind, ScenarioStepSpec};
 use simmock_runner::validate_sql_access;
-use simmock_template::{BilingualError, TemplateEngine};
+use simmock_template::{
+    build_template_context, BilingualError, TemplateEngine, TemplateRequestContext,
+};
 use uuid::Uuid;
 
 use crate::ai::workflow::{PlannedStepInput, VALID_WORKFLOW_TOOLS};
@@ -21,6 +24,85 @@ const VALID_GRPC_CALL_TYPES: &[&str] = &[
 ];
 const MAX_DELAY_MS: i64 = 30_000;
 const MIN_INTERVAL_MS: i64 = 10;
+
+/// Authoritative SimMock template syntax and empty-preview fallback contract shared across prompts.
+pub use crate::ai::guide::TEMPLATE_SYNTAX_GUIDE as SIMMOCK_TEMPLATE_SYNTAX_GUIDE;
+
+/// Builds the same default empty-request preview context used by `POST /api/template/preview`.
+#[must_use]
+pub fn build_ai_preview_context(
+    mut vars: BTreeMap<String, Value>,
+    protocol: Option<&str>,
+    include_ws_message: bool,
+) -> Value {
+    vars.entry("global".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    vars.entry("interface".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let mut ctx = build_template_context(&TemplateRequestContext {
+        method: "GET".to_string(),
+        path: "/".to_string(),
+        vars,
+        ..Default::default()
+    });
+    if let Value::Object(ref mut map) = ctx {
+        if protocol.is_some_and(|p| p.trim().eq_ignore_ascii_case("graphql")) {
+            map.insert(
+                "graphql".to_string(),
+                json!({
+                    "operationName": "",
+                    "operation_name": "",
+                    "query": "",
+                    "variables": {}
+                }),
+            );
+        }
+        if include_ws_message {
+            map.insert(
+                "message".to_string(),
+                json!({ "payload": "", "text": "", "json": {} }),
+            );
+        }
+    }
+    ctx
+}
+
+/// Formats a `BilingualError` from `simmock-template` with concrete LLM self-repair instructions.
+#[must_use]
+pub fn format_template_repair_hint(err: &BilingualError) -> (String, String) {
+    if err.code == "template.undefined_variable"
+        || err.zh.contains("未定义")
+        || err.en.to_ascii_lowercase().contains("undefined")
+    {
+        return (
+            format!(
+                "{}（修复指引：空请求预览时 request.body 为 null，取 body 字段须写 ${{default(request.body, {{}}).get('k', '默认值')}}，不要写 req.body.k 或 default(request.body.k, ...)；query/path_params/headers/vars 须用 default(val, fallback) 严格传 2 个参数兜底；时间用 now()/now_iso()/date_format(now(), '%Y-%m-%d %H:%M:%S')，禁止 datetime.now；中文/默认语种直接写 faker.method() 或 faker_zh.method()，严禁写不存在的 faker_cn.* / faker_zh_CN.*，且 Faker 仅用官方白名单方法带 ()，禁止 faker.numerify）",
+                err.zh
+            ),
+            format!(
+                "{} (Repair hint: in empty preview `request.body` is null, use `${{default(request.body, {{}}).get('k', 'fallback')}}` instead of `req.body.k` or `default(request.body.k, ...)`; wrap query/path_params/headers/vars in `default(val, fallback)` with strictly 2 arguments; use `now()`/`now_iso()`/`date_format(now(), ...)` instead of `datetime.now`; use `faker.method()` or `faker_zh.method()` and never `faker_cn.*`/`faker_zh_CN.*`, using only whitelisted `faker.*()` methods and never `faker.numerify`.)",
+                err.en
+            ),
+        );
+    }
+    let en_lower = err.en.to_ascii_lowercase();
+    if err.zh.contains("参数")
+        || en_lower.contains("argument")
+        || en_lower.contains("missing")
+    {
+        return (
+            format!(
+                "{}（修复指引：default(val, fallback) 必须严格传入 2 个参数，如 ${{default(request.query.id, '')}} 或 ${{default(request.body, {{}})}}，不可省略第二个默认值参数）",
+                err.zh
+            ),
+            format!(
+                "{} (Repair hint: `default(val, fallback)` strictly requires 2 arguments, e.g. `${{default(request.query.id, '')}}` or `${{default(request.body, {{}})}}`.)",
+                err.en
+            ),
+        );
+    }
+    (err.zh.clone(), err.en.clone())
+}
 
 /// Structured compiler error fed back to the LLM for bounded self-repair.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,13 +143,12 @@ fn push_bilingual(
     field: impl Into<String>,
     err: &BilingualError,
 ) {
-    push_issue(issues, step_key, field, err.zh.clone(), err.en.clone());
+    let (zh, en) = format_template_repair_hint(err);
+    push_issue(issues, step_key, field, zh, en);
 }
 
 fn is_ignorable_template_error(err: &BilingualError) -> bool {
-    err.code == "template.undefined_variable"
-        || err.code == "template.http_disabled"
-        || err.code == "template.http_failed"
+    err.code == "template.http_disabled" || err.code == "template.http_failed"
 }
 
 fn validate_template_text(
@@ -76,6 +157,7 @@ fn validate_template_text(
     field: &str,
     text: &str,
     response_format: Option<&str>,
+    preview_ctx: &Value,
     issues: &mut Vec<CompileIssue>,
 ) {
     if text.trim().is_empty() {
@@ -86,7 +168,7 @@ fn validate_template_text(
     let looks_json = json_format || trimmed.starts_with('{') || trimmed.starts_with('[');
     if looks_json {
         if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-            if let Err(err) = engine.render_json(&parsed, &Value::Object(Map::new())) {
+            if let Err(err) = engine.render_json(&parsed, preview_ctx) {
                 if !is_ignorable_template_error(&err) {
                     push_bilingual(issues, Some(key), field, &err);
                 }
@@ -94,7 +176,7 @@ fn validate_template_text(
             return;
         }
     }
-    if let Err(err) = engine.render_text(text, &Value::Object(Map::new())) {
+    if let Err(err) = engine.render_text(text, preview_ctx) {
         if !is_ignorable_template_error(&err) {
             push_bilingual(issues, Some(key), field, &err);
         }
@@ -181,7 +263,123 @@ fn validate_grpc_spec(
     }
 }
 
-fn validate_api_step(key: &str, input: &Value, creating: bool, issues: &mut Vec<CompileIssue>) {
+fn validate_pre_steps(
+    engine: &mut TemplateEngine,
+    key: &str,
+    field: &str,
+    value: &Value,
+    preview_ctx: &Value,
+    issues: &mut Vec<CompileIssue>,
+) {
+    if value.is_null() {
+        return;
+    }
+    let Some(items) = value.as_array() else {
+        push_issue(
+            issues,
+            Some(key),
+            format!("input.{field}"),
+            format!("{field} 必须为 JSON 数组"),
+            format!("`{field}` must be a JSON array"),
+        );
+        return;
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let item_field = format!("input.{field}[{idx}]");
+        let Some(obj) = item.as_object() else {
+            push_issue(
+                issues,
+                Some(key),
+                item_field,
+                format!("{field}[{idx}] 必须为 JSON 对象"),
+                format!("`{field}[{idx}]` must be a JSON object"),
+            );
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("script"))
+            || obj.contains_key("script")
+        {
+            push_issue(
+                issues,
+                Some(key),
+                item_field,
+                "pre_steps 不支持 type=script 伪脚本，请使用 kind=set_var/bank_op/delay 的 ScenarioStepSpec，或在响应正文首键用 \"$set\" 计算局部变量",
+                "`pre_steps` does not support `type=script`; use `ScenarioStepSpec` with `kind=set_var|bank_op|delay` or compute local variables with top-level `\"$set\"` in `response_body`",
+            );
+            continue;
+        }
+        let spec: ScenarioStepSpec = match serde_json::from_value(item.clone()) {
+            Ok(spec) => spec,
+            Err(err) => {
+                push_issue(
+                    issues,
+                    Some(key),
+                    item_field,
+                    format!("{field}[{idx}] 不符合 ScenarioStepSpec（须包含非空 id 与 kind=set_var|bank_op|delay）：{err}"),
+                    format!("`{field}[{idx}]` is not a valid `ScenarioStepSpec` (requires `id` and `kind=set_var|bank_op|delay`): {err}"),
+                );
+                continue;
+            }
+        };
+        if spec.id.trim().is_empty() {
+            push_issue(
+                issues,
+                Some(key),
+                format!("{item_field}.id"),
+                "pre_steps 步骤 id 不能为空",
+                "`pre_steps` step `id` must not be empty",
+            );
+        }
+        match spec.kind {
+            ScenarioStepKind::SetVar => {
+                let var_name = spec.var_name.as_deref().map(str::trim).unwrap_or("");
+                if var_name.is_empty() {
+                    push_issue(
+                        issues,
+                        Some(key),
+                        format!("{item_field}.var_name"),
+                        "kind=set_var 必须提供非空 var_name",
+                        "`set_var` step requires non-empty `var_name`",
+                    );
+                }
+                if let Some(val) = spec.value.as_ref() {
+                    let rendered_text = match val {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    validate_template_text(
+                        engine,
+                        key,
+                        &format!("{item_field}.value"),
+                        &rendered_text,
+                        None,
+                        preview_ctx,
+                        issues,
+                    );
+                }
+            }
+            ScenarioStepKind::BankOp | ScenarioStepKind::Delay => {}
+            ScenarioStepKind::ApiCall => {
+                push_issue(
+                    issues,
+                    Some(key),
+                    format!("{item_field}.kind"),
+                    "接口 pre_steps 仅支持 set_var、bank_op 或 delay",
+                    "API `pre_steps` only supports `set_var`, `bank_op`, or `delay`",
+                );
+            }
+        }
+    }
+}
+
+fn validate_api_step(
+    key: &str,
+    input: &Value,
+    creating: bool,
+    engine: &mut TemplateEngine,
+    preview_ctx: &Value,
+    issues: &mut Vec<CompileIssue>,
+) {
     let Some(obj) = input.as_object() else {
         return;
     };
@@ -340,7 +538,10 @@ fn validate_api_step(key: &str, input: &Value, creating: bool, issues: &mut Vec<
             }
         }
     }
-    for field in ["pre_steps", "post_steps", "assertions"] {
+    if let Some(value) = obj.get("pre_steps") {
+        validate_pre_steps(engine, key, "pre_steps", value, preview_ctx, issues);
+    }
+    for field in ["post_steps", "assertions"] {
         if let Some(value) = obj.get(field) {
             if !value.is_null() && !value.is_array() {
                 push_issue(
@@ -478,6 +679,7 @@ fn validate_ws_frame(
     key: &str,
     field: &str,
     frame: &Value,
+    preview_ctx: &Value,
     issues: &mut Vec<CompileIssue>,
 ) {
     let Some(obj) = frame.as_object() else {
@@ -538,9 +740,11 @@ fn validate_ws_frame(
     };
     if frame_type == "binary" {
         if let Some(b64) = payload_str.trim().strip_prefix("base64:") {
-            if base64::engine::general_purpose::STANDARD
-                .decode(b64.trim())
-                .is_err()
+            let trimmed_b64 = b64.trim();
+            if !trimmed_b64.contains("${")
+                && base64::engine::general_purpose::STANDARD
+                    .decode(trimmed_b64)
+                    .is_err()
             {
                 push_issue(
                     issues,
@@ -552,7 +756,15 @@ fn validate_ws_frame(
             }
         }
     }
-    validate_template_text(engine, key, &format!("{field}.payload"), payload_str, None, issues);
+    validate_template_text(
+        engine,
+        key,
+        &format!("{field}.payload"),
+        payload_str,
+        None,
+        preview_ctx,
+        issues,
+    );
 }
 
 fn validate_ws_rules(
@@ -560,6 +772,8 @@ fn validate_ws_rules(
     key: &str,
     field: &str,
     rules: &Value,
+    preview_ctx: &Value,
+    ws_msg_ctx: &Value,
     issues: &mut Vec<CompileIssue>,
 ) {
     if rules.is_null() {
@@ -584,6 +798,7 @@ fn validate_ws_rules(
                         key,
                         &format!("{field}.on_connect[{idx}]"),
                         frame,
+                        preview_ctx,
                         issues,
                     );
                 }
@@ -657,6 +872,7 @@ fn validate_ws_rules(
                                     key,
                                     &format!("{base}.replies[{ridx}]"),
                                     reply,
+                                    ws_msg_ctx,
                                     issues,
                                 );
                             }
@@ -694,6 +910,10 @@ fn validate_ws_rules(
                 );
                 return;
             };
+            let is_enabled = interval_obj
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             if let Some(enabled) = interval_obj.get("enabled") {
                 if !enabled.is_null() && !enabled.is_boolean() {
                     push_issue(
@@ -705,33 +925,42 @@ fn validate_ws_rules(
                     );
                 }
             }
-            if let Some(ms) = interval_obj.get("interval_ms") {
-                let ok = ms
-                    .as_i64()
-                    .is_some_and(|v| (MIN_INTERVAL_MS..=MAX_DELAY_MS).contains(&v));
-                if !ok {
-                    push_issue(
-                        issues,
-                        Some(key),
-                        format!("{field}.interval_push.interval_ms"),
-                        "interval_ms 必须在 10 到 30000 毫秒之间",
-                        "`interval_ms` must be between 10 and 30000 ms",
-                    );
+            if is_enabled {
+                if let Some(ms) = interval_obj.get("interval_ms") {
+                    let ok = ms
+                        .as_i64()
+                        .is_some_and(|v| (MIN_INTERVAL_MS..=MAX_DELAY_MS).contains(&v));
+                    if !ok {
+                        push_issue(
+                            issues,
+                            Some(key),
+                            format!("{field}.interval_push.interval_ms"),
+                            "interval_ms 必须在 10 到 30000 毫秒之间",
+                            "`interval_ms` must be between 10 and 30000 ms",
+                        );
+                    }
                 }
+                let frame = Value::Object({
+                    let mut map = Map::new();
+                    if let Some(ft) = interval_obj.get("frame_type") {
+                        map.insert("frame_type".to_string(), ft.clone());
+                    } else {
+                        map.insert("frame_type".to_string(), Value::String("text".to_string()));
+                    }
+                    if let Some(payload) = interval_obj.get("payload") {
+                        map.insert("payload".to_string(), payload.clone());
+                    }
+                    map
+                });
+                validate_ws_frame(
+                    engine,
+                    key,
+                    &format!("{field}.interval_push"),
+                    &frame,
+                    preview_ctx,
+                    issues,
+                );
             }
-            let frame = Value::Object({
-                let mut map = Map::new();
-                if let Some(ft) = interval_obj.get("frame_type") {
-                    map.insert("frame_type".to_string(), ft.clone());
-                } else {
-                    map.insert("frame_type".to_string(), Value::String("text".to_string()));
-                }
-                if let Some(payload) = interval_obj.get("payload") {
-                    map.insert("payload".to_string(), payload.clone());
-                }
-                map
-            });
-            validate_ws_frame(engine, key, &format!("{field}.interval_push"), &frame, issues);
         }
     }
 }
@@ -741,6 +970,7 @@ fn validate_sse_events(
     key: &str,
     field: &str,
     events: &Value,
+    preview_ctx: &Value,
     issues: &mut Vec<CompileIssue>,
 ) {
     if events.is_null() {
@@ -806,7 +1036,15 @@ fn validate_sse_events(
         }
         match obj.get("data") {
             Some(Value::String(data)) => {
-                validate_template_text(engine, key, &format!("{base}.data"), data, None, issues);
+                validate_template_text(
+                    engine,
+                    key,
+                    &format!("{base}.data"),
+                    data,
+                    None,
+                    preview_ctx,
+                    issues,
+                );
             }
             Some(_) => push_issue(
                 issues,
@@ -826,7 +1064,15 @@ fn validate_sse_events(
     }
 }
 
-fn validate_example_step(key: &str, input: &Value, creating: bool, engine: &mut TemplateEngine, issues: &mut Vec<CompileIssue>) {
+fn validate_example_step(
+    key: &str,
+    input: &Value,
+    creating: bool,
+    engine: &mut TemplateEngine,
+    preview_ctx: &Value,
+    ws_msg_ctx: &Value,
+    issues: &mut Vec<CompileIssue>,
+) {
     let Some(obj) = input.as_object() else {
         return;
     };
@@ -906,15 +1152,7 @@ fn validate_example_step(key: &str, input: &Value, creating: bool, engine: &mut 
         }
     }
     if let Some(pre_steps) = obj.get("pre_steps") {
-        if !pre_steps.is_null() && !pre_steps.is_array() {
-            push_issue(
-                issues,
-                Some(key),
-                "input.pre_steps",
-                "pre_steps 必须为 JSON 数组",
-                "`pre_steps` must be a JSON array",
-            );
-        }
+        validate_pre_steps(engine, key, "pre_steps", pre_steps, preview_ctx, issues);
     }
     if let Some(asset_refs) = obj.get("asset_refs") {
         if !asset_refs.is_null() && !asset_refs.is_array() {
@@ -1021,6 +1259,7 @@ fn validate_example_step(key: &str, input: &Value, creating: bool, engine: &mut 
                     "input.response_body",
                     text,
                     response_format.or(Some("json")),
+                    preview_ctx,
                     issues,
                 );
             }
@@ -1032,16 +1271,25 @@ fn validate_example_step(key: &str, input: &Value, creating: bool, engine: &mut 
                     "input.response_body",
                     &other.to_string(),
                     response_format.or(Some("json")),
+                    preview_ctx,
                     issues,
                 );
             }
         }
     }
     if let Some(sse_events) = obj.get("sse_events") {
-        validate_sse_events(engine, key, "input.sse_events", sse_events, issues);
+        validate_sse_events(engine, key, "input.sse_events", sse_events, preview_ctx, issues);
     }
     if let Some(ws_rules) = obj.get("ws_rules") {
-        validate_ws_rules(engine, key, "input.ws_rules", ws_rules, issues);
+        validate_ws_rules(
+            engine,
+            key,
+            "input.ws_rules",
+            ws_rules,
+            preview_ctx,
+            ws_msg_ctx,
+            issues,
+        );
     }
 }
 
@@ -1730,10 +1978,12 @@ fn validate_references(steps: &[PlannedStepInput], issues: &mut Vec<CompileIssue
         let mut refs = Vec::new();
         collect_refs(&step.input, "input".to_string(), &mut refs);
         for (field_path, raw) in refs {
-            let expr = raw.trim_start_matches("$ref:");
+            let expr = raw.strip_prefix("$ref:").unwrap_or_default();
             let parts: Vec<&str> = expr.split('.').collect();
             let syntax_ok = parts.len() >= 3
-                && parts.iter().all(|part| !part.trim().is_empty())
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.trim() == *part)
                 && parts[1] == "output";
             if !syntax_ok {
                 push_issue(
@@ -1771,9 +2021,29 @@ fn validate_references(steps: &[PlannedStepInput], issues: &mut Vec<CompileIssue
                 push_issue(
                     issues,
                     Some(&step.step_key),
-                    field_path,
+                    field_path.clone(),
                     format!("步骤引用了位于其后的步骤 `{target_key}`，请改为前向依赖或调整步骤顺序"),
                     format!("Step references later step `{target_key}` without declaring a dependency"),
+                );
+            }
+            let target_step = &steps[target_idx];
+            if matches!(
+                target_step.tool_name.as_str(),
+                "create_bank_operation" | "update_bank_operation"
+            ) && target_step.input.get("prefill_mode").and_then(Value::as_bool) == Some(true)
+                && !matches!(parts[2], "prefill" | "action_id" | "effect_id")
+            {
+                let field_name = parts[2];
+                push_issue(
+                    issues,
+                    Some(&step.step_key),
+                    field_path,
+                    format!(
+                        "前置步骤 `{target_key}` 启用了 prefill_mode=true（仅代填表单不落库），不会产出 `{field_name}`；若后续步骤需引用 `$ref:{target_key}.output.operation_id`，请将 `{target_key}` 的 `prefill_mode` 设为 false 或省略"
+                    ),
+                    format!(
+                        "Predecessor step `{target_key}` has `prefill_mode: true` (form prefill only, not persisted) and does not emit `{field_name}`; omit `prefill_mode` or set it to false when downstream steps reference `operation_id`."
+                    ),
                 );
             }
         }
@@ -1919,6 +2189,154 @@ fn validate_dag(steps: &[PlannedStepInput], issues: &mut Vec<CompileIssue>) {
     }
 }
 
+fn validate_non_empty_str_or_ref(
+    key: &str,
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+    zh_msg: &str,
+    en_msg: &str,
+    issues: &mut Vec<CompileIssue>,
+) {
+    let ok = obj
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|raw| !raw.is_empty());
+    if !ok {
+        push_issue(issues, Some(key), format!("input.{field}"), zh_msg, en_msg);
+    }
+}
+
+fn validate_project_create_step(key: &str, input: &Value, issues: &mut Vec<CompileIssue>) {
+    let Some(obj) = input.as_object() else {
+        push_issue(
+            issues,
+            Some(key),
+            "input",
+            "create_project 参数必须为 JSON 对象",
+            "`create_project` input must be a JSON object",
+        );
+        return;
+    };
+    validate_non_empty_str_or_ref(
+        key,
+        obj,
+        "code",
+        "create_project 必填非空项目编码 code",
+        "`create_project` requires a non-empty `code`",
+        issues,
+    );
+    validate_non_empty_str_or_ref(
+        key,
+        obj,
+        "name",
+        "create_project 必填非空项目名称 name",
+        "`create_project` requires a non-empty `name`",
+        issues,
+    );
+}
+
+fn validate_directory_create_step(key: &str, input: &Value, issues: &mut Vec<CompileIssue>) {
+    let Some(obj) = input.as_object() else {
+        push_issue(
+            issues,
+            Some(key),
+            "input",
+            "create_directory 参数必须为 JSON 对象",
+            "`create_directory` input must be a JSON object",
+        );
+        return;
+    };
+    validate_non_empty_str_or_ref(
+        key,
+        obj,
+        "path",
+        "create_directory 必填非空目录路径 path（例如 \"/wms\"）",
+        "`create_directory` requires a non-empty `path` (e.g. \"/wms\")",
+        issues,
+    );
+}
+
+fn collect_plan_vars_and_protocols(
+    steps: &[PlannedStepInput],
+) -> (BTreeMap<String, Value>, HashMap<String, String>) {
+    let mut vars = BTreeMap::new();
+    let mut global_map = Map::new();
+    let mut iface_map = Map::new();
+    let mut api_protocols = HashMap::new();
+
+    for step in steps {
+        let Some(obj) = step.input.as_object() else {
+            continue;
+        };
+        match step.tool_name.as_str() {
+            "upsert_project_variable" => {
+                let name = obj.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                let val = obj
+                    .get("value")
+                    .cloned()
+                    .filter(|v| !v.is_null())
+                    .unwrap_or_else(|| Value::String(String::new()));
+                let scope = obj.get("scope").and_then(Value::as_str).map(str::trim).unwrap_or("global");
+                if scope == "api" {
+                    iface_map.insert(name.to_string(), val.clone());
+                } else {
+                    global_map.insert(name.to_string(), val.clone());
+                }
+                if name != "global" && name != "interface" {
+                    vars.insert(name.to_string(), val);
+                }
+            }
+            "create_api" | "update_api" => {
+                let protocol = obj
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "http".to_string());
+                api_protocols.insert(step.step_key.clone(), protocol);
+            }
+            _ => {}
+        }
+        if let Some(items) = obj.get("pre_steps").and_then(Value::as_array) {
+            for item in items {
+                if let Ok(spec) = serde_json::from_value::<ScenarioStepSpec>(item.clone()) {
+                    if spec.kind == ScenarioStepKind::SetVar {
+                        if let Some(var_name) = spec.var_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            let placeholder = match spec.value {
+                                Some(Value::String(s)) if !s.contains("${") => Value::String(s),
+                                Some(other) if !other.is_null() && !other.is_string() => other,
+                                _ => Value::String(String::new()),
+                            };
+                            iface_map.insert(var_name.to_string(), placeholder.clone());
+                            if var_name != "global" && var_name != "interface" {
+                                vars.insert(var_name.to_string(), placeholder);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    vars.insert("global".to_string(), Value::Object(global_map));
+    vars.insert("interface".to_string(), Value::Object(iface_map));
+    (vars, api_protocols)
+}
+
+fn infer_example_protocol<'a>(
+    input: &Value,
+    api_protocols: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    let api_id = input.get("api_id").and_then(Value::as_str).map(str::trim)?;
+    let rest = api_id.strip_prefix("$ref:")?;
+    let step_key = rest.split('.').next()?.trim();
+    api_protocols.get(step_key).map(String::as_str)
+}
+
 /// Compiles and validates a plan's steps against `simmock-core` primitives and workflow contracts.
 ///
 /// Returns `Ok(())` when every step is structurally valid, or the full list of structured issues.
@@ -1931,17 +2349,73 @@ pub fn compile_and_validate_steps(
     validate_dag(steps, &mut issues);
     validate_references(steps, &mut issues);
 
+    let (planned_vars, api_protocols) = collect_plan_vars_and_protocols(steps);
+    let default_preview_ctx = build_ai_preview_context(planned_vars.clone(), None, false);
+    let default_ws_msg_ctx = build_ai_preview_context(planned_vars.clone(), Some("websocket"), true);
+    let graphql_preview_ctx = build_ai_preview_context(planned_vars, Some("graphql"), false);
+
     let mut engine = TemplateEngine::new();
+    let mut seen_example_names: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     for step in steps {
         let key = step.step_key.as_str();
         match step.tool_name.as_str() {
-            "create_api" => validate_api_step(key, &step.input, true, &mut issues),
-            "update_api" => validate_api_step(key, &step.input, false, &mut issues),
+            "create_project" => validate_project_create_step(key, &step.input, &mut issues),
+            "create_directory" => validate_directory_create_step(key, &step.input, &mut issues),
+            "create_api" => validate_api_step(key, &step.input, true, &mut engine, &default_preview_ctx, &mut issues),
+            "update_api" => validate_api_step(key, &step.input, false, &mut engine, &default_preview_ctx, &mut issues),
             "create_example" => {
-                validate_example_step(key, &step.input, true, &mut engine, &mut issues)
+                let preview_ctx = if infer_example_protocol(&step.input, &api_protocols) == Some("graphql") {
+                    &graphql_preview_ctx
+                } else {
+                    &default_preview_ctx
+                };
+                validate_example_step(key, &step.input, true, &mut engine, preview_ctx, &default_ws_msg_ctx, &mut issues);
+                if let Some(obj) = step.input.as_object() {
+                    let api_ref = obj
+                        .get("api_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
+                    let effective_name = match obj.get("name") {
+                        None | Some(Value::Null) => Some("默认响应".to_string()),
+                        Some(Value::String(raw)) => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed.to_string())
+                            }
+                        }
+                        Some(_) => None,
+                    };
+                    if !api_ref.is_empty() {
+                        if let Some(ex_name) = effective_name {
+                            if !seen_example_names.insert((api_ref, ex_name.clone())) {
+                                push_issue(
+                                    &mut issues,
+                                    Some(key),
+                                    "input.name",
+                                    format!(
+                                        "同一接口下存在重复的响应示例名称「{ex_name}」，请为每个 create_example 显式指定唯一的中文 name"
+                                    ),
+                                    format!(
+                                        "Duplicate response example name `{ex_name}` on the same API; specify a unique `name` for every `create_example` step"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             "update_example" => {
-                validate_example_step(key, &step.input, false, &mut engine, &mut issues)
+                let preview_ctx = if infer_example_protocol(&step.input, &api_protocols) == Some("graphql") {
+                    &graphql_preview_ctx
+                } else {
+                    &default_preview_ctx
+                };
+                validate_example_step(key, &step.input, false, &mut engine, preview_ctx, &default_ws_msg_ctx, &mut issues);
             }
             "create_bank_operation" => {
                 validate_bank_operation_step(key, &step.input, true, &mut issues)
@@ -2054,5 +2528,224 @@ mod tests {
         let issues = compile_and_validate_steps(&steps, &[]).unwrap_err();
         assert!(issues.iter().any(|i| i.step_key.as_deref() == Some("sql_1")));
         assert!(issues.iter().any(|i| i.step_key.as_deref() == Some("ex_1")));
+
+        let prefill_ref_steps = vec![
+            step(
+                "op_prefill",
+                "create_bank_operation",
+                json!({
+                    "name": "只读订单查询",
+                    "datasource_id": "42ac2487-e126-4919-8afb-91ce74340c19",
+                    "sql_text": "SELECT order_no FROM orders LIMIT 1",
+                    "prefill_mode": true
+                }),
+            ),
+            step(
+                "api_bind",
+                "update_api",
+                json!({
+                    "api_id": "58890d66-f782-4a67-9c8f-30e07d86ada0",
+                    "pre_steps": [{
+                        "id": "q1",
+                        "kind": "bank_op",
+                        "operation_id": "$ref:op_prefill.output.operation_id"
+                    }]
+                }),
+            ),
+        ];
+        let prefill_issues = compile_and_validate_steps(&prefill_ref_steps, &[]).unwrap_err();
+        assert!(
+            prefill_issues.iter().any(|i| i.step_key.as_deref() == Some("api_bind") && i.message_zh.contains("prefill_mode=true")),
+            "expected prefill_mode+$ref rejection, got: {prefill_issues:?}"
+        );
+
+        let persisted_ref_steps = vec![
+            step(
+                "op_saved",
+                "create_bank_operation",
+                json!({
+                    "name": "只读订单查询",
+                    "datasource_id": "42ac2487-e126-4919-8afb-91ce74340c19",
+                    "sql_text": "SELECT order_no FROM orders LIMIT 1"
+                }),
+            ),
+            step(
+                "api_bind",
+                "update_api",
+                json!({
+                    "api_id": "58890d66-f782-4a67-9c8f-30e07d86ada0",
+                    "pre_steps": [{
+                        "id": "q1",
+                        "kind": "bank_op",
+                        "operation_id": "$ref:op_saved.output.operation_id"
+                    }]
+                }),
+            ),
+        ];
+        compile_and_validate_steps(&persisted_ref_steps, &[])
+            .expect("persisted bank op referenced via $ref should compile cleanly");
+    }
+
+    #[test]
+    fn validates_create_project_and_create_directory_required_fields() {
+        let bad_steps = vec![
+            step("proj_bad", "create_project", json!({ "name": "仓储" })),
+            step("dir_bad", "create_directory", json!({ "name": "领料" })),
+        ];
+        let issues = compile_and_validate_steps(&bad_steps, &[]).unwrap_err();
+        assert!(issues.iter().any(|i| i.step_key.as_deref() == Some("proj_bad") && i.field == "input.code"));
+        assert!(issues.iter().any(|i| i.step_key.as_deref() == Some("dir_bad") && i.field == "input.path"));
+
+        let good_steps = vec![
+            step("proj_ok", "create_project", json!({ "code": "warehouse", "name": "仓储" })),
+            step(
+                "dir_ok",
+                "create_directory",
+                json!({
+                    "project_id": "$ref:proj_ok.output.project_id",
+                    "name": "领料",
+                    "path": "/requisitions"
+                }),
+            ),
+        ];
+        compile_and_validate_steps(&good_steps, &[]).expect("valid project and directory steps must compile");
+    }
+
+    #[test]
+    fn rejects_duplicate_or_multiple_default_example_names_per_api() {
+        let dup_omitted = vec![
+            step("api_1", "create_api", json!({ "protocol": "http", "method": "GET", "path": "/wms/req", "name": "领料单" })),
+            step("ex_a", "create_example", json!({ "api_id": "$ref:api_1.output.api_id", "response_body": "{\"ok\":1}" })),
+            step("ex_b", "create_example", json!({ "api_id": "$ref:api_1.output.api_id", "response_body": "{\"ok\":2}" })),
+        ];
+        let issues = compile_and_validate_steps(&dup_omitted, &[]).unwrap_err();
+        assert!(issues.iter().any(|i| i.step_key.as_deref() == Some("ex_b") && i.field == "input.name"));
+
+        let unique_named = vec![
+            step("api_1", "create_api", json!({ "protocol": "http", "method": "GET", "path": "/wms/req", "name": "领料单" })),
+            step("ex_a", "create_example", json!({ "api_id": "$ref:api_1.output.api_id", "name": "正常领料", "response_body": "{\"ok\":1}" })),
+            step("ex_b", "create_example", json!({ "api_id": "$ref:api_1.output.api_id", "name": "加急领料", "response_body": "{\"ok\":2}" })),
+        ];
+        compile_and_validate_steps(&unique_named, &[]).expect("unique example names must compile");
+    }
+
+    #[test]
+    fn enforces_empty_preview_fallback_and_rejects_invented_helpers_and_script_presteps() {
+        let base_api = step(
+            "api_req",
+            "create_api",
+            json!({
+                "protocol": "http",
+                "method": "POST",
+                "path": "/wms/req",
+                "name": "领料单"
+            }),
+        );
+
+        let bad_cases = vec![
+            ("raw_req_body", json!({ "picker": "${req.body.picker}" })),
+            ("raw_request_body", json!({ "picker": "${request.body.picker}" })),
+            ("default_missing_ns_deref", json!({ "picker": "${default(vars.missing_ns.picker, '张三')}" })),
+            ("bare_query", json!({ "doc_no": "${query.doc_no}" })),
+            ("invented_datetime", json!({ "at": "${datetime.now}" })),
+            ("invented_faker", json!({ "emp": "${faker.numerify('EMP###')}" })),
+            ("invalid_faker_cn_prefix", json!({ "company": "${faker_cn.company()}" })),
+            ("single_arg_default", json!({ "q": "${default(request.query.keyword)}" })),
+        ];
+        for (case_name, body) in bad_cases {
+            let steps = vec![
+                base_api.clone(),
+                step(
+                    case_name,
+                    "create_example",
+                    json!({
+                        "api_id": "$ref:api_req.output.api_id",
+                        "name": case_name,
+                        "response_body": body
+                    }),
+                ),
+            ];
+            let issues = match compile_and_validate_steps(&steps, &[]) {
+                Ok(()) => panic!("expected error for {case_name}"),
+                Err(issues) => issues,
+            };
+            let matched = issues
+                .iter()
+                .find(|i| i.step_key.as_deref() == Some(case_name) && i.field == "input.response_body")
+                .unwrap_or_else(|| {
+                    panic!("expected undefined/invalid template issue for {case_name}, got: {issues:?}")
+                });
+            if case_name == "invalid_faker_cn_prefix" {
+                assert!(
+                    matched.message_zh.contains("faker_cn") && matched.message_zh.contains("faker_zh"),
+                    "expected faker_cn/faker_zh repair hint, got: {}",
+                    matched.message_zh
+                );
+            }
+            if case_name == "single_arg_default" {
+                assert!(
+                    matched.message_zh.contains("default(val, fallback)") && matched.message_zh.contains("2 个参数"),
+                    "expected 2-arg default repair hint, got: {}",
+                    matched.message_zh
+                );
+            }
+        }
+
+        let bad_prestep = vec![step(
+            "api_bad_pre",
+            "create_api",
+            json!({
+                "protocol": "http",
+                "method": "GET",
+                "path": "/wms/bad",
+                "name": "BadPre",
+                "pre_steps": [{ "type": "script", "script": "$set(a, 1)" }]
+            }),
+        )];
+        let pre_issues = compile_and_validate_steps(&bad_prestep, &[]).unwrap_err();
+        assert!(pre_issues.iter().any(|i| i.field.contains("pre_steps[0]")));
+
+        let good_steps = vec![
+            step(
+                "var_prefix",
+                "upsert_project_variable",
+                json!({ "scope": "global", "name": "doc_prefix", "value": "MR-" }),
+            ),
+            step(
+                "api_good",
+                "create_api",
+                json!({
+                    "protocol": "http",
+                    "method": "POST",
+                    "path": "/wms/good",
+                    "name": "领料单",
+                    "pre_steps": [{
+                        "id": "norm_picker",
+                        "kind": "set_var",
+                        "var_name": "eff_picker",
+                        "value": "${default(request.body, {}).get('picker', '张三')}"
+                    }]
+                }),
+            ),
+            step(
+                "ex_good",
+                "create_example",
+                json!({
+                    "api_id": "$ref:api_good.output.api_id",
+                    "name": "正常响应",
+                    "response_body": {
+                        "$set": { "req_body": "${default(request.body, {})}" },
+                        "traceId": "${faker.uuid()}",
+                        "picker": "${req_body.get('picker', '张三')}",
+                        "altPicker": "${vars.interface.eff_picker}",
+                        "flatPicker": "${vars.eff_picker}",
+                        "docNo": "${default(vars.global.doc_prefix, 'MR-')}${default(request.query.doc_no, '001')}",
+                        "pickTime": "${date_format(now(), '%Y-%m-%d %H:%M:%S')}",
+                        "operator": "${faker.name()}"
+                    }
+                }),
+            ),
+        ];
+        compile_and_validate_steps(&good_steps, &[]).expect("preview-safe template and set_var must pass");
     }
 }

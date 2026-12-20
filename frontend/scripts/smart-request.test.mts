@@ -1,4 +1,11 @@
-import { buildSmartRequest, scanTemplateBodyRefs } from '../src/utils/smartRequest.ts'
+import {
+  buildSmartRequest,
+  normalizeMatchBodyPath,
+  scanTemplateBodyRefs,
+  scanTemplateHeaderRefs,
+  scanTemplateQueryRefs,
+  smartFillCtx,
+} from '../src/utils/smartRequest.ts'
 
 let checks = 0
 let fails = 0
@@ -46,6 +53,64 @@ function eq(actual: unknown, expected: unknown, label: string) {
   eq(req.path_params, { id: '1' }, 'path_params 占位')
   eq(req.headers, { 'X-Env': 'staging' }, 'matchHeaders 回填')
   eq(JSON.parse(req.body), { user: { id: 'u-88' }, count: 3 }, 'matchBody 与 request.body.* 合并补缺')
+}
+
+// 3. 预览默认上下文：gRPC 模板 request.body.name 也能生成示例请求
+{
+  const req = buildSmartRequest({
+    apiMethod: 'POST',
+    apiPath: '/demo.Greeter/SayHello',
+    template: '{"message":"Hello ${request.body.name} via ${default(request.metadata[\'x-caller\'], \'anonymous\')}"}',
+  })
+  eq(JSON.parse(req.body), { name: 'demo' }, 'gRPC 模板 request.body.name → 默认 name=demo')
+}
+
+// 4. 匹配条件 jsonpath 前缀归一 + 模板 query/header 引用扫描（GraphQL/WS/SSE/gRPC 预览）
+{
+  eq(normalizeMatchBodyPath('jsonpath:$.variables.id'), 'variables.id', 'jsonpath 前缀归一')
+  const gql = buildSmartRequest({
+    apiMethod: 'POST',
+    apiPath: '/graphql',
+    matchBody: { operationName: 'GetUser', 'jsonpath:$.variables.id': '42' },
+    template: '{"user":"${graphql.variables.id}","op":"${graphql.operationName}"}',
+  })
+  eq(
+    JSON.parse(gql.body),
+    { operationName: 'GetUser', variables: { id: '42' } },
+    'GraphQL match_body jsonpath 还原到 variables 且保持字符串类型',
+  )
+  eq(scanTemplateQueryRefs('hi ${request.query.user} ${default(request.query.room, "lobby")}'),
+    { room: 'lobby', user: 'demo' }, '扫描 request.query 引用')
+  eq(scanTemplateHeaderRefs("${request.headers['X-Caller']} ${default(request.metadata['x-tenant'], 't1')}"),
+    { 'x-tenant': 't1', 'X-Caller': 'value' }, '扫描 request.headers/metadata 引用')
+  const ws = buildSmartRequest({
+    apiMethod: 'GET',
+    apiPath: '/ws/chat',
+    template: "welcome ${request.query.user} from ${request.headers['X-Caller']}",
+  })
+  eq(ws.query, { user: 'demo' }, 'WS 模板 query 引用补缺')
+  eq(ws.headers, { 'X-Caller': 'value' }, 'WS 模板 Header 引用补缺')
+  const withPath = buildSmartRequest({
+    apiMethod: 'GET',
+    apiPath: '/products/{id}',
+    matchPathParams: { id: { operator: 'equalTo', value: 'sku-42' } },
+    template: '{"id":"${path_params.id}"}',
+  })
+  eq(withPath.path_params, { id: 'sku-42' }, 'path_params 优先取 match_path_params 条件值')
+}
+
+// 5. 最近调用是空 body 时，智能预填仍补上模板引用的 request.body.name
+{
+  const merged = smartFillCtx(
+    { method: 'POST', path: '/demo.Greeter/SayHello', headers: {}, query: {}, path_params: {}, body: '{}', client_ip: '' },
+    { apiMethod: 'POST', apiPath: '/demo.Greeter/SayHello', template: '{"message":"Hello ${request.body.name}"}' },
+  )
+  eq(JSON.parse(merged.body), { name: 'demo' }, '空 body 最近调用也能补齐模板引用字段')
+  const existing = smartFillCtx(
+    { method: 'POST', path: '/x', headers: {}, query: {}, path_params: {}, body: '{"name":"alice"}', client_ip: '' },
+    { apiMethod: 'POST', apiPath: '/x', template: '{"message":"Hello ${request.body.name}"}' },
+  )
+  eq(JSON.parse(existing.body), { name: 'alice' }, '最近调用已有的 name 不被默认 demo 覆盖')
 }
 
 if (fails) {

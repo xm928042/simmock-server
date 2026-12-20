@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use simmock_matcher::{compile_linear_regex, eval_jsonpath, JsonPathResult};
 use simmock_protocol::{BankOperationSpec, BankOperationType};
+use sha2::{Digest as _, Sha256};
 use sqlx::{Executor, FromRow, PgPool, Postgres};
 use uuid::Uuid;
 
@@ -407,6 +408,329 @@ struct ExecuteBankOperationRequest {
     variables: Option<Map<String, Value>>,
     #[serde(default)]
     params: Option<Vec<Value>>,
+    /// 把 scope=global 的捕获写回全局变量（行内「立即写入」显式传 true）。
+    #[serde(default)]
+    write_project_vars: bool,
+    /// 调用方带来的接口上下文：带了才写接口级变量，且必须属于本项目。
+    #[serde(default)]
+    api_id: Option<Uuid>,
+    /// 只写这一行变量（行内「立即写入」）；不传 = 按勾选批量写（兼容旧调用）。
+    #[serde(default)]
+    target_var: Option<String>,
+    /// 目标变量的作用域（global / interface），与 target_var 配套。
+    #[serde(default)]
+    target_scope: Option<String>,
+}
+
+/// 单个写回值的落库上限（按 UTF-8 字节；与前端/旧 Python 后端同口径）。
+const MAX_CAPTURE_VALUE_BYTES: usize = 65_535;
+/// 自动写回变量的来源值（前端 varSource 受控枚举的中文原值）。
+const AUTO_WRITE_SOURCE: &str = "自动写入";
+
+#[derive(Debug, Clone)]
+struct RawCaptureRule {
+    var: String,
+    path: String,
+    regex: Option<String>,
+    /// 归一后的作用域：`global` 或 `interface`（落库时 interface → 表的 `api`）。
+    scope: &'static str,
+}
+
+/// 从操作保存的原始 capture_rules JSON 解析写回所需字段。
+/// 与 core 的 CaptureRuleSpec（只有 var/path）不同：前端规则还带 regex/scope，
+/// 且 path 可留空（只填正则）。这里宽松解析，供写回求值使用。
+fn parse_raw_capture_rules(raw: &Value) -> Vec<RawCaptureRule> {
+    let Some(arr) = raw.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let var = obj
+            .get("var")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if var.is_empty() {
+            continue;
+        }
+        let path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let regex = obj
+            .get("regex")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if path.is_empty() && regex.is_none() {
+            continue;
+        }
+        let scope = match obj.get("scope").and_then(Value::as_str) {
+            Some("global") => "global",
+            _ => "interface",
+        };
+        out.push(RawCaptureRule {
+            var: var.to_string(),
+            path,
+            regex,
+            scope,
+        });
+    }
+    out
+}
+
+fn value_to_regex_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn regex_match_value(re: &regex::Regex, text: &str) -> Option<Value> {
+    re.captures(text).and_then(|caps| {
+        caps.get(1)
+            .or_else(|| caps.get(0))
+            .map(|m| Value::String(m.as_str().to_string()))
+    })
+}
+
+/// 路径 + 正则模式：对 JSONPath 的每个命中值做一次 search（一个值内多处只取第一个）；
+/// 只在路径本身返回数组时聚合出多值。
+fn regex_extract_values(re: &regex::Regex, value: &Value) -> Option<Value> {
+    match value {
+        Value::Null => None,
+        Value::Array(items) => {
+            let vals: Vec<Value> = items
+                .iter()
+                .filter_map(|item| regex_match_value(re, &value_to_regex_text(item)))
+                .collect();
+            match vals.len() {
+                0 => None,
+                1 => vals.into_iter().next(),
+                _ => Some(Value::Array(vals)),
+            }
+        }
+        other => regex_match_value(re, &value_to_regex_text(other)),
+    }
+}
+
+fn evaluate_capture_rule(
+    rule: &RawCaptureRule,
+    result_json: &Value,
+) -> Result<Option<Value>, ServerError> {
+    let re = match rule.regex.as_deref() {
+        Some(pattern) => Some(compile_linear_regex(pattern).map_err(|err| map_core_error(err, None))?),
+        None => None,
+    };
+    if !rule.path.is_empty() {
+        let value = match eval_jsonpath(result_json, &rule.path).map_err(|err| map_core_error(err, None))? {
+            JsonPathResult::Present(v) => v.into_owned(),
+            JsonPathResult::Absent => return Ok(None),
+        };
+        if let Some(re) = re.as_ref() {
+            return Ok(regex_extract_values(re, &value));
+        }
+        return Ok(Some(value));
+    }
+    // 只填正则：跑在整段结果文本上，取全部匹配（0/1/多 → 不写/单值/数组），并限制最大匹配数与体积。
+    let Some(re) = re else {
+        return Ok(None);
+    };
+    const MAX_REGEX_CAPTURE_MATCHES: usize = 256;
+    let text = serde_json::to_string(result_json).unwrap_or_default();
+    let mut vals: Vec<Value> = Vec::new();
+    let mut approx_bytes: usize = 0;
+    for caps in re.captures_iter(&text) {
+        if vals.len() >= MAX_REGEX_CAPTURE_MATCHES {
+            break;
+        }
+        let Some(m) = caps.get(1).or_else(|| caps.get(0)) else {
+            continue;
+        };
+        let s = m.as_str();
+        approx_bytes = approx_bytes.saturating_add(s.len()).saturating_add(4);
+        vals.push(Value::String(s.to_string()));
+        if approx_bytes > MAX_CAPTURE_VALUE_BYTES + 1024 {
+            break;
+        }
+    }
+    Ok(match vals.len() {
+        0 => None,
+        1 => vals.into_iter().next(),
+        _ => Some(Value::Array(vals)),
+    })
+}
+
+fn serialize_capture_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(if *b { "true".to_string() } else { "false".to_string() }),
+        other => Some(other.to_string()),
+    }
+}
+
+fn auto_write_var_key(name: &str) -> String {
+    let mut key: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if key.is_empty() {
+        key = "var".to_string();
+    }
+    if key != name {
+        let mut hasher = Sha256::new();
+        hasher.update(name.as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        let suffix = &digest[..8];
+        if key.len() > 119 {
+            key.truncate(119);
+        }
+        key.push('_');
+        key.push_str(suffix);
+    } else if key.len() > 128 {
+        key.truncate(128);
+    }
+    key
+}
+
+type VarWriteSkipped = (Map<String, Value>, Vec<Value>, Map<String, Value>, Vec<Value>);
+
+/// 把选定的捕获写回 simmock_bank_variables（global → scope='global'，
+/// interface → scope='api' 且带 api_id）。返回 (全局已写, 全局跳过, 接口已写, 接口跳过)。
+async fn write_captured_vars_to_bank(
+    pool: &PgPool,
+    project_id: Uuid,
+    api_id: Option<Uuid>,
+    writes: &[(String, String, &'static str)],
+) -> Result<VarWriteSkipped, ServerError> {
+    let mut global_written = Map::new();
+    let mut global_skipped: Vec<Value> = Vec::new();
+    let mut interface_written = Map::new();
+    let mut interface_skipped: Vec<Value> = Vec::new();
+    if writes.is_empty() {
+        return Ok((global_written, global_skipped, interface_written, interface_skipped));
+    }
+    let mut tx = pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project_id).await?;
+    for (name, value, scope) in writes {
+        let push_skipped = |entry: Value,
+                            scope: &str,
+                            global_skipped: &mut Vec<Value>,
+                            interface_skipped: &mut Vec<Value>| {
+            if scope == "global" {
+                global_skipped.push(entry);
+            } else {
+                interface_skipped.push(entry);
+            }
+        };
+        let bytes = value.len();
+        if bytes > MAX_CAPTURE_VALUE_BYTES {
+            push_skipped(
+                json!({
+                    "name": name,
+                    "reason": format!("变量「{name}」因值过大未写回：值 {bytes} 字节，超过单值上限 {MAX_CAPTURE_VALUE_BYTES} 字节")
+                }),
+                scope,
+                &mut global_skipped,
+                &mut interface_skipped,
+            );
+            continue;
+        }
+        let existing: Option<(Uuid, bool)> = if *scope == "global" {
+            sqlx::query_as::<_, (Uuid, bool)>(
+                "SELECT id, is_secret FROM simmock_bank_variables \
+                 WHERE project_id = $1 AND scope = 'global' AND api_id IS NULL AND name = $2 \
+                 ORDER BY id LIMIT 1",
+            )
+            .bind(project_id)
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            let Some(aid) = api_id else {
+                // 没有接口上下文不写接口级变量（调用方已过滤，这里兜底）。
+                continue;
+            };
+            sqlx::query_as::<_, (Uuid, bool)>(
+                "SELECT id, is_secret FROM simmock_bank_variables \
+                 WHERE project_id = $1 AND scope = 'api' AND api_id = $2 AND name = $3 \
+                 ORDER BY id LIMIT 1",
+            )
+            .bind(project_id)
+            .bind(aid)
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
+        match existing {
+            Some((_, true)) => {
+                push_skipped(
+                    json!({
+                        "name": name,
+                        "reason": format!("变量「{name}」是密钥变量，未覆盖同名的密钥值")
+                    }),
+                    scope,
+                    &mut global_skipped,
+                    &mut interface_skipped,
+                );
+                continue;
+            }
+            Some((id, false)) => {
+                sqlx::query(
+                    "UPDATE simmock_bank_variables \
+                     SET value = $1, source = $2, updated_at = NOW() \
+                     WHERE id = $3 AND project_id = $4",
+                )
+                .bind(value)
+                .bind(AUTO_WRITE_SOURCE)
+                .bind(id)
+                .bind(project_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                let var_id = Uuid::new_v4();
+                let db_scope = if *scope == "global" { "global" } else { "api" };
+                let db_api_id = if *scope == "global" { None } else { api_id };
+                sqlx::query(
+                    "INSERT INTO simmock_bank_variables \
+                     (id, project_id, key, name, scope, api_id, value, secrets_ciphertext, is_secret, source, description) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, FALSE, $8, '')",
+                )
+                .bind(var_id)
+                .bind(project_id)
+                .bind(auto_write_var_key(name))
+                .bind(name)
+                .bind(db_scope)
+                .bind(db_api_id)
+                .bind(value)
+                .bind(AUTO_WRITE_SOURCE)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        if *scope == "global" {
+            global_written.insert(name.clone(), Value::String(value.clone()));
+        } else {
+            interface_written.insert(name.clone(), Value::String(value.clone()));
+        }
+    }
+    tx.commit().await?;
+    Ok((global_written, global_skipped, interface_written, interface_skipped))
 }
 
 fn preset_datasource_readonly_error() -> ServerError {
@@ -2583,6 +2907,7 @@ struct BankOpExecInput<'a> {
     op_name: &'a str,
     op_type: &'a str,
     datasource_id: Option<Uuid>,
+    api_id: Option<Uuid>,
     sql_text: Option<&'a str>,
     redis_command: Option<&'a str>,
     redis_args: Option<&'a Value>,
@@ -2601,7 +2926,8 @@ async fn run_bank_operation_core(
     project: &crate::auth::ProjectRecord,
     input: BankOpExecInput<'_>,
 ) -> Result<Value, ServerError> {
-    // Load project global bank variables into memory-only template context (never returned or logged).
+    // Load project global bank variables (plus api-scoped secrets when api_id is present)
+    // into memory-only template context / redaction set (never returned or logged).
     let var_rows = sqlx::query_as::<_, BankVariableRow>(
         r#"
         SELECT
@@ -2609,11 +2935,13 @@ async fn run_bank_operation_core(
             value, secrets_ciphertext, is_secret, source, description,
             created_at, updated_at
         FROM simmock_bank_variables
-        WHERE project_id = $1 AND scope = 'global'
+        WHERE project_id = $1
+          AND (scope = 'global' OR ($2::uuid IS NOT NULL AND scope = 'api' AND api_id = $2))
         ORDER BY created_at ASC, name ASC
         "#,
     )
     .bind(project.id)
+    .bind(input.api_id)
     .fetch_all(&ctx.state.pool)
     .await?;
 
@@ -2628,10 +2956,14 @@ async fn run_bank_operation_core(
                     ct,
                 )?;
                 secret_plaintexts.push(pt.clone());
-                resolved_vars.push((var.key, var.name, Value::String(pt)));
+                if var.scope == "global" {
+                    resolved_vars.push((var.key, var.name, Value::String(pt)));
+                }
             }
-        } else if let Some(val) = var.value {
-            resolved_vars.push((var.key, var.name, Value::String(val)));
+        } else if var.scope == "global" {
+            if let Some(val) = var.value {
+                resolved_vars.push((var.key, var.name, Value::String(val)));
+            }
         }
     }
 
@@ -2658,7 +2990,10 @@ async fn run_bank_operation_core(
     root.insert("vars".to_string(), Value::Object(vars_map));
     let template_ctx = Value::Object(root);
     let explicit_params = input.params.map(|p| p.to_vec()).unwrap_or_default();
-    let capture_rules = parse_capture_rules(input.capture_rules_json)?;
+    let capture_rules: Vec<_> = parse_capture_rules(input.capture_rules_json)?
+        .into_iter()
+        .filter(|r| !r.path.trim().is_empty())
+        .collect();
 
     let mut response_payload = match input.op_type {
         "db_query" | "redis_cmd" => {
@@ -2779,6 +3114,33 @@ pub async fn execute_bank_operation(
     } else {
         ctx.parse_json()?
     };
+    if let Some(api_id) = body.api_id {
+        let exists: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM simmock_apis WHERE id = $1 AND project_id = $2",
+        )
+        .bind(api_id)
+        .bind(project.id)
+        .fetch_optional(&ctx.state.pool)
+        .await?;
+        if exists.is_none() {
+            return Err(ServerError::not_found(
+                "绑定的接口 api_id 不存在或不属于当前项目",
+                "Referenced `api_id` does not exist in this project",
+            ));
+        }
+    }
+
+    let target_scope = match body.target_scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some("global") => Some("global"),
+        Some("interface") | Some("api") => Some("interface"),
+        Some(other) => {
+            return Err(ServerError::validation_failed(
+                format!("无效的 target_scope：`{other}`（仅允许 global / interface / api）"),
+                format!("Invalid `target_scope`: `{other}` (expected global / interface / api)"),
+            ));
+        }
+    };
 
     let op = sqlx::query_as::<_, BankOperationDto>(
         r#"
@@ -2796,7 +3158,10 @@ pub async fn execute_bank_operation(
     .await?
     .ok_or_else(|| ServerError::not_found("数据银行操作不存在", "Bank operation not found"))?;
 
-    let response_payload = run_bank_operation_core(
+    // Pre-validate capture rules before executing the operation.
+    let _ = parse_capture_rules(&op.capture_rules)?;
+
+    let mut response_payload = run_bank_operation_core(
         ctx,
         &principal,
         &project,
@@ -2805,6 +3170,7 @@ pub async fn execute_bank_operation(
             op_name: &op.name,
             op_type: &op.op_type,
             datasource_id: op.datasource_id,
+            api_id: body.api_id,
             sql_text: op.sql_text.as_deref(),
             redis_command: op.redis_command.as_deref(),
             redis_args: op.redis_args.as_ref(),
@@ -2819,6 +3185,96 @@ pub async fn execute_bank_operation(
     )
     .await?;
 
+    // 写回变量：行内「立即写入」用 target_var + target_scope 只写一行；
+    // 不传 target_* 时保持旧语义（write_project_vars 写全局，带 api_id 写接口级）。
+    let mut written_global_keys: Vec<String> = Vec::new();
+    let mut written_iface_keys: Vec<String> = Vec::new();
+    let write_requested = body.write_project_vars || body.api_id.is_some() || body.target_var.is_some();
+    if write_requested {
+        let result_json = response_payload
+            .get("result_json")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let target_var = body
+            .target_var
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_rules = parse_raw_capture_rules(&op.capture_rules);
+        let mut writes: Vec<(String, String, &'static str)> = Vec::new();
+        let mut pre_global_skipped: Vec<Value> = Vec::new();
+        let mut pre_iface_skipped: Vec<Value> = Vec::new();
+        for rule in &raw_rules {
+            if let Some(tv) = target_var {
+                if rule.var != tv {
+                    continue;
+                }
+            }
+            if let Some(ts) = target_scope {
+                if rule.scope != ts {
+                    continue;
+                }
+            }
+            let eligible = if rule.scope == "global" {
+                body.write_project_vars
+            } else {
+                body.api_id.is_some()
+            };
+            if !eligible {
+                continue;
+            }
+            let value = match evaluate_capture_rule(rule, &result_json) {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(err) => {
+                    let entry = json!({
+                        "name": rule.var,
+                        "reason": format!("捕获规则执行失败：{}", err.message_zh),
+                    });
+                    if rule.scope == "global" {
+                        pre_global_skipped.push(entry);
+                    } else {
+                        pre_iface_skipped.push(entry);
+                    }
+                    continue;
+                }
+            };
+            let Some(serialized) = serialize_capture_value(&value) else {
+                continue;
+            };
+            if let Some(pos) = writes
+                .iter()
+                .position(|(name, _, scope)| name == &rule.var && *scope == rule.scope)
+            {
+                writes[pos] = (rule.var.clone(), serialized, rule.scope);
+            } else {
+                writes.push((rule.var.clone(), serialized, rule.scope));
+            }
+        }
+        let (global_written, mut global_skipped, interface_written, mut interface_skipped) =
+            write_captured_vars_to_bank(&ctx.state.pool, project.id, body.api_id, &writes).await?;
+        global_skipped.extend(pre_global_skipped);
+        interface_skipped.extend(pre_iface_skipped);
+        written_global_keys = global_written.keys().cloned().collect();
+        written_iface_keys = interface_written.keys().cloned().collect();
+        let wrote_any = !global_written.is_empty() || !interface_written.is_empty();
+        if let Some(obj) = response_payload.as_object_mut() {
+            obj.insert("written_vars".to_string(), Value::Object(global_written));
+            obj.insert("skipped_vars".to_string(), Value::Array(global_skipped));
+            obj.insert(
+                "interface_written_vars".to_string(),
+                Value::Object(interface_written),
+            );
+            obj.insert(
+                "interface_skipped_vars".to_string(),
+                Value::Array(interface_skipped),
+            );
+        }
+        if wrote_any {
+            ctx.state.invalidate_gateway_cache(project.id).await;
+        }
+    }
+
     record_audit_log(
         &ctx.state.pool,
         AuditLogEntry::from_principal(&principal, "bank_operation.execute", "bank_operation")
@@ -2828,7 +3284,10 @@ pub async fn execute_bank_operation(
                 "key": op.key,
                 "op_type": op.op_type,
                 "datasource_id": op.datasource_id,
-                "is_write": op.is_write
+                "api_id": body.api_id,
+                "is_write": op.is_write,
+                "written_vars": written_global_keys,
+                "interface_written_vars": written_iface_keys
             }))
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
@@ -3026,6 +3485,7 @@ pub async fn preview_bank_operation(
             op_name,
             op_type,
             datasource_id: body.datasource_id,
+            api_id: None,
             sql_text: body.sql_text.as_deref(),
             redis_command: body.redis_command.as_deref(),
             redis_args: body.redis_args.as_ref(),

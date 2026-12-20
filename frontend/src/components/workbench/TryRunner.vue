@@ -103,6 +103,7 @@
       :mock-url="grpcMockUrl"
       :api-path="props.apiPath"
       :grpc-spec="props.apiGrpcSpec"
+      :proto-filename="props.protoFilename || ''"
       :project-code="props.projectCode || ''"
     />
     <!-- 变量解析失败时发送/预判都在这里被拦下：字段级红框与页签 ! 由请求卡内
@@ -557,6 +558,8 @@ const props = defineProps<{
   projectId?: string | null
   /** 所属项目 code（gRPC grpcurl 路由头注入） */
   projectCode?: string
+  /** 当前 gRPC 接口所选 .proto 资产文件名（grpcurl -proto 用） */
+  protoFilename?: string
   /** 所属接口 id（变量解析：`vars.interface.*` 的持久值与名册都按接口读）。
    *  缺省时不读接口作用域，任何 `vars.interface.*` 都会被后端判成未定义。 */
   apiId?: string | null

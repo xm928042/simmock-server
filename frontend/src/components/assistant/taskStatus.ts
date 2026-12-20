@@ -46,6 +46,7 @@ const VISUALS: Record<string, TaskStatusVisual> = {
   awaiting_checkpoint: { tone: 'warning', icon: 'pause' },
   waiting_manual: { tone: 'warning', icon: 'pause' },
   skipped: { tone: 'warning', icon: 'close' },
+  undone: { tone: 'warning', icon: 'close' },
   pending: { tone: 'muted', icon: 'clock' },
   queued: { tone: 'warning', icon: 'clock' },
   paused: { tone: 'warning', icon: 'pause' },

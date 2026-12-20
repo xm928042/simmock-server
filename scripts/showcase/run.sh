@@ -22,7 +22,7 @@ for lang in ("zh", "en"):
     print("font:", lang, build_assets.load_font(lang).path)
 PY
 
-curl -fsS "$BACKEND_URL/api/v1/health" >/dev/null || { echo "backend not ready: $BACKEND_URL"; exit 1; }
+curl -fsS "$BACKEND_URL/api/health" >/dev/null || { echo "backend not ready: $BACKEND_URL"; exit 1; }
 curl -fsS "$FRONTEND_URL/" >/dev/null || { echo "frontend not ready: $FRONTEND_URL"; exit 1; }
 
 # 前置检查：管理员可登录；打印已有 showcase 项目数（幂等复用，不报错）
@@ -36,14 +36,14 @@ def call(path, payload=None, token=None):
         headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(base + path, data=data, headers=headers)
     return json.loads(urllib.request.urlopen(req).read())
-tok = call("/api/v1/auth/login", {"username": "admin", "password": "admin123"})["access_token"]
-projects = call("/api/v1/projects?search=showcase-", token=tok)
+tok = call("/api/auth/login", {"username": "admin", "password": "SimMockDev!2026"})["access_token"]
+projects = call("/api/projects?search=showcase-", token=tok)
 items = projects.get("items", projects) if isinstance(projects, dict) else projects
 existing = [p["code"] for p in items if p["code"].startswith("showcase-")]
 print("admin login ok; existing showcase projects:", existing or "none")
 PY
 
-backend/.venv/bin/python scripts/showcase/seed_demo.py --base-url "$BACKEND_URL" --frontend-url "$FRONTEND_URL" --username admin --password admin123 --out "$SEED"
+backend/.venv/bin/python scripts/showcase/seed_demo.py --base-url "$BACKEND_URL" --frontend-url "$FRONTEND_URL" --username admin --password SimMockDev!2026 --out "$SEED"
 
 python3 - "$SEED" <<'PY'
 import json, sys

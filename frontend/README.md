@@ -84,7 +84,7 @@ src/
   读接口要求项目成员，写接口更严——公开项目的访客可读不可写。
 - **AI 助手**：统一入口 `components/assistant/AiAssistantDock.vue`，基于 OpenAI 兼容协议，
   会话式生成 / 修复响应模板与数据银行 SQL；模板与 SQL 生成统一走
-  `POST /api/v1/projects/{id}/ai/assistant/stream`。助手会自动带上当前页面上下文
+  `POST /api/projects/{id}/ai/assistant/stream`。助手会自动带上当前页面上下文
   （`page_state`），生成结果以动作卡落地（填写表单 / 应用到编辑器 / 直接执行、推荐变量），
   关闭浮层后动作卡不恢复。思考开关由后端自动探测（`thinking_meta`），是否展示由探测结果决定。
 - **响应模板历史版本**：Example 每次保存自动生成快照，可查看 / 回滚（每模板最近 50 版）。

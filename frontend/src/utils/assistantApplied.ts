@@ -581,6 +581,170 @@ export function shouldAutoOpenBankOp(
     && ctx.batchSize === 1
 }
 
+function invertRevertedAction(action: string | undefined): string {
+  if (action === 'create') return 'delete'
+  if (action === 'delete') return 'create'
+  return action ?? 'update'
+}
+
+function nativeRevertedDetail(
+  step: AssistantAppliedStepLike,
+  projectId: string | null,
+): AssistantAppliedDetail | null {
+  const out = step.output
+  const tool = step.tool_name ?? ''
+  const pid = nonEmptyId(out?.project_id) ?? projectId
+  switch (tool) {
+    case 'create_project':
+    case 'update_project':
+    case 'delete_project': {
+      const targetPid = nonEmptyId(out?.project_id) ?? nonEmptyId(out?.deleted_project_id) ?? pid
+      if (!targetPid) return null
+      return {
+        capability: 'project',
+        project_id: targetPid,
+        example_id: null,
+        resource_kind: 'project',
+        resource_id: targetPid,
+        action: tool === 'create_project' ? 'delete' : tool === 'delete_project' ? 'restore' : 'update',
+        name: null,
+      }
+    }
+    case 'create_directory':
+    case 'update_directory':
+    case 'delete_directory': {
+      const dirId = nonEmptyId(out?.directory_id) ?? nonEmptyId(out?.deleted_directory_id)
+      return {
+        capability: 'project',
+        project_id: pid,
+        example_id: null,
+        resource_kind: 'directory',
+        resource_id: dirId,
+        action: tool === 'create_directory' ? 'delete' : tool === 'delete_directory' ? 'create' : 'update',
+        name: null,
+      }
+    }
+    case 'create_api':
+    case 'update_api':
+    case 'delete_api': {
+      const apiId = nonEmptyId(out?.api_id) ?? nonEmptyId(out?.deleted_api_id)
+      return {
+        capability: 'project',
+        project_id: pid,
+        example_id: null,
+        api_id: apiId,
+        resource_kind: 'api',
+        resource_id: apiId,
+        action: tool === 'create_api' ? 'delete' : tool === 'delete_api' ? 'create' : 'update',
+        name: null,
+      }
+    }
+    case 'create_example':
+    case 'update_example':
+    case 'delete_example': {
+      const exId = nonEmptyId(out?.example_id) ?? nonEmptyId(out?.deleted_example_id)
+      const apiId = nonEmptyId(out?.api_id)
+      if (!exId) return null
+      return {
+        capability: 'response_template',
+        project_id: pid,
+        example_id: exId,
+        api_id: apiId,
+        resource_kind: 'example',
+        resource_id: exId,
+        action: tool === 'create_example' ? 'delete' : tool === 'delete_example' ? 'create' : 'update',
+        name: null,
+      }
+    }
+    case 'create_bank_operation':
+    case 'update_bank_operation':
+    case 'delete_bank_operation': {
+      const opId = nonEmptyId(out?.operation_id) ?? nonEmptyId(out?.deleted_operation_id)
+      return {
+        capability: 'v2_task',
+        project_id: pid,
+        example_id: null,
+        resource_kind: 'bank_op',
+        resource_id: opId,
+        action: tool === 'create_bank_operation' ? 'delete' : tool === 'delete_bank_operation' ? 'create' : 'update',
+        name: null,
+      }
+    }
+    case 'upsert_project_variable':
+    case 'delete_project_variable': {
+      const varId = nonEmptyId(out?.variable_id) ?? nonEmptyId(out?.deleted_variable_id)
+      return {
+        capability: 'v2_task',
+        project_id: pid,
+        example_id: null,
+        resource_kind: 'bank_variable',
+        resource_id: varId,
+        action: 'update',
+        name: null,
+      }
+    }
+    case 'register_asset_url': {
+      const assetId = nonEmptyId(out?.asset_id)
+      return {
+        capability: 'assets',
+        project_id: pid,
+        example_id: null,
+        resource_kind: 'asset',
+        resource_id: assetId,
+        action: 'delete',
+        name: null,
+      }
+    }
+    default:
+      return null
+  }
+}
+
+export interface RevertedStepLike extends AssistantAppliedStepLike {
+  step_key: string
+}
+
+/** 根据撤回/回滚前的步骤快照生成反向页面刷新事件，确保工作台树/详情/数据银行同步回退。 */
+export function revertedDetailsForSteps(
+  prevSteps: readonly RevertedStepLike[] | null | undefined,
+  revertedKeys: readonly string[] | undefined,
+  projectId: string | null,
+): AssistantAppliedDetail[] {
+  if (!revertedKeys?.length) return []
+  const byKey = new Map((prevSteps ?? []).map((step) => [step.step_key, step]))
+  const details: AssistantAppliedDetail[] = []
+  let needGenericReload = false
+  for (const key of revertedKeys) {
+    const step = byKey.get(key)
+    if (!step) {
+      needGenericReload = true
+      continue
+    }
+    const native = nativeRevertedDetail(step, projectId)
+    if (native) {
+      details.push(native)
+      continue
+    }
+    const applied = appliedDetailForStep(step, projectId)
+    if (applied) {
+      details.push({
+        ...applied,
+        action: invertRevertedAction(applied.action),
+      })
+    } else {
+      needGenericReload = true
+    }
+  }
+  if (needGenericReload || details.length === 0) {
+    details.push({
+      capability: 'v2_task',
+      project_id: projectId,
+      example_id: null,
+    })
+  }
+  return details
+}
+
 export const ASSISTANT_APPLIED_EVENT = 'mp-assistant-applied'
 
 /** 应用成功后广播；非浏览器环境（测试）静默跳过。 */

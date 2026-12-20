@@ -140,6 +140,7 @@
         ref="treeRef"
         :project-id="projectId"
         :selected-api-id="selectedApiId"
+        :focus-dir-id="focusDirId"
         :readonly="!canEditProject"
         @select="onSelectApi"
       />
@@ -763,6 +764,13 @@ provide('workbenchReadonlyTip', readonlyTip)
 const selectedApiId = computed(() =>
   route.params.apiId ? String(route.params.apiId) : null,
 )
+/** 审计日志跳目录：workbench-home?dirId=... → 展开并高亮对应目录节点 */
+const focusDirId = computed(() => {
+  if (route.name !== 'workbench-home') return null
+  const raw = route.query.dirId
+  const s = Array.isArray(raw) ? raw[0] : raw
+  return typeof s === 'string' && s.trim() ? s.trim() : null
+})
 /**
  * 「不针对某个接口」的四个页面走全屏：调用日志 / 全局变量 / 资源库 / 调用统计。
  * 它们的入口都在全局侧栏，与接口树没有操作关系；树留着只会把内容挤窄。

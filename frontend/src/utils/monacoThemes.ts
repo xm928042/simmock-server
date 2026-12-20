@@ -66,6 +66,12 @@ export function registerMockapiMonacoThemes(monaco: typeof MonacoType): void {
       // 与 theme.css 的 --mp-color-primary-hover(#1d4ed8) 同值；monaco 主题是字面量表，取不了 var()。
       'editorSuggestWidget.selectedForeground': '#1d4ed8',
       'editorHoverWidget.background': '#ffffff',
+      // 滚动条滑块与代码面原生滚动条同色（theme.css 的 --code-scroll-thumb /
+      // --code-scroll-thumb-hover）。Monaco 主题色表是字面量，取不了 CSS 变量；
+      // 守卫 scripts/code-theme-store.test.mts 核对两侧逐值一致。
+      'scrollbarSlider.background': '#cbd5e1',
+      'scrollbarSlider.hoverBackground': '#64748b',
+      'scrollbarSlider.activeBackground': '#64748b',
     },
   })
 
@@ -92,6 +98,9 @@ export function registerMockapiMonacoThemes(monaco: typeof MonacoType): void {
     ],
     colors: {
       'editor.background': '#1e1e1e',
+      'scrollbarSlider.background': '#4a4a4a',
+      'scrollbarSlider.hoverBackground': '#6b6b6b',
+      'scrollbarSlider.activeBackground': '#6b6b6b',
     },
   })
 }

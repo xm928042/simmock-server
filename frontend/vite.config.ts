@@ -77,6 +77,18 @@ export default defineConfig({
         changeOrigin: true,
         ws: true,
       },
+      '/llms.txt': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
+      '/llms-full.txt': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
+      '/llms': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
     },
   },
 })

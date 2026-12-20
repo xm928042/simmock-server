@@ -8,7 +8,7 @@ use http::{Method, StatusCode};
 use percent_encoding::{utf8_percent_encode, CONTROLS, NON_ALPHANUMERIC};
 use regex::RegexBuilder;
 use serde_json::{json, Map, Value};
-use simmock_matcher::{eval_jsonpath, JsonPathResult};
+use simmock_matcher::{compile_linear_regex, eval_jsonpath, JsonPathResult};
 use simmock_protocol::{CaptureRuleSpec, DataSourceSpec, DataSourceType, EnvironmentScope};
 use simmock_runner::{
     clamp_bank_timeout_ms, parse_redis_db_index, RunnerHttpClient, RunnerHttpRequest,
@@ -981,6 +981,7 @@ pub fn map_core_error(
 }
 
 /// Validates a `capture_rules` JSON array and parses it into [`CaptureRuleSpec`] entries.
+/// Supports both JSONPath rules and regex-only rules (where `path` may be empty if `regex` is set).
 pub fn parse_capture_rules(raw: &Value) -> Result<Vec<CaptureRuleSpec>, ServerError> {
     let arr = raw.as_array().ok_or_else(|| {
         ServerError::validation_failed(
@@ -990,21 +991,65 @@ pub fn parse_capture_rules(raw: &Value) -> Result<Vec<CaptureRuleSpec>, ServerEr
     })?;
     let mut out = Vec::with_capacity(arr.len());
     for entry in arr {
-        let rule: CaptureRuleSpec = serde_json::from_value(entry.clone()).map_err(|_| {
+        let obj = entry.as_object().ok_or_else(|| {
             ServerError::validation_failed(
-                "capture_rules 中的每一项必须包含字符串字段 `var` 和 `path`",
-                "Each entry in `capture_rules` must contain string fields `var` and `path`",
+                "capture_rules 中的每一项必须为 JSON 对象",
+                "Each entry in `capture_rules` must be a JSON object",
             )
         })?;
-        if rule.var.trim().is_empty() || rule.path.trim().is_empty() {
+        let var = obj
+            .get("var")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if var.is_empty() {
             return Err(ServerError::validation_failed(
-                "capture_rules 中的 `var` 与 `path` 均不能为空",
-                "`var` and `path` in `capture_rules` must not be empty",
+                "capture_rules 中的 `var` 不能为空",
+                "`var` in `capture_rules` must not be empty",
             ));
         }
-        // Pre-validate JSONPath syntax against Null document.
-        let _ = eval_jsonpath(&Value::Null, &rule.path).map_err(|err| map_core_error(err, None))?;
-        out.push(rule);
+        if var.chars().count() > 120 {
+            return Err(ServerError::validation_failed(
+                "capture_rules 中的 `var` 长度不能超过 120 字符",
+                "`var` in `capture_rules` must not exceed 120 characters",
+            ));
+        }
+        if let Some(scope_val) = obj.get("scope") {
+            let scope = scope_val.as_str().map(str::trim).unwrap_or("");
+            if !scope.is_empty() && !matches!(scope, "global" | "interface" | "api") {
+                return Err(ServerError::validation_failed(
+                    format!("capture_rules 中的 `scope` 无效：`{scope}`（仅允许 global / interface / api）"),
+                    format!("Invalid `scope` in `capture_rules`: `{scope}` (expected global / interface / api)"),
+                ));
+            }
+        }
+        let path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let regex = obj
+            .get("regex")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if path.is_empty() && regex.is_none() {
+            return Err(ServerError::validation_failed(
+                "capture_rules 中的 `path` 与 `regex` 不能同时为空",
+                "`path` and `regex` in `capture_rules` must not both be empty",
+            ));
+        }
+        if !path.is_empty() {
+            // Pre-validate JSONPath syntax against Null document.
+            let _ = eval_jsonpath(&Value::Null, path).map_err(|err| map_core_error(err, None))?;
+        }
+        if let Some(pattern) = regex {
+            let _ = compile_linear_regex(pattern).map_err(|err| map_core_error(err, None))?;
+        }
+        out.push(CaptureRuleSpec {
+            var: var.to_owned(),
+            path: path.to_owned(),
+        });
     }
     Ok(out)
 }
@@ -1180,6 +1225,9 @@ pub async fn execute_http_bank_call(
 
     let mut captured_vars: Map<String, Value> = Map::new();
     for rule in capture_rules {
+        if rule.path.trim().is_empty() {
+            continue;
+        }
         match eval_jsonpath(&result_json, &rule.path).map_err(|err| map_core_error(err, None))? {
             JsonPathResult::Present(val) => {
                 captured_vars.insert(rule.var.clone(), val.into_owned());

@@ -47,7 +47,7 @@ async function seed(pid) {
   const t = process.env.MOCK_TOKEN || mintToken('alice')
   const H = { Authorization: `Bearer ${t}`, 'Content-Type': 'application/json' }
   for (let i = 0; i < N_OPS; i++) {
-    const r = await fetch(`${BE}/api/v1/projects/${pid}/bank-operations`, {
+    const r = await fetch(`${BE}/api/projects/${pid}/bank-operations`, {
       method: 'POST', headers: H,
       body: JSON.stringify({
         name: `分页验证操作${String(i).padStart(2, '0')}`,
@@ -57,7 +57,7 @@ async function seed(pid) {
     if (!r.ok) throw new Error('建操作失败 ' + r.status + ' ' + (await r.text()).slice(0, 200))
   }
   for (let i = 0; i < N_VARS; i++) {
-    const r = await fetch(`${BE}/api/v1/projects/${pid}/bank-variables`, {
+    const r = await fetch(`${BE}/api/projects/${pid}/bank-variables`, {
       method: 'POST', headers: H,
       body: JSON.stringify({ name: `pv_op_${String(i).padStart(2, '0')}`, value: `v${i}` }),
     })
@@ -71,7 +71,7 @@ async function main() {
   // ⚠️ 这里必须用 MOCK_TOKEN（后端真签的那把）。用本文件自签的 mintToken() 会 401 ——
   //    secret 默认值与 .env 不一致，而签名错了就是「token 无效」。
   const probe = process.env.MOCK_TOKEN || mintToken('alice')
-  const pr = await fetch(`${BE}/api/v1/projects`, { headers: { Authorization: `Bearer ${probe}` } })
+  const pr = await fetch(`${BE}/api/projects`, { headers: { Authorization: `Bearer ${probe}` } })
   if (!pr.ok) throw new Error('拉项目列表失败 ' + pr.status + ' ' + (await pr.text()).slice(0, 300))
   const projects = await pr.json()
   const list = Array.isArray(projects) ? projects : (projects.items ?? [])
@@ -220,7 +220,7 @@ const varRows = page.locator('.db-vars-table tbody tr')
 
   // 造一条超长值（走 API，与前端同一条路）
   const longVal = 'x'.repeat(300)
-  await fetch(`${BE}/api/v1/projects/${pid}/bank-variables`, {
+  await fetch(`${BE}/api/projects/${pid}/bank-variables`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${process.env.MOCK_TOKEN}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: 'pv_expand_demo', value: longVal }),
@@ -269,7 +269,7 @@ const varRows = page.locator('.db-vars-table tbody tr')
   console.log('\n[放大窗：自动换行]')
   // ⚠️ 测换行必须用**没有换行符的超长单行**：换行与否只看长行折不折。
   //    拿 JSON 测会假阴性 —— 美化后每行都不长，关掉换行也不会横向溢出（实测踩过）。
-  await fetch(`${BE}/api/v1/projects/${pid}/bank-variables`, {
+  await fetch(`${BE}/api/projects/${pid}/bank-variables`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${process.env.MOCK_TOKEN}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: 'pv_wrap_demo', value: 'z'.repeat(800) }),
@@ -333,7 +333,7 @@ const varRows = page.locator('.db-vars-table tbody tr')
   // ⚠️ 必须超过 60 字符（VALUE_EXPAND_MIN）：短值那一行**没有**放大按钮，
   //    点第一枚 .ai-op 会点到「编辑」，开的是编辑弹窗而不是放大弹窗。
   const compactJson = '{"a":1,"b":{"c":[1,2,3]},"padding":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}'
-  await fetch(`${BE}/api/v1/projects/${pid}/bank-variables`, {
+  await fetch(`${BE}/api/projects/${pid}/bank-variables`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${process.env.MOCK_TOKEN}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: 'pv_fmt_demo', value: compactJson }),
@@ -455,7 +455,7 @@ const varRows = page.locator('.db-vars-table tbody tr')
   await page.locator('.db-filter-vars .db-filter-acts button', { hasText: '查询' }).click()
   await page.waitForTimeout(1000)
   const multiline = 'L1\nL2\nL3'
-  await fetch(`${BE}/api/v1/projects/${pid}/bank-variables`, {
+  await fetch(`${BE}/api/projects/${pid}/bank-variables`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${process.env.MOCK_TOKEN}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: 'pv_ml_demo', value: multiline }),

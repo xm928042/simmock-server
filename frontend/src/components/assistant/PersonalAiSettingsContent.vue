@@ -139,7 +139,7 @@
           <span class="pa-form-hint">{{ t('aiAssistant.personalProxyHint') }}</span>
         </el-form-item>
         <el-form-item :label="t('aiAssistant.personalFieldTimeout')">
-          <el-input-number v-model="form.timeout_s" :min="5" :max="180" :step="5" />
+          <el-input-number v-model="form.timeout_s" :min="5" :max="600" :step="5" />
           <span class="pa-form-hint pa-inline">{{ t('settings.unitSecond') }}</span>
         </el-form-item>
         <el-form-item :label="t('aiAssistant.personalFieldBudget')">
@@ -323,7 +323,7 @@ function openForm(row?: PersonalAIConfig) {
         model: '',
         supports_vision: false,
         api_key: '',
-        timeout_s: 180,
+        timeout_s: 600,
         max_tokens: undefined,
         context_window: undefined,
         proxy_url: '',
@@ -351,7 +351,7 @@ async function onSave() {
       base_url: f.base_url.trim(),
       model: f.model.trim(),
       supports_vision: f.supports_vision ?? false,
-      timeout_s: f.timeout_s ?? 180,
+      timeout_s: f.timeout_s ?? 600,
       max_tokens: f.max_tokens ?? null,
       context_window: f.context_window ?? null,
       proxy_url: (f.proxy_url || '').trim() || null,

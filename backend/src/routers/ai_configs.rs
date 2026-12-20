@@ -35,9 +35,13 @@ pub struct AiProviderDto {
     pub timeout_s: i32,
     pub max_tokens: Option<i32>,
     pub context_window: Option<i32>,
+    pub default_timeout_s: i32,
+    pub default_max_tokens: Option<i32>,
+    pub default_context_window: Option<i32>,
     pub probe_mode: String,
     pub api_format: String,
     pub proxy_url: Option<String>,
+    pub default_proxy_url: Option<String>,
     pub is_enabled: bool,
     pub thinking_meta: Option<Value>,
     pub input_price_per_1m: Option<f64>,
@@ -47,6 +51,7 @@ pub struct AiProviderDto {
     pub default_all: bool,
     pub supports_vision: bool,
     pub has_key: bool,
+    pub has_hosted_key: bool,
     pub user_grant_count: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -67,9 +72,13 @@ fn to_provider_dto(row: AiConfigRow, user_grant_count: i64) -> AiProviderDto {
         timeout_s: row.timeout_s,
         max_tokens: row.max_tokens,
         context_window: row.context_window,
+        default_timeout_s: row.timeout_s,
+        default_max_tokens: row.max_tokens,
+        default_context_window: row.context_window,
         probe_mode: row.probe_mode,
         api_format: row.api_format,
-        proxy_url: row.proxy_url,
+        proxy_url: row.proxy_url.clone(),
+        default_proxy_url: row.proxy_url,
         is_enabled: row.is_enabled,
         thinking_meta: row.thinking_meta,
         input_price_per_1m: row.input_price_per_1m,
@@ -79,6 +88,7 @@ fn to_provider_dto(row: AiConfigRow, user_grant_count: i64) -> AiProviderDto {
         default_all: row.default_all,
         supports_vision: row.supports_vision,
         has_key,
+        has_hosted_key: has_key,
         user_grant_count,
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -92,17 +102,17 @@ struct CreateAiConfigRequest {
     model: String,
     #[serde(default)]
     api_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "default_timeout_s")]
     timeout_s: Option<i32>,
-    #[serde(default)]
+    #[serde(default, alias = "default_max_tokens")]
     max_tokens: Option<i32>,
-    #[serde(default)]
+    #[serde(default, alias = "default_context_window")]
     context_window: Option<i32>,
     #[serde(default)]
     probe_mode: Option<String>,
     #[serde(default)]
     api_format: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "default_proxy_url")]
     proxy_url: Option<String>,
     #[serde(default)]
     is_enabled: Option<bool>,
@@ -132,17 +142,17 @@ struct UpdateAiConfigRequest {
     model: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     api_key: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, alias = "default_timeout_s")]
     timeout_s: Option<i32>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, alias = "default_max_tokens", deserialize_with = "deserialize_double_option")]
     max_tokens: Option<Option<i32>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, alias = "default_context_window", deserialize_with = "deserialize_double_option")]
     context_window: Option<Option<i32>>,
     #[serde(default)]
     probe_mode: Option<String>,
     #[serde(default)]
     api_format: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(default, alias = "default_proxy_url", deserialize_with = "deserialize_double_option")]
     proxy_url: Option<Option<String>>,
     #[serde(default)]
     is_enabled: Option<bool>,
@@ -284,11 +294,11 @@ async fn create_ai_config_common(
     }
     let proxy_url: Option<String> = None;
 
-    let timeout_s = body.timeout_s.unwrap_or(180);
-    if !(1..=180).contains(&timeout_s) {
+    let timeout_s = body.timeout_s.unwrap_or(600);
+    if !(1..=600).contains(&timeout_s) {
         return Err(ServerError::validation_failed(
-            "timeout_s 必须在 1 ~ 180 秒之间",
-            "`timeout_s` must be between 1 and 180 seconds",
+            "timeout_s 必须在 1 ~ 600 秒之间",
+            "`timeout_s` must be between 1 and 600 seconds",
         ));
     }
     let max_tokens = validate_positive_opt_int(body.max_tokens, "max_tokens", 1, 2_000_000)?;
@@ -502,10 +512,10 @@ async fn update_ai_config_common(
 
     let timeout_s = match body.timeout_s {
         Some(v) => {
-            if !(1..=180).contains(&v) {
+            if !(1..=600).contains(&v) {
                 return Err(ServerError::validation_failed(
-                    "timeout_s 必须在 1 ~ 180 秒之间",
-                    "`timeout_s` must be between 1 and 180 seconds",
+                    "timeout_s 必须在 1 ~ 600 秒之间",
+                    "`timeout_s` must be between 1 and 600 seconds",
                 ));
             }
             v

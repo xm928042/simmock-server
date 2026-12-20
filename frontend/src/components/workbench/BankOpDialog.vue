@@ -194,40 +194,6 @@
                   </el-button>
                 </span>
               </el-tooltip>
-              <!--
-                「写入变量」（无接口上下文时渲染成「写入全局」）。
-                为什么单独一个按钮而不是让 ▶ 试运行顺手写：▶ 是草稿预览端点
-                （preview_operation，契约"不落库"），且它跑的是**表单里未保存的
-                SQL**；写入全局变量是项目级共享状态的改动，必须走已保存操作
-                （run_operation）并由用户明确点下。两个按钮服务两件事。
-                **位置承重**：必须放在这个 `#top` 工具栏里（db_query 的 SQL 卡），
-                不能放到下面 `label="请求"` 那个 el-form-item —— 后者是 http_request
-                专属区域（方法/URL），db_query 操作下整块不渲染。曾经放错过一次：
-                弹窗打开、变量表齐全，唯独这个按钮不存在，而静态说明里又有
-                "试运行"三个字，肉眼检查会误判成"有了"。
-                显示条件是 `opForm.id` 存在 —— 只有已保存的操作才有东西可写。
-                新建的操作先保存，按钮自然出现（不用"保存后不关弹窗"那套流程：
-                保存成功路径是直线且必然关弹窗，改它会牵连三处注释）。
-                图标 + 短文字（不学 ▶ 的纯图标）：这个按钮是本次改动的核心动作，
-                可发现性优先。⚠️ 订正：tooltip 里**没有**"试运行并写入
-                全局变量"这个全称（`writeRunTip` 是两版说明文案，见下），
-                按钮文字是 `hasApiId ? '写入变量' : '写入全局'`
-                上面两处静态说明**必须用同一个名字**，否则用户会去找一个不存在的按钮。
-                二期：标签与 tooltip 都是**两版**（有 apiId 时这个
-                按钮还会写当前接口的接口级变量，仍叫「写入全局」就是名不副实）。
-              -->
-
-              <el-tooltip v-if="opForm.id" :content="writeRunTip" placement="top">
-                <span>
-                  <el-button
-                    size="small" link class="cc-btn cc-run-write"
-                    :loading="writeRunLoading" :disabled="readonly || runDisabled"
-                    @click="onRunAndWrite"
-                  >
-                    <el-icon><upload /></el-icon>{{ hasApiId ? t('bankOp.writeBtnWithApi') : t('bankOp.writeBtnNoApi') }}
-                  </el-button>
-                </span>
-              </el-tooltip>
             </template>
             <template #editor>
               <var-text-area
@@ -642,12 +608,9 @@
               -->
               <span class="op-var-cell op-var-ops" role="cell">
                 <!--
-                  图标按钮：这一列只有两个
-                  都是纯动作，一个「测试」文字按钮把图标按钮撑得不成比例。名称只留在
-                  aria-label 与 tooltip 里，视觉上不再占位。
-                  图标用 Aim（靶心）而不是放大镜：这一列的语义是「拿当前 SQL
-                  跑一遍看这条变量命中几个」，是**打靶**；放大镜在项目里已经
-                  一律是「查列表」（见 ProjectListView/LogListView），同形不同义。
+                  图标按钮：测试 / 立即写入本行变量 / 删除，都是纯动作。
+                  写入按钮只作用于本行（跑已保存的操作，只把这一行的值落到
+                  全局或接口级变量），所以放在行操作栏而不是 SQL 卡工具栏。
                 -->
                 <el-tooltip :content="testTip" placement="top">
                   <span>
@@ -656,6 +619,17 @@
                       :loading="testState[r.uid]?.loading || autoRunUid === r.uid"
                       :disabled="!canTest" :aria-label="t('bankOp.rowTestAria', { n: i + 1 })"
                       @click.stop="onTestRule(i)"
+                    />
+                  </span>
+                </el-tooltip>
+                <el-tooltip v-if="opForm.id" :content="rowWriteTip(r)" placement="top">
+                  <span>
+                    <el-button
+                      size="small" text :icon="Upload"
+                      :loading="rowWriteUid === r.uid"
+                      :disabled="rowWriteDisabled(r)"
+                      :aria-label="t('bankOp.rowWriteAria', { n: i + 1 })"
+                      @click.stop="onWriteRule(i)"
                     />
                   </span>
                 </el-tooltip>
@@ -996,7 +970,7 @@ function fillForm(row: BankOperation): OpForm {
 }
 
 /**
- * 「已保存的捕获规则」指纹：`onRunAndWrite` 靠它判断表单有没有未保存的改动。
+ * 「已保存的捕获规则」指纹：`onWriteRule` 靠它判断表单有没有未保存的改动。
  * 见该函数里那段注释 —— 没有它，用户改了复选框没保存就点写入，会看到一句
  * 与屏幕上的勾选状态**相反**的结论。
  */
@@ -1297,7 +1271,7 @@ async function onSaveOp() {
       ? await updateOperation(props.projectId, f.id, payload as Partial<BankOperation>)
       : await createOperation(props.projectId, payload as Partial<BankOperation>)
     opForm.value.id = saved.data.id
-    // 保存成功 ⇒ 库里那份就是眼前这份，指纹对齐。之后 onRunAndWrite 才敢放行。
+    // 保存成功 ⇒ 库里那份就是眼前这份，指纹对齐。之后 onWriteRule 才敢放行。
     savedRulesFingerprint.value = rulesFingerprint(opForm.value.captureRules)
     resetBaseline()
     ElMessage.success(t('bankOp.saved'))
@@ -1330,6 +1304,7 @@ const runCaptureSkipped = ref(0)
  * 而第二跳可能正在对另一个数据源执行写操作。
  */
 let runSeq = 0
+let writeSeq = 0
 /** 试运行成功后的原始 result：变量行的「测试」用它当样例（自动来自本弹窗）。 */
 const lastResult = ref<unknown | null>(null)
 
@@ -1337,7 +1312,7 @@ function emptyView(): StepTestResult {
   return {
     stepIdx: 0, opName: '', ok: true, ms: 0, status: '',
     kind: 'text', body: '', truncated: false,
-    // 本弹窗的 ▶ 试运行走 /preview，**不写任何变量**（写走 onRunAndWrite 的 /run），
+    // 本弹窗的 ▶ 试运行走 /preview，**不写任何变量**（写走 onWriteRule 的 /run），
     // 所以这里恒为空 —— 与 hasPreview 的判据一致，不参与渲染。
     writeNote: '',
   }
@@ -1356,58 +1331,70 @@ const runDisabled = computed(() => {
   }
   return !opForm.value.http_url?.trim()
 })
-/**
- * 写入按钮的提示。按钮本身有 v-if（只对已保存操作
- * 出现），所以这里不必重复"要先保存"那半句；只讲它比 ▶ 多做了什么、以及**会覆盖**。
- *
- * 有 api 上下文时不勾的那半句必须点明"立即落库"：新模型**没有「不落库」选项**
- * （旧模型「不勾 = 请求期不落库」已不成立），不说破的话用户会以为不勾就是"不写"。
- */
 const hasApiId = computed(() => props.apiId != null)
-const writeRunTip = computed(() => (hasApiId.value
-  ? t('bankOp.writeRunTipWithApi')
-  : t('bankOp.writeRunTipNoApi')))
-const writeRunLoading = ref(false)
 
 /**
- * 写入按钮：试运行 + 落库。
+ * 单行「立即写入」：跑**已保存**的操作，只把这一行的变量值写进对应变量表。
+ * 落哪一层由行上的「全局」复选框决定：勾了 → 全局变量；没勾且带接口上下文 →
+ * 接口级变量；没勾且没有接口上下文 → 不给写（先勾「全局」）。
  *
- * 走 `run_operation` + `write_project_vars=true`，**不是** ▶ 试运行那条草稿链路：
- * 草稿端点（preview_operation）的契约是"不落库"，且它执行的是**表单里未保存的**
- * SQL。写入是项目级/接口级共享状态的改动，必须跑已保存的操作、由用户明确点下。
- *
- * 落哪一层由 props.apiId 决定：有 api 上下文时接口级
- * 变量自动写（无需勾选），全局变量仍要勾；没有 api 上下文时只写全局变量。
- *
- * 回报写入结果而不是只报"成功"：值超 65535 字节时后端会跳过该变量，不说的话
- * 「没写进去，也没人告诉我为什么」。
+ * 为什么单独一个按钮而不是让 ▶ 试运行顺手写：▶ 是草稿预览端点
+ * （preview_operation 契约"不落库"），跑的是表单里未保存的 SQL；写入会改
+ * 共享状态，必须走已保存操作并明确点下。
  */
-async function onRunAndWrite() {
-  // 带 api 上下文（有值）时接口级变量**自动**写入，无需用户勾任何东西 ——
-  // 这正是 4 路径矩阵第 1 行的语义。
+type RowWriteScope = 'global' | 'interface'
+const rowWriteUid = ref<number | null>(null)
+
+function rowWriteScope(r: Pick<FormCaptureRule, 'global'>): RowWriteScope | null {
+  if (r.global) return 'global'
+  return hasApiId.value ? 'interface' : null
+}
+function rowWriteReady(r: RuleRow): boolean {
+  return !!r.var?.trim() && (!!r.path?.trim() || !!r.regex?.trim())
+}
+function rowWriteDisabled(r: RuleRow): boolean {
+  if (props.readonly || !opForm.value.id || rowWriteUid.value !== null) return true
+  if (runDisabled.value || !rowWriteReady(r)) return true
+  return rowWriteScope(r) === null
+}
+function rowWriteTip(r: RuleRow): string {
+  if (props.readonly) return t('bankOp.rowWriteReadonlyTip')
+  if (!rowWriteReady(r)) return t('bankOp.rowWriteNeedRuleTip')
+  const scope = rowWriteScope(r)
+  if (!scope) return t('bankOp.rowWriteNeedGlobalTip')
+  return scope === 'global' ? t('bankOp.rowWriteGlobalTip') : t('bankOp.rowWriteInterfaceTip')
+}
+
+async function onWriteRule(i: number) {
+  const r = opForm.value.captureRules[i]
+  if (!r || rowWriteUid.value !== null) return
   if (props.readonly) return
   const opId = opForm.value.id
   if (!opId) return
-  // **未保存的改动不生效**：这个按钮跑的是**库里那份**
-  // capture_rules（后端按 op_id 读），不是表单里这份。少了这道关，用户勾了
-  // 「全局」却没点保存就按下去，后端按旧规则一条都不写，于是弹出
-  // 「没有勾选『全局』的变量」——而屏幕上那行复选框明明勾着，结论与界面相反。
-  // 拦下来比放行后说反话要好：反话会让人怀疑自己眼睛。
-  if (rulesFingerprint(opForm.value.captureRules) !== savedRulesFingerprint.value) {
+  // **未保存的改动不生效**：后端按库里那份 capture_rules 求值。不拦的话
+  // 用户勾了「全局」却没保存就点，按钮看着按了勾选落库，实际按旧规则没写，
+  // 结论与界面相反。
+  if (
+    rulesFingerprint(opForm.value.captureRules) !== savedRulesFingerprint.value
+    || bankOpFormFingerprint(opForm.value) !== baselineFormFingerprint.value
+  ) {
     ElMessage.warning(t('bankOp.rulesUnsaved'))
     return
   }
-  writeRunLoading.value = true
+  const scope = rowWriteScope(r)
+  if (!scope || !rowWriteReady(r)) return
+  const varName = r.var.trim()
+  const seq = ++writeSeq
+  rowWriteUid.value = r.uid
   try {
     const { data } = await runOperation(props.projectId, opId, {
       write_project_vars: true,
-      // api_id 为 null/undefined 时 runOperation 不发这个键（后端按"没带 api
-      // 上下文"处理）——降级路径与一期逐字一致。
+      // api_id 为 null/undefined 时 runOperation 不发这个键（不带接口上下文）。
       api_id: props.apiId ?? undefined,
+      target_var: varName,
+      target_scope: scope,
     })
-    // 两个命名空间分开报：有 api 上下文时这一发会**同时**
-    // 写接口级与全局，合成一句会让用户分不清哪个变量落在哪一层 —— 而"落在哪
-    // 一层"决定了他要去哪个 Tab 找它。
+    if (seq !== writeSeq) return
     const iWritten = Object.keys(data.interface_written_vars || {})
     const gWritten = Object.keys(data.written_vars || {})
     const writtenText = [
@@ -1417,8 +1404,6 @@ async function onRunAndWrite() {
     const skipped = [
       ...(data.interface_skipped_vars || []), ...(data.skipped_vars || []),
     ]
-    // 预算耗尽与"真没捕获到"要区分（与 DataBankDrawer 的
-    // /run 面板同一口径），否则用户会把"预算不够没跑"当成"规则写错了"。
     const captureSkipped = data.capture_skipped || 0
     const budgetHint = captureSkipped > 0
       ? t('bankOp.budgetMore', { n: captureSkipped })
@@ -1431,31 +1416,21 @@ async function onRunAndWrite() {
       }) + budgetHint)
     } else if (writtenText) {
       ElMessage.success(t('bankOp.writtenDone', { written: writtenText }) + budgetHint)
-    } else if (hasApiId.value) {
-      // 带接口上下文却一条都没写：捕获规则全零命中，或这个操作压根没有规则。
-      ElMessage.info(t('bankOp.writeNothingWithApi') + budgetHint)
     } else {
-      // 一条都没写：多半是没有任何规则勾了「全局」。这也是个结论，该说。
-      ElMessage.info(t('bankOp.writeNothingNoApi') + budgetHint)
+      ElMessage.info(t('bankOp.rowWriteNotCaptured') + budgetHint)
     }
-    // 通知抽屉刷变量列表：写入成功了，但变量 Tab 用的还是打开抽屉时那一份，
-    // 不刷的话用户切过去看不到新变量，会再次以为"没写进去"——正是这次改造
-    // 要消灭的那种结局。（DataBankDrawer 监听这个事件并 reload。）
+    // 通知抽屉刷变量列表；名册缓存失效，刚写入的变量要立刻出现在联想/预览里。
     if (writtenText || skipped.length) {
-      // 名册缓存失效——刚写入的变量必须立刻出现在 `${…}` 联想/预览里，
-      // 否则用户会以为「写进去了但界面看不到」。
       invalidateBankVars(props.projectId)
       emit('vars-written')
     }
   } catch (e) {
-    // 参数化操作（SQL 含 :request.*）这条路**没有** ▶ 试运行那套参数采集，
-    // 后端会 400「需在 request_ctx…」。前端刻意不前置判定占位（判据的唯一真相
-    // 是后端 sql_bind_placeholders，见 utils/bankWriteGuard.ts:108 的同一立场），
-    // 所以只在这句后面补一条可操作的指引，不让用户对着一句 request_ctx 发呆。
+    if (seq !== writeSeq) return
+    // 参数化操作（SQL 含 :request.*）这条路没有 ▶ 那套参数采集，补可操作指引。
     const msg = errText(e, t('bankOp.writeFailed'))
     ElMessage.error(/request_ctx/.test(msg) ? t('bankOp.writeNeedsCtx', { msg }) : msg)
   } finally {
-    writeRunLoading.value = false
+    if (seq === writeSeq) rowWriteUid.value = null
   }
 }
 /** 组装 payload。**不含** confirm_* —— 那两个字段只在确认后那一发里给。 */
@@ -2429,7 +2404,7 @@ watch(() => props.modelValue, async (open) => {
   }
   editRow.value = row
   opForm.value = row ? fillForm(row) : blankForm()
-  // 打开时把「已保存的规则」指纹对齐到刚加载的那一份，否则 onRunAndWrite 的
+  // 打开时把「已保存的规则」指纹对齐到刚加载的那一份，否则 onWriteRule 的
   // 脏检测会把「刚打开、什么都没改」误判成有未保存改动，用户一步没走就被拦下。
   savedRulesFingerprint.value = rulesFingerprint(opForm.value.captureRules)
   resetBaseline()
@@ -2443,6 +2418,8 @@ watch(() => props.modelValue, async (open) => {
   // 旧请求的响应一律作废（用户可能在上一次试运行的等待期里关了弹窗）
   runSeq += 1
   runLoading.value = false
+  writeSeq += 1
+  rowWriteUid.value = null
   activeRule.value = -1
   regexRevealed.value = new Set()
   rowEls.length = 0
@@ -2768,7 +2745,7 @@ async function consumeDraft(
       opForm.value.captureRules = toFormCaptureRules(f.capture_rules)
         .map((r) => ({ ...r, uid: ++uidSeq }))
       // P1-1：prefill 落表**绝不**同步 savedRulesFingerprint。
-      // 这里的规则来自 AI 代填，还没保存；对齐指纹会让 :onRunAndWrite 的
+      // 这里的规则来自 AI 代填，还没保存；对齐指纹会让 :onWriteRule 的
       // 「未保存规则不得写入变量」门把 prefill 值当成库里那份，界面显示
       // R2、后端却按库里 R1 写变量。指纹只在打开（详情回填）与保存成功后对齐。
     } else {
@@ -2974,26 +2951,26 @@ watch(() => opForm.value.op_type, (type, old) => {
   outline-offset: 1px;
 }
 /*
- * 「写入全局」按钮：比 ▶ 试运行低一档、比旁边的辅助按钮高一档。
- *
- * 为什么不套 .cc-run 那套（#ffffff + hover 出底）：它会把"写入全局"和"试运行"
- * 摆成同一级别，而这两个动作的代价差得远 —— ▶ 只是预览，这个会改项目级共享状态。
- * 也不套 .cc-btn 的纯 link（#d4d4d4）：本次改动的核心动作不该埋在辅助按钮里。
- *
- * 取中间一档 #f0f0f0 + hover 出底：读得出是"能点的实义按钮"，又不会抢 ▶ 的地位。
+ * 工具栏按钮统一 24×24 方形盒：link 图标按钮（padding 2px → 19×19）与
+ * ▶ 试运行（small 默认 padding 5px 11px → 35×24）混排时，实测图标边缘间距
+ * 10/10/10/26/18px，肉眼一大一小。统一后间距只由容器 gap(4px) 决定，
+ * 纯图标之间一律 15px。
  */
-.op-code-card :deep(.cc-run-write.el-button) {
-  color: var(--code-text-strong);
-  background: transparent;
-  border: 1px solid transparent;
+.op-code-card :deep(.code-card__actions .cc-btn.el-button),
+.op-code-card :deep(.code-card__actions .cc-run.el-button) {
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0;
 }
-.op-code-card :deep(.cc-run-write.el-button:hover:not(.is-disabled)) {
-  color: var(--code-text-hover);
-  background: var(--code-bg-hover);
-}
-.op-code-card :deep(.cc-run-write.el-button.is-disabled) {
-  color: var(--code-text-secondary);
-  background: transparent;
+/* 分隔线原本是空 span，只占 margin 看不见；画成 1×14 竖线，两侧留白由 gap 给。 */
+.op-code-card :deep(.code-card__actions .cc-sep) {
+  width: 1px;
+  height: 14px;
+  margin: 0;
+  border-radius: 1px;
+  flex: 0 0 auto;
+  background: var(--code-border-hover);
 }
 .cc-dim {
   font-size: 12px;
@@ -3293,7 +3270,7 @@ watch(() => opForm.value.op_type, (type, old) => {
    * 表头与行的档数必须与模板里的 cell 数一致，否则「操作」列会被挤进正则列
    * （多出来的档在 grid 里自动生成）。
    */
-  grid-template-columns: 1.1fr 52px 1.4fr 1.3fr 104px;
+  grid-template-columns: 1.1fr 52px 1.4fr 1.3fr 112px;
   align-items: center;
   gap: 6px;
   padding: 5px 8px;

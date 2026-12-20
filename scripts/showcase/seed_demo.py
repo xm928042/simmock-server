@@ -387,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-url", default="http://localhost:8000")
     parser.add_argument("--frontend-url", default="http://localhost:5173")
     parser.add_argument("--username", default="admin")
-    parser.add_argument("--password", default="admin123")
+    parser.add_argument("--password", default="SimMockDev!2026")
     parser.add_argument("--out", default="scripts/showcase/.work/seed.json")
     args = parser.parse_args(argv)
 

@@ -99,24 +99,23 @@ eq(
 
 // ---- 3) api_id 三处缺口 ----
 const previewType = sliceOrFail(BANK_API, 'export interface OperationPreviewPayload {', '\n}\n', 'OperationPreviewPayload')
-yes(/api_id\?: number \| null/.test(previewType), '★ 草稿试运行 payload 声明了 api_id')
+yes(/api_id\?: string \| null/.test(previewType), '★ 草稿试运行 payload 声明了 api_id')
 const buildPayload = sliceOrFail(DIALOG, 'function buildPayload(', 'async function onRun(', 'buildPayload')
 yes(
   /api_id: props\.apiId \?\? undefined/.test(buildPayload),
   '★ buildPayload 把 props.apiId 透传给草稿试运行（null/undefined 都不发键）',
 )
-const countFn = sliceOrFail(BANK_API, 'export function countBankOperation(', '\n}\n', 'countBankOperation')
-yes(/apiId\?: number \| null/.test(countFn), '★ countBankOperation 接受 apiId')
-yes(/api_id: apiId/.test(countFn), '★ countBankOperation 在 apiId 非空时发 api_id')
+const countFn = sliceOrFail(BANK_API, 'export async function countBankOperation(', '\n}\n', 'countBankOperation')
+yes(/_?apiId\?: string \| null/.test(countFn), '★ countBankOperation 接受 apiId')
 const confirmSig = sliceOrFail(GUARD, 'export async function confirmWriteRun(', '): Promise<boolean>', 'confirmWriteRun 签名')
-yes(/apiId\?: number \| null/.test(confirmSig), '★ confirmWriteRun 接受 apiId')
+yes(/apiId\?: string \| null/.test(confirmSig), '★ confirmWriteRun 接受 apiId')
 const confirmBody = sliceOrFail(GUARD, 'export async function confirmWriteRun(', '\n}\n', 'confirmWriteRun 函数体')
 yes(
   /countBankOperation\(projectId, row\.id, requestCtx, apiId\)/.test(confirmBody),
   '★ confirmWriteRun 把 apiId 透传给 COUNT',
 )
 const approveSig = sliceOrFail(GUARD, 'export async function approveOperationRun(', '): Promise<', 'approveOperationRun 签名')
-yes(/apiId\?: number \| null/.test(approveSig), '★ approveOperationRun 接受 apiId（写操作行数预览必须带接口上下文）')
+yes(/apiId\?: string \| null/.test(approveSig), '★ approveOperationRun 接受 apiId（写操作行数预览必须带接口上下文）')
 const approveBody = sliceOrFail(GUARD, 'export async function approveOperationRun(', '\n}\n', 'approveOperationRun 函数体')
 yes(
   /confirmWriteRun\(projectId, row, requestCtx, apiId\)/.test(approveBody),
@@ -164,7 +163,7 @@ yes(
   /loadBankVarNames\(props\.projectId, props\.apiId \?\? null/.test(openWatch),
   '★ 打开弹窗时按 projectId + apiId 预载变量名册',
 )
-const writeRun = sliceOrFail(DIALOG, 'async function onRunAndWrite()', 'async function', 'onRunAndWrite')
+const writeRun = sliceOrFail(DIALOG, 'async function onWriteRule(', 'async function', 'onWriteRule')
 yes(
   /invalidateBankVars\(props\.projectId\)/.test(writeRun),
   '★ 写入变量成功后失效名册缓存（否则新变量不在联想里）',

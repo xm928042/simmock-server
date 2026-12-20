@@ -3,7 +3,7 @@
  *
  * 环境：真实后端（127.0.0.1:18001，MySQL 测试库）+ 真实前端 dev（:15173）。
  * 用 playwright 核心库（chromium headless shell）直驱，无需 @playwright/test。
- * 登录走真实 /api/v1/auth/login，token 注入 localStorage。
+ * 登录走真实 /api/auth/login，token 注入 localStorage。
  * 联通测试不断言上游连通性（无真实 Key），只断言协议/探测文案行存在。
  *
  * 运行（frontend/ 下）：node e2e/ai-protocol-proxy.spec.cjs
@@ -37,19 +37,19 @@ async function api(path, { method = 'GET', token, body } = {}) {
 
 async function main() {
   // ---- 登录拿 token ----
-  const login = await api('/api/v1/auth/login', {
-    method: 'POST', body: { username: 'admin', password: 'admin123' },
+  const login = await api('/api/auth/login', {
+    method: 'POST', body: { username: 'admin', password: 'SimMockDev!2026' },
   })
-  ok('登录 admin/admin123', login.ok && !!login.json.access_token, login.text.slice(0, 120))
+  ok('登录 admin/SimMockDev!2026', login.ok && !!login.json.access_token, login.text.slice(0, 120))
   if (!login.ok) process.exit(1)
   const token = login.json.access_token
 
   // ---- 保证有项目（幂等：409 时按 code 查回） ----
-  const plist = await api('/api/v1/projects', { token })
+  const plist = await api('/api/projects', { token })
   const items = Array.isArray(plist.json) ? plist.json : (plist.json?.items ?? [])
   let project = items.find((p) => p.code === 'e2e-ai') ?? items[0]
   if (!project) {
-    const created = await api('/api/v1/projects', {
+    const created = await api('/api/projects', {
       method: 'POST', token, body: { code: 'e2e-ai', name: 'e2e-ai' },
     })
     ok('创建 E2E 项目', created.ok, created.text.slice(0, 200))
@@ -137,10 +137,10 @@ async function main() {
   let savedId = 0
   try {
     // 幂等清理
-    const list = await api(`/api/v1/projects/${projectId}/ai-bindings`, { token })
+    const list = await api(`/api/projects/${projectId}/ai-bindings`, { token })
     if (list.ok) {
       for (const c of list.json) {
-        if (c.name === 'E2E-Anthropic') await api(`/api/v1/projects/${projectId}/ai-bindings/${c.id}`, { method: 'DELETE', token })
+        if (c.name === 'E2E-Anthropic') await api(`/api/projects/${projectId}/ai-bindings/${c.id}`, { method: 'DELETE', token })
       }
     }
     await gotoProjectAi()
@@ -168,12 +168,12 @@ async function main() {
   } catch (e) {
     ok('场景2 保存 anthropic 配置', false, String(e).slice(0, 300))
   } finally {
-    if (savedId) await api(`/api/v1/projects/${projectId}/ai-bindings/${savedId}`, { method: 'DELETE', token })
+    if (savedId) await api(`/api/projects/${projectId}/ai-bindings/${savedId}`, { method: 'DELETE', token })
   }
 
   // ---- 场景 3：联通失败弹窗含协议行 ----
   try {
-    const created = await api(`/api/v1/projects/${projectId}/ai-bindings`, {
+    const created = await api(`/api/projects/${projectId}/ai-bindings`, {
       method: 'POST', token,
       body: {
         name: 'E2E-BadUrl', base_url: 'https://api.example.com/v1',
@@ -189,7 +189,7 @@ async function main() {
     await popup.first().waitFor({ timeout: 25000 })
     const txt = await popup.first().innerText()
     ok('失败弹窗含协议行', /协议：/.test(txt), txt.slice(0, 200))
-    await api(`/api/v1/projects/${projectId}/ai-bindings/${cfgId}`, { method: 'DELETE', token })
+    await api(`/api/projects/${projectId}/ai-bindings/${cfgId}`, { method: 'DELETE', token })
   } catch (e) {
     ok('场景3 联通失败弹窗', false, String(e).slice(0, 300))
   }
@@ -210,16 +210,16 @@ async function main() {
     await page.getByText('AI 供应商预设').first().waitFor({ timeout: 15000 })
     ok('供应商预设卡片可见', true)
     // 建一个预设（API 直调），再确认表格出现
-    const pv = await api('/api/v1/ai-providers', {
+    const pv = await api('/api/ai-providers', {
       method: 'POST', token,
       body: { name: 'E2E-Prov', base_url: 'https://pv.example/v1', model: 'pv-m' },
     })
     ok('建预设', pv.ok, pv.text.slice(0, 200))
     await page.reload()
     await page.getByText('AI 供应商预设').first().waitFor({ timeout: 15000 })
-    const pvList = await api('/api/v1/ai-providers', { token })
+    const pvList = await api('/api/ai-providers', { token })
     ok('预设表格出现新行', pvList.ok && pvList.json.some((x) => x.name === 'E2E-Prov'))
-    await api(`/api/v1/ai-providers/${pv.json.id}`, { method: 'DELETE', token })
+    await api(`/api/ai-providers/${pv.json.id}`, { method: 'DELETE', token })
   } catch (e) {
     ok('场景5 系统预设', false, String(e).slice(0, 300))
   }

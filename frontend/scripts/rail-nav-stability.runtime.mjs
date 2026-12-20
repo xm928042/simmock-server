@@ -30,9 +30,9 @@ import { chromium } from 'playwright'
 const BASE = process.env.AUDIT_BASE_URL ?? 'http://127.0.0.1:5173'
 const API = process.env.AUDIT_API_URL ?? 'http://127.0.0.1:8000'
 const USER = process.env.AUDIT_USERNAME ?? 'admin'
-const PASS = process.env.AUDIT_PASSWORD ?? 'admin123'
+const PASS = process.env.AUDIT_PASSWORD ?? 'SimMockDev!2026'
 
-const lr = await fetch(`${API}/api/v1/auth/login`, {
+const lr = await fetch(`${API}/api/auth/login`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({ username: USER, password: PASS }),
@@ -42,7 +42,7 @@ const token = (await lr.json()).access_token
 
 let projectId = Number.parseInt(process.env.AUDIT_PROJECT_ID ?? '', 10)
 if (!Number.isFinite(projectId)) {
-  const pr = await fetch(`${API}/api/v1/projects`, { headers: { Authorization: `Bearer ${token}` } })
+  const pr = await fetch(`${API}/api/projects`, { headers: { Authorization: `Bearer ${token}` } })
   if (!pr.ok) throw new Error(`项目列表失败 ${pr.status}`)
   const data = await pr.json()
   projectId = (Array.isArray(data) ? data : data.items ?? [])[0]?.id
@@ -190,7 +190,7 @@ async function runColdScenario() {
   const page = await ctx.newPage()
   const errors = []
   page.on('pageerror', (e) => errors.push(String(e)))
-  await page.route('**/api/v1/projects/*', async (route) => {
+  await page.route('**/api/projects/*', async (route) => {
     if (route.request().method() === 'GET') await new Promise((r) => setTimeout(r, 900))
     await route.continue()
   })

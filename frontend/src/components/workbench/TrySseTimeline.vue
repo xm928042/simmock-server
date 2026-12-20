@@ -33,6 +33,7 @@
             <el-button
               type="primary"
               size="small"
+              :icon="active ? VideoPause : VideoPlay"
               :loading="status === 'connecting'"
               :disabled="!active && !props.mockBaseUrl"
               @click="active ? stopStream() : startStream()"
@@ -41,7 +42,7 @@
             </el-button>
           </span>
         </el-tooltip>
-        <el-button size="small" plain class="sse-clear-btn" @click="clearFrames">
+        <el-button size="small" plain class="sse-clear-btn" :icon="Delete" @click="clearFrames">
           {{ t('protocol.trySseClear') }}
         </el-button>
       </div>
@@ -73,10 +74,10 @@
           >{{ t('protocol.trySseBodyTab') }}</button>
         </div>
         <div class="sse-req-actions">
-          <el-button size="small" link :disabled="active" @click="formatActiveJson">
+          <el-button size="small" link :icon="MagicStick" :disabled="active" @click="formatActiveJson">
             {{ t('common.action.format') }}
           </el-button>
-          <el-button size="small" link @click="reqCollapsed = !reqCollapsed">
+          <el-button size="small" link :icon="reqCollapsed ? ArrowDown : ArrowUpBold" @click="reqCollapsed = !reqCollapsed">
             {{ reqCollapsed ? t('try.expand') : t('try.collapse') }}
           </el-button>
         </div>
@@ -161,6 +162,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
+import { ArrowDown, ArrowUpBold, Delete, MagicStick, VideoPause, VideoPlay } from '@/components/icons'
 import { createSseStreamParser, type ParsedSseFrame } from '@/utils/sseParser'
 
 const props = defineProps<{

@@ -50,7 +50,7 @@
 // 环境变量（都有默认值；**连不上后端就跑不完是故意的** —— 静默跳过的门禁等于
 // 没有门禁）：
 //   CF_GATE_BASE        后端地址，默认 http://localhost:8000
-//   CF_GATE_USER/PASS   默认 admin / admin123
+//   CF_GATE_USER/PASS   默认 admin / SimMockDev!2026
 //   CF_GATE_DB          语料 .db 路径，默认 /tmp/cf6-fixed-point.db
 //   CF_GATE_MYSQL_DS    MySQL 数据源 id；给了就**额外**跑一遍 MySQL 那条链路
 //
@@ -267,7 +267,7 @@ function buildCorpusDb(path: string): void {
 // ============================================================================
 const BASE = process.env.CF_GATE_BASE ?? 'http://localhost:8000'
 const USER = process.env.CF_GATE_USER ?? 'admin'
-const PASS = process.env.CF_GATE_PASS ?? 'admin123'
+const PASS = process.env.CF_GATE_PASS ?? 'SimMockDev!2026'
 const PROJECT_MARK = 'cf-fixed-point-gate'
 
 /**
@@ -314,17 +314,17 @@ async function ensureDatasources(): Promise<number> {
     if (!PID) throw new Error('设了 CF_GATE_SQLITE_DS 就必须同时设 CF_GATE_PROJECT（数据源是项目作用域的）')
   }
   if (!PID) {
-    const projects = await req('/api/v1/projects?page=1&page_size=200')
+    const projects = await req('/api/projects?page=1&page_size=200')
     const found = projects.items.find((p: { description: string | null }) => p.description === PROJECT_MARK)
     const project = found
       ? { id: found.id }
-      : await req('/api/v1/projects', {
+      : await req('/api/projects', {
           method: 'POST',
           body: { name: 'CF-不动点门禁', code: 'cffixedpoint', description: PROJECT_MARK },
         })
     PID = project.id
   }
-  const dss = await req(`/api/v1/projects/${PID}/datasources`)
+  const dss = await req(`/api/projects/${PID}/datasources`)
   const sqlite = dss.find((d: any) => d.db_type === 'sqlite' && d.database_name === DB_PATH)
   const my = dss.find((d: any) => d.db_type === 'mysql' && d.name === 'cf-gate-mysql')
   if (my) MYSQL_DS = my.id as number
@@ -335,7 +335,7 @@ async function ensureDatasources(): Promise<number> {
     }
   }
   if (sqlite) return sqlite.id as number
-  const created = await req(`/api/v1/projects/${PID}/datasources`, {
+  const created = await req(`/api/projects/${PID}/datasources`, {
     method: 'POST',
     // sqlite 允许空账密，但两个字段仍是必填（DataSourceBase 没给默认值）
     body: {
@@ -348,7 +348,7 @@ async function ensureDatasources(): Promise<number> {
 let MYSQL_PROJECT: number | null = null
 
 async function preview(dsId: number, sql: string, captureRules: unknown[], maxRows = 100, project?: number | null): Promise<any> {
-  return req(`/api/v1/projects/${project ?? PID}/bank-operations/preview`, {
+  return req(`/api/projects/${project ?? PID}/bank-operations/preview`, {
     method: 'POST',
     body: {
       op_type: 'db_query', datasource_id: dsId, sql_text: sql,
@@ -372,7 +372,7 @@ console.log(`# 后端 ${BASE}；语料库 ${DB_PATH}`)
 buildCorpusDb(DB_PATH)
 
 try {
-  const l = await req('/api/v1/auth/login', {
+  const l = await req('/api/auth/login', {
     method: 'POST', body: { username: USER, password: PASS },
   })
   TOKEN = l.access_token ?? l.token ?? ''

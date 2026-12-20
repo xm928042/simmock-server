@@ -28,6 +28,7 @@ pub struct ServerConfig {
     pub static_dir: Option<PathBuf>,
     pub storage_dir: PathBuf,
     pub trusted_proxies: Vec<IpCidr>,
+    pub public_llms_txt: bool,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -43,6 +44,7 @@ impl fmt::Debug for ServerConfig {
             .field("static_dir", &self.static_dir)
             .field("storage_dir", &self.storage_dir)
             .field("trusted_proxies_count", &self.trusted_proxies.len())
+            .field("public_llms_txt", &self.public_llms_txt)
             .finish()
     }
 }
@@ -161,6 +163,7 @@ impl ServerConfig {
             static_dir: None,
             storage_dir: PathBuf::from("./.simmock-storage"),
             trusted_proxies: Vec::new(),
+            public_llms_txt: true,
         })
     }
 
@@ -189,6 +192,13 @@ impl ServerConfig {
     #[must_use]
     pub fn with_trusted_proxies(mut self, trusted_proxies: Vec<IpCidr>) -> Self {
         self.trusted_proxies = trusted_proxies;
+        self
+    }
+
+    /// Enables or disables public read-only `/llms.txt` documentation endpoints.
+    #[must_use]
+    pub const fn with_public_llms_txt(mut self, enabled: bool) -> Self {
+        self.public_llms_txt = enabled;
         self
     }
 
@@ -257,6 +267,14 @@ impl ServerConfig {
             Ok(raw) if !raw.trim().is_empty() => parse_trusted_proxies(&raw)?,
             _ => Vec::new(),
         };
+        let public_llms_txt = std::env::var("SIMMOCK_PUBLIC_LLMS_TXT")
+            .ok()
+            .is_none_or(|raw| {
+                !matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            });
 
         Self::new(
             database_url,
@@ -271,6 +289,7 @@ impl ServerConfig {
                 .with_jwt_ttl_from_env(jwt_ttl_from_env)
                 .with_storage_dir(storage_dir)
                 .with_trusted_proxies(trusted_proxies)
+                .with_public_llms_txt(public_llms_txt)
         })
     }
 }

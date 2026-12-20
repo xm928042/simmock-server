@@ -62,7 +62,7 @@ function yes(cond: boolean, label: string, detail = ''): void {
 
 const setLocale = (v: 'zh-CN' | 'en') => { i18n.global.locale.value = v }
 
-/* 语料照抄 `/api/v1/template/faker/locales` 的真实形状。 */
+/* 语料照抄 `/api/template/faker/locales` 的真实形状。 */
 const ZH = {
   code: 'zh_CN', label: '简体中文', label_en: 'Simplified Chinese', native: '中文',
   short: 'zh', deprecated: '', deprecated_en: '',

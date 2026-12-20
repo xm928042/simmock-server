@@ -223,6 +223,7 @@ export const useAssistantStore = defineStore('assistant', () => {
    * 序号即可在同值 open 下也消费 `simmock:ai-ask`。
    */
   const askRequestSeq = ref(0)
+  const pendingManualDraft = ref<string | null>(null)
   const context = ref<AssistantContext | null>(null)
   const conversationId = ref<string | null>(null)
   const messages = ref<ChatItem[]>([])
@@ -462,6 +463,19 @@ export const useAssistantStore = defineStore('assistant', () => {
     // 管理员可能在别处改过 AI 图片总开关：每次打开面板静默刷新一次，
     // 贴图入口按下发的最新配置显隐（首次打开由 bootstrap 内的 ensureConfig 负责）。
     if (hadConfig) void refreshConfig().catch(() => { /* 失败保持旧值，发送时自有报错 */ })
+  }
+
+  /** 带入来自用户手册的预填草稿并打开面板（只预填，不自动发送）。 */
+  async function openAssistantWithDraft(draftText: string, next?: AssistantContext): Promise<void> {
+    const trimmed = (draftText || '').trim()
+    if (trimmed) pendingManualDraft.value = trimmed
+    await openAssistant(next)
+  }
+
+  function consumePendingManualDraft(): string | null {
+    const value = pendingManualDraft.value
+    pendingManualDraft.value = null
+    return value
   }
 
   function closeAssistant(): void {
@@ -1274,6 +1288,7 @@ export const useAssistantStore = defineStore('assistant', () => {
   return {
     open,
     askRequestSeq,
+    pendingManualDraft,
     context,
     conversationId,
     messages,
@@ -1285,6 +1300,8 @@ export const useAssistantStore = defineStore('assistant', () => {
     highlightedPermissions,
     permissionsSaving,
     openAssistant,
+    openAssistantWithDraft,
+    consumePendingManualDraft,
     closeAssistant,
     openAssistantPermissions,
     closeAssistantPermissions,

@@ -933,7 +933,15 @@ pub async fn invoke_provider_completion(
     json_mode: bool,
 ) -> Result<ProviderCompletionOutput, ServerError> {
     let key_opt = decrypt_config_key_opt(&state.config.master_key, cfg, None)?;
-    let secret_slices: Vec<&str> = key_opt.iter().map(|s| s.as_str()).collect();
+    let default_proxy = state.settings_snapshot().ai_default_proxy;
+    let effective_proxy_pw = extract_proxy_password(
+        cfg.proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| default_proxy.as_deref().map(str::trim)),
+    );
+    let secret_slices = collect_provider_secret_slices(key_opt.as_ref(), effective_proxy_pw.as_ref());
     let (turns, budget) = trim_chat_history_to_budget(
         system_prompt,
         history,
@@ -982,7 +990,7 @@ pub async fn invoke_provider_completion(
     let mut req = RunnerHttpRequest::new("POST", target_url);
     req.headers = headers;
     req.body = Some(body_bytes);
-    req.timeout_ms = Some(u64::try_from(cfg.timeout_s.clamp(5, 180)).unwrap_or(180) * 1_000);
+    req.timeout_ms = Some(u64::try_from(cfg.timeout_s.clamp(5, 600)).unwrap_or(600) * 1_000);
     req.max_response_bytes = MAX_AI_PROVIDER_RESPONSE_BYTES;
     req.follow_redirects = false;
 
@@ -1096,6 +1104,32 @@ fn provider_request_headers(api_key: Option<&str>) -> BTreeMap<String, String> {
     headers
 }
 
+fn extract_proxy_password(proxy_url: Option<&str>) -> Option<Zeroizing<String>> {
+    let raw = proxy_url?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    parsed
+        .password()
+        .filter(|pw| !pw.is_empty())
+        .map(|pw| Zeroizing::new(pw.to_string()))
+}
+
+fn collect_provider_secret_slices<'a>(
+    api_key: Option<&'a Zeroizing<String>>,
+    proxy_pw: Option<&'a Zeroizing<String>>,
+) -> Vec<&'a str> {
+    let mut slices = Vec::new();
+    if let Some(k) = api_key {
+        slices.push(k.as_str());
+    }
+    if let Some(p) = proxy_pw {
+        slices.push(p.as_str());
+    }
+    slices
+}
+
 fn build_provider_runner_client(state: &AppState, cfg: &AiConfigRow) -> RunnerHttpClient {
     let effective_proxy = cfg
         .proxy_url
@@ -1170,7 +1204,7 @@ async fn run_provider_stream_attempt(
     let Ok(body_bytes) = serde_json::to_vec(payload) else {
         return SseAttemptOutcome::Fallback;
     };
-    let timeout_ms = Some(u64::try_from(cfg.timeout_s.clamp(5, 180)).unwrap_or(180) * 1_000);
+    let timeout_ms = Some(u64::try_from(cfg.timeout_s.clamp(5, 600)).unwrap_or(600) * 1_000);
     let sse_req = SseClientRequest {
         url: target_url.to_string(),
         body: Some(body_bytes),
@@ -1328,7 +1362,15 @@ pub async fn invoke_provider_stream(
     chunk_tx: Option<mpsc::Sender<ProviderStreamChunk>>,
 ) -> Result<ProviderCompletionOutput, ServerError> {
     let key_opt = decrypt_config_key_opt(&state.config.master_key, cfg, None)?;
-    let secret_slices: Vec<&str> = key_opt.iter().map(|s| s.as_str()).collect();
+    let default_proxy = state.settings_snapshot().ai_default_proxy;
+    let effective_proxy_pw = extract_proxy_password(
+        cfg.proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| default_proxy.as_deref().map(str::trim)),
+    );
+    let secret_slices = collect_provider_secret_slices(key_opt.as_ref(), effective_proxy_pw.as_ref());
     let (turns, budget) = trim_chat_history_to_budget(
         system_prompt,
         history,
@@ -1518,7 +1560,7 @@ async fn execute_provider_json_request(
     let mut req = RunnerHttpRequest::new("POST", target_url.to_string());
     req.headers = provider_request_headers(api_key);
     req.body = Some(body);
-    req.timeout_ms = Some(u64::try_from(cfg.timeout_s.clamp(5, 180)).unwrap_or(180) * 1_000);
+    req.timeout_ms = Some(u64::try_from(cfg.timeout_s.clamp(5, 600)).unwrap_or(600) * 1_000);
     req.max_response_bytes = 4 * 1024 * 1024;
     req.follow_redirects = false;
     let client = build_provider_runner_client(state, cfg);
@@ -1658,7 +1700,15 @@ pub async fn invoke_provider_messages(
     json_mode: bool,
 ) -> Result<ProviderJsonOrToolOutput, ServerError> {
     let key_opt = decrypt_config_key_opt(&state.config.master_key, cfg, None)?;
-    let secret_slices: Vec<&str> = key_opt.iter().map(|s| s.as_str()).collect();
+    let default_proxy = state.settings_snapshot().ai_default_proxy;
+    let effective_proxy_pw = extract_proxy_password(
+        cfg.proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| default_proxy.as_deref().map(str::trim)),
+    );
+    let secret_slices = collect_provider_secret_slices(key_opt.as_ref(), effective_proxy_pw.as_ref());
     let base = cfg.base_url.trim_end_matches('/');
     let target_url = if cfg.api_format == "openai_responses" {
         format!("{base}/responses")
@@ -1788,7 +1838,6 @@ pub async fn probe_ai_provider(
     override_model: Option<&str>,
 ) -> Result<ProviderProbeResult, ServerError> {
     let key_opt = decrypt_config_key_opt(&state.config.master_key, cfg, override_api_key)?;
-    let secret_slices: Vec<&str> = key_opt.iter().map(|s| s.as_str()).collect();
     let effective_proxy = cfg
         .proxy_url
         .as_deref()
@@ -1796,6 +1845,8 @@ pub async fn probe_ai_provider(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| state.settings_snapshot().ai_default_proxy);
+    let proxy_pw_opt = extract_proxy_password(effective_proxy.as_deref());
+    let secret_slices = collect_provider_secret_slices(key_opt.as_ref(), proxy_pw_opt.as_ref());
     let client = RunnerHttpClient::new(Arc::clone(&state.outbound_policy), OutboundCaller::RunnerStep)
         .with_proxy_url(effective_proxy);
     let base = cfg.base_url.trim_end_matches('/');

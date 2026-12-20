@@ -508,4 +508,188 @@ mod tests {
         assert!(search_manual_sections("zzzxxyyy irrelevant", "zh", 3).is_empty());
         assert!(search_manual_sections("   ", "zh", 3).is_empty());
     }
+
+    fn extract_live_template_blocks(markdown: &str) -> Vec<(usize, String, Option<String>, String)> {
+        let mut blocks = Vec::new();
+        let mut in_fence = false;
+        let mut live_kind: Option<String> = None;
+        let mut start_line = 0usize;
+        let mut buf: Vec<&str> = Vec::new();
+        let mut pending_ctx: Option<String> = None;
+        let mut active_ctx: Option<String> = None;
+
+        for (idx, raw_line) in markdown.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = raw_line.trim();
+            if !in_fence {
+                if let Some(rest) = trimmed.strip_prefix("<!-- live-ctx:") {
+                    if let Some(inner) = rest.strip_suffix("-->") {
+                        pending_ctx = Some(inner.trim().to_string());
+                        continue;
+                    }
+                }
+                if let Some(info) = trimmed.strip_prefix("```") {
+                    in_fence = true;
+                    start_line = line_no;
+                    buf.clear();
+                    let info_lower = info.trim().to_ascii_lowercase();
+                    let mut tokens = info_lower.split_whitespace();
+                    let lang = tokens.next().unwrap_or("");
+                    let is_live = tokens.any(|tok| tok == "live-template");
+                    if is_live {
+                        live_kind = Some(if lang == "json" {
+                            "json".to_string()
+                        } else {
+                            "text".to_string()
+                        });
+                        active_ctx = pending_ctx.take();
+                    } else {
+                        live_kind = None;
+                        pending_ctx = None;
+                        active_ctx = None;
+                    }
+                } else if !trimmed.is_empty() {
+                    pending_ctx = None;
+                }
+            } else if trimmed.starts_with("```") {
+                if let Some(kind) = live_kind.take() {
+                    blocks.push((start_line, kind, active_ctx.take(), buf.join("\n")));
+                }
+                in_fence = false;
+                buf.clear();
+            } else {
+                buf.push(raw_line);
+            }
+        }
+        blocks
+    }
+
+    fn string_map_from_value(val: Option<&serde_json::Value>) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        if let Some(serde_json::Value::Object(map)) = val {
+            for (k, v) in map {
+                let s = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                out.insert(k.clone(), s);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn actual_manuals_live_template_blocks_render_cleanly() {
+        use serde_json::Value;
+        use simmock_template::{build_template_context, TemplateEngine, TemplateRequestContext};
+        use std::collections::BTreeMap;
+
+        let zh_text = load_manual_text(MANUAL_ZH_FILE, FALLBACK_ZH);
+        let en_text = load_manual_text(MANUAL_EN_FILE, FALLBACK_EN);
+        let zh_blocks = extract_live_template_blocks(&zh_text);
+        let en_blocks = extract_live_template_blocks(&en_text);
+
+        assert!(
+            zh_blocks.len() >= 5,
+            "zh manual must contain at least 5 live-template blocks, found {}",
+            zh_blocks.len()
+        );
+        assert_eq!(
+            zh_blocks.len(),
+            en_blocks.len(),
+            "zh and en manuals must have equal live-template block counts ({} vs {})",
+            zh_blocks.len(),
+            en_blocks.len()
+        );
+
+        let mut engine = TemplateEngine::new();
+        for (doc_name, blocks) in [("user-manual.md", &zh_blocks), ("user-manual.en.md", &en_blocks)] {
+            for (line_no, kind, ctx_raw, body) in blocks {
+                let ctx_json = ctx_raw.as_deref().map(|raw| {
+                    serde_json::from_str::<Value>(raw).unwrap_or_else(|err| {
+                        panic!("{doc_name}:{line_no} invalid live-ctx JSON `{raw}`: {err}")
+                    })
+                });
+                let protocol = ctx_json
+                    .as_ref()
+                    .and_then(|v| v.get("protocol"))
+                    .and_then(Value::as_str);
+
+                // 1. Always verify against empty preview context (matches editor empty preview).
+                let empty_ctx =
+                    crate::ai::compiler::build_ai_preview_context(BTreeMap::new(), protocol, false);
+                if kind == "json" {
+                    let parsed: Value = serde_json::from_str(body).unwrap_or_else(|err| {
+                        panic!("{doc_name}:{line_no} invalid JSON in live-template: {err}\n{body}")
+                    });
+                    engine.render_json(&parsed, &empty_ctx).unwrap_or_else(|err| {
+                        panic!(
+                            "{doc_name}:{line_no} failed empty-preview render: [{}] {} / {}",
+                            err.code, err.zh, err.en
+                        )
+                    });
+                } else {
+                    engine.render_text(body, &empty_ctx).unwrap_or_else(|err| {
+                        panic!(
+                            "{doc_name}:{line_no} failed empty-preview text render: [{}] {}",
+                            err.code, err.zh
+                        )
+                    });
+                }
+
+                // 2. When `live-ctx` is declared, also verify with that explicit request context.
+                if let Some(ref c) = ctx_json {
+                    let body_val = c.get("body").filter(|v| !v.is_null()).cloned();
+                    let raw_body = body_val.as_ref().map(|v| v.to_string());
+                    let req_ctx = TemplateRequestContext {
+                        method: c
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("POST")
+                            .to_string(),
+                        path: c
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("/")
+                            .to_string(),
+                        headers: string_map_from_value(c.get("headers")),
+                        query: string_map_from_value(c.get("query")),
+                        path_params: string_map_from_value(c.get("path_params")),
+                        body_json: body_val,
+                        raw_body,
+                        ..Default::default()
+                    };
+                    let mut rendered_ctx = build_template_context(&req_ctx);
+                    if protocol.is_some_and(|p| p.eq_ignore_ascii_case("graphql")) {
+                        if let Value::Object(ref mut map) = rendered_ctx {
+                            map.insert(
+                                "graphql".to_string(),
+                                serde_json::json!({
+                                    "operationName": "",
+                                    "query": "",
+                                    "variables": c.get("body").and_then(|b| b.get("variables")).cloned().unwrap_or_else(|| serde_json::json!({}))
+                                }),
+                            );
+                        }
+                    }
+                    if kind == "json" {
+                        let parsed: Value = serde_json::from_str(body).expect("valid json");
+                        engine.render_json(&parsed, &rendered_ctx).unwrap_or_else(|err| {
+                            panic!(
+                                "{doc_name}:{line_no} failed live-ctx render: [{}] {}",
+                                err.code, err.zh
+                            )
+                        });
+                    } else {
+                        engine.render_text(body, &rendered_ctx).unwrap_or_else(|err| {
+                            panic!(
+                                "{doc_name}:{line_no} failed live-ctx text render: [{}] {}",
+                                err.code, err.zh
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
 }

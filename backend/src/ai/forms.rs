@@ -1984,28 +1984,30 @@ pub async fn compute_step_impact(
             let Some(api) = api else {
                 return Some(unavailable);
             };
-            let counts: Option<(i64, i64, i64)> = sqlx::query_as(
-                r#"
-                SELECT
-                    (SELECT COUNT(*) FROM simmock_api_examples WHERE api_id = $1),
-                    (SELECT COUNT(*) FROM simmock_example_versions v
-                      JOIN simmock_api_examples e ON e.id = v.example_id
-                      WHERE e.api_id = $1),
-                    (SELECT COUNT(*) FROM simmock_bank_variables
-                      WHERE project_id = $2 AND api_id = $1)
-                "#,
-            )
-            .bind(api_id)
-            .bind(pid)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
             let mut summary = serde_json::Map::new();
-            if let Some((examples, versions, variables)) = counts {
-                summary.insert("example_count".to_string(), json!(examples));
-                summary.insert("example_version_count".to_string(), json!(versions));
-                summary.insert("variable_count".to_string(), json!(variables));
+            if step.tool_name == "delete_api" {
+                let counts: Option<(i64, i64, i64)> = sqlx::query_as(
+                    r#"
+                    SELECT
+                        (SELECT COUNT(*) FROM simmock_api_examples WHERE api_id = $1),
+                        (SELECT COUNT(*) FROM simmock_example_versions v
+                          JOIN simmock_api_examples e ON e.id = v.example_id
+                          WHERE e.api_id = $1),
+                        (SELECT COUNT(*) FROM simmock_bank_variables
+                          WHERE project_id = $2 AND api_id = $1)
+                    "#,
+                )
+                .bind(api_id)
+                .bind(pid)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten();
+                if let Some((examples, versions, variables)) = counts {
+                    summary.insert("example_count".to_string(), json!(examples));
+                    summary.insert("example_version_count".to_string(), json!(versions));
+                    summary.insert("variable_count".to_string(), json!(variables));
+                }
             }
             let refs = collect_references(
                 pool,
@@ -2147,12 +2149,15 @@ pub async fn compute_step_impact(
                 if !matches!(scope.as_str(), "global" | "api") {
                     return None;
                 }
-                let api_id = input
+                let api_id = match input
                     .get("api_id")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .and_then(|s| Uuid::parse_str(s).ok());
+                {
+                    None => None,
+                    Some(raw) => Some(Uuid::parse_str(raw).ok()?),
+                };
                 sqlx::query_as(
                     "SELECT id, key, name FROM simmock_bank_variables
                      WHERE project_id = $1 AND name = $2 AND scope = $3

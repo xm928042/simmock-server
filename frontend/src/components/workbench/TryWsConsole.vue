@@ -31,6 +31,7 @@
             <el-button
               type="primary"
               size="small"
+              :icon="active ? CircleClose : Connection"
               :disabled="!active && !props.mockBaseUrl"
               @click="active ? disconnect() : connect()"
             >
@@ -86,12 +87,13 @@
         type="primary"
         size="small"
         class="ws-send-btn"
+        :icon="Promotion"
         :disabled="!isConnected"
         @click="sendMessage"
       >
         {{ t('protocol.tryWsSend') }}
       </el-button>
-      <el-button size="small" plain class="ws-clear-btn" @click="clearMessages">
+      <el-button size="small" plain class="ws-clear-btn" :icon="Delete" @click="clearMessages">
         {{ t('protocol.tryWsClear') }}
       </el-button>
     </div>
@@ -125,6 +127,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
+import { CircleClose, Connection, Delete, Promotion } from '@/components/icons'
 
 const props = defineProps<{
   visible: boolean

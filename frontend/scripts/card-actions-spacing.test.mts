@@ -723,6 +723,28 @@ console.log('\n== 4) 响应模板 meta 行 + 接口头部（2026-11-08 方案 A�
     '★模板顺序：标题行 → 地址行 → 描述行')
 }
 
+/* 2026-12-17 用户实测：数据银行操作弹窗 SQL 卡的工具栏图标间距 10/10/10/26/18px。
+   成因：link 图标按钮 padding 2px（19×19），▶ 试运行是 small 默认 padding（35×24），
+   `.cc-sep` 是空 span 只占 margin。统一成 24×24 并让分隔线可见。 */
+console.log('\n== BankOpDialog 操作卡工具栏：图标按钮 24×24、分隔线可见 ==')
+{
+  const dlgCss = styleText('src/components/workbench/BankOpDialog.vue')
+  for (const sel of [
+    '.op-code-card :deep(.code-card__actions .cc-btn.el-button)',
+    '.op-code-card :deep(.code-card__actions .cc-run.el-button)',
+  ]) {
+    yes(px(effectiveDecl(dlgCss, sel, 'width')) === 24
+      && px(effectiveDecl(dlgCss, sel, 'height')) === 24
+      && px(effectiveDecl(dlgCss, sel, 'padding')) === 0,
+      `★纯图标按钮统一 24×24、padding 0（${sel}）`)
+  }
+  const sepSel = '.op-code-card :deep(.code-card__actions .cc-sep)'
+  yes(px(effectiveDecl(dlgCss, sepSel, 'width')) === 1
+    && px(effectiveDecl(dlgCss, sepSel, 'height')) === 14
+    && px(effectiveDecl(dlgCss, sepSel, 'margin')) === 0,
+    '★工具栏分隔线渲染成 1×14 竖线、不额外加 margin')
+}
+
 console.log(`\n${pass + fails} 条断言：${pass} 通过 / ${fails} 失败`)
 if (fails > 0) { console.log('有断言失败'); process.exit(1) }
 console.log('全部通过')

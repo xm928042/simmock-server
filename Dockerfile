@@ -10,11 +10,12 @@ RUN npm run build
 
 # ---------- 阶段 2：Rust 后端构建 ----------
 FROM rust:1-bookworm AS backend-builder
-WORKDIR /build
+WORKDIR /build/backend
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates git pkg-config && \
     rm -rf /var/lib/apt/lists/*
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
+COPY docs/ai-guide /build/docs/ai-guide
 COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/migrations ./migrations
 COPY backend/src ./src
@@ -29,9 +30,10 @@ RUN apt-get update && \
     groupadd --gid 10001 simmock && \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin simmock
 
-COPY --from=backend-builder /build/target/release/simmock-server /usr/local/bin/simmock-server
+COPY --from=backend-builder /build/backend/target/release/simmock-server /usr/local/bin/simmock-server
 COPY --from=frontend-builder /fe/dist /app/static
 COPY docs/user-manual.md docs/user-manual.en.md /app/docs/
+COPY docs/ai-guide /app/docs/ai-guide
 
 RUN chown -R simmock:simmock /app
 

@@ -1,10 +1,6 @@
 # User manual
 
-> Status badges: `[Implemented]` the feature is usable; `[Partial]` the core works, details are pending; `[Planned]` not built yet.
-
 > This manual tracks each release; the actual pages are the source of truth for behavior.
-
-> Icon convention: every <kbd>?</kbd> icon in this document opens the manual in the UI and jumps to the section for the current feature.
 
 ---
 
@@ -28,10 +24,11 @@ Get your first mock API running in three minutes:
 1. Create a project: open the project list → Create project, set the code to `demo`.
 2. Open the workbench: click "Workbench" for that project.
 3. Create an API: click "New API", fill in the path (e.g. `hello`; the leading `/` is optional) and API name, then click "Create".
-4. Write a template: enter the following in the editor on the right and click save:
+4. Write a template: enter the following in the editor on the right and click save (or click "Run preview" beside the block below):
 
-   ```json
-   { "hello": "${request.query.who || 'world'}" }
+   <!-- live-ctx: {"query":{"who":"alice"}} -->
+   ```json live-template
+   { "hello": "${default(request.query.who, 'world')}" }
    ```
 
 5. Send a request to verify:
@@ -41,6 +38,121 @@ Get your first mock API running in three minutes:
    ```
 
    A response of `{"hello":"alice"}` means success.
+
+### 2.1 Common scenarios (recipes)
+
+Here are 8 common setups. Click "Run preview" on any template block, or click "**Send to AI assistant**" to fill the prompt into the input without sending:
+
+**1. Paginated list with localized fake data**
+
+Use `repeat()` to generate list items, then click "Run preview" or "Run again":
+
+<!-- live-ctx: {"body":{"page":1,"pageSize":3}} -->
+```json live-template
+{
+  "$set": {
+    "req_body": "${default(request.body, {})}"
+  },
+  "code": 0,
+  "data": {
+    "page": "${req_body.get('page', 1)}",
+    "total": 28,
+    "items": [
+      "${repeat(3)}",
+      {
+        "id": "${loop.index1}",
+        "name": "${faker.name()}",
+        "mobile": "${faker.phone()}",
+        "city": "${faker.city()}"
+      }
+    ]
+  }
+}
+```
+
+```text ai-prompt
+Create a POST API `/orders/list` in the current project that reads `page` and `pageSize` from the request body, uses `repeat()` and `faker.name()` / `faker.phone()` to return localized order rows, and stays valid under empty preview.
+```
+
+**2. Conditional response by request status**
+
+Switch response branches by request `status` (empty requests fall back to `PICKED`):
+
+<!-- live-ctx: {"body":{"status":"CANCELLED"}} -->
+```json live-template
+{
+  "$set": {
+    "status": "${default(request.body, {}).get('status', 'PICKED')}"
+  },
+  "status": "${status}",
+  "result": {
+    "$if": "status == 'CANCELLED'",
+    "$then": { "allowRetry": false, "reason": "Order cancelled" },
+    "$else": { "allowRetry": true, "reason": "Processing" }
+  }
+}
+```
+
+```text ai-prompt
+Create a POST API `/orders/status` in the current project with two response examples: return a cancellation branch when `status` is `CANCELLED`, otherwise return the default processing response.
+```
+
+**3. Slow response and error status simulation**
+
+To test client retries or 5xx fallbacks, configure delayed or error responses:
+
+<!-- live-ctx: {"query":{"code":"503"}} -->
+```json live-template
+{
+  "error": "service_temporarily_unavailable",
+  "traceId": "${uuid()}",
+  "requestedCode": "${default(request.query.code, '503')}"
+}
+```
+
+```text ai-prompt
+Add an error example to `/payments/pay` in the current project: when header `X-Sim-Error` is `timeout`, delay 2500ms and return HTTP 504 with a JSON body containing `traceId` and retry guidance.
+```
+
+**4. Cross-API linked business records**
+
+Share the same document ID format across two APIs such as requisition and detail lookups:
+
+```text ai-prompt
+Create two POST APIs in the current project: `/wms/requisition/query` and `/wms/physical/query`, each with two correlated examples (`RK20260001` and `RK20260002`) using empty-preview safe `request.body` fallbacks.
+```
+
+**5. Upstream fallback and auto-recording**
+
+Mock only the new APIs while forwarding unmatched requests to the real backend and saving examples:
+
+```text ai-prompt
+Guide me through enabling upstream fallback on the current project and explain how to record unmatched real responses safely.
+```
+
+**6. Data Bank SQL pre-step lookup**
+
+Query a read-only database before rendering the mock response (if no data source is set up yet, the assistant pauses at a checkpoint):
+
+```text ai-prompt
+Configure a Data Bank pre-step for the current API that queries the latest order number and status from a read-only data source, stores variables, and references them with `default()` fallbacks in the response template.
+```
+
+**7. SSE event stream output**
+
+Simulate streaming output or task progress with custom event names and per-frame delays:
+
+```text ai-prompt
+Create an SSE streaming API `/chat/stream` in the current project with 3 frames (`thinking`, `delta`, and `[DONE]`) using `delay_ms` between 100 and 300ms.
+```
+
+**8. WebSocket bidirectional rules and gRPC contract**
+
+Set up WebSocket welcome/ping-pong/heartbeat rules and gRPC APIs (upload `.proto` at a checkpoint if needed):
+
+```text ai-prompt
+Create a WebSocket API `/ws/notify` (welcome on connect, echo `pong` on `ping`, 5s heartbeat push) and a gRPC unary API `/InventoryService/Deduct` in the current project.
+```
 
 ## 3. Workbench (workbench)
 
@@ -125,10 +237,8 @@ The response template editor is a dark rounded code card that holds everything i
 
 - **Card header, left**: the response **format dropdown** (JSON / XML / HTML / Text / Asset; switching among the first four
   dispatches Content-Type automatically per §6.1, while "Asset" dispatches nothing. Usage see §7.13).
-  This used to be five format pills; now that it is a dropdown it no longer fills a whole row.
 - **Card header, right icons** (hover for a tooltip, left to right):
-  **Snippet / Function library / Version history** — these 3 used to sit on a **separate row above the card**
-  and are now merged into the card header; usage see §4.2, §7.11, chapter 8. AI generation is entered from the global assistant at the bottom right.
+  **Snippet / Function library / Version history** (usage see §4.2, §7.11, chapter 8); AI generation is entered from the global assistant at the bottom right.
   Next come the editor actions (of which Format and Delete template appear only when you have write access):
   1. **Format**: JSON templates are indented with 2 spaces (when `${...}` makes the JSON invalid it only trims and does not error);
      XML / HTML reuse formatXml to indent by level (leaf nodes collapsed onto one line), Text only trims leading and trailing whitespace.
@@ -137,8 +247,7 @@ The response template editor is a dark rounded code card that holds everything i
   3. **Zoom**: opens a 90%-wide dialog for editing (see "Zoom editing" below).
   4. **Word wrap ⏎**: toggles editor word wrap, off by default. When off, overlong lines scroll horizontally.
      The state is remembered per project and survives reloads. Both the in-card editor and the zoom-dialog editor follow it.
-  5. ~~Try It~~ → **moved to the right side of the tab row** (see the note below).
-  6. **Delete template**: after a second confirmation it clears the template content; you must click save for it to take effect, and it can still be recovered from version history (see §4.2).
+  5. **Delete template**: after a second confirmation it clears the template content; you must click save for it to take effect, and it can still be recovered from version history (see §4.2).
 
 > The response tab merges "Response headers / Response body" into **one dark card**: the tabs sit in the card header, and the format dropdown and
 > live preview appear only under "Response body"; under "Response headers" only the two sample-level icons **Version history / Try It** remain,
@@ -146,8 +255,6 @@ The response template editor is a dark rounded code card that holds everything i
 >
 > **The "Try It" button sits on the right side of the tab row** (the far right of the match conditions / response / pre-steps / post-steps row),
 > and is clickable under all four tabs — while filling in match conditions you can still fire a real request to verify them (see §9.1).
-
-> It used to be an icon in the response card header, visible only under the "Response" tab, so it was unreachable while editing conditions.
 
 ### 4.4.1 How "all must match / any may match" actually works (match-all-vs-any)
 
@@ -184,8 +291,6 @@ The dialog is subject to the same 5s render budget and 1MB output limit. Press `
 **Zoom preview**: the right end of the preview bar's title row has a "Zoom" icon (⤢); click it to spread the preview into an 88vw × 84vh overlay
 whose content comes from the same source as the in-card preview and updates live as you edit; click the same icon again to collapse it.
 The overlay has **three** ways to close, any one of them works: the `×` at the top right, clicking the gray mask outside the overlay, or pressing `ESC`.
-(Fixed 2026-10-22: previously the top-right `×` icon failed to load and the overlay looked like it "had no close button",
-leaving clicking the mask as the only way out; now `×` displays correctly and `ESC` has been added.)
 
 **Errors show directly in the preview bar**: when template rendering fails, the preview bar shows the error in red, including the line position. No separate panel.
 For a pure JSON syntax error, after the auto-sniff text fallback the bar does not turn red — only the editor squiggle shows.
@@ -205,7 +310,7 @@ The project setting "upstream fallback" can forward requests that hit no mock to
 - "Record as template" in the log detail manually records the response of any log entry that has an `api_id` as a default template; clicking repeatedly does not create duplicates. If the log detail shows a masked copy (for example, a secret displayed as `***`), recording asks for a second confirmation before publishing the unmasked original; callers of a public project can then read that template directly.
 
 ```bash
-# project config example (PUT /api/v1/projects/1)
+# project config example (PUT /api/projects/1)
 {"fallback_upstream":{"enabled":true,"base_url":"https://api.example.com","timeout_s":10,
  "headers":{}},"record_misses":true}
 ```
@@ -214,14 +319,14 @@ The project setting "upstream fallback" can forward requests that hit no mock to
 
 - After each successful unified AI-assistant generation, the platform normalizes the upstream `usage` into prompt/completion/total tokens and records it in `simmock_ai_usage`; a failure on this side channel does not affect generation.
 - Cost is still computed from the prices stored on a config; the personal AI settings no longer show price fields. When no price is stored, that call's cost is summed as 0 — no error, no notice.
-- `GET /api/v1/projects/{id}/ai/usage?days=30` returns call count, tokens, cost and a per-model breakdown. The UI has no usage dashboard yet; call this endpoint when you need the numbers.
-- Template and SQL generation both go through `POST /api/v1/projects/{id}/ai/assistant/stream`: the SSE stream first sends `open`, then `delta` chunks, and finally `done` (with the full result). **Note**: the upstream protocol still returns the whole payload at once, not token-level streaming; it fixes the blank screen during long generations, not first-token latency.
+- `GET /api/projects/{id}/ai/usage?days=30` returns call count, tokens, cost and a per-model breakdown. The UI has no usage dashboard yet; call this endpoint when you need the numbers.
+- Template and SQL generation both go through `POST /api/projects/{id}/ai/assistant/stream`: the SSE stream first sends `open`, then `delta` chunks, and finally `done` (with the full result). **Note**: the upstream protocol still returns the whole payload at once, not token-level streaming; it fixes the blank screen during long generations, not first-token latency.
 
 ### 4.7 Collaboration: comments, version diff, optimistic locking (collaboration)
 
-- **Comments**: `GET/POST /api/v1/projects/{id}/comments?api_id=&example_id=`; comments can hang off an API or a template; posting requires project membership (viewers and public-project guests cannot write), and deletes by non-members uniformly return 404 to prevent enumeration by id; `DELETE /api/v1/comments/{id}` may only be done by the author, the project owner or a platform admin. Body 1–4000 characters, the list returns at most the latest 200. The "Comments" button at the top right of the template editor opens a drawer for posting and deleting.
-- **Version diff**: `GET /api/v1/examples/{id}/versions/{base}/diff/{target}` returns `changes[]` (field/base/target) listing only the fields that differ; each row in the version history dialog has a "Compare" button that shows the left/right field differences.
-- **Optimistic locking**: `PUT /api/v1/examples/{id}` supports `If-Match: "<version>"` (also accepts `W/"..."`). The version number is the `latest_version_no` counter on the example row (the single source of truth since 0072; normally equal to the latest `ExampleVersion.version_no`); a mismatch returns 409 and reports the current version. Successful responses carry `ETag: "<new version>"`. Without `If-Match` the old behavior (last-write-wins) is preserved for existing callers.
+- **Comments**: `GET/POST /api/projects/{id}/comments?api_id=&example_id=`; comments can hang off an API or a template; posting requires project membership (viewers and public-project guests cannot write), and deletes by non-members uniformly return 404 to prevent enumeration by id; `DELETE /api/comments/{id}` may only be done by the author, the project owner or a platform admin. Body 1–4000 characters, the list returns at most the latest 200. The "Comments" button at the top right of the template editor opens a drawer for posting and deleting.
+- **Version diff**: `GET /api/examples/{id}/versions/{base}/diff/{target}` returns `changes[]` (field/base/target) listing only the fields that differ; each row in the version history dialog has a "Compare" button that shows the left/right field differences.
+- **Optimistic locking**: `PUT /api/examples/{id}` supports `If-Match: "<version>"` (also accepts `W/"..."`). The version number is the `latest_version_no` counter on the example row (the single source of truth since 0072; normally equal to the latest `ExampleVersion.version_no`); a mismatch returns 409 and reports the current version. Successful responses carry `ETag: "<new version>"`. Without `If-Match` the old behavior (last-write-wins) is preserved for existing callers.
 
 For creating, matching and debugging multi-protocol APIs (GraphQL / SSE / WebSocket / gRPC), see Chapter 24 (multi-protocol).
 
@@ -729,10 +834,7 @@ Key points:
 - `request.body` is `null` when the request body is empty, and a raw string for non-JSON payloads. Taking a subfield of `null` or a string reports "variable undefined". Use `default()` as a fallback for missing fields.
 - **Missing-field tolerance**: `${default(request.body.num, 3)}` returns 3 when num is missing
   (`default()` works for "object exists but the field is missing")
-- ✅ **Field names that collide with dict methods (`items` / `keys` / `values` / `get` …)**: both the dot and index forms **read the field value**
-  (the field wins, since 2026-10-16): `request.body.items` and `request.body['items']` are equivalent.
-  Only keys containing `-`, spaces or other special characters **must** use indexing.
-  (This line used to say "the dotted form returns the method object… use brackets" — that described the pre-fix behavior and is outdated.)
+- ✅ **Field names that collide with dict methods (`items` / `keys` / `values` / `get` …)**: both the dot and index forms **read the field value** (`request.body.items` and `request.body['items']` are equivalent). Only keys containing `-`, spaces or other special characters **must** use indexing.
 - ⚠️ **The boundary of `default()`: it covers "field missing", not "the namespace does not exist at all".**
   The engine only guarantees that the `vars.interface` / `vars.global` namespaces exist; a custom namespace
   may be entirely absent. Then `${default(vars.my_ns.k, 'N/A')}` **still throws**
@@ -743,9 +845,6 @@ Key points:
   pre-/post-steps plus values persisted by this API last time, this request's values win; another API cannot see them);
   `vars.global` is **project level** (persisted in the data bank, shared across APIs). The two do not affect each other,
   and are not an old/new relationship.
-- ⚠️ **Old namespaces are hard-cut with no aliases**: the old project-level name (removed 2026-10-13) and the old interface-level name
-  (renamed 2026-10-14) report "variable undefined" when written into a template, and **the error text tells you what to change it to**
-  — just follow the hint. `default()` cannot cover a missing namespace, so you cannot bypass this with a fallback.
 - When a string contains **only a single** `${...}` the original type is kept (e.g. boolean/number); mixed concatenation always converts to string
 
 ### 7.3 Local variables `$set` (set-vars)
@@ -842,24 +941,25 @@ checking one header then another, tier then channel and similar combinations all
 
 ### 7.2b Fields that may be missing must be covered by default() (default-fallback)
 
-Fields that **may not be sent** in a request (query parameters, optional body fields, optional headers) report
-"variable undefined" when referenced directly in an expression — they do **not** fall into `$else` automatically, nor become an empty string.
+Fields that **may not be sent** in a request (query parameters, optional body fields, optional headers) report "variable undefined" when referenced directly in an expression — they do **not** fall into `$else` automatically, nor become an empty string. In live preview or empty requests `request.body` is `null`, so body fields must use `default(request.body, {}).get('field', 'fallback')`:
 
-```json
-{"keyword": "${default(request.query.keyword, 'all')}",
- "sorted_by": "${default(request.query.sort, '') == 'price' and 'price' or ''}"}
+<!-- live-ctx: {"query":{"keyword":"books","sort":"price"},"body":{"remark":"rush"}} -->
+```json live-template
+{
+  "keyword": "${default(request.query.keyword, 'all')}",
+  "sorted_by": "${'price' if default(request.query.sort, '') == 'price' else ''}",
+  "remark": "${default(request.body, {}).get('remark', 'none')}"
+}
 ```
 
 **Key points**:
 
-- Whenever the requirement says "default X when absent", "optional" or "when missing", every reference must be wrapped in `default()`
-- ⚠️ **Check two things before wrapping `default()`**: ① is the field/function name spelled correctly;
-  ② is the namespace written correctly (`vars.global` and `vars.interface` are two different levels).
-  With a typo or the wrong level, `default()` only hides the problem, it does not fix it
+- `default(val, fallback)` requires 2 arguments; wrap every optional field reference in `default(...)`;
+- ⚠️ **Check two things before wrapping `default()`**: ① is the field/function name spelled correctly; ② is the namespace written correctly (`vars.global` and `vars.interface` are two different levels). With a typo or the wrong level, `default()` only hides the problem, it does not fix it.
 
-### 7.1b Expressions are Python syntax (python-expressions)
+### 7.1b Expression operators quick reference (python-expressions)
 
-Inside `${...}` and in `$if` condition values you write **Python expressions**, not JavaScript:
+Inside `${...}` and in `$if` condition values, SimMock uses **native sandbox expressions** (JavaScript syntax such as `&&`, `||`, `? :` is not supported):
 
 | Intent | Do not write | Write |
 |---|---|---|
@@ -870,52 +970,51 @@ Inside `${...}` and in `$if` condition values you write **Python expressions**, 
 
 **Key points**:
 
-- Writing `&&` reports `unexpected char '&'`; writing `? :` reports `unexpected char '?'`
-- For complex branching prefer the `$if` / `$switch` directives instead of stuffing long conditions into expressions
-- Comparison uses `==` `!=` `>` `<` `>=` `<=`; containment uses `in`; emptiness checks use `== None` or `default()`
+- Writing `&&` raises a syntax error; for complex branching prefer `$if` / `$switch` directives instead of stuffing long conditions into one line;
+- Comparison uses `==` `!=` `>` `<` `>=` `<=`; containment uses `in`; emptiness checks use `== None` or `default(val, fallback)`.
 
 ### 7.5 `$repeat` (repeat)
 
-`$repeat` can only appear as **the first element of an array**, format: `["${repeat(count or array)}", template element, ...]`.
+`$repeat` can only appear as **the first element of an array**, format: `["${repeat(count or array)}", template_element]`.
 
-**Fixed count**:
+**Fixed count** (built-in loop variables are `loop.index0` / `loop.index1` / `loop.first` / `loop.last` / `loop.length`):
 
-```json
-{"items": ["${repeat(3)}", {"id": "${index}"}]}
+```json live-template
+{
+  "items": [
+    "${repeat(3)}",
+    {
+      "seq": "${loop.index1}",
+      "idx": "${loop.index0}",
+      "isFirst": "${loop.first}"
+    }
+  ]
+}
 ```
 
-**Output**:
+**Iterating a request body array** (`as` names the element variable; always guard `request.body` with `default(request.body, {})`):
 
-```json
-{"items":[{"id":0},{"id":1},{"id":2}]}
+<!-- live-ctx: {"body":{"skus":[{"name":"A"},{"name":"B"}]}} -->
+```json live-template
+{
+  "items": [
+    "${repeat(default(request.body, {}).get('skus', []), as='s')}",
+    {
+      "name": "${s.name}",
+      "seq": "${loop.index1}"
+    }
+  ]
+}
 ```
 
-**Expression count**:
+<details>
+<summary>Advanced: repeat() loop variables, numeric strings, and errors</summary>
 
-```json
-{"items": ["${repeat(random_int(1, 3))}", {"id": "${index}"}]}
-```
+- **Loop metadata**: `loop.index0` starts at 0, `loop.index1` starts at 1, `loop.first` / `loop.last` are booleans, and `loop.length` is total count; pass `index='i'` to bind a custom variable name.
+- **Numeric strings**: `repeat("5")` equals `repeat(5)`.
+- **Limits & common mistakes**: expansion is guarded by the engine's max loop budget; writing `{"$repeat": 3}` as an object is rejected (`repeat_misplaced`).
 
-**Iterating an array** (`as` gives the element a variable name) — the request body is `{"skus": [{"name": "A"}, {"name": "B"}]}`:
-
-```json
-{"items": ["${repeat(request.body.skus, as='s')}", {"name": "${s.name}", "seq": "${index1}"}]}
-```
-
-**Output**:
-
-```json
-{"items":[{"name":"A","seq":1},{"name":"B","seq":2}]}
-```
-
-**Variables available inside the loop**: `index` starts at 0, `index1` starts at 1; also `total`, `first` (whether this is the first) and `last` (whether this is the last).
-
-**Numeric strings**: `repeat("5")` equals `repeat(5)`. Request body numbers are often transported as strings and are converted automatically.
-
-**Limit**: a single `$repeat` expands to at most 10000 elements; beyond that it reports `repeat_limit_exceeded`.
-
-**Note**: `{"$repeat": 3, "template": {...}}` — this **object form is wrong**; the validator reports `repeat_misplaced`.
-repeat is always written as the first array element followed by one or more template elements. Multiple elements expand in order.
+</details>
 
 ### 7.6 `$switch` (switch)
 
@@ -1010,13 +1109,11 @@ sub-tabs, "Global variables" and "Interface variables". Datasources live in "Pro
   capture rules in pre-/post-steps write into it (unchecked "Global" means interface level, see "Pre-/post-steps" in this section).
   Another API cannot see them
 - Switching environments only changes variable values; you do not need to edit every template
-- ⚠️ **Old namespaces are hard-cut with no aliases**: the old project-level name (removed 2026-10-13) and the old interface-level name
-  (renamed 2026-10-14) report "variable undefined" when written into a template, and **the error text tells you what to change it to**
 - **Single value limit 65535 bytes** (the value is measured in UTF-8 bytes, not characters):
   beyond that the save is rejected, with the message "the value of variable "X" is too long: N characters, M bytes,
   exceeding the 65535-byte single-value limit". One CJK character takes 3 bytes and one emoji takes 4 bytes,
   so a bit over twenty thousand CJK characters already exceeds it — you cannot estimate it by character count
-- For large blobs (image base64 and the like) prefer a datasource or a file-based approach,
+- For large blobs (image base64 and the like) prefer a Data Source or a file-based approach,
   and keep only a short string that references it in the variable value
 
 **Global variables page**: the "Global variables" entry in the sidebar, below "Workbench" and above "Call logs",
@@ -1029,20 +1126,18 @@ Right below it, "Asset library" is the media entry point, storing images/files f
 - Values are masked by default; click "View" to fetch the plaintext (requires project membership, otherwise a toast), then "Hide" to mask it again
 - Create/edit: variable name (required) + value + note; deletion asks for confirmation
 - Public-project guests are read-only: the create/edit/delete buttons are hidden, they can look but not change
-- **Search by variable name** (2026-10-10): type a name in the filter row above the table (fuzzy match — a name that contains
+- **Search by variable name**: type a name in the filter row above the table (fuzzy match — a name that contains
   this text counts), then click "Query" or press Enter in the box directly; **changing the text does not query automatically**,
   and clicking ✕ does not query automatically either — the query takes effect when you click "Query" after setting the conditions, and the list on screen always corresponds to
   the set of conditions you can see. "Reset" = clear the keyword + go back to page 1 + refetch
 - **Pagination**: there is a pager below the table, **20 rows per page**, and the total is counted over the filtered result.
   Both search and pagination run **server-side** (not just filtering the page you can see), so paging does not lose items
   and the total does not lie to you
-- **There is no "Refresh" button in the page header anymore** (2026-10-10): query/reset already cover "fetch again",
-  and the old refresh fetched the **unfiltered** full set — click it after filtering and the filter looks broken
 - **Plaintext survives paging**: a variable you revealed on page 1 is still plaintext when you go to page 2 and come back,
   with no extra click (and no extra load). Only three things take it back: edit-and-save, delete,
   and switching to another project (variable ids collide across projects)
 
-**Datasources** (moved to "Project settings → Datasource")
+**Data sources** (under "Project settings → Data sources")
 
 - Register database connections (MySQL / PostgreSQL / SQLite / Redis, read-only; passwords are stored encrypted and never shown again)
 - The "Test connection" button verifies connectivity
@@ -1058,13 +1153,11 @@ Right below it, "Asset library" is the media entry point, storing images/files f
   Quotes or comments in the SQL must be closed in pairs; an unclosed one returns 400 directly (and tells you the line and column) —
   a half-written statement will not slip through "treated as a string" and run
 - **API request**: sends one HTTP request, supporting GET / POST etc. It reuses the mock engine's SSRF protection (internal addresses are blocked).
-- **Add variable**: the "Variable table" block in the operation edit dialog. **It is what older docs called "capture rules"**,
-  the same data with the same semantics, just renamed in the UI — the capture rules you find in old docs
-  are exactly the rows you add with "+ Add variable" in the dialog
+- **Variable table (capture rules)**: click "+ Add variable" in the operation edit dialog to extract values from query or request results into variables:
   - A row is "variable name + path + optional regex", e.g. `{"var": "token", "path": "$.data.token"}`;
     when several values match, the variable is an array
   - "Regex" is for **extracting a fragment** from the value picked by the path (`"Bearer eyJ..."` → just the JWT itself);
-    leave it empty to fall back to pure JSONPath, identical to before
+    leave it empty to fall back to pure JSONPath
   - **The path may be left empty**: empty means "regex only" — no JSONPath, the regex runs over the whole body;
     see "Regex only" in 7.10 for how to cut out a substring
   - But **at least one of path and regex must be filled**: both empty (or whitespace only) is rejected by the backend,
@@ -1074,11 +1167,7 @@ Right below it, "Asset library" is the media entry point, storing images/files f
     even with "allow writes" checked. Edit safely, then click again
   - How to click a value to fill it in, how to drag-select a fragment, how to confirm a variable — see 7.10
 - "Test run": executes once for real immediately, so you see the result and the captured variable values (see 7.10 for how results are shown)
-- **Above the variable table is a static line of explanation** (since 2026-10-14): "unchecked = write the current API's interface-level variables
-  (persisted immediately) | checked = write project-level", and it states that both are written only when **the API is really called**.
-  It is **not** a dynamic annotation: the old "value of the last call · N minutes ago / ⚠ config changed" annotations were removed
-  along with the capture snapshot layer (2026-10-14), and the preview no longer has any notion of "how stale this value is" —
-  the preview reads the current live value from the variable table (see "Pre-steps" in this section)
+- **Variable write scope**: the note above the variable table states "unchecked = write the current API's interface-level variables (persisted immediately) | checked = write project-level". **"Global" is checked per row: only checked rows are written to global variables; unchecked rows are never written to globals** (it does not write every variable to globals). Both are written when the API is called; each row has a write button in its action column: clicking it writes only that row (runs the saved operation, overwriting same-name variables); the button is disabled when “Global” is unchecked and there is no API context. Live preview reads the current values from the variable table (see "Pre-steps" in this section)
 - **The "Test run" in the dialog runs the unsaved draft**: you can run without saving first, and running does not persist;
   the "Test run" on a row of the data bank list runs the saved one (see 7.10)
 - **There are two entries into editing an operation, both opening the same edit page**: the ✏️ in the data bank drawer's operation table,
@@ -1337,474 +1426,43 @@ on both requests (e.g. `s-1`), and only then does B see **this** A:
 
 ### 7.10 Preview pane (line numbers + folding) (preview-pane)
 
-Everywhere you "look at a body" the shape is the same: a dark code box, line numbers on the left, a fold triangle to the left of container nodes.
-The response template's live preview, the pre-/post-step preview, data bank test-run results, function library run results,
-the request/response Body and raw JSON of call logs, version history bodies, before/after values in the audit log,
-and the AI assistant's thinking and drafts all look like this.
+Everywhere you inspect bodies (live template preview, Data Bank test runs, function library runs, call-log bodies, and version diffs) shares the same code box: line numbers re-flow dynamically as nodes collapse or expand, structured formats render as trees up to 320px tall with internal scrolling.
 
-- **Line numbers re-flow automatically**: fold a few lines away and the numbers below move up; no manual counting
-- **Click a triangle to fold/unfold level by level**, or click the inline `{...}` / `[...]` / `<tag>...</tag>` to expand
-- **Format is auto-detected**: JSON, XML and HTML fold into trees; everything else is shown line by line as plain text, and **plain text gets line numbers too**
-- **Expansion depth is chosen automatically**: with many nodes only the first two levels expand by default, so one screen does not get thousands of lines
-- **Oversized content is not force-expanded**: when the body exceeds 1MB or plain text exceeds 5000 lines the raw text is shown,
-  with "raw text only" stated at the top; above 200KB only the first 200KB is shown, annotated below with "response body too long, the preview shows only the first 200KB"
-- **When the body is truncated, drag-to-derive is off** (the truncation point is 200KB): the bottom hint bar says
-  "body truncated, drag-to-derive disabled". Regex-only is **disabled as well** in this case: what you select is the sliced
-  view, but the regex matches the whole body the backend holds, so the positions do not line up at all and it is better not to offer it;
-  clicking a value still works, it just degrades to **whole-value** fill (one click writes the whole value into the variable row, no regex derivation)
-- **A warning when a value is too long**: when the value containing the selection exceeds 8000 characters, or the derived regex exceeds 8000
-  characters, the derivation result is annotated directly with "exceeds the backend regex capture limit" — the save would be rejected anyway,
-  so it is better to say so on the spot
-- **The regex derived from drag-selection has two modes, switchable below the derivation result**:
-  - **Tolerant** (default): wraps **a run of consecutive characters of the same class** into a capture group, matched by a character class.
-    Suited to content that changes every time (JWTs, timestamps) — it still matches when the content changes.
-    The side effect: for data written without separators (e.g. `AV123IBV123I`) you get **the whole run**,
-    because "the entire run of the same class" is exactly the whole string; that is not a bug.
-  - **Exact**: locks **the selected text character by character** inside the group. Suited to fixed values (usernames, fixed IDs),
-    and the **only way out** for unseparated data: selecting `AV123` inside `AV123IBV123I`
-    and switching to exact yields `^(AV123)IBV123I$`, matching `AV123` in exactly one place.
-  - After switching you **must click "Test" again** — what you got is a new regex that has never been tested.
-- **Selecting only part of it is fine**: consecutive characters of the same class get wrapped in together. Selecting
-  `iewer1` inside `viewer1` in tolerant mode gives `viewer1` (the leading `v` comes along), not `iewer1`.
-  If there are other characters before or after (`Bearer ` in `Bearer eyJ...`), they become **anchors** in the regex,
-  guaranteeing exactly one match within a value.
-- **The derived regex is verified on the spot; if it cannot cut out your selection it is not offered** (the note explains why).
-  This prevents "over-capture" — selecting `abc123` inside `user-abc123`, the old rule gave you `user`,
-  the new rule gives `abc123`. On a wrong cut no rule is produced, rather than a quietly wrong one.
-- **After changing the path or regex, that test conclusion is void**: the note turns amber with
-  "path or regex changed, test again". The green "1 match" from the previous round only vouches for **that**
-  regex of the previous round, not for the current one you have never tested.
-- **If the pattern contains a literal that does not exist in the data, it silently matches nothing** (e.g. a stray `¡` typed into the regex):
-  the variable stays `null` **without an error**. Clicking "Test" names that literal in the conclusion
-  ("the "¡" in the pattern does not exist in the data"). Not erroring at runtime is deliberate —
-  "no value this round" and "the rule is wrong" are two different things and should not be conflated during capture;
-  the test channel is where you find out about typos.
-- **A bad JSONPath is blocked at save time**: filter expressions such as `$.rows[?(@.k=="av")].t` are
-  **not supported**; saving/editing/test-running such an operation reports "invalid JSONPath" (the same parser as at runtime,
-  so anything that passes at save time will definitely run). To "take only the Nth row", hard-code the index (`$.rows[0].t`).
-  ⚠️ **Old data saved before this validation** may still carry an invalid path: it is caught **at runtime**,
-  and the runtime interception **is subject to the capture budget** (see the next item) — when the budget runs out it does not error but
-  returns `null` as "no match".
-- **Capture has a request-level time budget (default 4 seconds)**: all capture rules in one request share a
-  4-second window (tunable via `SIMMOCK_REGEX_REQUEST_BUDGET_S`). When there are many rules or big results,
-  after the budget runs out **the remaining rules are not evaluated** (no error): if no earlier rule captured these variables
-  the value is `null`; if **an earlier rule with the same name already captured a value**, that value is kept
-  (the short-circuit does not overwrite it with `null`). The server logs a throttled line
-  (`capture budget exhausted: N rules treated as no match (None)`).
-  This is a deliberate trade-off: **rather give fewer values than let one request get arbitrarily slow** — expensive validation (JSONPath parsing,
-  regex compilation) all sits behind the short-circuit, so wall-clock stays pinned to the budget.
-  **How to tell budget exhaustion from a genuine non-capture**: the `/run` and `/preview` response bodies carry
-  `capture_skipped` (the number of rules short-circuited this time, 0 means it did not happen); the capture summary below the "Run" panel and in the operation dialog
-  also says "N rules were treated as no match because the request budget ran out this time".
-  So "the same invalid rule sometimes reports 400 and sometimes silently returns `null`" is expected: **when there is budget left**
-  the validation step is reached. If you see a field full of `null`s, investigate with the following first:
-  ① too many rules (the per-operation limit is 200) → split into several operations;
-  ② the regex itself is slow → use an equivalent non-backtracking form.
-  Do not confuse this with a **different** limit: when the capture **result set** exceeds 2MB it is a **straight 400**
-  ("capture result too large, this request failed") and produces no `null`; in that case add `LIMIT` to the SQL
-  or select only the columns you need.
-- **The box is at most 320px tall**: overflow scrolls inside the box and does not stretch the page (the response preview used to have no height limit,
-  and a long template pushed the editor page very tall)
+**Click-to-fill and drag-to-derive regex in Data Bank**:
 
-**The code card in the operation edit dialog**: under Data bank → Operations → create/edit dialog, SQL uses a dark code box,
-while an API request is **one card + three tabs** (Params / Headers / Body). The left of the card header is the tab strip and the
-right is a row of ✎Format / ⧉Copy / ⛶Zoom (only one copy, following the current tab); the middle is the current tab's
-editor, and test-run results land in **this card's own preview area**, not in a separate dialog. The debug loop described in the next few
-paragraphs lives in this dialog.
+- **Click a value to fill path**: hover any leaf value, key name, or container in the preview to inspect its JSONPath and click to fill the active variable row (API requests auto-prefix `$.body`; empty variable names default to the trailing segment without overwriting existing names).
+- **Drag-select a substring**: dragging across part of a string reveals a preview bar with "**Apply**" (writes path + regex) and "**Use whole value**" (fills whole JSONPath without regex; nothing is written until confirmed).
+- **Regex only (empty path, matched against the full preview text)**: useful for multi-line or plain-text extraction. Results are marked "**guessed**", so "**Apply**" starts disabled and you must click "**Test**" first against the same sample text before applying.
+- **Active row & draft runs**: the row highlighted with a ▶ badge is active (click any row to switch); clicking "Test" evaluates against the latest ▶ test-run output without saving or persisting data.
 
-- **The API request URL is a single-line input**, and query-string key/values are edited in the Params tab (see below)
-- Params / Headers / Body share the SQL "Zoom edit" dialog (⛶), with content synced live with the card
-- The API request's ▶ and ✦ are **shared by the three tabs** (placed on the "Method" row), so they can be clicked only once
-- **The live preview is pulled out of the Body tab and stays in the card**: switching to Params or Headers still shows the result
-  just produced (previously the preview hung off the Body card, so editing Headers hid it)
-- The tab strip supports the keyboard: ←/→ switch, Home/End jump to the ends, and the focus ring is visible
-- There is a **blue dot** next to the Body tab label meaning "a body is set", so a glance tells you which request carries a body
-- The preview area is collapsible and the collapsed state is remembered per project (still collapsed next time); clicking the collapse bar expands it, and ▶ and ✦
-  always stay in the card header, clickable whether collapsed or not
-- Visitors of a public project **cannot see the data bank entry** (the "More" menu and "Manage data bank" in pre-/post-steps
-  are hidden from visitors), so they cannot open this dialog; if they do reach it read-only, ▶ and ✦ are gray too.
-  The backend is tightened the same way: creating, updating and deleting datasources are open only to the project owner or a project administrator,
-  while operations and variables are open to project members (viewers can read, not write),
-  and public-project visitors get a straight 403.
+**Pre-steps and post-steps workflow**:
 
-**Params tab (query-string key/value pairs)**: the query string in the URL is parsed into Key/Value rows, **synced both ways** with the URL
-— edit the table and the URL changes immediately; edit the URL and it is parsed back into the table immediately.
+- **Pre-steps**: attach 1..10 Data Bank operations at the API level to query or compute values before rendering `${vars.interface.*}` or `${vars.global.*}`. Live preview reads persisted rows from the variable table without running database queries.
+- **Post-steps**: run sequentially after the response renders, reading status code and response body to write back variables for subsequent calls.
 
-- The checkbox in front of each row: **an unchecked row does not appear in the URL** but stays in the table. Change a value and check it back,
-  no retyping needed (this is exactly why it is a two-way merge instead of a plain replace)
-- **Multiple values for the same key are preserved** (`?tag=a&tag=b` is two rows, not one). The old dictionary-based design silently
-  swallowed the latter; this "same name, send only one" loss cannot happen here
-- Spaces and other characters in Key or Value are encoded automatically when written back to the URL; rows with an empty Key are skipped
-  (`?=value` is meaningless)
+**Variable naming quick reference**:
 
-**Five Body formats**: the top of the Body tab is a row of format radios; pick one and the editor switches to it.
-
-| Format | Editor | What is sent |
+| Form | Meaning | Scope |
 |---|---|---|
-| `none` | None (just a note) | No body |
-| `x-www-form-urlencoded` | Key/Value table | `a=1&b=2`, Content-Type written by the executor |
-| `raw` | Text box, subtype JSON / Text / XML | The raw string; Content-Type filled from the subtype when missing |
-| `form-data` | Key/Value table, each row optionally "text / file" | multipart, boundary generated by the executor |
-| `binary` | Pick a file from the **asset library** | The whole file's bytes, Content-Type from the sniffed mime |
+| `${vars.interface.name}` | API-level captured or saved variable | Templates in the same API |
+| `${vars.global.name}` | Project-level global or captured variable | All templates in the project |
+| `:request.query.field` | Request parameter SQL bind placeholder | Data Bank SQL |
+| `:response.body.path` | Post-step response bind placeholder | Post-step SQL |
 
-- **Content-Type is written into Headers automatically by the format selector**: choosing raw·JSON adds
-  `application/json`, choosing urlencoded adds `application/x-www-form-urlencoded`.
-  If you wrote another value by hand, yours wins (it is only filled when missing). When the Headers block is not valid JSON
-  **your text is left alone**, and only a yellow hint appears on the format row — overwriting half of your JSON is much worse than not syncing.
-  **Duplicate keys in the same object**, however, block saving and test runs and are named explicitly (the parser keeps only
-  the last value; earlier ones have no effect) — remove the duplicates to continue
-- **form-data and binary Content-Type are not written by the frontend**: the multipart boundary and the binary
-  mime are decided by the executor (any value the frontend writes would be doing the executor's job, and could override the boundary httpx
-  brings itself, leaving the server with an unparsable request)
-- **File fields can only pick "upload" assets from the asset library**: external-link assets do not store file content, so picking one contributes
-  nothing to the request body; the picker rejects it on the spot and explains why
-- **raw body limit 64KB** (the database column is TEXT). To send a larger file use `binary` with the asset library
-  (single file ≤11MB, consistent with the asset library's upload limit)
-- GET / HEAD never send a body; even with form-data configured, an empty multipart is not sent
+<details>
+<summary>Advanced: large-body truncation, regex modes, capture budgets, and SQL write safety</summary>
 
-**Draft test runs (run without saving)**:
+1. **Large-body limits**: bodies over 200KB truncate to the first 200KB (with drag-to-derive disabled); bodies over 1MB or plain text render raw text only.
+2. **Regex derivation modes**: switch between "Tolerant" (character-class runs for dynamic tokens) and "Exact" (literal match); changing paths, regexes, or samples clears prior test conclusions.
+3. **Timeouts & capture budget**: steps default to 10s timeout (0.1–30s); all capture rules share a 4s request budget (`SIMMOCK_REGEX_REQUEST_BUDGET_S`), and capture result sets over 2MB return HTTP 400.
+4. **Write operations & dual gate**: when writes are enabled on self-built data sources, only single `INSERT`/`UPDATE`/`DELETE` statements are permitted after a row-count confirmation; mock-endpoint writes default off unless enabled in System Settings and authenticated with a write-scoped `X-Mock-Token`.
+5. **Cascade on delete**: deleting a Data Bank operation removes its attached AI chats and marks referencing steps as "Deleted".
 
-- ▶ test run executes **the current form's content**; you can run without saving, and even without a name (the name only goes into the log)
-- **Nothing is persisted after a test**: trying repeatedly and editing the SQL does not add rows to the operation list;
-  only clicking "Save" really creates/updates
-- The result goes straight into this card's preview area; on error (syntax error, gate rejection, unreachable database) **the preview area** shows a red
-  error bar, and **the previous result is cleared** (deliberate: that result belongs to the old SQL, and keeping it would be taken as just produced). The variable table is **untouched** —
-  the variable rows and regexes you configured are still there
-- This red bar is **in the preview area** (below the row with the "Failed" label) and is **not the same place** as the ✎ format red bar:
-  the format red bar is **directly below the editor** (when brackets/quotes are unclosed) and says "why"
-  formatting failed; a test-run error says "this run did not succeed". They do not overwrite each other and each stays until the next
-  corresponding action, so you may occasionally see both at once — they are about two different things
-- With the draft's "allow writes" on, clicking ▶ is **two hops**: the first hop only counts rows without executing, popping the red box;
-  only after confirmation does it really run with a ticket. The ticket binds the SQL digest and the execution context (datasource + bind parameters + write flag),
-  expires in 10 minutes and is single-use, so "the row count you saw in the red box" is "the row count that will execute",
-  and double-clicking ▶ still writes only once
-- Statements whose row count cannot be computed (INSERT, multi-table UPDATE) show "unknown" in the red box, and still confirm before executing
-
-**Click a value to fill it in (clicking a value in the result fills the path into the variable row)**:
-
-- In the result preview **move the mouse over any value** and a dashed underline appears under it, with the full path in the bottom hint bar;
-  click once to write that path into the **active row** of the variable table
-- The variable name is only suggested from the path's last segment when the name is **empty** (`$.rows[0].user_id` → `user_id`),
-  and an existing name is never overwritten
-- With no active row (just opened, or no variable rows at all), clicking a value **creates a new row automatically** and then fills it
-- The API request preview only shows the response body, so the path gets **a `$.body` prefix automatically**
-  (writing `$.data.token` from the body into the variable row gives `$.body.data.token`) — no hand-writing
-- Things it cannot grab must be written by hand: for a plain-text body, click any line, write the path `$.body` and write the regex yourself.
-  Note that a plain-text path is **always `$.body`** — clicking line 3 still gives you **the whole body**,
-  not that line; to cut out a fragment use drag-selection (next paragraph) or write the regex yourself
-- XML/HTML and "raw text only" bodies do not support fill-by-value, and the bottom explains why
-
-**All four node kinds are clickable (each gives you a usable path)**:
-
-- There are **four kinds of things to click** in the result preview: leaf values, **key names**, **containers** (arrays or objects),
-  and **the root of the whole JSON**
-- Clicking a **key name** and clicking its value give **the same** path — JSONPath addresses the value, not the key itself.
-  A key name is often much easier to click than a value (short, no escapes), so it is clickable too
-- Clicking a **container** gives **the container's own path**: clicking the key name `rows`, or the `[` below it,
-  both give `$.rows` (clicking an object means clicking its `{`). Clicking the `{...}` summary while collapsed does not work —
-  that is the expand control, not a value target
-- Clicking the **root** (the outermost `{`) gives `$`, i.e. the whole result itself
-- Empty containers `{}` / `[]` also count as clickable values — it is that empty array or empty object
-- One place gives no path: the inline "`{...} // deeper content truncated`" summary. That segment is a render placeholder, not a real value,
-  so clicking it retrieves nothing, which is why it deliberately yields no path
-
-**Drag-select a substring (select a range and the regex is derived for you)**:
-
-- **Drag-select a range on a string value** and the derivation result appears at the bottom: path / selected text / prefix / derived regex,
-  plus two buttons — "**Apply**" writes it into the variable row, "**Use whole value**" drops the regex and fills the whole value
-- **The derivation result is not written automatically**; only clicking "Apply" writes it. When the same text appears several times in the result the prefix may be guessed wrong,
-  so what you get is a preview, not a conclusion
-- The regex shape: `prefix(character class)`. The prefix is generated from "the preceding segment + the position you selected";
-  the selected part is grouped into a character class by alphanumerics / tokens containing `-` `.` `=`, and the rest is escaped literally
-- **Selecting the whole value equals not cutting anything**: the whole value is exactly JSONPath semantics, and adding a regex only complicates the rule without changing behavior,
-  so use the "Use whole value" path then
-- Only string values support drag-selection; numbers/booleans/null need one click, no substring cutting
-- **Consecutive whitespace in the prefix collapses into `\s+`**: tokens and timestamps change every request,
-  and hard-coding the whitespace literally would fail next time (the cost is ambiguity when the same whitespace repeats in one segment,
-  which is why we ask you to take a look first)
-- **This section's limits only apply to rows with a path filled in**: cross-value selection, cross-line selection and non-string values
-  get no regex, and the bottom explains why. The reason is that once you cross out of that value, the prefix no longer matches what it should match.
-  Rows with "regex only" do not have this limit, see below
-
-**Regex only (empty path, the regex runs on the whole body)**:
-
-- Empty path with a non-empty regex means "regex only". There is **no path** then; the regex runs on **the text you see in the preview**
-  — WYSIWYG: the characters you selected in the preview are exactly the characters the regex will match
-- That text is **zero-indentation** canonical JSON (one item per line, indentation always empty). So the quotes, colons and spaces after keys are
-  all in there, and you do not have to worry about a single character
-- **The selection range is unlimited**: you can cross values, cross lines, and cross into other objects. As long as it is a segment of that text,
-  a regex can be derived for you
-- The only case where it cannot derive is **when the selection crosses a collapsed node** — you did not see that text, so it is not inside the range you selected.
-  The bottom explains this; expand the node first and then select
-- The derivation result is still marked "**guessed**", because the machine cannot tell "the same text also appears elsewhere".
-  So "Apply" **starts disabled and you must click "Test" first**: the test runs on **the same** text
-  and tells you how many matches there are; only after a match does "Apply" become clickable
-- A test with 0 matches is 0 matches, not "the regex is wrong" — change the selection range, or write the regex by hand in the variable row
-- **The "selected value 8000 characters" limit does not apply to regex only** (the body may be long, and applying the value limit
-  to a regex that runs over the whole body is meaningless). The regex's **own** length limit still applies
-- When the body exceeds 200KB and is truncated, **drag-derivation is disabled**; the reason is in the truncation item above
-
-**The active row (which row a click fills)**:
-
-- Both click-to-fill and drag-select "Apply" write into the **active row** — the row with a ▶ badge at the start and a blue border and background
-- **A new row created by "+ Add variable" becomes the active row automatically**
-- **Opening an operation that already has variables has no active row**. Clicking a value then **creates a new row** instead of overwriting
-  row 1 you configured earlier — just delete the new row, whereas an overwrite cannot be undone. To edit a specific row directly, click it first
-- Switching the active row is **either way**: **click anywhere in the row**, or Tab to focus the row and press **the up/down arrow keys**
-  (up/down inside an input still moves the cursor and is not hijacked)
-- **It does not jump to the next row automatically after filling** — people who only want to change one row do not want to be carried away; when filling several in a row the arrow keys are faster
-- Variable name rule: a **bare name** (no dots) is the variable name itself; which layer it goes into is decided by the row's "Global"
-  checkbox (unchecked = interface level `${vars.interface.*}`, checked = project level `${vars.global.*}`),
-  see "Capture rule scope" in this section
-- **The "Regex" column is not shown by default**: click "+ Regex" at the row end to expand the input. Rows whose path is `$.body`
-  expand it directly (the most common use for a plain-text body is exactly cutting a substring)
-- "Test" on a variable row evaluates in place using **this test run's result** as the sample (see below)
-
-**"Test" on a variable row (in-place evaluation)**:
-
-- The sample comes automatically from **this dialog's test-run result**, with no manual JSON pasting; without a test run the button is gray,
-  hinting "please test run first: the sample for evaluation comes from the test-run result"
-- The result appears **below that row**: green "1 match" / amber "N matches" / gray "no match",
-  and red "evaluation failed" + an explanation on error (invalid regex, nested quantifiers, the captured value is not a string and so on
-  are all named clearly). On a match a value tree is attached; click "Collapse" to fold it back
-- The panel also shows the path and regex used this time, so you can check "which one was tested"
-- **A new sample voids the old conclusion**: clicking ▶ test run again clears the test conclusions of all rows on the spot —
-  "1 match" is a judgment about the previous result, and keeping it would make people think the rule has been verified
-- When the result serializes to over 1 million characters it cannot be used as a sample. **Database queries** suggest lowering the "row limit" and retrying;
-  **API requests have no row-limit control** (that item only shows for database queries), so with an oversized body you can only
-  use a narrower regex range (make the path grab less) or split this call into several
-- **Regex-only rows do not count against this 1MB**: they run in place on the preview text without serializing the result into a sample.
-  But when the body has been truncated (over 200KB) they refuse to test and explain why — match counts reported on a truncated view are not trustworthy
-- When the body is not JSON, regex-only rules cannot be tested and the message tells you to use JSONPath instead
-
-**SQL formatting (✎)**:
-
-- The ✎ in the SQL card header: **uppercase keywords + indent by bracket level**. Pure frontend text transformation, no backend call
-- **Text inside strings and comments is untouched**: the select in `'it''s a select'` and `-- select 1` is not uppercased
-- **When brackets/quotes/block comments are unclosed, not a single character changes**; only a red hint appears below the editor
-  (when the structure is broken, any reflow may turn the SQL into a different statement)
-- Headers and Body each have their own ✎: Headers go through JSON beautification, and **the button is gray when Headers is not valid JSON**;
-  **the button is gray when Body is not valid JSON**
-  (form encoding, plain text and JWT strings should be sent as-is anyway)
-- Formatting does not promise "your SQL looks better"; it only uppercases and indents
-
-**Side effects of deleting an operation**:
-
-- Deleting an operation **deletes all AI sessions and messages under it**. This is a cascading cleanup with
-  **no restore entry** (the operation's AI conversations and messages are deleted too and disappear from history)
-- **Which layer does the cleaning**: message cleanup is split between two mechanisms, and either one alone is enough —
-  databases created by migrations have an `ON DELETE CASCADE` foreign key, so the database takes the messages with it;
-  databases created from `simmock_schema.sql` **have no foreign key constraints** (the script says so on its line 4),
-  and rely on the application layer explicitly clearing the session **and its messages** in the same delete.
-  Without that layer, messages in such databases would linger forever (the session is gone but the messages remain, piling up),
-  so "AI history disappears with it" holds on both kinds of database, but **not through the same mechanism**
-- Only sessions **hanging off this operation** are deleted. History whose `op_id` is empty (records older than this change)
-  and its messages are unaffected
-- **Pre-/post-steps stop working**: steps that reference it show "Deleted" and editing is disabled
-- The delete entry is at the end of the row in the data bank drawer's operation list; the confirmation box says "pre-steps referencing it will stop working"
-  and does **not** mention AI history — you have to remember that yourself
-
-**Pre-steps**: configured on the "Pre-steps" tab of the response template editor.
-
-- Templates under the same API no longer each carry their own pre-steps; the API-level config is read for all of them
-- Pre-steps carried by old templates keep working; when the API level is empty the template level is used as a fallback and a warning is logged
-- Attach 1..10 data bank operations to an API; once a template is hit they **execute in order**
-- Variables captured by the operations are layered by the capture rule's `scope`: unchecked "Global" goes to **interface level**
-  `${vars.interface.variableName}` (default), checked goes to **project level** `${vars.global.variableName}`
-- Typical scenario: when a request arrives, query the database for the latest config/dictionary values, then render them into the response:
-
-```json
-{
-  "user_id": "${vars.global.ok}",
-  "greeting": "${vars.global.greeting}"
-}
-```
-
-- When a pre-step fails the request returns 500 `pre_steps_failed`, and the reason is written to the call log
-- **The live preview reads the real values in the variable table** (since 2026-10-14)
-
-  Previously the live preview did not run pre-steps, so `${vars.global.*}` in the preview context was always empty — for a pre-step
-  that had long been called, writing `${vars.global.latest_user_id}` in the editor still reported "variable undefined",
-  and you had to click "Try It → Test send" every time to see what it looked like. Now the preview reads values from the variable table by **the names referenced in the template**:
-  project-level reads project-level rows, interface-level reads **this API's** rows — **the same table and the same lookup rules** as a real run,
-  so **what the preview shows is the real value in the variable table** (consistent with what the "Data bank → Variables"
-  page shows; sensitive variables are real values too, the preview no longer masks them).
-
-  The preview **still does not run pre-/post-steps**, nor execute any operation: it only reads values **already written into the variable table**.
-  So the ways to give the preview values are:
-
-  | What you want the preview to show | How to give it a value |
-  |---|---|
-  | Project-level `${vars.global.variableName}` | Create it manually under "Data bank → Variables"; or check "Global" on the capture rule and **really run** the API once; or click "Write variable" in the operation dialog |
-  | Interface-level `${vars.interface.variableName}` | **Really run** this API's pre-/post-steps once (unchecked "Global" on the capture rule means interface level); or click "Write variable" in the operation dialog |
-
-  ⚠️ The ▶ "Test run" in the operation dialog **does not write the variable table** (it only previews, never persists). To write once immediately,
-  use "Write variable" next to it — only **saved** operations have this button.
-
-- **Two kinds of error when a variable cannot be resolved** (the same texts in preview and real runs, split by cause):
-
-  | Message | Meaning | What to do |
-  |---|---|---|
-  | "variable undefined: vars.global.xxx. The live preview does not run pre-steps, so a value exists only after "Try It → Test send"" | The variable table has **not a single row** in this namespace | Go run "Try It → Test send" once, or create the variable first |
-  | "variable undefined: there is no variable named "X" in vars.global — the variable name may be misspelled, or the capture rule did not match" | The variable table **has other variables**, just not this name | Check the variable name / capture rule |
-
-  The old namespaces (old project-level name / old interface-level name) report a third kind: "removed, unified as…" / "renamed to…",
-  and give the corrected form directly.
-- The step executor crashing itself (datasource driver bug, database throwing an unexpected exception) is also counted as this step:
-  it likewise returns 500 `pre_steps_failed`, only with `code` being `internal_error`,
-  meaning "this is not a bad operation config, the executor blew up"; the exception text only goes to the server log
-- **Single-step test run**: the ▷ on a step row runs only that step (for real), and the result is shown in the preview area below it per step;
-  re-running the same step overwrites the old result while the other steps' results stay for comparison; see §7.10 for the presentation
-  (write operations also go through the red box first, see 7.9)
-- **The ✏️ on a step row goes straight to this data bank operation's edit page** (the same edit page, the drawer does not open),
-  and saving brings you back to the step row; the step itself needs no reconfiguration; when the operation has been deleted the row shows "Deleted" and ✏️ is disabled
-
-**Post-steps**: configured on the "Post-steps" tab of the same editor, attached to the whole API.
-
-- Attach 1..10 data bank operations to an API; they **execute in order** after the response renders successfully
-- The inputs are the rendered response's status code and body; when the body exceeds 4KB only the truncated text is taken
-- Post-steps cannot modify the response body; the response returned is always the rendered one
-- A single step can be marked "continue on failure"; on failure it continues with a fallback variable and does not interrupt the request
-- When a post-step fails the request returns 500 `post_steps_failed`, and the reason is written to the call log
-  (when the executor itself crashes, the same rule as pre-steps applies: `code` is `internal_error`)
-- Variables captured by post-steps are also layered by `scope` (**both are persisted**, the difference is only the scope):
-  `scope=global` goes into the **project-level** variable table, visible from the next request on; `scope=interface`
-  goes into **this API's** interface-level variable table, readable with `${vars.interface.*}` only from this API's templates,
-  invisible to other APIs
-
-**Per-step timeout**: each step is timed separately, default 10 seconds, adjustable per step.
-
-- Timeout range 0.1~30 seconds, set in the "Timeout" input on the step row
-- Steps do not borrow time from each other: 10 steps at 10 seconds each means 100 seconds worst case, there is no overall budget
-- **The sqlite step timeout really does interrupt the statement** (since 2026-09-28; before that it only reported an error without interrupting).
-  On expiry it tries to send one interrupt request to the sqlite driver, and the statement usually stops right away, so the time this step actually
-  waited is generally close to the number you entered. A few statements are not guaranteed to stop immediately — one that is almost done may run
-  to completion — so it may occasionally overrun slightly; do not take that as the config not working
-- **This is a behavior change (2026-09-28), but step success/failure has not changed**: before, expiry only reported an error and the sqlite
-  statement kept running to completion, so the step held the connection, the file lock and the thread until it finished and only then handed the error
-  to the caller; now expiry really interrupts it and those resources are released immediately. A slow statement configured with 1 second also failed
-  before 2026-09-28, it just took until it finished to get the error. So **you do not need to change any config after upgrading**;
-  the only change is "failures arrive faster and nothing spins in the background"
-- **There is no switch to turn this off**: configs that "keep the old behavior" are not accepted. To get "wait for it to finish even if it overruns",
-  the only way is to raise "Timeout" until it really can finish
-- If your sqlite statements do other things outside a transaction (extension functions reading/writing files, custom functions making requests),
-  they used to finish after the timeout and will now be interrupted — evaluate such statements yourself
-- **Raising "Timeout" really works now**: it gives the statement more time to finish, and once it finishes there is no error.
-  This is the opposite of before 2026-09-28 — the interrupt was not wired up then, so raising it only stopped the error without shortening the wait
-- To shorten the wait you still have to optimize the SQL and reduce reads/writes — the interrupt is only a backstop, not a speedup
-- After an interrupt the connection closes normally, with no connection pile-up
-- sqlite **write** commit timeouts have another note, see the last item of "Write operations" below
-- A step timing out follows that step's failure rule (required → the whole run fails; "continue on failure" checked → skip with the fallback variable)
-- Step timeouts follow the step's own config; the data bank operation's own timeout only applies to "Test run" and connectivity tests
-- The call log's step detail records the effective timeout in milliseconds for each step
-  (open any log under "Call logs" → the drawer's "Steps" tab; requests with no steps configured
-  do not show that tab)
-- Pre-steps plus post-steps plus rendering exceeding 8000ms in total only logs one warning; the request still returns normally
-
-**Capture rule scope**: which layer each rule writes into is decided by `scope`; **both are persisted**,
-the difference is only the scope. Variable names do not support dots.
-
-- **Only the two values `interface` and `global` are recognized**: other values (including an explicit `null`, an empty string, and the legacy
-  `bank` / `project`) are **ignored** at runtime — such a rule neither enters the "captured" summary in the response
-  nor writes back to any layer; the server logs a warning (`capture_rules has N rules with an invalid scope`).
-  This is existing behavior for historical-data compatibility (migration 0051 renamed `bank`/`project` to the new values),
-  and creating/editing through the UI never produces such values.
-
-- `scope=interface` (**default**, "Global" unchecked in the UI): writes into **the current API's** interface-level variables,
-  read in templates with `${vars.interface.variableName}`; another API cannot see them
-- `scope=global` ("Global" checked): writes into the **project-level** variable table, so every API's template can read it with
-  `${vars.global.variableName}`; same-name values are overwritten, and the source is recorded as "auto-written"
-  (since 2026-10-12 the operation name is no longer recorded; "which operation changed this variable" is in the call log's step detail)
-- Values written back by **pre-steps**: **immediately visible** to later templates in the same request (interface level goes into the interface bucket, project level reloads the project bucket)
-- Values written back by **post-steps**: visible from the next request on
-- When "Global" is unchecked and there is **no interface context** (the operation dialog opened from the global entry): interface level has **nowhere to go**
-  and **not a single value** from that rule is written — it is not "degraded to project level", the **whole rule is skipped**;
-  in that case **only rules with "Global" checked write**. ⚠️ So do not go looking for a value with `${vars.global.<some interface-level variable>}`;
-  it will not appear (look in that API's API variables table instead).
-  (The static note line in the dialog has two wordings depending on whether there is an interface context.)
-- When a single value exceeds **65535 bytes** the **variable is skipped** (not truncated into the bank: half the content is more misleading than none),
-  but **the response still returns normally** — write-back is value-add semantics and does not interrupt the mock on failure
-- **The reason for a skip is recorded in the call log's step detail** ("Call logs" → open this log →
-  the drawer's "Steps" tab → a row `write variable "X"`, status `skipped`, with
-  "not written back because the value is too large: N characters, M bytes, exceeding the 65535-byte single-value limit").
-  This is the only place that proves "the value really was too long": it has no row at all in the variable table, so looking only at the list
-  makes you think your rule is wrong
-- Variable values in the call log's step detail are recorded masked only; passwords and secrets never enter the database
-- HTTP callback URLs are likewise recorded only after masking: the `user:pass@` part of the address is removed entirely,
-  and the **value** of parameters such as `api_key`, `token`, `password` becomes `***` (parameter names are kept,
-  so you can confirm which parameter was carried while troubleshooting); other parameters and the path are kept as-is
-- Semicolon parameters in the path (matrix parameters, e.g. `/x;jsessionid=...`) are masked by parameter name too,
-  so values such as `sign`/`jsessionid` become `***`
-- Known forms that are not covered (do not rely on the premise "there are no usable credentials in the log"):
-  - The fragment after `#`, e.g. `#access_token=...`, is kept as-is
-  If the callback URL carries credentials in the fragment, use `user:pass@`, a query parameter or a matrix parameter instead.
-
-**Write operations**: after an operation turns on "allow writes", it can execute a single write SQL statement.
-
-- With the switch off, UPDATE cannot be created; read-only operations only allow SELECT
-- With the switch on, only self-built datasources are allowed; system data sources are always rejected
-- Only a single INSERT / UPDATE / DELETE is allowed; DDL and multiple statements are rejected
-- **SQL security boundaries (enforced for both read-only and write operations)**: system schemas/catalogs and metadata tables (`mysql.*`, `information_schema.*`, `performance_schema.*`, `sys.*`, `pg_catalog.*`, `pg_settings`/`pg_roles`/`pg_shadow`, `sqlite_master`/`sqlite_schema`/`pragma_*`), system variables (MySQL `@@...`; PostgreSQL's `@@` full-text search operator remains allowed), dangerous file/config/remote functions (`pg_read_file`, `current_setting`, `readfile`, `load_extension`, `dblink`, `sys_eval`, etc.), and `COPY` are rejected. MySQL and SQLite disallow explicit cross-database queries (only the configured database or SQLite `main`/`temp` is allowed), while PostgreSQL allows same-database business schemas (such as `public.orders`) and blocks system schemas and three-part cross-database qualifiers. AI SQL generation probes table/column metadata through a fixed internal read-only channel without relaxing user SQL gates
-- **Mock write-step dual gate**: executing `is_write` database write steps on `/mock/...` endpoints is disabled by default. It requires an administrator to enable “Allow mock steps to execute database writes” (`mock_allow_write_steps`) under Settings → “Outbound security”, AND the caller to supply a project API Token with `write` scope or a project writer JWT via `X-Mock-Token` or `Authorization: Bearer` (`X-Mock-Token` is automatically masked to `***` in call logs). Manual test runs in the Data Bank drawer are unaffected by this toggle
-- SELECT and WITH are only allowed for same-source debugging; REPLACE is writable but has no row-count preview
-- "Row-count preview" looks at the affected row count first without really changing the database
-- An UPDATE / DELETE without WHERE previews as the whole table's row count; add a condition first
-- INSERT has no row-count preview
-- Multi-table updates (UPDATE/DELETE with JOIN) have no row-count preview
-- The read branch (SELECT/WITH goes read-only) is not clamped by the operation's max_rows; it always takes the first 100 rows
-- For operations with bind placeholders (`:request.*`/`:response.*`), the row-count preview works when the request carries
-  `request_ctx` (`{query, headers, body, path, method}`, the same shape as a mock call),
-  which filters the real affected rows by parameter; values are escaped by the driver and not spliced into the SQL
-- Without that `request_ctx` the preview returns 400 and names the missing placeholder
-  (instead of sending the placeholder to the database as-is and getting an incomprehensible syntax error)
-- **A wrong colon is named too** (the write-side counterpart of the last rule in 7.9): for a form missing the prefix such as `SET a = :userId`,
-  both preview and execution report "unbound colon placeholder (:userId)".
-  The cost of a false positive on the write side is blocking a legitimate write, so this rule only scans code sections,
-  and colons in quotes and comments do not count (`SET a = ':userId'` and `SET a = 1 -- :x` both pass)
-- **SQLite's native named parameters (`SET a = :name`) are rejected with a name too**, deliberately:
-  they are not a supported bind placeholder (only `:request.` / `:response.` are), and letting them through would only give
-  SQLite a more incomprehensible error. To pass a value use a form like `:request.query.name`
-- **INSERT's two steps do not report the same sentence** (measured): `INSERT INTO t (name) VALUES (:request.query.name)`
-  is blocked by "only UPDATE/DELETE support row-count preview (INSERT is unconditionally uncountable)" on the preview side,
-  never reaching the placeholder check; the test-run side has no such gate, so it is there that "which placeholder is missing" comes up.
-  The same SQL showing different errors in the two places is due to this, not a bug
-- Preview is not a real call and has no natural request, so bind values must be passed explicitly;
-  the preview-time `response` is always supplied by the caller and is **not** a real upstream response —
-  you may hand-write the `"response"` section in the "request context" input box, but do not use it as "replaying the upstream"
-- The UI's "Test run" and the red-box preview are both wired to the same `request_ctx` (see the last item of 7.9):
-  parameterized writes can walk the full "ask for parameters → red-box row count → execute" flow in the UI, and the
-  "which placeholder is missing" on both ends is the same sentence in the same order (authorize first, then the write guard, then the placeholder report)
-- With missing context, both preview and execution return 400 and name the missing placeholder, instead of sending the placeholder to the database as-is
-  and getting an incomprehensible syntax error; non-`db_query` (API request) operations do not take `request_ctx`
-- is_write configured with SELECT: the test run executes (read-only branch), the row-count preview returns 400 (only UPDATE/DELETE can be previewed)
-- **sqlite write commit timeouts may report an error after the data has already landed**: the SQL finished long ago, and the timeout happens on
-  the small "commit (COMMIT)" step — the error is thrown at the moment of waiting for the commit to return, and the connection waits
-  for it to finish before closing. So when you get "sqlite commit did not return within Nms", **this write may already have taken effect**:
-  check the data before retrying, do not just resend (auto-increment INSERT, accumulating `UPDATE`, stock deduction and other
-  non-idempotent writes would be written twice). Commit time is usually far shorter than SQL execution itself, so optimizing the SQL does nothing for it;
-  to shorten commit time, reduce the transaction batch or look at disk I/O
-- **The commit step is not interrupted** (unlike the statement timeout above): interrupting an in-flight commit **may** make this write's
-  outcome indeterminate — the official docs only promise "when an INSERT/UPDATE/DELETE inside an explicit transaction is interrupted, the whole transaction rolls back",
-  and say nothing at all about commit, i.e. there is no documented guarantee. So here we let it finish, trading for "finish means a definite answer":
-  when the connection closes it has either committed or rolled back. Exactly because it always finishes does the "may already have taken effect" above hold
-- Conversely, **a sqlite write statement timeout (not the commit) leaves no half-written data**: the commit comes after the statement,
-  and the statement layer interrupts and returns an error on expiry, so the commit never gets its turn; write operations only allow a single
-  `INSERT`/`UPDATE`/`DELETE`/`REPLACE` (`DDL` and multiple statements are not allowed), and sqlite rolls these changes back when interrupted.
-  So when you get "sqlite write did not return within Nms", this write did not land
-
-**Naming reference**
-
-| Syntax | Meaning | Visibility |
-|------|------|---------|
-| `${vars.interface.variableName}` | Interface level: this API's captures + values persisted by this API last time | This API's templates |
-| `${vars.global.variableName}` | Project level: manual definitions + captured write-backs | All templates |
-| `global.variableName` | The frontend syntax for the **variable name input** in an "Add variable" row (split on submit into a bare name + the scope marker `scope=global`). It is only the manual equivalent of "Global" checked, **not a template reference** — in a template write `${vars.global.variableName}` | Written into the project-level variable table, same-name overwrite |
-| `:request.query.field` | Request parameter binding | SQL placeholder |
-| `:response.body.path` | Post-step binding | Post-step SQL placeholder |
+</details>
 
 ### 7.11 AI template generation (ai-assist)
 
-Template generation is now part of the unified AI assistant at the bottom right (see chapter 23); the editor card header no longer carries a separate AI button.
+Template generation is handled by the global AI assistant at the bottom right (see chapter 23).
 
 - **How to start**: open the assistant on the response template page. It automatically carries the current API and page state; just describe the response you want.
 - **Sample hint dialog**: when the assistant determines that this round is template generation, it first opens the "sample hint" dialog. Switch between "sample request / expected sample" and add a note;
@@ -1973,8 +1631,7 @@ not the platform UI. So "sometimes an image appears, sometimes only a link" depe
 html / svg / xhtml / xml / xslt are all rejected — they would execute their scripts in the browser.
 The upload itself is not limited to bitmaps; PDF, archives and plain text can all be stored, they just **can only be served as "download"**.
 
-**Display mode**: each row has "Preview / Download" tiers, changeable at any time (renamed from "inline / download" on 2026-10-09,
-only the display words changed; the stored value did not move).
+**Display mode**: each row has "Preview / Download" tiers, changeable at any time.
 Bitmaps preview by default (the response shows the image directly); **local-upload** non-bitmap assets can only download,
 and switching them to preview is rejected with
 "non-image assets (application/pdf) can only be displayed by download".
@@ -2004,14 +1661,7 @@ hand-write `asset:12`, which works too.
 Removing the reference also resets the delivery mode to "follow asset library" — the old override belonged only to the
 removed asset, and keeping it would silently take effect the next time you switch assets.
 
-⚠️ **Since 2026-10-09 there is no "Image" format**. There used to be an "Image" format that inlined base64 **into** the body
-(≤64KB); it is retired and only "Asset" remains. The reason is that the two look identical in the UI,
-differing only in "inline body" vs "reference", so users had to decide which one they wanted before they could pick correctly; the inline one also carried
-a size limit and a whole base64 parsing stack. **Capabilities given up along with it**: generating images dynamically per request (`${...}` working) —
-the body under the asset format is not template-rendered (rendering would turn `asset:${…}` into a valid reference and bypass delete protection),
-so when you need per-request variation, put several assets in the asset library and split them with match conditions.
-If existing data has a template with `response_format='image'`, the migration has already normalized it to "Text" with the body preserved;
-reconfigure an asset if you need an image.
+> Image and file responses use the "Asset" format (template expressions are not rendered in asset bodies). To serve different images per request, upload multiple assets and route them with match conditions.
 
 **Preview card**: after switching the format to "Asset", the in-card preview area becomes a preview card. It reads the **saved**
 body, so with unsaved changes it is grayed out with an explanation, and the image appears only after saving.
@@ -2105,459 +1755,48 @@ The two buttons on an expression card behave differently:
 
 ### 8.5 Faker fake data (faker)
 
-`faker` category covers the full official Faker set. This section lists the **complete method table** (home-grown Chinese
-methods expanded inline, official Faker methods folded); the same list is available in the “Faker fake data” tab of the
-“Function library” drawer on the right of the workbench, where you can click “Test run” on each entry to see the actual output.
+SimMock includes a built-in fake data generator (`simmock-faker`) supporting mainland China checksum formats (ID cards, UnionPay cards, license plates, USCC, mobile numbers) across 12 locales:
 
-> The method count is authoritative from the number in the “Full faker method table (N)” heading below — that table is
-> generated by the script `backend/scripts/gen_manual_locales.py`; the number is computed live from the data source and not hand-written
-> here (after upstream methods are added or removed, regenerate and the heading follows on its own).
+| Form | Description |
+|---|---|
+| `${faker.name()}` | Uses the project's default locale (`zh_CN` or `en`) |
+| `${faker("ja_JP").name()}` | Switches locale only for this expression |
+| `${faker_ja.name()}` | Locale shorthand prefix |
 
-#### Language: project-level, 3 forms
+Inspect the active locale with `${faker.locale}`. Open the **"Function library"** drawer in the template editor to browse and test-run the full catalog live.
 
-The language of fake data is **set per project**, under “Project settings → Fake-data language”; new projects default to the interface language used at creation (`zh_CN` for Chinese, `en` for English).
+**Example (click "Run preview" or "Run again")**:
 
-| Form | Which language is used | Notes |
-|------|-----------|------|
-| `${faker.name()}` | The language from project settings | Use this day to day |
-| `${faker("ja_JP").name()}` | The locale given in the parentheses | Affects only this place, does not change project settings |
-| `${faker_ja.name()}` | The locale for that language tag | Shorthand with a tag |
+```json live-template
+{
+  "name": "${faker.name()}",
+  "mobile": "${faker.mobile()}",
+  "idCard": "${faker.id_card_cn()}",
+  "bankCard": "${faker.bank_card_cn()}",
+  "company": "${faker.company()}",
+  "englishEmail": "${faker_en.email()}"
+}
+```
 
-To see the language currently in effect: `${faker.locale}`.
+**Common methods quick reference (see "Function library" for the complete catalog)**:
 
-<!-- faker-locales:begin -->
+| Category | Common calls | Notes |
+|---|---|---|
+| China checksums (`zh_CN` only) | `faker.id_card_cn()` / `faker.bank_card_cn()` / `faker.plate_cn()` / `faker.uscc()` / `faker.mobile()` | Valid GB11643 ID cards, Luhn UnionPay cards, plates, USCC, and mobile numbers |
+| Person & contact | `faker.name()` / `faker.phone()` / `faker.email()` / `faker.address()` / `faker.city()` | Automatically localized per project locale |
+| Company & prose | `faker.company()` / `faker.sentence()` / `faker.paragraph()` / `faker.text()` | Organizations and random text |
+| Network & dev | `faker.uuid()` / `faker.unix_timestamp()` / `faker.ipv4()` / `faker.user_agent()` / `faker.color_hex()` | UUIDs, timestamps, IPs, UAs, and hex colors |
 
-#### Full list of available fake-data languages (93 languages)
-
-The “Fake-data language” dropdown in project settings is this table; search by code, Chinese name, English name or native name, and labels follow the UI language.
-
-The tag is the language segment of the locale code (`en_US` → `en`). The 93 locales share 56
-unique tags; when several locales share one tag, `${faker_xx}` always resolves to **the row marked ★**;
-to target a specific country, pass `${faker("xx_XX")}` explicitly.
-
-| Code | English name | Native name | Language tag | Template form | ★ Default | Notes |
-|------|--------|------|----------|----------|--------|------|
-| `zh_CN` | Chinese (Simplified) | 简体中文 | `zh` | `${faker_zh.name()}` | ★ |  |
-| `zh_TW` | Chinese (Traditional) | 繁體中文 | `zh` | `${faker_zh.name()}` |  |  |
-| `ar_AA` | Arabic | العربية | `ar` | `${faker_ar.name()}` | ★ |  |
-| `ar_AE` | Arabic (United Arab Emirates) | العربية | `ar` | `${faker_ar.name()}` |  |  |
-| `ar_BH` | Arabic (Bahrain) | العربية | `ar` | `${faker_ar.name()}` |  |  |
-| `ar_EG` | Arabic (Egypt) | العربية | `ar` | `${faker_ar.name()}` |  |  |
-| `ar_JO` | Arabic (Jordan) | العربية | `ar` | `${faker_ar.name()}` |  |  |
-| `ar_PS` | Arabic (Palestine) | العربية | `ar` | `${faker_ar.name()}` |  |  |
-| `ar_SA` | Arabic (Saudi Arabia) | العربية | `ar` | `${faker_ar.name()}` |  |  |
-| `az_AZ` | Azerbaijani | Azərbaycan dili | `az` | `${faker_az.name()}` | ★ |  |
-| `bg_BG` | Bulgarian | български език | `bg` | `${faker_bg.name()}` | ★ |  |
-| `bn_BD` | Bengali (Bangladesh) | বাংলা | `bn` | `${faker_bn.name()}` | ★ |  |
-| `bs_BA` | Bosnian (Bosnia and Herzegovina) | bosanski jezik | `bs` | `${faker_bs.name()}` | ★ |  |
-| `cs_CZ` | Czech | čeština | `cs` | `${faker_cs.name()}` | ★ |  |
-| `da_DK` | Danish | Dansk | `da` | `${faker_da.name()}` | ★ |  |
-| `de` | German | Deutsch | `de` | `${faker_de.name()}` | ★ |  |
-| `de_AT` | German (Austria) | Deutsch | `de` | `${faker_de.name()}` |  |  |
-| `de_CH` | German (Switzerland) | Deutsch | `de` | `${faker_de.name()}` |  |  |
-| `de_DE` | German (Germany) | Deutsch | `de` | `${faker_de.name()}` |  |  |
-| `dk_DK` | Danish (legacy code) | Dansk | `dk` | `${faker_dk.name()}` | ★ |  |
-| `el_CY` | Greek (Cyprus) | Ελληνικά | `el` | `${faker_el.name()}` | ★ |  |
-| `el_GR` | Greek | Ελληνικά | `el` | `${faker_el.name()}` |  |  |
-| `en` | English | English | `en` | `${faker_en.name()}` | ★ |  |
-| `en_AU` | English (Australia) | English | `en` | `${faker_en.name()}` |  |  |
-| `en_BD` | English (Bangladesh) | English | `en` | `${faker_en.name()}` |  |  |
-| `en_CA` | English (Canada) | English | `en` | `${faker_en.name()}` |  |  |
-| `en_GB` | English (United Kingdom) | English | `en` | `${faker_en.name()}` |  |  |
-| `en_IE` | English (Ireland) | English | `en` | `${faker_en.name()}` |  |  |
-| `en_IN` | English (India) | English | `en` | `${faker_en.name()}` |  |  |
-| `en_MS` | English (Malaysia) | English | `en` | `${faker_en.name()}` |  |  |
-| `en_NZ` | English (New Zealand) | English | `en` | `${faker_en.name()}` |  |  |
-| `en_PH` | English (Philippines) | English | `en` | `${faker_en.name()}` |  |  |
-| `en_PK` | English (Pakistan) | English | `en` | `${faker_en.name()}` |  |  |
-| `en_TH` | English (Thailand) | English | `en` | `${faker_en.name()}` |  |  |
-| `en_US` | English (United States) | English | `en` | `${faker_en.name()}` |  |  |
-| `es` | Spanish | Español | `es` | `${faker_es.name()}` | ★ |  |
-| `es_AR` | Spanish (Argentina) | Español | `es` | `${faker_es.name()}` |  |  |
-| `es_CA` | Spanish (Canada) | Español | `es` | `${faker_es.name()}` |  |  |
-| `es_CL` | Spanish (Chile) | Español | `es` | `${faker_es.name()}` |  |  |
-| `es_CO` | Spanish (Colombia) | Español | `es` | `${faker_es.name()}` |  |  |
-| `es_ES` | Spanish (Spain) | Español | `es` | `${faker_es.name()}` |  |  |
-| `es_MX` | Spanish (Mexico) | Español | `es` | `${faker_es.name()}` |  |  |
-| `et_EE` | Estonian | eesti | `et` | `${faker_et.name()}` | ★ |  |
-| `fa_IR` | Persian (Iran) | فارسی | `fa` | `${faker_fa.name()}` | ★ |  |
-| `fi_FI` | Finnish | suomi | `fi` | `${faker_fi.name()}` | ★ |  |
-| `fil_PH` | Filipino | Filipino | `fil` | `${faker_fil.name()}` | ★ |  |
-| `fr_BE` | French (Belgium) | Français | `fr` | `${faker_fr.name()}` | ★ |  |
-| `fr_CA` | French (Canada) | Français | `fr` | `${faker_fr.name()}` |  |  |
-| `fr_CH` | French (Switzerland) | Français | `fr` | `${faker_fr.name()}` |  |  |
-| `fr_FR` | French (France) | Français | `fr` | `${faker_fr.name()}` |  |  |
-| `fr_QC` | French (Quebec) | Français | `fr` | `${faker_fr.name()}` |  | Deprecated; use fr_CA instead |
-| `ga_IE` | Irish | Gaeilge | `ga` | `${faker_ga.name()}` | ★ |  |
-| `he_IL` | Hebrew (Israel) | עברית | `he` | `${faker_he.name()}` | ★ |  |
-| `hi_IN` | Hindi (India) | हिन्दी | `hi` | `${faker_hi.name()}` | ★ |  |
-| `hr_HR` | Croatian | hrvatski | `hr` | `${faker_hr.name()}` | ★ |  |
-| `hu_HU` | Hungarian | magyar | `hu` | `${faker_hu.name()}` | ★ |  |
-| `hy_AM` | Armenian | Հայերէն | `hy` | `${faker_hy.name()}` | ★ |  |
-| `id_ID` | Indonesian | Bahasa Indonesia | `id` | `${faker_id.name()}` | ★ |  |
-| `it_CH` | Italian (Switzerland) | Italiano | `it` | `${faker_it.name()}` | ★ |  |
-| `it_IT` | Italian | Italiano | `it` | `${faker_it.name()}` |  |  |
-| `ja_JP` | Japanese | 日本語 | `ja` | `${faker_ja.name()}` | ★ |  |
-| `ka_GE` | Georgian | ქართული | `ka` | `${faker_ka.name()}` | ★ |  |
-| `ko_KR` | Korean | 한국어 | `ko` | `${faker_ko.name()}` | ★ |  |
-| `la` | Latin | Latina | `la` | `${faker_la.name()}` | ★ |  |
-| `lb_LU` | Luxembourgish | Lëtzebuergesch | `lb` | `${faker_lb.name()}` | ★ |  |
-| `lt_LT` | Lithuanian | lietuvių kalba | `lt` | `${faker_lt.name()}` | ★ |  |
-| `lv_LV` | Latvian | latviešu valoda | `lv` | `${faker_lv.name()}` | ★ |  |
-| `mt_MT` | Maltese | Malti | `mt` | `${faker_mt.name()}` | ★ |  |
-| `ne_NP` | Nepali | नेपाली | `ne` | `${faker_ne.name()}` | ★ |  |
-| `nl_BE` | Dutch (Belgium) | Nederlands | `nl` | `${faker_nl.name()}` | ★ |  |
-| `nl_NL` | Dutch | Nederlands | `nl` | `${faker_nl.name()}` |  |  |
-| `no_NO` | Norwegian | Norsk | `no` | `${faker_no.name()}` | ★ |  |
-| `or_IN` | Odia (India) | ଓଡ଼ିଆ | `or` | `${faker_or.name()}` | ★ |  |
-| `pl_PL` | Polish | Polski | `pl` | `${faker_pl.name()}` | ★ |  |
-| `pt_BR` | Portuguese (Brazil) | Português | `pt` | `${faker_pt.name()}` | ★ |  |
-| `pt_PT` | Portuguese | Português | `pt` | `${faker_pt.name()}` |  |  |
-| `ro_RO` | Romanian | Română | `ro` | `${faker_ro.name()}` | ★ |  |
-| `ru_RU` | Russian (Russia) | Русский | `ru` | `${faker_ru.name()}` | ★ |  |
-| `sk_SK` | Slovak | Slovenčina | `sk` | `${faker_sk.name()}` | ★ |  |
-| `sl_SI` | Slovenian | Slovenski | `sl` | `${faker_sl.name()}` | ★ |  |
-| `sq_AL` | Albanian | Shqip | `sq` | `${faker_sq.name()}` | ★ |  |
-| `sv_SE` | Swedish | Svenska | `sv` | `${faker_sv.name()}` | ★ |  |
-| `sw` | Swahili | Kiswahili | `sw` | `${faker_sw.name()}` | ★ |  |
-| `ta_IN` | Tamil (India) | தமிழ் | `ta` | `${faker_ta.name()}` | ★ |  |
-| `th` | Thai | ไทย | `th` | `${faker_th.name()}` | ★ |  |
-| `th_TH` | Thai (Thailand) | ไทย | `th` | `${faker_th.name()}` |  |  |
-| `tl_PH` | Tagalog (Philippines) | Tagalog | `tl` | `${faker_tl.name()}` | ★ |  |
-| `tr_TR` | Turkish | Türkçe | `tr` | `${faker_tr.name()}` | ★ |  |
-| `tw_GH` | Tongan | Lea faka-Tonga | `tw` | `${faker_tw.name()}` | ★ |  |
-| `uk_UA` | Ukrainian | Українська | `uk` | `${faker_uk.name()}` | ★ |  |
-| `vi_VN` | Vietnamese | Tiếng Việt | `vi` | `${faker_vi.name()}` | ★ |  |
-| `yo_NG` | Yoruba (Nigeria) | Yorùbá | `yo` | `${faker_yo.name()}` | ★ |  |
-| `zu_ZA` | Zulu (South Africa) | isiZulu | `zu` | `${faker_zu.name()}` | ★ |  |
-
-#### Full faker method table (288 methods)
-
-The table below lists the whole “Faker fake data” category; it maps one-to-one to the
-“Function library” drawer on the right of the workbench, where each entry can be test-run to see real output.
-
-Home-grown Chinese methods (the ones most used in templates, 34):
-
-| Function | Description | Example call |
-|------|------|---------|
-| `faker.address()` | Random detailed Chinese address. | `${faker.address()}` |
-| `faker.bank_card()` | Random bank card number. | `${faker.bank_card()}` |
-| `faker.bank_card_cn(length=None)` | Random mainland-China bank card number (with Luhn check digit). The check digit is genuinely computed per Luhn. | `${faker.bank_card_cn()}` |
-| `faker.binary(length=None)` | Random string of 0/1. | `${faker.binary(8)}` |
-| `faker.city()` | Random Chinese city name. | `${faker.city()}` |
-| `faker.color_hex()` | Random hexadecimal color value. | `${faker.color_hex()}` |
-| `faker.color_name()` | Random color name. | `${faker.color_name()}` |
-| `faker.company()` | Random Chinese company name. | `${faker.company()}` |
-| `faker.currency_code()` | Random ISO 4217 currency code. | `${faker.currency_code()}` |
-| `faker.email()` | Random email address. Home-grown version; native Faker has ascii_email/free_email and other variants. | `${faker.email()}` |
-| `faker.file_ext()` | Random file extension (without the dot). | `${faker.file_ext()}` |
-| `faker.first_name()` | Random given name (without surname). | `${faker.first_name()}` |
-| `faker.id_card()` | Random mainland-China ID card number. Equivalent to id_card_cn(); kept for compatibility with old templates. | `${faker.id_card()}` |
-| `faker.id_card_cn()` | Random mainland-China ID card number (with GB11643 check digit). The check digit is genuinely computed per GB11643, not 18 random digits. | `${faker.id_card_cn()}` |
-| `faker.ipv4()` | Random IPv4 address. The home-grown version guarantees no overlap with ipv4_private(). | `${faker.ipv4()}` |
-| `faker.ipv6()` | Random IPv6 address. | `${faker.ipv6()}` |
-| `faker.language_tag()` | Random BCP 47 language tag. | `${faker.language_tag()}` |
-| `faker.last_name()` | Random surname. | `${faker.last_name()}` |
-| `faker.latitude()` | Random latitude. | `${faker.latitude()}` |
-| `faker.longitude()` | Random longitude. | `${faker.longitude()}` |
-| `faker.mobile(operator=None)` | Random mainland-China mobile number; the operator can be specified. `operator` accepts 'mobile'/'unicom'/'telecom'; omit it for random. | `${faker.mobile()}` |
-| `faker.name()` | Random full name. | `${faker.name()}` |
-| `faker.paragraph()` | Random paragraph. The home-grown version goes through Faker’s base provider. | `${faker.paragraph()}` |
-| `faker.phone()` | Random phone number (alias of phone_number). | `${faker.phone()}` |
-| `faker.phone_number()` | Random phone number. The home-grown version gives a locale-appropriate number by default; it has taken over native Faker’s phone_number. | `${faker.phone_number()}` |
-| `faker.plate_cn()` | Random mainland-China license plate number. | `${faker.plate_cn()}` |
-| `faker.province()` | Random Chinese province name. | `${faker.province()}` |
-| `faker.semver()` | Random semantic version number. | `${faker.semver()}` |
-| `faker.sentence()` | Random sentence. The home-grown version goes through Faker’s base provider; short sentences read more naturally in Chinese. | `${faker.sentence()}` |
-| `faker.text(max_length=100)` | Random text paragraph with a configurable maximum character count. The minimum is 5 characters (a native Faker limit); the maximum is clamped to 10000 so a single template cannot blow up memory. | `${faker.text(50)}` |
-| `faker.unix_timestamp()` | Current Unix timestamp in seconds. | `${faker.unix_timestamp()}` |
-| `faker.uscc()` | Random Unified Social Credit Code (18 characters, with check digit). The check digit is genuinely computed per GB32100. | `${faker.uscc()}` |
-| `faker.user_agent()` | Random browser User-Agent. | `${faker.user_agent()}` |
-| `faker.uuid4()` | Random UUID v4. Equivalent to the built-in uuid_v4(); the separate name just reads better in templates. | `${faker.uuid4()}` |
+**12 embedded locales**: `zh_CN` (`faker_zh.*`, default), `zh_TW` (`faker_zh_tw.*`), `en` (`faker_en.*`), `en_US` (`faker_en_us.*`), `en_GB` (`faker_en_gb.*`), `ja_JP` (`faker_ja.*`), `ko_KR` (`faker_ko.*`), `de_DE` (`faker_de.*`), `fr_FR` (`faker_fr.*`), `es_ES` (`faker_es.*`), `pt_BR` (`faker_pt.*`), `ru_RU` (`faker_ru.*`).
 
 <details>
-<summary>Other 254 official Faker methods (click to expand)</summary>
+<summary>Pitfalls: parentheses, locale prefixes, and zh_CN checksum scope</summary>
 
-| Function | Description | Example call |
-|------|------|---------|
-| `faker.aba()` | Random US bank account number. | `${faker.aba()}` |
-| `faker.administrative_unit()` | Random first-level administrative division. | `${faker.administrative_unit()}` |
-| `faker.am_pm()` | Random AM/PM. | `${faker.am_pm()}` |
-| `faker.android_platform_token()` | Random Android platform token. | `${faker.android_platform_token()}` |
-| `faker.ascii_company_email()` | Random ASCII company email. | `${faker.ascii_company_email()}` |
-| `faker.ascii_email()` | Random ASCII email. | `${faker.ascii_email()}` |
-| `faker.ascii_free_email()` | Random ASCII free email. | `${faker.ascii_free_email()}` |
-| `faker.ascii_safe_email()` | Random ASCII safe email (no middle name inserted). | `${faker.ascii_safe_email()}` |
-| `faker.bank_country()` | Random bank country code. | `${faker.bank_country()}` |
-| `faker.basic_phone_number()` | Random basic phone number (without formatting). | `${faker.basic_phone_number()}` |
-| `faker.bban()` | Random BBAN (basic bank account number). | `${faker.bban()}` |
-| `faker.boolean(chance_of_getting_true=50)` | Random boolean. | `${faker.boolean()}` |
-| `faker.bothify(text='## ??', letters=...)` | Generates a random string from a template (# → digit, ? → letter). | `${faker.bothify()}` |
-| `faker.bs()` | Random Base64 string. | `${faker.bs()}` |
-| `faker.building_number()` | Random building number. | `${faker.building_number()}` |
-| `faker.catch_phrase()` | Random corporate catchphrase. | `${faker.catch_phrase()}` |
-| `faker.century()` | Random century. | `${faker.century()}` |
-| `faker.chrome(version_from=13, version_to=63, build_from=800, build_to=899)` | Random Chrome version. | `${faker.chrome()}` |
-| `faker.city_prefix()` | Random city prefix (North/South, etc.). | `${faker.city_prefix()}` |
-| `faker.city_suffix()` | Random city suffix (town/ville, etc.). | `${faker.city_suffix()}` |
-| `faker.color(hue=None, luminosity=None, color_format='hex')` | Random color name. | `${faker.color()}` |
-| `faker.color_hsl(hue=None, luminosity=None)` | Random HSL color. | `${faker.color_hsl()}` |
-| `faker.color_hsv(hue=None, luminosity=None)` | Random HSV color. | `${faker.color_hsv()}` |
-| `faker.color_rgb(hue=None, luminosity=None)` | Random RGB color. Returns an RGBColor object, rendered as a string in templates. | `${faker.color_rgb()}` |
-| `faker.color_rgb_float(hue=None, luminosity=None)` | Random floating-point RGB color. | `${faker.color_rgb_float()}` |
-| `faker.company_email()` | Random company email. | `${faker.company_email()}` |
-| `faker.company_suffix()` | Random company suffix (Inc./Ltd., etc.). | `${faker.company_suffix()}` |
-| `faker.coordinate(center=None, radius=0.001)` | Random coordinate tuple. | `${faker.coordinate()}` |
-| `faker.country()` | Random country name. | `${faker.country()}` |
-| `faker.country_calling_code()` | Random international dialing code. | `${faker.country_calling_code()}` |
-| `faker.country_code(representation='alpha-2')` | Random two-letter country code. | `${faker.country_code()}` |
-| `faker.credit_card_expire(start='now', end='+10y', date_format='%m/%y')` | Random credit card expiry. | `${faker.credit_card_expire()}` |
-| `faker.credit_card_full(card_type=None)` | Random full card number (including expiry and CVV). | `${faker.credit_card_full()}` |
-| `faker.credit_card_number(card_type=None)` | Random credit card number. | `${faker.credit_card_number()}` |
-| `faker.credit_card_provider(card_type=None)` | Random credit card brand. | `${faker.credit_card_provider()}` |
-| `faker.credit_card_security_code(card_type=None)` | Random CVV. | `${faker.credit_card_security_code()}` |
-| `faker.cryptocurrency()` | Random cryptocurrency. | `${faker.cryptocurrency()}` |
-| `faker.cryptocurrency_code()` | Random cryptocurrency code. | `${faker.cryptocurrency_code()}` |
-| `faker.cryptocurrency_name()` | Random cryptocurrency name. | `${faker.cryptocurrency_name()}` |
-| `faker.csv(header=None, data_columns=..., num_rows=10, include_row_ids=False)` | Random CSV text. | `${faker.csv()}` |
-| `faker.currency()` | Random currency code. | `${faker.currency()}` |
-| `faker.currency_name()` | Random currency name. | `${faker.currency_name()}` |
-| `faker.currency_symbol(code=None)` | Random currency symbol. | `${faker.currency_symbol()}` |
-| `faker.current_country()` | Country name of the current language. | `${faker.current_country()}` |
-| `faker.current_country_code()` | Two-letter country code of the current language. | `${faker.current_country_code()}` |
-| `faker.date(pattern='%Y-%m-%d', end_datetime=None)` | Random date. | `${faker.date()}` |
-| `faker.date_between(start_date='-30y', end_date='today', pattern=None)` | Random date between the given start and end dates. | `${faker.date_between()}` |
-| `faker.date_between_dates(date_start=None, date_end=None, pattern=None)` | Random date between two dates. | `${faker.date_between_dates()}` |
-| `faker.date_object(end_datetime=None)` | Random date object. | `${faker.date_object()}` |
-| `faker.date_of_birth(tzinfo=None, minimum_age=0, maximum_age=115, pattern=None)` | Random birth date (defaults to 18–80 years old). | `${faker.date_of_birth()}` |
-| `faker.date_this_century(before_today=True, after_today=False, pattern=None)` | Random date within this century. | `${faker.date_this_century()}` |
-| `faker.date_this_decade(before_today=True, after_today=False, pattern=None)` | Random date within this decade. | `${faker.date_this_decade()}` |
-| `faker.date_this_month(before_today=True, after_today=False, pattern=None)` | Random date within this month. | `${faker.date_this_month()}` |
-| `faker.date_this_year(before_today=True, after_today=False, pattern=None)` | Random date within this year. | `${faker.date_this_year()}` |
-| `faker.date_time(tzinfo=None, end_datetime=None)` | Random datetime. | `${faker.date_time()}` |
-| `faker.date_time_ad(tzinfo=None, end_datetime=None, start_datetime=None)` | Random datetime in the Common Era. | `${faker.date_time_ad()}` |
-| `faker.date_time_between(start_date='-30y', end_date='now', tzinfo=None)` | Random datetime between the given start and end. | `${faker.date_time_between()}` |
-| `faker.date_time_between_dates(datetime_start=None, datetime_end=None, tzinfo=None)` | Random datetime between two instants. | `${faker.date_time_between_dates()}` |
-| `faker.date_time_this_century(before_now=True, after_now=False, tzinfo=None)` | Random datetime within this century. | `${faker.date_time_this_century()}` |
-| `faker.date_time_this_decade(before_now=True, after_now=False, tzinfo=None)` | Random datetime within this decade. | `${faker.date_time_this_decade()}` |
-| `faker.date_time_this_month(before_now=True, after_now=False, tzinfo=None)` | Random datetime within this month. | `${faker.date_time_this_month()}` |
-| `faker.date_time_this_year(before_now=True, after_now=False, tzinfo=None)` | Random datetime within this year. | `${faker.date_time_this_year()}` |
-| `faker.day_of_month()` | Random day of the month. | `${faker.day_of_month()}` |
-| `faker.day_of_week()` | Random day of the week. | `${faker.day_of_week()}` |
-| `faker.dga(year=None, month=None, day=None, tld=None, length=None)` | Random malware domain (for testing your blocking logic). It generates a malware domain sample, for testing your blocking logic. | `${faker.dga()}` |
-| `faker.domain_name(levels=1)` | Random domain name. | `${faker.domain_name()}` |
-| `faker.domain_word()` | Random domain body word. | `${faker.domain_word()}` |
-| `faker.dsv(dialect='faker-csv', header=None, data_columns=..., num_rows=10, include_row_ids=False)` | Random text with a custom delimiter. | `${faker.dsv()}` |
-| `faker.ean(length=13, prefixes=...)` | Random EAN barcode. | `${faker.ean()}` |
-| `faker.ean13(prefixes=..., leading_zero=None)` | Random 13-digit EAN barcode. | `${faker.ean13()}` |
-| `faker.ean8(prefixes=...)` | Random 8-digit EAN barcode. | `${faker.ean8()}` |
-| `faker.ein()` | Random US Employer Identification Number (EIN). A US tax ID, available for the US only. | `${faker("en_US").ein()}` |
-| `faker.emoji()` | Random emoji. | `${faker.emoji()}` |
-| `faker.file_extension(category=None)` | Random file extension (with the dot). | `${faker.file_extension()}` |
-| `faker.file_name(category=None, extension=None)` | Random file name. | `${faker.file_name()}` |
-| `faker.file_path(depth=1, category=None, extension=None, absolute=True, file_system_rule='linux')` | Random file path. | `${faker.file_path()}` |
-| `faker.firefox()` | Random Firefox version. | `${faker.firefox()}` |
-| `faker.first_name_female()` | Random female given name. | `${faker.first_name_female()}` |
-| `faker.first_name_male()` | Random male given name. | `${faker.first_name_male()}` |
-| `faker.first_name_nonbinary()` | Random non-binary given name. | `${faker.first_name_nonbinary()}` |
-| `faker.fixed_width(data_columns=None, num_rows=10, align='left')` | Random fixed-width text. | `${faker.fixed_width()}` |
-| `faker.free_email()` | Random free email. | `${faker.free_email()}` |
-| `faker.free_email_domain()` | Random free email domain. | `${faker.free_email_domain()}` |
-| `faker.future_date(end_date='+30d', tzinfo=None, pattern=None)` | A day in the future. | `${faker.future_date()}` |
-| `faker.future_datetime(end_date='+30d', tzinfo=None)` | An instant in the future. | `${faker.future_datetime()}` |
-| `faker.get_words_list(part_of_speech=None, ext_word_list=None)` | Returns a word list by part of speech. | `${faker.get_words_list()}` |
-| `faker.hex_color()` | Random hex color. | `${faker.hex_color()}` |
-| `faker.hexify(text='^^^^', upper=False)` | Generates a random hex string from a template. | `${faker.hexify()}` |
-| `faker.hostname(levels=1)` | Random hostname. | `${faker.hostname()}` |
-| `faker.http_method()` | Random HTTP method. | `${faker.http_method()}` |
-| `faker.http_status_code(include_unassigned=True)` | Random HTTP status code. | `${faker.http_status_code()}` |
-| `faker.iana_id()` | Random IANA ID. | `${faker.iana_id()}` |
-| `faker.iban()` | Random IBAN. | `${faker.iban()}` |
-| `faker.image(size=..., image_format='png', hue=None, luminosity=None)` | Random placeholder image (base64 data URI). **Requires Pillow** to run; calling it without Pillow installed raises an error; if you do not need images/XML, use a neighboring method instead. | `${faker.image()}` |
-| `faker.image_url(width=None, height=None, placeholder_url=None)` | Random image URL. | `${faker.image_url()}` |
-| `faker.internet_explorer()` | Random IE version. | `${faker.internet_explorer()}` |
-| `faker.invalid_ssn()` | Random invalid US Social Security Number (for testing validation logic). A deliberately invalid SSN, available for the US only. | `${faker("en_US").invalid_ssn()}` |
-| `faker.ios_platform_token()` | Random iOS platform token. | `${faker.ios_platform_token()}` |
-| `faker.ipv4_network_class()` | Random IPv4 network class. | `${faker.ipv4_network_class()}` |
-| `faker.ipv4_private(network=False, address_class=None)` | Random private-range IPv4 (10./192.168., etc.). | `${faker.ipv4_private()}` |
-| `faker.ipv4_public(network=False, address_class=None)` | Random public IPv4. | `${faker.ipv4_public()}` |
-| `faker.isbn10(separator='-')` | Random ISBN-10. | `${faker.isbn10()}` |
-| `faker.isbn13(separator='-')` | Random ISBN-13. | `${faker.isbn13()}` |
-| `faker.iso8601(tzinfo=None, end_datetime=None, sep='T', timespec='auto')` | Random ISO-8601 time string. | `${faker.iso8601()}` |
-| `faker.itin()` | Random US Individual Taxpayer Identification Number (ITIN). A US taxpayer ID, available for the US only. | `${faker("en_US").itin()}` |
-| `faker.job()` | Random job title. | `${faker.job()}` |
-| `faker.json(data_columns=None, num_rows=10, indent=None)` | Random JSON text. | `${faker.json()}` |
-| `faker.json_bytes(data_columns=None, num_rows=10, indent=None)` | Random JSON byte string. | `${faker.json_bytes()}` |
-| `faker.language_code()` | Random ISO 639-1 language code. | `${faker.language_code()}` |
-| `faker.language_name()` | Random language name. | `${faker.language_name()}` |
-| `faker.last_name_female()` | Random female surname. | `${faker.last_name_female()}` |
-| `faker.last_name_male()` | Random male surname. | `${faker.last_name_male()}` |
-| `faker.last_name_nonbinary()` | Random non-binary surname. | `${faker.last_name_nonbinary()}` |
-| `faker.latlng()` | Random latitude/longitude tuple. | `${faker.latlng()}` |
-| `faker.lexify(text='????', letters=...)` | Generates a random letter string from a template. | `${faker.lexify()}` |
-| `faker.license_plate()` | Random license plate number (localized by language). | `${faker.license_plate()}` |
-| `faker.linux_platform_token()` | Random Linux platform token. | `${faker.linux_platform_token()}` |
-| `faker.linux_processor()` | Random Linux processor name. | `${faker.linux_processor()}` |
-| `faker.local_latlng(country_code='US', coords_only=False)` | Local random latitude/longitude tuple. | `${faker.local_latlng()}` |
-| `faker.localized_ean(length=13)` | Language-localized EAN barcode. | `${faker.localized_ean()}` |
-| `faker.localized_ean13()` | Language-localized 13-digit EAN barcode. | `${faker.localized_ean13()}` |
-| `faker.localized_ean8()` | Language-localized 8-digit EAN barcode. | `${faker.localized_ean8()}` |
-| `faker.location_on_land(coords_only=False)` | Random land location coordinates. | `${faker.location_on_land()}` |
-| `faker.mac_address(multicast=False)` | Random MAC address. | `${faker.mac_address()}` |
-| `faker.mac_platform_token()` | Random macOS platform token. | `${faker.mac_platform_token()}` |
-| `faker.mac_processor()` | Random Mac processor name. | `${faker.mac_processor()}` |
-| `faker.md5(raw_output=False)` | MD5 hex digest of random content. Equivalent to the built-in md5(); writing ${md5(...)} directly in the template is shorter. | `${faker.md5()}` |
-| `faker.military_apo()` | Random US military APO address. US military APO/FPO address format, available for the US only. | `${faker("en_US").military_apo()}` |
-| `faker.military_dpo()` | Random US military DPO address. US military DPO address format, available for the US only. | `${faker("en_US").military_dpo()}` |
-| `faker.military_ship()` | Random warship address. Warship address format, available for the US only. | `${faker("en_US").military_ship()}` |
-| `faker.military_state()` | Random US military state code. US military state code, available for the US only. | `${faker("en_US").military_state()}` |
-| `faker.mime_type(category=None)` | Random MIME type. | `${faker.mime_type()}` |
-| `faker.month()` | Random month number. | `${faker.month()}` |
-| `faker.month_name()` | Random month name. | `${faker.month_name()}` |
-| `faker.msisdn()` | Random MSISDN (mobile station international subscriber number). | `${faker.msisdn()}` |
-| `faker.name_female()` | Random female full name. | `${faker.name_female()}` |
-| `faker.name_male()` | Random male full name. | `${faker.name_male()}` |
-| `faker.name_nonbinary()` | Random non-binary full name. | `${faker.name_nonbinary()}` |
-| `faker.nic_handle(suffix='FAKE')` | Random NIC handle. | `${faker.nic_handle()}` |
-| `faker.nic_handles(count=1, suffix='????')` | Random list of NIC handles. | `${faker.nic_handles()}` |
-| `faker.null_boolean()` | Random True/False/None. | `${faker.null_boolean()}` |
-| `faker.numerify(text='###')` | Generates a random digit string from a template. | `${faker.numerify()}` |
-| `faker.opera()` | Random Opera version. | `${faker.opera()}` |
-| `faker.paragraphs(nb=3, ext_word_list=None)` | Random several paragraphs. The parameter is paragraph_count. | `${faker.paragraphs()}` |
-| `faker.passport_dates(birthday=...)` | Random passport issue/expiry date range. | `${faker.passport_dates()}` |
-| `faker.passport_dob()` | Random birth date on a passport. | `${faker.passport_dob()}` |
-| `faker.passport_full()` | Random complete passport record (dict). Returns a dict. | `${faker.passport_full()}` |
-| `faker.passport_gender(seed=0)` | Random passport gender marker. | `${faker.passport_gender()}` |
-| `faker.passport_number()` | Random passport number. | `${faker.passport_number()}` |
-| `faker.passport_owner(gender='X')` | Random passport holder name. | `${faker.passport_owner()}` |
-| `faker.password(length=10, special_chars=True, digits=True, upper_case=True, lower_case=True)` | Random password. | `${faker.password()}` |
-| `faker.past_date(start_date='-30d', tzinfo=None, pattern=None)` | A day in the past. | `${faker.past_date()}` |
-| `faker.past_datetime(start_date='-30d', tzinfo=None)` | An instant in the past. | `${faker.past_datetime()}` |
-| `faker.port_number(is_system=False, is_user=False, is_dynamic=False)` | Random port number. | `${faker.port_number()}` |
-| `faker.postalcode()` | Random postal code (US spelling). Uses the local format when a local implementation exists; under Chinese it falls back to a US ZIP code. | `${faker.postalcode()}` |
-| `faker.postalcode_in_state(state_abbr=None)` | Random postal code for a state (US only). | `${faker.postalcode_in_state()}` |
-| `faker.postalcode_plus4()` | Random ZIP+4 postal code (US only). | `${faker.postalcode_plus4()}` |
-| `faker.postcode()` | Random postal code. Generic postal code; Chinese has a local implementation. | `${faker.postcode()}` |
-| `faker.postcode_in_state(state_abbr=None)` | Random postal code for a state (US only). | `${faker.postcode_in_state()}` |
-| `faker.prefix()` | Random name prefix (Mr./Dr., etc.). | `${faker("en_US").prefix()}` |
-| `faker.prefix_female()` | Random female name prefix. | `${faker("en_US").prefix_female()}` |
-| `faker.prefix_male()` | Random male name prefix. | `${faker("en_US").prefix_male()}` |
-| `faker.prefix_nonbinary()` | Random non-binary name prefix. | `${faker("en_US").prefix_nonbinary()}` |
-| `faker.pricetag()` | Random price tag. | `${faker.pricetag()}` |
-| `faker.profile(fields=None, sex=None)` | Random complete profile (dict). Returns a dict; in a JSON response template you can reference its keys directly. | `${faker.profile()}` |
-| `faker.psv(header=None, data_columns=..., num_rows=10, include_row_ids=False)` | Random Icelandic personal identity number. | `${faker.psv()}` |
-| `faker.pybool(truth_probability=50)` | Random Python boolean. | `${faker.pybool()}` |
-| `faker.pydecimal(left_digits=None, right_digits=None, positive=None, min_value=None, max_value=None)` | Random Decimal. | `${faker.pydecimal()}` |
-| `faker.pydict(nb_elements=10, variable_nb_elements=True, value_types=None, allowed_types=None)` | Random dict. | `${faker.pydict()}` |
-| `faker.pyfloat(left_digits=None, right_digits=None, positive=None, min_value=None, max_value=None)` | Random float. | `${faker.pyfloat()}` |
-| `faker.pyint(min_value=0, max_value=9999, step=1)` | Random int. | `${faker.pyint()}` |
-| `faker.pyiterable(nb_elements=10, variable_nb_elements=True, value_types=None, allowed_types=None)` | Random iterable. | `${faker.pyiterable()}` |
-| `faker.pylist(nb_elements=10, variable_nb_elements=True, value_types=None, allowed_types=None)` | Random list. | `${faker.pylist()}` |
-| `faker.pyobject(object_type=None)` | Random object (may be None). | `${faker.pyobject()}` |
-| `faker.pyset(nb_elements=10, variable_nb_elements=True, value_types=None, allowed_types=None)` | Random set. | `${faker.pyset()}` |
-| `faker.pystr(min_chars=None, max_chars=20, prefix='', suffix='')` | Random str. | `${faker.pystr()}` |
-| `faker.pystr_format(string_format=..., letters=...)` | Formatted random string. | `${faker.pystr_format()}` |
-| `faker.pystruct(count=10, value_types=None, allowed_types=None)` | Random named tuple. | `${faker.pystruct()}` |
-| `faker.pytimezone()` | Random timezone object. | `${faker.pytimezone()}` |
-| `faker.pytuple(nb_elements=10, variable_nb_elements=True, value_types=None, allowed_types=None)` | Random tuple. | `${faker.pytuple()}` |
-| `faker.random_choices(elements=..., length=None)` | Picks several elements at random by weight. Faker’s own weighted sampling, equivalent to the built-in random_weighted(). | `${faker.random_choices()}` |
-| `faker.random_digit()` | Random single digit (0–9). | `${faker.random_digit()}` |
-| `faker.random_digit_above_two()` | Random digit from 2–9. | `${faker.random_digit_above_two()}` |
-| `faker.random_digit_not_null()` | Random digit from 1–9. | `${faker.random_digit_not_null()}` |
-| `faker.random_digit_not_null_or_empty()` | Random empty string or a digit from 1–9. | `${faker.random_digit_not_null_or_empty()}` |
-| `faker.random_digit_or_empty()` | Random empty string or a digit from 0–9. | `${faker.random_digit_or_empty()}` |
-| `faker.random_element(elements=...)` | Picks one element at random from the given sequence. Faker’s own random pick, equivalent to the built-in random_choice(). | `${faker.random_element()}` |
-| `faker.random_elements(elements=..., length=None, unique=False, use_weighting=None)` | Picks several elements from the given sequence (list). | `${faker.random_elements()}` |
-| `faker.random_int(min=0, max=9999, step=1)` | Random integer. Faker’s own random integer, equivalent to the built-in random_int(). | `${faker.random_int()}` |
-| `faker.random_letter()` | Random single letter. | `${faker.random_letter()}` |
-| `faker.random_letters(length=16)` | Random several letters. The parameter letter_count is the number of letters. | `${faker.random_letters()}` |
-| `faker.random_lowercase_letter()` | Random lowercase letter. | `${faker.random_lowercase_letter()}` |
-| `faker.random_number(digits=None, fix_len=False)` | Random number (including decimals). Faker’s own random number (including decimals). | `${faker.random_number()}` |
-| `faker.random_sample(elements=..., length=None)` | Random sampling without replacement. Faker’s own sampling without replacement, equivalent to the built-in random_sample(). | `${faker.random_sample()}` |
-| `faker.random_uppercase_letter()` | Random uppercase letter. | `${faker.random_uppercase_letter()}` |
-| `faker.randomize_nb_elements(number=10, le=False, ge=False, min=None, max=None)` | Randomly shuffles and truncates elements. | `${faker.randomize_nb_elements()}` |
-| `faker.rgb_color()` | Random RGB color string. | `${faker.rgb_color()}` |
-| `faker.rgb_css_color()` | Random CSS color. | `${faker.rgb_css_color()}` |
-| `faker.ripe_id()` | Random RIPE network ID. | `${faker.ripe_id()}` |
-| `faker.safari()` | Random Safari version. | `${faker.safari()}` |
-| `faker.safe_color_name()` | Random safe color name. | `${faker.safe_color_name()}` |
-| `faker.safe_domain_name()` | Random safe domain name. | `${faker.safe_domain_name()}` |
-| `faker.safe_email()` | Random safe email (no middle name inserted). | `${faker.safe_email()}` |
-| `faker.safe_hex_color()` | Random safe hex color. | `${faker.safe_hex_color()}` |
-| `faker.sbn9(separator='-')` | Random SBN-9 book number. | `${faker.sbn9()}` |
-| `faker.secondary_address()` | Random apartment/suite number. | `${faker.secondary_address()}` |
-| `faker.sentences(nb=3, ext_word_list=None)` | Random several sentences. The parameter is sentence_count. | `${faker.sentences()}` |
-| `faker.sha1(raw_output=False)` | SHA1 hex digest of random content. Equivalent to the built-in sha1(). | `${faker.sha1()}` |
-| `faker.sha256(raw_output=False)` | SHA256 hex digest of random content. Equivalent to the built-in sha256(). | `${faker.sha256()}` |
-| `faker.simple_profile(sex=None)` | Random simplified profile (dict). | `${faker.simple_profile()}` |
-| `faker.slug(value=None)` | Random slug (URL-friendly string). | `${faker.slug()}` |
-| `faker.ssn(taxpayer_identification_number_type='SSN')` | Random US Social Security Number. A US Social Security Number; for a Chinese ID card use id_card_cn(). | `${faker.ssn()}` |
-| `faker.state()` | Random state/province name. Only available for languages with a local administrative-division implementation (such as de_DE/it_IT/pt_BR); under Chinese and Japanese it raises an error instead of giving you a US state name. | `${faker("de_DE").state()}` |
-| `faker.state_abbr(include_territories=True, include_freely_associated_states=True)` | Random state/province abbreviation. As above, only some languages have a local implementation. | `${faker("it_IT").state_abbr()}` |
-| `faker.street_address()` | Random street address. | `${faker.street_address()}` |
-| `faker.street_name()` | Random street name. | `${faker.street_name()}` |
-| `faker.street_suffix()` | Random street suffix. | `${faker.street_suffix()}` |
-| `faker.suffix()` | Random name suffix (Jr./III, etc.). | `${faker("en_US").suffix()}` |
-| `faker.suffix_female()` | Random female name suffix. | `${faker("en_US").suffix_female()}` |
-| `faker.suffix_male()` | Random male name suffix. | `${faker("en_US").suffix_male()}` |
-| `faker.suffix_nonbinary()` | Random non-binary name suffix. | `${faker("en_US").suffix_nonbinary()}` |
-| `faker.swift(length=None, primary=False, use_dataset=False)` | Random SWIFT/BIC code. | `${faker.swift()}` |
-| `faker.swift11(primary=False, use_dataset=False)` | Random 11-digit SWIFT code. | `${faker.swift11()}` |
-| `faker.swift8(use_dataset=False)` | Random 8-digit SWIFT code. | `${faker.swift8()}` |
-| `faker.tar(uncompressed_size=65536, num_files=1, min_file_size=4096, compression=None)` | Random tar archive (bytes). | `${faker.tar(65536)}` |
-| `faker.texts(nb_texts=3, max_nb_chars=200, ext_word_list=None)` | Random several text blocks. The parameter is text_count. | `${faker.texts()}` |
-| `faker.time(pattern='%H:%M:%S', end_datetime=None)` | Random time (string). | `${faker.time()}` |
-| `faker.time_delta(end_datetime=None)` | Random time interval (timedelta). | `${faker.time_delta()}` |
-| `faker.time_object(end_datetime=None)` | Random time object. | `${faker.time_object()}` |
-| `faker.time_series(start_date='-30d', end_date='now', precision=None, distrib=None, tzinfo=None)` | Random time series. | `${faker.time_series()}` |
-| `faker.timezone()` | Random timezone. | `${faker.timezone()}` |
-| `faker.tld()` | Random top-level domain. | `${faker.tld()}` |
-| `faker.tsv(header=None, data_columns=..., num_rows=10, include_row_ids=False)` | Random TSV text. | `${faker.tsv()}` |
-| `faker.unix_device(prefix=None)` | Random Unix device name. | `${faker.unix_device()}` |
-| `faker.unix_partition(prefix=None)` | Random Unix partition name. | `${faker.unix_partition()}` |
-| `faker.unix_time(end_datetime=None, start_datetime=None)` | Random Unix time (datetime). | `${faker.unix_time()}` |
-| `faker.upc_a(upc_ae_mode=False, base=None, number_system_digit=None)` | Random UPC-A barcode. | `${faker.upc_a()}` |
-| `faker.upc_e(base=None, number_system_digit=None, safe_mode=True)` | Random UPC-E barcode. | `${faker.upc_e()}` |
-| `faker.uri(schemes=None, deep=None)` | Random URI. | `${faker.uri()}` |
-| `faker.uri_extension()` | Random URI extension. | `${faker.uri_extension()}` |
-| `faker.uri_page()` | Random URI page fragment. | `${faker.uri_page()}` |
-| `faker.uri_path(deep=None)` | Random URI path. | `${faker.uri_path()}` |
-| `faker.url(schemes=None)` | Random URL. | `${faker.url()}` |
-| `faker.user_name()` | Random username. | `${faker.user_name()}` |
-| `faker.vin()` | Random Vehicle Identification Number. | `${faker.vin()}` |
-| `faker.windows_platform_token()` | Random Windows platform token. | `${faker.windows_platform_token()}` |
-| `faker.word(part_of_speech=None, ext_word_list=None)` | Random single word. The word list comes from the locale’s own provider. | `${faker.word()}` |
-| `faker.words(nb=3, ext_word_list=None, part_of_speech=None, unique=False)` | Random several words. The parameter nb is the number of words. | `${faker.words()}` |
-| `faker.xml(nb_elements=10, variable_nb_elements=True, value_types=None, allowed_types=None)` | Random XML text. **Requires xmltodict** to run; calling it without xmltodict installed raises an error; if you do not need images/XML, use a neighboring method instead. | `${faker.xml()}` |
-| `faker.year()` | Random year. | `${faker.year()}` |
-| `faker.zip(uncompressed_size=65536, num_files=1, min_file_size=4096, compression=None)` | Random zip archive (bytes). | `${faker.zip(65536)}` |
-| `faker.zipcode()` | Random ZIP code (US-style). 35 languages have a local postal-code format (ja_JP gives 655-1009 and the like); under Chinese it falls back to a US ZIP code, use postcode() if you need a local one. | `${faker.zipcode()}` |
-| `faker.zipcode_in_state(state_abbr=None)` | Random ZIP for a state (US only). | `${faker.zipcode_in_state()}` |
-| `faker.zipcode_plus4()` | Random ZIP+4 postal code (US only). | `${faker.zipcode_plus4()}` |
+1. **Always include trailing parentheses `()`**, e.g. `${faker.name()}` (except `${faker.locale}`).
+2. **`id_card_cn()` / `bank_card_cn()` / `plate_cn()` / `uscc()` / `mobile()` apply to `zh_CN` only**; use `faker.phone()` for other locales.
+3. **Use the exact shorthand prefixes above** (e.g. `faker_zh.name()`, never `faker_cn.*`).
 
 </details>
-
-<!-- faker-locales:end -->
-
-#### Three pitfalls you must know
-
-1. **When a language has no such concept it raises an error rather than giving you another country’s data.** For example `state()`
-   (state/province name) errors under Chinese, Japanese, and Korean — Chinese uses “省”, Japanese uses “府県”, and giving a
-   US state name would be wrong data rather than approximate data. The error message lists which languages are available.
-   `zipcode()` / `postalcode()` are **generic concepts** and do not error, but under Chinese they fall back to US
-   ZIP codes; if you need a local postal code use `postcode()` (Chinese has a local implementation).
-
-2. **A few fields are unique to English-speaking countries** and only work with an explicit locale:
-   `${faker("en_US").ein()}` (US employer identification number), `${faker("en_US").itin()}`,
-   `${faker("en_US").military_apo()}` (US military APO address),
-   `${faker("en_US").invalid_ssn()}` (**deliberately invalid** SSN, for testing validation logic).
-   For a Chinese ID card use `faker.id_card_cn()`.
-
-3. **Some methods depend on optional libraries and raise an error if you call them without the library installed**: `faker.image()` needs Pillow,
-   `faker.xml()` needs xmltodict. For the vast majority of cases `faker.image_url()` and
-   `faker.url()` are enough.
-
-> To see a function’s actual output: open the “Function library” drawer on the right of the workbench and click “Test run” in the top-right corner of the function card.
 
 ### 8.6 HTTP callbacks (http)
 
@@ -2714,10 +1953,8 @@ After “Send test request” returns, there are two icon buttons to the right o
 
 | Icon | Action |
 |---|---|
-| Paper plane | **Jump to the template matched this time**: not only jumps to the API, it also selects the response template that actually matched (the address bar carries `?exampleId=`) |
+| Paper plane | **Jump to the template matched this time**: jumps to the API and selects the response template that matched (the address bar carries `?exampleId=`) |
 | Trash can | Clears this result |
-
-Previously “jump to the matched API” only reached the API and you had to find the template yourself; now it is one step.
 
 For multi-protocol debugging (GraphQL / SSE / WebSocket / gRPC), see Chapter 24 (multi-protocol).
 
@@ -2952,7 +2189,7 @@ The asset library’s **external links do not go through any of the gates above*
 
 ## 14. Complete example (full-example)
 
-A comprehensive example: VIP-based branching + a random order list + a trace header.
+Full example: VIP branching, a random order list, and a trace header.
 
 ```json
 {
@@ -3121,7 +2358,7 @@ The package is a whitelist and contains no internal ids. It carries the project 
 The API array carries the directory path, method, path, match type, priority, name, description, ordering and all response templates.
 The package carries a version marker, and packages exported by older versions still import. Export needs only member permission; on public projects viewers can export.
 
-For a standard OpenAPI document, use `GET /api/v1/projects/{id}/openapi.json` (or the CLI `openapi export`,
+For a standard OpenAPI document, use `GET /api/projects/{id}/openapi.json` (or the CLI `openapi export`,
 see §22); the export places match conditions, delays and template bodies in `x-mock-*` extensions, so standard tools can open it directly.
 
 ### 17.2 Import (import)
@@ -3188,9 +2425,8 @@ Updates, deletions, rollbacks, and prior restores of APIs (`api`), response temp
 - **Environment secret safety**: restoring `environment.update` preserves existing encrypted secret values for keys still declared as secret; restoring `environment.delete` or any secret key that is currently unset emits a bilingual warning reminding you to re-enter the missing secret values in environment settings.
 - **Undo a mistaken restore**: every restore writes back the snapshot and records a new `{resource}.restore` entry (with both before and after snapshots for updates), so a mistaken restore can be restored back.
 
-⚠️ **Oversized content never enters snapshots, so that revision cannot be restored** (since 2026-10-08). When a single field exceeds
-**256 KiB**, the audit entry records only a "truncated" marker (stating the original size and recording `__truncated_fields__`) and **stores no body** —
-otherwise one giant response could blow up the audit table (we have seen a single 15.3 MB record take 96% of the whole table).
+⚠️ **Oversized content never enters snapshots, so that revision cannot be restored**. When a single field exceeds
+**256 KiB**, the audit entry records only a "truncated" marker (stating the original size and recording `__truncated_fields__`) and **stores no body**, avoiding blowing up the audit table.
 Truncated entries cannot be restored; calling restore is refused explicitly with the truncated field names and **never** writes back half the content.
 Configuration fields (name, path, status code, match conditions, request headers and so on) are always kept in full and are unaffected.
 
@@ -3214,7 +2450,7 @@ The sign-in page shows the title "Welcome back / Sign in to your SimMock account
 - No self-service sign-up: "No account yet? Request one" at the bottom shows "Registration is not open yet — contact an administrator to request an account".
 - Failures always show "Incorrect username or password", without saying whether the account or the password is wrong. Wrong input shakes and turns red. Disabled accounts are refused.
   Sign-in is rate-limited; repeated failures in a short window are throttled.
-- In development the initial administrator is `admin / admin123`; change the default password in User Management after signing in. Production deployments create the admin with `init-admin` (see the deployment guide) and have no default account.
+- In development the initial administrator is `admin / SimMockDev!2026`; change the default password in User Management after signing in. Production deployments create the initial `super_admin` with `POST /api/auth/setup` (see the deployment guide) and have no default account.
 
 ### 19.2 Profile (profile)
 
@@ -3222,7 +2458,7 @@ The avatar at the bottom left opens “Personal center”. The page has three ta
 
 - **Profile**: avatar (JPG / PNG, up to 2MB, **oversized files are rejected**; a longest edge over 200px is scaled down to 200 proportionally), nickname (up to 100 characters),
   email (up to 255 characters, optional), role; the username is the sign-in account and is read-only.
-  “Save changes” submits the nickname and email. “Change password” opens a dialog that requires the old password; on success the current session is seamlessly refreshed with a new token and any other active sessions are immediately invalidated.
+  “Save changes” submits the nickname and email. “Change password” opens a dialog that requires the old password; on success the current session refreshes with a new token and any other active sessions are immediately invalidated.
 - **AI config**: create, edit, delete, test and choose the default personal AI config, see §23.3.
 - **Preferences**: UI theme and interface language. Theme changes take effect immediately; your interface language is saved to your account and persists across devices and sign-ins. Users without a saved preference follow their browser language on first sign-in (non-Chinese/non-English browsers fall back to English).
 
@@ -3280,7 +2516,7 @@ project-level AI grants**: a grant follows the person, and a project is only a f
   (leave it empty to use the global proxy). A system config's proxy is set by an administrator, and saving, updating and connectivity
   testing all pass the SSRF gate.
 - **Audit**: granting and revoking a personal grant records `ai_user_grant` in the **global audit log** (not attached to a project).
-- **Key source**: only the key hosted on the system config row is used; the environment-variable fallback has been removed.
+- **Key source**: uses the key hosted on the system config row.
 
 ### 20.2 Personal configs (all users) (personal-configs)
 
@@ -3291,7 +2527,6 @@ project-level AI grants**: a grant follows the person, and a project is only a f
 - **Resolution order**: request-level override > the config pinned by the conversation (a dead pin is an error, not a silent switch) >
   the user's explicit default (a personal config, or a granted system config) > the newest enabled personal config >
   an accessible system default config > the newest accessible system config > none.
-  AI actions inside a project no longer prefer a “project config” — project-level configs have been removed.
 - **Granted system configurations (you can switch them on/off)**: under Personal center → AI config, personal configs and the
 system configurations granted to you by an administrator (or opened to everyone with “default for all”) share one list.
 System rows carry a “System” tag and your own rows a “Personal” tag. A system row shows the name, model and whether the
@@ -3336,8 +2571,6 @@ The two gates govern different things and apply at different points.
   operations referencing it are unbound to "no datasource selected", a project default pointing at it is cleared, and personal grants are removed too.
   No snapshot keeps serving afterwards. Granting again recreates the system data source row, so operations must be rebound.
   The success toast reports the impact counts (system data sources removed, operations unbound, defaults cleared, grants removed).
-- **Migration note (2026-11-16)**: on upgrade the old preset-follow rows were deleted and system data source rows were rebuilt from the current project grants.
-  Administrators must add passwords to MySQL / PostgreSQL presets and pass a connectivity test, otherwise related operations are rejected with 400 at run time.
 - **Write operations only on self-hosted sources**: operations with `is_write` on are always rejected for system data sources
   (the same guard applies in all four places — create/update/test run/row-count preview); write SQL allows a single INSERT / UPDATE / DELETE only.
 - **Global variables and operation management require project membership**: viewers of public projects are read-only
@@ -3381,7 +2614,7 @@ Notes:
 - **Two-tier static cache & merged IPC**: Pure static templates (no `${...}` and no `$if/$set/$raw/$switch`) are validated/rendered once in a subprocess and then cached in the **parent process** (`static_render_cache`), bypassing subprocess IPC entirely on repeat hits. Dynamic templates reuse cached parse trees/compiled expressions inside subprocesses, and requests with dynamic headers plus a dynamic body merge both into a single `mock_render` IPC call.
 - **Mock config & bank variable cache**: Caches only the project row / candidate APIs / template list / bank variable snapshot, **never match outcomes or dynamic responses**. Saving projects/APIs/templates/variables or writing project vars clears the local cache immediately; multi-worker setups are at most 1 second stale.
 - **Dual isolation (thread executors + subprocess pools)**: Editor/AI tools (`preview`/`validate`/`try`/`lint`) run on `tool`, large bodies run on `large`, and standard mock traffic runs on `mock`/`small`. Slow previews or large templates cannot starve `/mock` workers. Because Python rendering is GIL-bound, tune worker counts empirically against CPU cores rather than raising threads blindly.
-- **Observability**: `GET /api/v1/health/ready` reports `checks.render.thread_pool`, `checks.render.process_pool` (including per-pool counts and `static_cache` hits), and `checks.log_queue`. Prometheus `/metrics` exposes per-pool queue-wait/exec sums, call outcomes, static cache gauges/counters, and mock admission rejections.
+- **Observability**: `GET /api/health/ready` reports `checks.render.thread_pool`, `checks.render.process_pool` (including per-pool counts and `static_cache` hits), and `checks.log_queue`. Prometheus `/metrics` exposes per-pool queue-wait/exec sums, call outcomes, static cache gauges/counters, and mock admission rejections.
 - **Full-async request logging**: By default (`SIMMOCK_LOG_SYNC_LOW_LOAD=0`), request logs enqueue without awaiting DB I/O and are coalesced into background batch commits (draining queued batches cleanly on graceful shutdown; dropping best-effort only if the queue fills). Set `SIMMOCK_LOG_SYNC_LOW_LOAD=1` or `SIMMOCK_LOG_ASYNC=0` when immediate per-request DB visibility is needed.
 
 ### Multi-replica / multi-worker architecture prerequisites (planning notes) (multi-replica-prerequisites)
@@ -3465,63 +2698,31 @@ Quoted example utterances, menu paths and server-supplied group names are explan
 
 ### 23.1 What it can do (ai-assistant-capability)
 
-- **Manual Q&A**: ask something like "how do I configure pre-steps" and the answer carries manual anchors — click one to open that section.
-- **Find projects / APIs**: "which projects do I have", "which APIs are in this project" — only what you are allowed to see.
-- **Multi-protocol planning and preview**: AI planning and step preview cover all five protocols: HTTP, GraphQL, SSE, WebSocket and gRPC. API steps can generate `protocol` / `method` / `path` / `grpc_spec`; response-example steps can generate `sse_events` frame sequences and three-part `ws_rules`, and the approval preview shows read-only protocol summaries (SSE frame count, WS rule count, gRPC service / method and `.proto` asset) before backend pre-validation.
-- **Navigation**: say "open the audit log" or "go to settings" and the assistant takes you there instead of handing you a link.
-- **Call-log diagnosis**: aggregate API calls, 5xx / 4xx, unmatched requests, slow requests and recent anomalies across projects;
-  the window defaults to the last 24 hours and no project or API selection is required first.
-  Ask by protocol (`http` / `graphql` / `sse` / `websocket` / `grpc`) and counts, rankings and anomaly classification are filtered to that protocol first; protocol and status-code filters can be combined.
-  Anomalies include 4xx / 5xx, failed render / pre-step / post-step, and unmatched requests (a successful upstream fallback does not count);
-  when the result is too long, rankings and other details are trimmed first and anomaly records last.
-  Before any model is configured, log questions still return a factual summary.
-  Ask for "daily calls over the last 3 days" and the breakdown uses the server's UTC calendar day, covers at most
-  the last 14 days, and lists the top 3 APIs and projects by calls; older days are explicitly noted as truncated.
-  Ask for "success rate / error rate / average latency" and the answer gives percentages and milliseconds directly;
-  the error rate is 5xx-based, and latency covers average and max. Ask for "P95 / P99 latency" and the
-  percentiles are computed with the nearest-rank method together with the sample count; when the window has
-  no latency samples the answer says so honestly instead of faking a percentile from the average or zero.
-  Ask "which hour had the most calls" and the hourly breakdown uses UTC hours; when the window exceeds 24 hours,
-  the answer says the buckets accumulate within the window rather than describing a single day.
-  Ask "which IP made the most calls" and the caller ranking is scoped to projects you can see, listing at most 10 IPs
-  plus the number of distinct client IPs; deduplication is capped at 1000, beyond which only a lower bound is reported.
-  IPs come from the first `X-Forwarded-For` hop and can be spoofed; treat them as a troubleshooting hint, not a trusted identity.
-  Ask about a status code such as "401 / 500 / 504 errors" and counts, rankings and recent anomalies are filtered to
-  those codes first; whole classes ("4xx / 5xx errors") work too. How much cause detail you get depends on the log:
-  platform-side rule failures (render / pre-step / post-step / unmatched / upstream fallback) name the exact failure
-  point. An upstream fallback that gets no response within timeout_s is recorded as "upstream request timeout"
-  (HTTP 504, header X-Mock-Fallback: timeout), classified separately from connection failures (502 / fallback
-  response failed), so "upstream is slow" and "upstream unreachable" are answered apart. A 401 / 402 / 504
-  configured by an API example can only be located by API, example and time — the assistant will not invent a
-  business reason.
-  The assistant also groups anomalies by evidence (unmatched requests, execution failures,
-  upstream request timeouts, upstream connection failures, statuses configured by an example,
-  statuses without a recorded failure rule, slow requests): each kind lists its count, share,
-  status codes, rules, and first/last occurrence; when a list is trimmed, the answer says only
-  the first few are shown. Every kind except unmatched requests also lists the top 3 APIs of
-  that kind by count, answering which API concentrates the failures; a trimmed API list says
-  only the first few are shown.
-  "Status configured by an example" requires example evidence in the log, may be intentional, and is
-  never reported as a platform failure. A status with no failure rule and no example evidence is
-  reported as "status without a failure rule" and left for investigation — the assistant will not
-  assert whether it was intentional or a platform failure.
-  The assistant also compares this window with the adjacent equal-length previous window: it reports
-  the call-volume change and ratio (when the previous window had no calls, it says there is no
-  baseline instead of computing a ratio), plus status codes, failure rules and anomaly kinds seen
-  for the first time. Trimmed lists say only the first few are shown, and a 0-vs-0 comparison is
-  omitted when neither window has calls.
-- **Page context (optional)**: the current page is background, not a prerequisite. Questions about "all projects" or
-  "which project" are not narrowed by the current project / API; that context is used only when you say "this project" or "this API".
+- **Manual Q&A**: ask questions like "how do I configure pre-steps" or "how does multi-response matching work" and get clickable manual section chips.
+- **Find projects & APIs**: ask "which projects do I have" or "which APIs are in this project" — scoped strictly to what you have permission to see.
+- **Multi-protocol generation & preview**: describe HTTP, GraphQL, SSE, WebSocket, or gRPC APIs and response templates in natural language; templates pass backend validation before being presented for approval.
+- **Navigation**: say "open audit logs" or "go to settings" to navigate directly to that screen.
+- **Call-log diagnosis**: summarize request counts, 4xx / 5xx errors, unmatched calls, upstream timeouts, and slow endpoints across projects by time window, protocol, or status code (even before configuring an AI model, a basic summary is still returned).
+- **Page context (optional)**: global questions are not narrowed to the current page unless you explicitly refer to "this project" or "this API".
+
+<details>
+<summary>Tips for effective prompts (and log troubleshooting queries)</summary>
+
+- **Include method, path, and sample fields**: instead of "create an order API", try "Create `POST /orders/list` in the current project returning paginated orders filtered by `status` with localized names".
+- **Specify protocol details upfront**: mention frame count and `[DONE]` frame for SSE, welcome/heartbeat behavior for WebSocket, or upload your `.proto` in Asset Library first for gRPC.
+- **Useful log queries**: "Top 5xx APIs in the last 24 hours", "Daily call trend over the last 3 days", "Which API has the most 504 timeouts", or "Show P95 / P99 latency and top client IPs".
+
+</details>
 
 ### 23.2 Authorization boundary (ai-assistant-scope)
 
 The assistant can carry out writes: create, update or delete projects, APIs, variables and assets, and generate response templates, pre-steps and Data Bank operations. Queries still return only what you are allowed to see.
 
-Nothing is written until you approve it. Every send goes through the multi-stage V2 orchestrator (read-only discovery, outline confirmation when needed, deterministic template/SQL verification, and AI semantic review), and the task card executes steps one by one:
+Nothing is written until you approve it. Every send goes through the AI planner (read-only discovery, outline confirmation when needed, deterministic template/SQL verification), and the task card executes steps one by one:
 
 - **Live planning progress**: while planning runs, the assistant bubble streams stage updates (inspecting projects and data sources, drafting the outline, verifying mock template syntax, and checking requirement coverage) instead of showing a static spinner.
-- **Two-stage outline confirmation**: complex, cross-domain, batch, or manual-handoff requests first present a "Confirm execution outline" card showing what AI will run automatically, what manual action is needed, and default assumptions. You can add notes and click "Revise outline", or click "Confirm & compile steps" to generate detailed executable steps. While confirming or revising, the card switches to the same blue live-progress pill used when sending a new message (with SSE stage updates and keepalive protection for complex tasks). Simple single-domain requests bypass this card and go straight to step approval.
-- **Manual handoff checkpoints**: when a multi-step request includes an action without an AI write tool (such as configuring a database data source or uploading a `.proto` contract for a gRPC API), AI runs the preceding executable steps first and pauses at a manual checkpoint with a direct button to "Project settings → Data Sources" or Asset Library. After uploading the `.proto` in the Asset Library, click "Done, continue" so AI re-probes the library, binds the new `.proto` asset to `grpc_spec.proto_asset_key` and compiles the remaining steps automatically, or click "Skip & continue" to proceed with non-dependent steps.
+- **Two-stage outline confirmation**: complex, cross-domain, batch, or manual-handoff requests first present a "Confirm execution outline" card showing what AI will run automatically, what manual action is needed, and default assumptions. You can add notes and click "Revise outline", or click "Confirm & compile steps" to generate detailed executable steps. Simple single-domain requests go straight to step approval.
+- **Manual handoff checkpoints**: when a multi-step request includes an action without an AI write tool (such as configuring a database data source or uploading a `.proto` contract for a gRPC API), AI runs the preceding steps first and pauses at a manual checkpoint with a direct button to "Project settings → Data Sources" or Asset Library. After finishing, click "Done, continue" so AI binds the resource and compiles remaining steps (or "Skip & continue").
 
 - **One focus at a time**: the task card highlights exactly one current focus step; other steps collapse into a read-only summary, so only one step expands its write actions at a time.
 - **Plan first, then approve**: the task card lists the steps, their status and the impact scope. A step in "Awaiting approval" runs only after you press "Approve step";
@@ -3538,9 +2739,8 @@ Nothing is written until you approve it. Every send goes through the multi-stage
 - **Task summary**: when one conversation has several tasks, use the task summary bar to locate the current task; the bar hides automatically when there is only one task and no error.
 - **Local files**: upload local binary files to the asset library first; the assistant does not upload them for you and does not register chat images as asset-library material. An http(s) URL only registers the address; the platform does not fetch it. After uploading, return to the composer and send the original request again - the platform does not continue automatically.
 - **Live page sync and draft protection**: after the assistant creates, updates, or deletes projects, directories, APIs, response examples, pre/post steps, Data Bank operations, variables, or assets—or runs Try It—open views and drawers refresh automatically (workbench tree, API detail, example editor, Data Bank, project variables, asset library, project list, project settings, call logs, and log stats) without a manual reload. When you have unsaved edits on the same item, the page keeps your local draft and shows a warning instead of overwriting it; when the assistant deletes the API or project you are currently viewing, the page bypasses the unsaved-changes leave prompt and navigates back to the parent list.
-- **Task-level actions**: while a task is running several approved steps you can "Pause task" and resume later; while it waits for your approval there is nothing to pause, so the button is hidden. "Continue" and "Cancel task" are also available; a failed step offers "Retry step".
-- **Every action goes through the API with an audit trail.** Confirmation cards created by the older version ("Confirm", "Delete confirmation") still render as-is in history,
-  but every new send uses the task card; legacy V1 write endpoints are permanently closed with no runtime fallback switch in System Settings (AI settings live under the AI Config, Outbound Security, and Storage tabs of System Settings).
+- **Task-level actions, cancel rollback, and step undo**: while a task is running several approved steps you can "Pause task" and resume later; while it waits for your approval there is nothing to pause, so the button is hidden. "Continue" and "Cancel task" are also available; a failed step offers "Retry step". When a task has completed mutating steps, clicking "Cancel task" opens a confirmation dialog to either "Cancel only" (keep completed changes) or "Cancel & roll back" (undo completed project, directory, API, example, Data Bank operation, variable, and asset writes in reverse order; non-mutating "Try It" call logs are skipped). On the latest completed step (strict last-in-first-out order), you can also click "Undo step" to revert that step back to "Awaiting approval" for editing or re-approval. Deleting a conversation only removes chat history and never rolls back or deletes created projects or APIs.
+- **Every action goes through the API with an audit trail**: all write operations execute via task-card approval; system-level AI config, outbound security, and storage settings live under System Settings.
 
 Two boundaries still hold:
 
@@ -3561,7 +2761,7 @@ no longer select it; enabling it again restores it. A system config without a ke
 and cannot be set as default.
 - **Address limits**: a non-administrator may use public addresses only and **cannot set a personal outbound proxy** — leave it empty
   to use the global proxy. Intranet / loopback addresses are rejected.
-- **Resolution and grants**: see §20.2. Project-level AI configs have been removed, so project actions no longer have a "project config first" rule.
+- **Resolution and grants**: see §20.2.
 
 ### 23.4 FAQ (ai-assistant-faq)
 
@@ -3587,7 +2787,7 @@ Select part of a response template in the template editor and ask a question; th
 
 - **The selection is a hint, not a hard constraint**: the backend appends the selected text to the instruction with a note to change only that area where possible,
   but it does not replace text server-side. The result may still change content outside the selection.
-- **The V2 task flow has no "outside changes" confirmation card**: the task card shows the full change and impact per step; review the step form and diff before approving.
+- **The AI task flow has no "outside changes" confirmation card**: the task card shows the full change and impact per step; review the step form and diff before approving.
 - **Page-bound result cards still let you review before writing**: "Apply and test run" and "Apply and save" show a side-by-side diff of the current and generated result, and only overwrite after confirmation.
 - The selection only applies to editors that register a page bridge; when the page is closed or navigated away, `page_state` is empty and no selection is sent.
 
@@ -3690,6 +2890,7 @@ An API supports 5 protocols:
 
 - Click new API on the directory tree toolbar and choose the protocol, name and path in the dialog; the protocol dropdown also sits at the top of "API details", and switching prompts for confirmation (it resets the request method and keeps the existing response content).
 - The request method of WebSocket and gRPC is fixed by the protocol; the dropdown shows "The request method is fixed for this protocol".
+- Example-stub match conditions by protocol: HTTP / GraphQL / SSE support Header, Query, Path and Body (GraphQL GET also supports operationName / variables / query conditions sourced from the query string; SSE matches Body only for POST). WebSocket supports Header (including the `Sec-WebSocket-Protocol` subprotocol), Query and Path; the handshake has no request body, so Body is not supported. gRPC supports Header (matched against request Metadata) and Body (JSONPath over ProtoJSON), but not Query or Path conditions.
 - Directory tree search supports `protocol:` filters: `protocol:graphql`, `protocol:sse`, `protocol:ws`, `protocol:grpc` (also `protocol:websocket`, `protocol:gql`, `protocol:http`); they can be combined with `method:` and plain keywords.
 - The call log list adds a protocol filter in the expanded filter area, and the method column uses the unified protocol badge so protocols such as `GQL`, `WS` and `gRPC` show their short names. The request line in the log detail drawer also shows the protocol badge; hover to see "protocol · method path".
 
@@ -3712,6 +2913,21 @@ Match conditions can use:
 ```
 
 - The default blank structure of a response template is `{"data":{},"errors":[]}`; GraphQL business errors still return HTTP 200 and are described in the response body's `errors` array, while HTTP status codes describe transport-level errors.
+- GraphQL response template example:
+
+<!-- live-ctx: {"protocol":"graphql","body":{"variables":{"id":"U-1001"}}} -->
+```json live-template
+{
+  "data": {
+    "user": {
+      "id": "${default(graphql.variables, {}).get('id', default(request.body, {}).get('variables', {}).get('id', 'U-1001'))}",
+      "name": "${faker.name()}",
+      "email": "${faker.email()}"
+    }
+  },
+  "errors": []
+}
+```
 - The response template format is fixed to JSON: the editor shows a read-only `JSON` format badge and does not offer XML / HTML / Text / asset format switching.
 - The "Try It" drawer provides a GraphQL request builder: enter Query, Variables (must be a valid JSON object) and Operation name separately; `POST` sends an `application/json` body, while `GET` writes Query, Operation name and variables into URL query parameters.
 
@@ -3768,13 +2984,19 @@ A WebSocket API always uses `GET` and handshakes with 101. The response template
 
 ### 24.5 gRPC configuration and command export (grpc-mock)
 
-- In "API details → gRPC configuration", choose a `.proto` asset of the project (upload the `.proto` file in the asset library first), fill in `service` (e.g. `chat.ChatService`), `method_name` (e.g. `StreamChat`) and `call_type` (`unary` / `server_streaming` / `client_streaming` / `bidi_streaming`). "Allow server reflection" currently only persists interface configuration; the gateway does not serve live gRPC Server Reflection yet, so pass a local `.proto` file with `-proto` when debugging. Clicking "Sync path" sets the API path to `service/method`.
+- In "API details → gRPC configuration", choose a `.proto` asset of the project (upload the `.proto` file in the asset library first), fill in `service` (e.g. `chat.ChatService`), `method_name` (e.g. `StreamChat`) and `call_type` (`unary` / `server_streaming` / `client_streaming` / `bidi_streaming`). After checking "Allow server reflection" and saving, the project gRPC gateway answers Server Reflection (`grpc.reflection.v1` / `v1alpha`) and lists the services of gRPC APIs with reflection enabled; one enabled gRPC API per project is enough, and projects without it return `UNIMPLEMENTED`. Clicking "Sync path" sets the API path to `service/method`.
 - Response templates control gRPC status through response headers: `grpc-status` (`0` means success) and `grpc-message`; the editor provides a "Quick add gRPC response headers" button.
 - The response template format is fixed to ProtoJSON (shown as a read-only `ProtoJSON` badge): the response body is encoded via the Proto3 JSON mapping into native Protobuf binary frames; use Base64 strings for `.proto` `bytes` fields, and JSON arrays for Server / Bidi streaming to send frame by frame.
 - Browsers cannot send native HTTP/2 gRPC frames directly; the "Try It" drawer shows a configuration summary and a copyable `grpcurl` command:
 
 ```bash
-grpcurl -plaintext -H 'x-simmock-project: demo' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'
+grpcurl -plaintext -proto 'chat.proto' -H 'x-simmock-project:demo' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'
 ```
 
-- "Copy grpcurl command" generates the command from the current `service` / `method_name` and API address, automatically adding the project routing header `-H 'x-simmock-project: <code>'` and `-d '{}'`; when no host can be parsed from the address it falls back to `127.0.0.1:8000`, and when no configuration is filled it falls back to `pkg.Service/Method`. The command routes through `x-simmock-project` only; live reflection is not enabled by the gateway yet, so specify a local `.proto` file with `-proto <file.proto>`.
+- "Copy grpcurl command" generates the command from the current `service` / `method_name` and API address, automatically adding the project routing header `-H 'x-simmock-project:<code>'`, `-d '{}'`, and `-proto '<filename>'` when the selected `.proto` asset can be resolved; when no host can be parsed from the address it falls back to `127.0.0.1:8000`, and when no configuration is filled it falls back to `pkg.Service/Method`. When "Allow server reflection" is enabled for the API, `grpcurl` can omit `-proto` and discover services via reflection (the project routing header `-H 'x-simmock-project:<code>'` or `<project_code>.grpc.<domain>` authority is still required).
+- **Postman debugging** (in local development, after `./dev-start.sh`, `:5173` serves both HTTP/1.1 and gRPC h2c; in a single-container Docker deployment connect directly to `:8000`):
+  1. Create a gRPC request, set the address to `localhost:5173` (or backend `localhost:8000`), and turn TLS/SSL off (plaintext h2c);
+  2. At method selection, use `Use server reflection` to auto-discover (first enable "Allow server reflection" on the API and save, add `x-simmock-project` metadata first, and set `call_type` to Server streaming), or use `Import a .proto file` to import the project `.proto` and select `demo.Greeter/StreamHello`;
+  3. Add metadata `x-simmock-project` = `<project code>` (no leading or trailing spaces in key or value);
+  4. Put ProtoJSON in Message (e.g. `{"name":"demo"}`); for server streaming, the response template uses a JSON array sent frame by frame, which Postman displays per frame;
+  5. Click Invoke and inspect the multiple frames and the `grpc-status` trailer.

@@ -2516,3 +2516,174 @@ async fn assistant_call_log_diagnostics_e2e() {
     db.cleanup().await;
     res.expect("assistant call-log diagnostics E2E test panicked");
 }
+
+
+#[tokio::test]
+async fn ai_provider_default_field_aliases_update_and_clear_max_tokens_e2e() {
+    init_tracing();
+    let db = TempPgDb::create().await;
+    let state = build_strict_state(&db);
+    let super_jwt = setup_superadmin_token(&state).await;
+
+    let (st, _, created) = send_req(
+        &state,
+        Method::POST,
+        "/api/ai/providers",
+        Some(&super_jwt),
+        &[],
+        Some(json!({
+            "name": "Alias Timeout Provider",
+            "base_url": "http://127.0.0.1:9/v1",
+            "model": "gpt-4o-mini",
+            "api_key": "sk-alias-timeout-key",
+            "api_format": "openai_chat",
+            "default_timeout_s": 600,
+            "default_max_tokens": 8192
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create provider: {created}");
+    let provider_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["default_timeout_s"], 600);
+    assert_eq!(created["timeout_s"], 600);
+    assert_eq!(created["default_max_tokens"], 8192);
+    assert_eq!(created["max_tokens"], 8192);
+    assert_eq!(created["has_hosted_key"], true);
+    assert_eq!(created["has_key"], true);
+
+    let (st, _, updated) = send_req(
+        &state,
+        Method::PUT,
+        &format!("/api/ai/providers/{provider_id}"),
+        Some(&super_jwt),
+        &[],
+        Some(json!({
+            "default_max_tokens": null,
+            "default_timeout_s": 540
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "update provider: {updated}");
+    assert_eq!(updated["default_timeout_s"], 540);
+    assert_eq!(updated["timeout_s"], 540);
+    assert!(updated["default_max_tokens"].is_null(), "default_max_tokens must clear to null: {updated}");
+    assert!(updated["max_tokens"].is_null(), "max_tokens must clear to null: {updated}");
+    assert_eq!(updated["has_hosted_key"], true);
+
+    let (st, _, listed) = send_req(
+        &state,
+        Method::GET,
+        "/api/ai/providers",
+        Some(&super_jwt),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let row = listed
+        .as_array()
+        .expect("provider list array")
+        .iter()
+        .find(|item| item["id"] == provider_id.as_str())
+        .expect("created provider present in list");
+    assert_eq!(row["default_timeout_s"], 540);
+    assert_eq!(row["timeout_s"], 540);
+    assert!(row["default_max_tokens"].is_null());
+    assert!(row["max_tokens"].is_null());
+    assert_eq!(row["has_hosted_key"], true);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn llms_txt_endpoints_serve_universal_guides_and_enforce_whitelist_and_toggle() {
+    let db = TempPgDb::create().await;
+    let state = build_strict_state(&db);
+
+    let (st, headers, body) = send_bytes(&state, Method::GET, "/llms.txt", None, &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    let content_type = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.starts_with("text/markdown"),
+        "expected text/markdown content-type, got {content_type}"
+    );
+    let llms_txt = String::from_utf8(body.to_vec()).expect("utf8 llms.txt");
+    assert!(llms_txt.contains("/llms-full.txt"));
+    assert!(llms_txt.contains("/llms/guides/protocol-grpc.md"));
+    assert!(!llms_txt.contains("log-diagnosis"));
+    assert!(!llms_txt.contains("workflow.manual_checkpoint"));
+
+    let (st, _, full_bytes) =
+        send_bytes(&state, Method::GET, "/llms-full.txt", None, &[], Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    let full_txt = String::from_utf8(full_bytes.to_vec()).expect("utf8 llms-full.txt");
+    assert!(full_txt.contains("now_iso"));
+    assert!(full_txt.contains("zh_CN"));
+    assert!(full_txt.contains("sse_events"));
+    assert!(full_txt.contains("ws_rules"));
+    assert!(full_txt.contains("grpc_spec"));
+    assert!(!full_txt.contains("workflow.manual_checkpoint"));
+    assert!(!full_txt.contains("create_bank_operation"));
+
+    let (st, _, grpc_bytes) = send_bytes(
+        &state,
+        Method::GET,
+        "/llms/guides/protocol-grpc.md",
+        None,
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let grpc_md = String::from_utf8(grpc_bytes.to_vec()).expect("utf8 grpc card");
+    assert!(grpc_md.contains("proto_asset_key"));
+
+    for blocked in [
+        "/llms/guides/log-diagnosis.md",
+        "/llms/guides/workflow-orchestration.md",
+        "/llms/guides/data-bank-and-steps.md",
+        "/llms/guides/user-manual.md",
+        "/llms/guides/unknown.md",
+    ] {
+        let (st, _, _) = send_bytes(&state, Method::GET, blocked, None, &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{blocked} must return 404");
+    }
+    let (st, _, _) = send_bytes(
+        &state,
+        Method::GET,
+        "/llms/guides/..%2Fuser-manual.md",
+        None,
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert!(
+        matches!(st, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND),
+        "encoded path traversal must be rejected (400/404), got {st}"
+    );
+
+    let disabled_cfg = ServerConfig::new(
+        &db.db_url,
+        "127.0.0.1:0",
+        TEST_JWT_SECRET,
+        TEST_MASTER_KEY,
+        3600,
+        16,
+    )
+    .expect("valid test ServerConfig")
+    .with_public_llms_txt(false);
+    let disabled_state = AppState::new(db.pool.clone(), disabled_cfg);
+    for endpoint in ["/llms.txt", "/llms-full.txt", "/llms/guides/protocol-grpc.md"] {
+        let (st, _, _) =
+            send_bytes(&disabled_state, Method::GET, endpoint, None, &[], Bytes::new()).await;
+        assert_eq!(
+            st, StatusCode::NOT_FOUND,
+            "{endpoint} must return 404 when public_llms_txt is disabled"
+        );
+    }
+
+    db.cleanup().await;
+}

@@ -102,6 +102,7 @@ function makeAssetKey(rawName: string): string {
 export async function listAssets(
   projectId: string,
   query: AssetListQuery = {},
+  config?: { silent?: boolean },
 ): Promise<AxiosResponse<AssetList>> {
   const { page = 1, pageSize = PAGE_SIZE, keyword, kind, assetId } = query
   const res = await api.get<{
@@ -111,7 +112,7 @@ export async function listAssets(
       quota_bytes?: number
       max_file_mb?: number
     }
-  }>(`/api/projects/${projectId}/assets`)
+  }>(`/api/projects/${projectId}/assets`, config as any)
   const all = (res.data?.items ?? []).map(normalizeAsset)
   const usedBytes = res.data?.quota?.used_bytes ?? all.reduce((sum, item) => sum + (item.size_bytes || 0), 0)
   const quotaBytes = res.data?.quota?.quota_bytes ?? 200 * 1024 * 1024

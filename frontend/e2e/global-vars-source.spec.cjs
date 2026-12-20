@@ -4,7 +4,7 @@
  * 环境：真实后端（127.0.0.1:18002，连开发库 MySQL，跑的是新代码）
  *      + 真实前端 dev（:15173，vite.uitest.config.ts）。
  * 用 playwright 核心库（chromium headless shell）直驱，无需 @playwright/test。
- * 登录走真实 /api/v1/auth/login，token 注入 localStorage。
+ * 登录走真实 /api/auth/login，token 注入 localStorage。
  *
  * 这条 spec 钉的是**用户看得见的那三件事**（后端行为已在
  * tests/test_bank_variable_source.py 钉过，这里钉界面）：
@@ -51,16 +51,16 @@ async function api(path, { method = 'GET', token, body } = {}) {
 async function main() {
   fs.mkdirSync(SHOTS, { recursive: true })
 
-  const login = await api('/api/v1/auth/login', {
-    method: 'POST', body: { username: 'admin', password: 'admin123' },
+  const login = await api('/api/auth/login', {
+    method: 'POST', body: { username: 'admin', password: 'SimMockDev!2026' },
   })
-  ok('登录 admin/admin123', login.ok && !!login.json.access_token, login.text.slice(0, 120))
+  ok('登录 admin/SimMockDev!2026', login.ok && !!login.json.access_token, login.text.slice(0, 120))
   if (!login.ok) process.exit(1)
   const token = login.json.access_token
 
   // 页面前先问一次接口：把「下拉该有几项」按接口口径钉死，UI 断言与它比。
   const src = await api(
-    `/api/v1/projects/${PROJECT_ID}/bank-variables/sources`, { token })
+    `/api/projects/${PROJECT_ID}/bank-variables/sources`, { token })
   ok('GET /sources 恒返回两项', src.ok && src.json.items.length === 2, src.text.slice(0, 160))
   const want = src.json.items
   console.log(`      （接口给的下拉选项：${JSON.stringify(want)}）`)
@@ -135,7 +135,7 @@ async function main() {
   // 计数要与接口口径一致（total 驱动分页器）
   const total = await page.locator('.mp-bar-l .mp-sel b').first().textContent()
   const apiFiltered = await api(
-    `/api/v1/projects/${PROJECT_ID}/bank-variables?source=${encodeURIComponent(autoLabel)}`,
+    `/api/projects/${PROJECT_ID}/bank-variables?source=${encodeURIComponent(autoLabel)}`,
     { token })
   ok('页面计数与接口 total 一致',
      String(total).trim() === String(apiFiltered.json.total),

@@ -43,7 +43,7 @@ import { chromium } from 'playwright'
 const BASE_URL = process.env.AUDIT_BASE_URL ?? 'http://127.0.0.1:5173'
 const API_URL = process.env.AUDIT_API_URL ?? 'http://127.0.0.1:8000'
 const USERNAME = process.env.AUDIT_USERNAME ?? 'admin'
-const PASSWORD = process.env.AUDIT_PASSWORD ?? 'admin123'
+const PASSWORD = process.env.AUDIT_PASSWORD ?? 'SimMockDev!2026'
 /** 仅用于变异验证：注入一段 CSS 后跑同一套断言，证明验收能抓住回归。 */
 const EXTRA_CSS = process.env.AUDIT_EXTRA_CSS ?? ''
 /** 仅用于变异验证：让匹配的请求以 ERR_ABORTED 失败，证明错误收集不是空的。 */
@@ -86,7 +86,7 @@ function check(label, ok, detail) {
 }
 
 async function login() {
-  const res = await fetch(`${API_URL}/api/v1/auth/login`, {
+  const res = await fetch(`${API_URL}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username: USERNAME, password: PASSWORD }),
@@ -100,7 +100,7 @@ async function login() {
 async function firstProjectId(token) {
   const fixed = Number.parseInt(process.env.AUDIT_PROJECT_ID ?? '', 10)
   if (Number.isFinite(fixed) && fixed > 0) return fixed
-  const res = await fetch(`${API_URL}/api/v1/projects`, {
+  const res = await fetch(`${API_URL}/api/projects`, {
     headers: { Authorization: `Bearer ${token}` },
   })
   if (!res.ok) throw new Error(`读取项目列表失败 ${res.status}: ${await res.text()}`)

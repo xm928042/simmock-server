@@ -308,6 +308,8 @@ const { t } = useI18n()
 const props = defineProps<{
   projectId: string
   selectedApiId?: string | null
+  /** 审计日志跳目录：定位并展开该目录节点（仅在 workbench-home 传） */
+  focusDirId?: string | null
   /** 只读（公开项目访客）：禁拖拽/右键菜单/多选/新建 */
   readonly?: boolean
 }>()
@@ -551,6 +553,32 @@ watch(
   },
 )
 
+/** 定位目录节点：展开父链、设为当前节点并滚动到可见区域 */
+async function focusDirectory() {
+  const id = (props.focusDirId || '').trim()
+  if (!id) return
+  await nextTick()
+  const key = `dir-${id}`
+  const node = treeRef.value?.getNode(key)
+  if (!node) return
+  let p = node.parent
+  while (p) {
+    p.expanded = true
+    p = p.parent
+  }
+  node.expanded = true
+  treeRef.value?.setCurrentKey(key)
+  await nextTick()
+  const rootEl = (treeRef.value as { $el?: HTMLElement } | null)?.$el
+  const currentEl = rootEl?.querySelector?.('.el-tree-node.is-current') as HTMLElement | null | undefined
+  currentEl?.scrollIntoView?.({ block: 'nearest' })
+}
+
+watch(
+  () => props.focusDirId,
+  () => { void focusDirectory() },
+)
+
 // 切项目时换展开记忆并重拉树
 watch(
   () => props.projectId,
@@ -586,6 +614,7 @@ async function reload() {
       ...data.directories.map(dirToNode),
       ...data.root_apis.map(apiToNode),
     ]
+    await focusDirectory()
   } catch (err: any) {
     if (isCanceledError(err) || ac.signal.aborted || sequence !== reloadSequence) return
     throw err

@@ -727,6 +727,7 @@ async fn execute_websocket(
                 json!({
                     "frame_type": inbound.frame_type,
                     "payload": inbound.payload,
+                    "text": inbound.payload,
                     "json": parsed_json
                 }),
             );

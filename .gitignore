@@ -72,3 +72,5 @@ scripts/showcase/.work/
 # Rust 后端构建产物与 SQLx 离线缓存（不入库）
 backend/target/
 backend/.sqlx/
+.simmock-storage/
+backend/.simmock-storage/

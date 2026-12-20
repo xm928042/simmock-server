@@ -144,5 +144,11 @@ yes(/clearBallPosition\s*\(/.test(resetBody), '复位清除 storage 记录')
 yes(/layoutViewportSize\(\)/.test(fnBody('function clampBallIntoViewport(')), 'resize 夹取用布局视口')
 yes(/layoutViewportSize\(\)/.test(fnBody('function onBallKeydown(')), '键盘夹取用布局视口')
 
+// 任何抽屉/弹窗打开时悬浮球都不得位移或隐藏：overlay 栈只用于上下文识别。
+yes(!/is-overlay-open/.test(dockCode), '悬浮球不随任何浮层位移/隐藏（已移除 is-overlay-open）')
+yes(!/BALL_STAY_OVERLAY_KEYS/.test(dockCode), '不再维护逐浮层的让位白名单')
+yes(/activeOverlayKey\s*=\s*computed\(\(\)\s*=>\s*overlayStore\.current\?\.key/.test(dockCode),
+  'overlay 栈仍用于助手上下文识别')
+
 if (fails) { console.error(`\n${fails} 项失败`); process.exit(1) }
 console.log(`\n${pass} 项通过`)

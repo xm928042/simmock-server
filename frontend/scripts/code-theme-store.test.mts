@@ -75,7 +75,7 @@ yes(/try\s*\{[\s\S]{0,200}localStorage\.getItem/.test(src),
 
 /* ============ 4) Monaco 主题模块：单一真源 ============ */
 {
-  const { MONACO_THEME_LIGHT, MONACO_THEME_DARK, monacoThemeId } =
+  const { MONACO_THEME_LIGHT, MONACO_THEME_DARK, monacoThemeId, registerMockapiMonacoThemes } =
     await import('../src/utils/monacoThemes.ts')
   yes(MONACO_THEME_LIGHT === 'simmock-light', "全局浅色主题 ID 固定 'simmock-light'")
   yes(MONACO_THEME_DARK === 'simmock-dark', "全局深色主题 ID 固定 'simmock-dark'")
@@ -87,6 +87,40 @@ yes(/try\s*\{[\s\S]{0,200}localStorage\.getItem/.test(src),
   yes((mt.match(/defineTheme\(/g) || []).length === 2, '主题定义集中在 monacoThemes.ts（defineTheme × 2）')
   yes(/from '\.\.\/\.\.\/\.\.\/monaco-editor|^import type \* as MonacoType/m.test(codeOnly(mt)),
     'monacoThemes 只 import type monaco（运行时零依赖，node 可测）')
+
+  // 滚动条一致性：Monaco 自绘滑块 vs 全站/预览盒 webkit 滚动条。
+  const themeCss = readFileSync(`${root}src/styles/theme.css`, 'utf8')
+  const iDarkRoot = themeCss.indexOf(':root[data-theme="dark"]')
+  const lightRootCss = themeCss.slice(0, iDarkRoot)
+  const darkRootCss = themeCss.slice(iDarkRoot)
+  const hexOf = (css: string, token: string): string | null =>
+    new RegExp(`${token}\\s*:\\s*(#[0-9a-fA-F]{6})\\s*;`).exec(css)?.[1].toLowerCase() ?? null
+  const captured: Record<string, any> = {}
+  registerMockapiMonacoThemes({
+    editor: {
+      defineTheme: (id: string, data: unknown) => { captured[id] = data },
+    },
+  } as any)
+  for (const [label, id, css] of [
+    ['浅色', MONACO_THEME_LIGHT, lightRootCss],
+    ['深色', MONACO_THEME_DARK, darkRootCss],
+  ] as const) {
+    const colors = (captured[id]?.colors ?? {}) as Record<string, string>
+    const want = hexOf(css, '--code-scroll-thumb')
+    const hover = hexOf(css, '--code-scroll-thumb-hover')
+    yes(!!want && colors['scrollbarSlider.background']?.toLowerCase() === want,
+      `${label} Monaco 滑块色 = --code-scroll-thumb（${want}）`)
+    yes(!!hover && colors['scrollbarSlider.hoverBackground']?.toLowerCase() === hover,
+      `${label} Monaco 滑块悬停色 = --code-scroll-thumb-hover（${hover}）`)
+    yes(colors['scrollbarSlider.activeBackground']?.toLowerCase() === hover,
+      `${label} Monaco 滑块按下色与悬停一致（与原生 scrollbar 拖动观感一致）`)
+  }
+  const thumbRadius = /::-webkit-scrollbar-thumb\s*\{[^}]*border-radius:\s*([^;]+);/.exec(themeCss)?.[1].trim()
+  const monacoSlider = /\.monaco-editor \.monaco-scrollable-element > \.scrollbar > \.slider\s*\{([^}]*)\}/.exec(themeCss)?.[1] ?? ''
+  yes(thumbRadius === '8px' && new RegExp(`border-radius:\\s*${thumbRadius}`).test(monacoSlider),
+    'Monaco 滑块圆角与全局 ::-webkit-scrollbar-thumb 一致（8px）')
+  yes(/:root\[data-theme="dark"\] \.mp-body-box::-webkit-scrollbar-thumb[\s\S]*?\{[^}]*background:\s*var\(--code-scroll-thumb\)/.test(themeCss),
+    '★深色代码面滚动条使用 --code-scroll-thumb（权重大于 dark.css 全局规则）')
 }
 
 /* ============ 5) 组件接线 ============ */
@@ -100,6 +134,11 @@ function stripCssComments(src: string): string {
 {
   const te = codeOnly(readFileSync(`${root}src/components/workbench/TemplateEditor.vue`, 'utf8'))
   yes(/registerMockapiMonacoThemes\(monaco\)/.test(te), 'TemplateEditor 调用共享注册函数')
+  const sbOpts = /scrollbar:\s*\{([^}]*)\}/.exec(te)?.[1] ?? ''
+  yes(/verticalScrollbarSize:\s*10\b/.test(sbOpts) && /horizontalScrollbarSize:\s*10\b/.test(sbOpts),
+    'Monaco 滚动条热区 10px（对齐 ::-webkit-scrollbar width:10px）')
+  yes(/verticalSliderSize:\s*6\b/.test(sbOpts) && /horizontalSliderSize:\s*6\b/.test(sbOpts),
+    'Monaco 滑块 6px（居中 2px 留白，对齐原生 thumb 可见宽）')
   yes(/theme: monacoThemeId\(codeThemeStore\.theme\)/.test(te),
     '★create 时主题取 store（写死 simmock-dark 会让深色用户永远进不了浅色）')
   yes(/if \(monaco\) applyMonacoTheme\(monaco, next\)/.test(te),

@@ -20,10 +20,10 @@ const ok = (label, detail) => rows.push({ label, pass: true, detail: detail || '
 const no = (label, detail) => rows.push({ label, pass: false, detail: detail || '' })
 
 async function getToken() {
-  const r = await fetch(`${BE}/api/v1/auth/login`, {
+  const r = await fetch(`${BE}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'admin', password: 'admin123' }),
+    body: JSON.stringify({ username: 'admin', password: 'SimMockDev!2026' }),
   })
   if (!r.ok) throw new Error(`登录失败 ${r.status}`)
   return (await r.json()).access_token

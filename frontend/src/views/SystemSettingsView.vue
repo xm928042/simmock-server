@@ -205,7 +205,7 @@
                 <div class="ss-row-desc">{{ t('settings.providersIntro') }}</div>
               </div>
               <div class="ss-ctrl">
-                <el-button size="small" type="primary" @click="provDialogVisible = true; provForm = { api_format: 'openai_chat', is_enabled: true, supports_vision: false, default_timeout_s: 180, default_max_tokens: undefined, default_context_window: undefined }" :icon="Plus">{{ t('settings.newProvider') }}</el-button>
+                <el-button size="small" type="primary" @click="provDialogVisible = true; provForm = { api_format: 'openai_chat', is_enabled: true, supports_vision: false, default_timeout_s: 600, default_max_tokens: undefined, default_context_window: undefined }" :icon="Plus">{{ t('settings.newProvider') }}</el-button>
               </div>
             </div>
         <div class="ss-list-scroll">
@@ -548,7 +548,7 @@
             <span class="ss-hint">{{ t('settings.keyHint') }}</span>
           </el-form-item>
           <el-form-item :label="t('settings.fieldTimeout')">
-            <el-input-number v-model="provForm.default_timeout_s" :min="5" :max="180" />
+            <el-input-number v-model="provForm.default_timeout_s" :min="5" :max="600" />
           </el-form-item>
           <!--
             Token预算：与个人级 AI 配置同义同源（同一张 AIConfig 表）。
@@ -1115,8 +1115,10 @@ function openProvDialog(row?: AIProvider) {
     const { has_hosted_key: _hk, ...rest } = row
     provForm.value = {
       ...rest,
+      default_timeout_s: row.default_timeout_s ?? 600,
       default_max_tokens: row.default_max_tokens ?? undefined,
       default_context_window: row.default_context_window ?? undefined,
+      default_proxy_url: row.default_proxy_url ?? '',
       api_key: '',
     }
     provEditingHasKey.value = !!row.has_hosted_key
@@ -1125,7 +1127,7 @@ function openProvDialog(row?: AIProvider) {
       api_format: 'openai_chat',
       is_enabled: true,
       supports_vision: false,
-      default_timeout_s: 180,
+      default_timeout_s: 600,
       default_max_tokens: undefined,
       default_context_window: undefined,
     }
@@ -1192,7 +1194,7 @@ async function onSaveProv() {
       api_format: f.api_format,
       base_url: f.base_url,
       model: f.model,
-      default_timeout_s: f.default_timeout_s,
+      default_timeout_s: f.default_timeout_s ?? 600,
       // token 预算与上下文窗口：空串/未填 → null（后端按"清空=回落默认"处理）。
       // ⚠️ 不能省：这个页面是显式白名单组装，漏一个字段就等于界面上能填但保存无效。
       default_max_tokens: f.default_max_tokens ?? null,

@@ -389,9 +389,9 @@ console.log('\n== 6) ThemePreferenceTab ==')
 console.log('\n== 7) API wiring ==')
 {
   const api = readOr('src/api/profile.ts')
-  yes(/api\.patch<MyProfile>\('\/api\/v1\/users\/me'/.test(api), 'PATCH /api/v1/users/me')
-  yes(/\/api\/v1\/users\/me\/avatar/.test(api), 'POST /api/v1/users/me/avatar')
-  yes(/FormData/.test(api) && /fd\.append\('file'/.test(api), '用 multipart 字段 file')
+  yes(/api\.patch<[^>]+>\('\/api\/auth\/me'/.test(api), 'PATCH /api/auth/me')
+  yes(/\/api\/auth\/me\/avatar/.test(api), 'POST /api/auth/me/avatar')
+  yes(/bytes/.test(api) && /Content-Type/.test(api), '头像上传直接发送字节并带 Content-Type')
   yes(/responseType:\s*'blob'/.test(api), '取头像字节用 blob（Bearer 才带得出去）')
 
   const av = readOr('src/composables/useAvatarUrl.ts')

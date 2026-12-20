@@ -13,6 +13,7 @@ use simmock_template::{
 };
 use uuid::Uuid;
 
+use crate::ai::guide;
 use crate::auth::{authorize_project_access, resolve_project, AuthPrincipal, ProjectRole};
 use crate::bank::{bank_variable_aad, decrypt_bank_secret, scrub_json_with_secret_values, scrub_text_with_secret_values};
 use crate::error::ServerError;
@@ -52,6 +53,8 @@ struct RequestCtxInput {
     body_rows: Option<Vec<BodyRowInput>>,
     #[serde(default)]
     form: Option<Value>,
+    #[serde(default)]
+    protocol: Option<String>,
 }
 
 fn value_to_string_map(val: Option<&Value>) -> BTreeMap<String, String> {
@@ -151,9 +154,71 @@ async fn load_vars_context(
     Ok((vars, secrets, faker_locale))
 }
 
-fn build_ctx_value(
+async fn lookup_api_protocol(
+    pool: &sqlx::PgPool,
+    project_id: Option<Uuid>,
+    api_id: Option<Uuid>,
+) -> Option<String> {
+    let (Some(pid), Some(aid)) = (project_id, api_id) else {
+        return None;
+    };
+    sqlx::query_scalar::<_, String>(
+        "SELECT protocol FROM simmock_apis WHERE id = $1 AND project_id = $2",
+    )
+    .bind(aid)
+    .bind(pid)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+}
+
+fn should_build_graphql_preview_context(
+    protocol_hint: Option<&str>,
+    path: &str,
+    query: &BTreeMap<String, String>,
+    body_json: Option<&Value>,
+) -> bool {
+    if let Some(proto) = protocol_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return proto.eq_ignore_ascii_case("graphql");
+    }
+    if let Some(Value::Object(obj)) = body_json {
+        if obj.contains_key("query")
+            || obj.contains_key("operationName")
+            || obj.contains_key("operation_name")
+        {
+            return true;
+        }
+    }
+    let path_lower = path.to_ascii_lowercase();
+    if path_lower.contains("graphql") {
+        return true;
+    }
+    if query.get("operationName").is_some_and(|v| !v.trim().is_empty())
+        || query
+            .get("operation_name")
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    query
+        .get("query")
+        .map(|q| q.trim_start())
+        .is_some_and(|q| {
+            q.starts_with('{')
+                || q.starts_with("query ")
+                || q.starts_with("query{")
+                || q.starts_with("mutation ")
+                || q.starts_with("mutation{")
+                || q.starts_with("subscription ")
+                || q.starts_with("subscription{")
+        })
+}
+
+fn build_ctx_value_with_protocol(
     req_opt: Option<&RequestCtxInput>,
     vars: &BTreeMap<String, Value>,
+    protocol_hint: Option<&str>,
 ) -> Value {
     let method = req_opt
         .and_then(|r| r.method.as_deref())
@@ -234,6 +299,46 @@ fn build_ctx_value(
         }
     };
 
+    // GraphQL 预览上下文与真实网关保持同源：仅在 GraphQL 协议或明显为 GraphQL 请求时
+    // 还原 query / operationName / variables，避免污染普通 HTTP `?query=`。
+    let effective_protocol = req_opt
+        .and_then(|r| r.protocol.as_deref())
+        .or(protocol_hint);
+    let (body_json, gql_ctx) = if should_build_graphql_preview_context(
+        effective_protocol,
+        &path,
+        &query,
+        body_json.as_ref(),
+    ) {
+        let gql_req = simmock_matcher::GraphQlRequest::from_http_parts(
+            method.clone(),
+            path.clone(),
+            headers.clone(),
+            &query,
+            body_json.clone(),
+        );
+        let gql_operation_name = gql_req.effective_operation_name();
+        let enriched = crate::gateway::http_gql::enrich_graphql_body_json(
+            body_json,
+            gql_operation_name.as_deref(),
+            &gql_req,
+        );
+        let ctx = (gql_req.query.is_some()
+            || gql_operation_name.is_some()
+            || gql_req.variables.is_some())
+        .then(|| {
+            json!({
+                "operationName": gql_operation_name,
+                "operation_name": gql_operation_name,
+                "query": gql_req.query,
+                "variables": gql_req.variables.clone().unwrap_or_else(|| json!({})),
+            })
+        });
+        (enriched, ctx)
+    } else {
+        (body_json, None)
+    };
+
     let mut ctx_val = build_template_context(&TemplateRequestContext {
         method,
         path,
@@ -253,8 +358,18 @@ fn build_ctx_value(
                 obj.insert(k.clone(), v.clone());
             }
         }
+        if let Some(gql) = gql_ctx {
+            obj.insert("graphql".to_owned(), gql);
+        }
     }
     ctx_val
+}
+
+fn build_ctx_value(
+    req_opt: Option<&RequestCtxInput>,
+    vars: &BTreeMap<String, Value>,
+) -> Value {
+    build_ctx_value_with_protocol(req_opt, vars, None)
 }
 
 #[derive(Debug, Deserialize)]
@@ -851,7 +966,12 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
 
     let (vars, secrets, faker_locale) =
         load_vars_context(ctx, &principal, project_id, api_id).await?;
-    let eval_ctx = build_ctx_value(body.request.as_ref(), &vars);
+    let api_protocol = lookup_api_protocol(&ctx.state.pool, project_id, api_id).await;
+    let eval_ctx = build_ctx_value_with_protocol(
+        body.request.as_ref(),
+        &vars,
+        api_protocol.as_deref(),
+    );
 
     let prefer_json = eval_mode == TemplateEvalMode::Json;
     let outbound = Arc::clone(&ctx.state.outbound_policy);
@@ -1354,7 +1474,12 @@ pub async fn try_expression(ctx: &RequestContext) -> Result<Response<Full<Bytes>
 
     let (vars, secrets, faker_locale) =
         load_vars_context(ctx, &principal, project_id, api_id).await?;
-    let eval_ctx = build_ctx_value(body.request.as_ref(), &vars);
+    let api_protocol = lookup_api_protocol(&ctx.state.pool, project_id, api_id).await;
+    let eval_ctx = build_ctx_value_with_protocol(
+        body.request.as_ref(),
+        &vars,
+        api_protocol.as_deref(),
+    );
     let expr = body.expression.clone();
     let outbound = Arc::clone(&ctx.state.outbound_policy);
 
@@ -1598,6 +1723,58 @@ pub async fn functions(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Se
     ))
 }
 
+fn markdown_response(body: String) -> Result<Response<Full<Bytes>>, ServerError> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "text/markdown; charset=utf-8")
+        .header(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(http::header::CACHE_CONTROL, "public, max-age=300")
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|_| ServerError::internal_error())
+}
+
+/// `GET /llms.txt` — serves compact external LLM index if enabled.
+pub async fn llms_txt(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    if !ctx.state.config.public_llms_txt {
+        return Err(ServerError::not_found(
+            "外部 LLM 规范文档已关闭",
+            "Public LLM documentation endpoint is disabled",
+        ));
+    }
+    markdown_response(guide::render_llms_txt())
+}
+
+/// `GET /llms-full.txt` — serves full external LLM guide with live core catalog if enabled.
+pub async fn llms_full_txt(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    if !ctx.state.config.public_llms_txt {
+        return Err(ServerError::not_found(
+            "外部 LLM 规范文档已关闭",
+            "Public LLM documentation endpoint is disabled",
+        ));
+    }
+    markdown_response(guide::render_llms_full_txt())
+}
+
+/// `GET /llms/guides/{filename}` — serves whitelisted universal AI guide cards if enabled.
+pub async fn llms_guide_card(
+    ctx: &RequestContext,
+    filename: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    if !ctx.state.config.public_llms_txt {
+        return Err(ServerError::not_found(
+            "外部 LLM 规范文档已关闭",
+            "Public LLM documentation endpoint is disabled",
+        ));
+    }
+    let Some(content) = guide::public_llms_guide_by_filename(filename) else {
+        return Err(ServerError::not_found(
+            "请求外部 LLM 规范卡不存在",
+            "Requested external LLM guide card not found",
+        ));
+    };
+    markdown_response(content.to_string())
+}
+
 /// `GET /api/template/manual` — serves localized user manual markdown (JWT User).
 pub async fn manual(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
@@ -1659,6 +1836,62 @@ pub async fn manual(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_ctx_value_includes_graphql_namespace_for_preview() {
+        let vars = BTreeMap::new();
+        let req = RequestCtxInput {
+            method: Some("POST".to_owned()),
+            path: Some("/graphql".to_owned()),
+            body: Some(Value::String(
+                r#"{"query":"query GetUser($id: ID!) { user(id: $id) { id } }","operationName":"GetUser","variables":{"id":"42"}}"#.to_owned(),
+            )),
+            ..RequestCtxInput::default()
+        };
+        let ctx = build_ctx_value(Some(&req), &vars);
+        assert_eq!(ctx["graphql"]["operationName"], json!("GetUser"));
+        assert_eq!(ctx["graphql"]["operation_name"], json!("GetUser"));
+        assert_eq!(ctx["graphql"]["variables"]["id"], json!("42"));
+        assert!(ctx["graphql"]["query"].as_str().unwrap().contains("GetUser"));
+
+        // GraphQL GET：query params 里的 query/operationName/variables 同样进入 graphql 上下文
+        let req_get = RequestCtxInput {
+            method: Some("GET".to_owned()),
+            path: Some("/graphql".to_owned()),
+            query: Some(json!({
+                "query": "query ListOrders { orders { id } }",
+                "operationName": "ListOrders",
+            })),
+            ..RequestCtxInput::default()
+        };
+        let ctx_get = build_ctx_value(Some(&req_get), &vars);
+        assert_eq!(ctx_get["graphql"]["operationName"], json!("ListOrders"));
+        assert!(ctx_get["graphql"]["query"].as_str().unwrap().contains("ListOrders"));
+
+        // 从 query 文本推断 operationName（与真实网关一致）
+        let req_inferred = RequestCtxInput {
+            method: Some("POST".to_owned()),
+            path: Some("/graphql".to_owned()),
+            body: Some(Value::String(
+                r#"{"query":"query GetUser { hello }","variables":{"id":"42"}}"#.to_owned(),
+            )),
+            ..RequestCtxInput::default()
+        };
+        let ctx_inferred = build_ctx_value(Some(&req_inferred), &vars);
+        assert_eq!(ctx_inferred["graphql"]["operationName"], json!("GetUser"));
+        assert_eq!(ctx_inferred["graphql"]["variables"]["id"], json!("42"));
+
+        // 普通 HTTP `?query=shoes` 不应注入 graphql 命名空间
+        let req_http = RequestCtxInput {
+            method: Some("GET".to_owned()),
+            path: Some("/search".to_owned()),
+            protocol: Some("http".to_owned()),
+            query: Some(json!({ "query": "shoes" })),
+            ..RequestCtxInput::default()
+        };
+        let ctx_http = build_ctx_value(Some(&req_http), &vars);
+        assert!(ctx_http.get("graphql").is_none());
+    }
 
     #[test]
     fn build_ctx_value_handles_json_raw_urlencoded_none_and_client_ip() {

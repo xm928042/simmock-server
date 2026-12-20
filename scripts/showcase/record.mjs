@@ -351,7 +351,7 @@ function checkSeed(seed) {
 }
 
 async function login(baseUrl, username, password) {
-  const res = await fetch(`${baseUrl}/api/v1/auth/login`, {
+  const res = await fetch(`${baseUrl}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, password }),
@@ -370,7 +370,7 @@ async function main() {
       seed: { type: 'string', default: 'scripts/showcase/.work/seed.json' },
       out: { type: 'string', default: 'scripts/showcase/.work' },
       username: { type: 'string', default: 'admin' },
-      password: { type: 'string', default: 'admin123' },
+      password: { type: 'string', default: 'SimMockDev!2026' },
       check: { type: 'boolean', default: false },
     },
   })

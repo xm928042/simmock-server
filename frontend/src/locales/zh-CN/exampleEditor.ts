@@ -41,6 +41,9 @@ export default {
   noPathParams: '当前接口无路径参数',
   hiddenPathWarn: '当前接口 path 里没有 {param} 占位，此处 {n} 条 Path 条件会导致匹配失败',
   hiddenBodyWarn: '{method} 请求一般不带 body，此处 {n} 条 Body 条件会导致匹配失败',
+  grpcMetadataHint: 'gRPC 的 Header 条件按请求 metadata 匹配（如 x-caller）',
+  grpcPathIgnoredWarn: 'gRPC 不支持 Path 匹配条件，此处 {n} 条 Path 条件不会生效，可删除',
+  grpcQueryIgnoredWarn: 'gRPC 不支持 Query 匹配条件，此处 {n} 条 Query 条件不会生效，可删除',
 
   // ---- 响应卡 ----
   respTab: '响应',
@@ -73,7 +76,7 @@ export default {
   previewNoCallTitle: '预览缺少请求参数',
   previewCallLoadFailedTitle: '暂时读不到调用记录',
   previewCallLoadFailedHint: '预览缺少请求参数，且这次没能读到该接口的调用记录。点右上角「试一试」执行一次，即可用刚才的请求参数预览。',
-  previewNoCallHint: '这个接口还没有调用记录，预览用的是空请求——变量名没写错也一样取不到。点右上角「试一试」执行一次，这里就会用刚才的请求参数预览。',
+  previewNoCallHint: '这个接口还没有调用记录，预览用的是根据匹配条件与模板引用生成的示例请求；仍有变量取不到时，点右上角「试一试」补全并执行一次，这里就会用刚才的请求参数预览。',
   previewMissingParamTitle: '最近一次调用里没有这个参数',
   previewMissingParamHint: '预览用的是该接口最近一次调用（{time}）的请求参数；那次请求里没有这个值，变量名没写错也一样取不到。想换参数，在「试一试」里补上并执行一次即可。',
   previewPathParamTitle: '路径参数无法从调用记录回显',

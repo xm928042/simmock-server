@@ -2,6 +2,8 @@
 backend/target/
 backend/.env
 backend/*.db
+.simmock-storage/
+backend/.simmock-storage/
 
 # Node / Vite frontend build outputs
 frontend/node_modules/

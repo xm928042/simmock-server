@@ -64,7 +64,6 @@
             v-if="!readonly"
             size="small"
             link
-            type="danger"
             :icon="Delete"
             :aria-label="t('protocol.graphqlRemoveVariable')"
             @click="removeVariable(v._key)"

@@ -54,6 +54,18 @@ export function buildMockBaseUrl(
   return `${origin}/mock/${project.code}`
 }
 
+/** gRPC 客户端端点显示值：`host:port`（无 scheme / 路径）；无 origin 时回退 `127.0.0.1:8000`。 */
+export function buildGrpcEndpointUrl(origin?: string): string {
+  const raw = origin ?? currentOrigin()
+  if (!raw) return '127.0.0.1:8000'
+  try {
+    return new URL(raw).host
+  } catch {
+    const trimmed = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/\/.*$/, '')
+    return trimmed || '127.0.0.1:8000'
+  }
+}
+
 /** WebSocket 协议下把 http(s):// 换成 ws(s)://；无协议前缀（空 origin）保持原样。 */
 function protocolSchemeUrl(url: string, protocol?: string | null): string {
   if (!url) return url

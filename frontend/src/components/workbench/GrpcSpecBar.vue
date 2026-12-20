@@ -11,7 +11,7 @@
     <div class="gsb-head">
       <span class="gsb-title">{{ t('protocol.grpcSpecTitle') }}</span>
       <div class="gsb-head-actions">
-        <el-tooltip :content="t('protocol.grpcReflectionConfigOnlyTip')" placement="top">
+        <el-tooltip :content="t('protocol.grpcReflectionTip')" placement="top">
           <el-checkbox
             v-model="useReflection"
             size="small"
@@ -24,6 +24,7 @@
           size="small"
           type="primary"
           plain
+          :icon="Refresh"
           :disabled="!canSyncPath"
           @click="onSyncPath"
         >
@@ -39,6 +40,7 @@
         size="small"
         link
         type="primary"
+        :icon="Upload"
         :disabled="!projectId"
         @click="goAssets"
       >
@@ -118,6 +120,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
+import { Refresh, Upload } from '@/components/icons'
 import type { GrpcCallType, GrpcMethodSpec } from '@/api/apis'
 import { listAssets, type Asset } from '@/api/assets'
 

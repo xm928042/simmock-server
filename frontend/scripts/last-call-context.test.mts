@@ -128,6 +128,14 @@ eq(undefinedVariableKind(U('变量未定义：request.query.page。'), S(false, 
   'user_touched', '用户接管试一试后 → 不再声称用最近调用')
 eq(undefinedVariableKind(U('变量未定义：request.path_params.id。'), S(true)),
   'path_params', '路径参数 → 专属说明（日志无法还原占位值）')
+eq(
+  undefinedVariableKind(
+    { code: 'template.undefined_variable', message: '未定义的模板变量或表达式：`request.body.name`', message_en: 'Undefined: request.body.name' },
+    S(false),
+  ),
+  'no_call',
+  '真实后端错误码 template.undefined_variable 同样归因（此前 code 前缀不匹配掉进通用提示）',
+)
 eq(undefinedVariableKind(U('Variable undefined: request.headers.x', 'Variable undefined: request.headers.x'), S(true)),
   'has_call', '英文 message 里同样识别 request.*')
 

@@ -78,12 +78,12 @@ function sliceOrFail(s: string, from: string, to: string, label: string): string
 
 // ---- 1) runOperation options 契约 ----
 eq(
-  /api_id\?: number \| null/.test(bankApi), true,
-  '★ runOperation 的 options 声明了 api_id?: number | null',
+  /api_id\?: string \| null/.test(bankApi), true,
+  '★ runOperation 的 options 声明了 api_id?: string | null',
 )
 eq(
-  /if \(options\?\.api_id != null\) body\.api_id = options\.api_id/.test(bankApi), true,
-  '★ api_id 为 null/undefined 都不发这个键（判据是 != null，不是真值判断）',
+  /if \(options\?\.api_id\) body\.api_id = options\.api_id/.test(bankApi), true,
+  '★ api_id 为空/null/undefined 都不发这个键',
 )
 eq(
   /if \(options\?\.write_project_vars\) body\.write_project_vars = true/.test(bankApi), true,
@@ -105,10 +105,10 @@ eq(
 )
 
 // ---- 2) 三个调用点都真的带了 api_id ----
-const dialogRun = slice(dialog, 'async function onRunAndWrite()', 'const aiTip = computed')
+const dialogRun = slice(dialog, 'async function onWriteRule(', 'const aiTip = computed')
 eq(
   /runOperation\(props\.projectId, opId, \{/.test(dialogRun), true,
-  '★ BankOpDialog 的写入按钮走 options 形态',
+  '★ BankOpDialog 的行内写入按钮走 options 形态',
 )
 eq(
   /api_id: props\.apiId \?\? undefined/.test(dialogRun), true,
@@ -116,7 +116,11 @@ eq(
 )
 eq(
   /write_project_vars: true/.test(dialogRun), true,
-  '★ BankOpDialog 的写入按钮显式勾 write_project_vars（矩阵第 1 行）',
+  '★ BankOpDialog 的行内写入按钮显式勾 write_project_vars（矩阵第 1 行）',
+)
+eq(
+  /target_var: varName/.test(dialogRun) && /target_scope: scope/.test(dialogRun), true,
+  '★ 行内写入带上 target_var / target_scope，只写本行（不批量）',
 )
 
 const drawerRun = slice(drawer, 'async function onRunOp(', '// ---- 变量 ----')
@@ -171,12 +175,12 @@ eq(
 
 // ---- 4) props 声明 + ExampleEditor 两个挂载点都传 ----
 eq(
-  /apiId\?: number \| null/.test(slice(dialog, 'const props = defineProps', 'const emit = defineEmits')),
-  true, '★ BankOpDialog 声明了 apiId?: number | null prop',
+  /apiId\?: string \| null/.test(slice(dialog, 'const props = defineProps', 'const emit = defineEmits')),
+  true, '★ BankOpDialog 声明了 apiId?: string | null prop',
 )
 eq(
-  /apiId\?: number \| null/.test(slice(drawer, 'const props = defineProps', 'const emit = defineEmits')),
-  true, '★ DataBankDrawer 声明了 apiId?: number | null prop',
+  /apiId\?: string \| null/.test(slice(drawer, 'const props = defineProps', 'const emit = defineEmits')),
+  true, '★ DataBankDrawer 声明了 apiId?: string | null prop',
 )
 // 逐个挂载点钉（不是数总数）：ExampleEditor 的 AI 模板助手挂点已在 Task 7 删除；
 // 数据银行抽屉与直挂操作弹窗仍必须各自透传 api_id。
@@ -210,7 +214,7 @@ eq(
 )
 // ★ 承重：默认筛选必须读的是同一个 prop，不能另造一份上下文。
 eq(
-  /const ifaceApiFilter = ref<number \| '' \| undefined>\(props\.apiId \?\? ''\)/.test(drawerCode),
+  /const ifaceApiFilter = ref<string \| undefined>\(props\.apiId \?\? ''\)/.test(drawerCode),
   true,
   '★ 接口变量默认筛选复用同一个 props.apiId（工作台全局入口不传 → 仍为未选）',
 )
@@ -226,7 +230,7 @@ eq(
 const guardSig = sliceOrFail(guard, 'export async function approveOperationRun(', '): Promise<',
                             'approveOperationRun 的签名')
 eq(
-  /apiId\?: number \| null/.test(guardSig), true,
+  /apiId\?: string \| null/.test(guardSig), true,
   '★ approveOperationRun 的签名收 apiId（Task 11：闸门内的 COUNT 需要接口上下文）',
 )
 const approveBody = sliceOrFail(guard, 'export async function approveOperationRun(', '\n}\n',

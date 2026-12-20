@@ -21,9 +21,9 @@ const PATH = process.argv[2] ?? '/settings'
 const BASE = process.argv[3] ?? process.env.AUDIT_BASE_URL ?? 'http://127.0.0.1:5173'
 const API = process.env.AUDIT_API_URL ?? 'http://127.0.0.1:8000'
 
-const lr = await fetch(`${API}/api/v1/auth/login`, {
+const lr = await fetch(`${API}/api/auth/login`, {
   method: 'POST', headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ username: 'admin', password: 'admin123' }),
+  body: JSON.stringify({ username: 'admin', password: 'SimMockDev!2026' }),
 })
 const token = (await lr.json()).access_token
 

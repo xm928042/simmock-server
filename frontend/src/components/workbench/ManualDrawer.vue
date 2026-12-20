@@ -14,8 +14,13 @@
     class="manual-drawer"
     :append-to-body="true"
   >
-    <div class="manual-wrap">
-      <aside class="manual-nav">
+    <div
+      ref="wrapEl"
+      class="manual-wrap"
+      :class="{ 'is-resizing': resizing }"
+      :style="{ '--manual-nav-width': `${displayNavWidth}px` }"
+    >
+      <aside ref="navEl" class="manual-nav" @scroll.passive="hidePreview">
         <div class="nav-header">{{ t('workbench.manual.toc') }}</div>
         <el-input v-model="navFilter" :placeholder="t('workbench.manual.filterPlaceholder')" clearable size="small" style="margin-bottom:8px" />
         <div v-if="navFilter.trim()" class="search-results">
@@ -24,7 +29,7 @@
               v-for="item in searchResults"
               :key="item.id"
               class="nav-item search-item"
-              @click="scrollToAnchor(resolveAnchor(item.id))"
+              @click="scrollToAnchor(resolveAnchor(item.id), navFilter)"
             >
               <div class="search-title" v-html="item.titleHtml"></div>
               <div v-if="item.snippetHtml" class="search-snippet" v-html="item.snippetHtml"></div>
@@ -32,37 +37,130 @@
           </ul>
           <el-empty v-else :description="t('workbench.manual.noMatch')" :image-size="60" />
         </div>
-        <ul v-else class="nav-list">
-          <li
-            v-for="item in shownToc"
-            :key="item.id"
-            :class="[
-              'nav-item',
-              `nav-level-${item.level}`,
-              { 'is-active': activeId === item.id },
-            ]"
-            @click="scrollToAnchor(item.id)"
-          >
-            {{ item.text }}
-          </li>
-        </ul>
+        <div v-else class="nav-groups">
+          <div v-for="group in tocGroups" :key="group.key" class="nav-group">
+            <div class="nav-group-label">{{ t(`workbench.manual.group.${group.key}`) }}</div>
+            <ul class="nav-list">
+              <li v-for="chapter in group.chapters" :key="chapter.id" class="nav-chapter">
+                <div
+                  :class="[
+                    'nav-item',
+                    'nav-row',
+                    'nav-level-2',
+                    {
+                      'is-active': activeId === chapter.id,
+                      'is-active-parent': activeId !== chapter.id && isChapterActive(chapter),
+                    },
+                  ]"
+                  @click="onChapterClick(chapter)"
+                  @mouseenter="schedulePreview(chapter, $event)"
+                  @mouseleave="hidePreview"
+                >
+                  <button
+                    v-if="chapter.children.length"
+                    type="button"
+                    class="nav-toggle"
+                    :aria-expanded="isChapterExpanded(chapter.id)"
+                    :aria-label="isChapterExpanded(chapter.id) ? t('workbench.manual.collapseChapter') : t('workbench.manual.expandChapter')"
+                    @click.stop="toggleChapter(chapter.id)"
+                  >
+                    <svg
+                      class="nav-chevron"
+                      :class="{ 'is-open': isChapterExpanded(chapter.id) }"
+                      viewBox="0 0 16 16"
+                      width="12"
+                      height="12"
+                      aria-hidden="true"
+                    >
+                      <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+                  <span v-else class="nav-toggle nav-toggle--ghost" aria-hidden="true"></span>
+                  <span class="nav-text">{{ chapter.text }}</span>
+                </div>
+                <ul v-if="chapter.children.length && isChapterExpanded(chapter.id)" class="nav-list nav-sublist">
+                  <li
+                    v-for="child in chapter.children"
+                    :key="child.id"
+                    :class="['nav-item', 'nav-row', 'nav-level-3', { 'is-active': activeId === child.id }]"
+                    @click="scrollToAnchor(child.id)"
+                    @mouseenter="schedulePreview(child, $event)"
+                    @mouseleave="hidePreview"
+                  >
+                    <span class="nav-text">{{ child.text }}</span>
+                  </li>
+                </ul>
+              </li>
+            </ul>
+          </div>
+        </div>
       </aside>
-      <div class="manual-body" ref="bodyRef" v-loading="loading">
-        <div v-if="content" class="markdown-body" v-html="rendered" />
+      <div
+        ref="resizerEl"
+        class="manual-resizer"
+        :class="{ 'is-dragging': resizing }"
+        role="separator"
+        aria-orientation="vertical"
+        :aria-label="t('workbench.manual.resizeNav')"
+        :aria-valuenow="displayNavWidth"
+        :aria-valuemin="MANUAL_NAV_MIN_WIDTH"
+        :aria-valuemax="maxNavWidth"
+        tabindex="0"
+        @pointerdown="onResizerPointerDown"
+        @keydown="onResizerKeyDown"
+        @dblclick="resetNavWidth"
+      ></div>
+      <div class="manual-body" ref="bodyRef" v-loading="loading" @scroll.passive="hidePreview">
+        <div v-if="content" class="markdown-body" v-html="rendered" @click="onMarkdownClick" />
         <el-empty v-else :description="t('workbench.manual.loadFailed')" />
       </div>
     </div>
   </el-drawer>
+  <Teleport to="body">
+    <div
+      v-if="preview.visible"
+      ref="previewEl"
+      class="manual-nav-preview"
+      :style="previewStyle"
+      role="tooltip"
+    >
+      <div class="mnp-title">{{ preview.title }}</div>
+      <div v-if="preview.text" class="mnp-text">{{ preview.text }}</div>
+    </div>
+  </Teleport>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Marked } from 'marked'
-import { specificErrorText } from '@/utils/errorText'
+import { ElMessage } from 'element-plus'
+import { copyToClipboard } from '@/utils/clipboard'
+import { isCanceledError, specificErrorText, templateErrorText } from '@/utils/errorText'
 import { escapeHtmlFull } from '@/utils/highlight'
 import { slugify, stripSlugMarker } from '@/utils/manualSlug'
+import {
+  MANUAL_NAV_DEFAULT_WIDTH,
+  MANUAL_NAV_MAX_WIDTH,
+  MANUAL_NAV_MIN_WIDTH,
+  buildManualNavGroups,
+  buildManualNavTree,
+  clampManualNavWidth,
+  markdownPreview,
+  parentChapterIdOf,
+  parseManualNavWidth,
+  type ManualNavChapter,
+} from '@/utils/manualNav'
+import {
+  classifyFenceLang,
+  extractLiveTemplateCtxSequence,
+  formatPreviewOutput,
+  parseLiveCtxToRequest,
+  type AiPromptBlock,
+  type LiveTemplateBlock,
+} from '@/utils/manualInteractive'
 
-import { getManual } from '@/api/template'
+import { getManual, previewTemplate } from '@/api/template'
+import { useAssistantStore } from '@/stores/assistant'
 import { useI18n } from 'vue-i18n'
 import { useDrawerSize } from '@/composables/useDrawerSize'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
@@ -106,6 +204,9 @@ const open = computed({
 const content = ref<string>('')
 const loading = ref(false)
 const bodyRef = ref<HTMLElement | null>(null)
+const wrapEl = ref<HTMLElement | null>(null)
+const navEl = ref<HTMLElement | null>(null)
+const resizerEl = ref<HTMLElement | null>(null)
 const activeId = ref<string>('')
 
 /**
@@ -145,11 +246,32 @@ interface TocItem {
 }
 const toc = ref<TocItem[]>([])
 const navFilter = ref('')
-const shownToc = computed(() => {
-  const kw = navFilter.value.trim().toLowerCase()
-  if (!kw) return toc.value
-  return toc.value.filter((t) => t.text.toLowerCase().includes(kw))
-})
+const tocTree = computed(() => buildManualNavTree(toc.value))
+const tocGroups = computed(() => buildManualNavGroups(tocTree.value))
+const assistantStore = useAssistantStore()
+
+/* —— 章节折叠：默认全部折叠（只显示 h2 章标题），点击展开显示该章 h3 小节 —— */
+const expandedChapters = ref<Record<string, boolean>>({})
+function isChapterExpanded(id: string): boolean {
+  return expandedChapters.value[id] === true
+}
+function toggleChapter(id: string) {
+  hidePreview()
+  expandedChapters.value = {
+    ...expandedChapters.value,
+    [id]: !expandedChapters.value[id],
+  }
+}
+function isChapterActive(chapter: ManualNavChapter): boolean {
+  return activeId.value === chapter.id || chapter.children.some((c) => c.id === activeId.value)
+}
+function onChapterClick(chapter: ManualNavChapter) {
+  hidePreview()
+  if (chapter.children.length && !isChapterExpanded(chapter.id)) {
+    expandedChapters.value = { ...expandedChapters.value, [chapter.id]: true }
+  }
+  scrollToAnchor(chapter.id)
+}
 
 interface ManualSection { id: string; title: string; body: string }
 const sections = computed<ManualSection[]>(() => {
@@ -163,6 +285,11 @@ const sections = computed<ManualSection[]>(() => {
       return { id, title: stripSlugMarker(title), body }
     })
     .filter((s) => s.id)
+})
+const sectionById = computed(() => {
+  const map = new Map<string, ManualSection>()
+  for (const s of sections.value) map.set(s.id, s)
+  return map
 })
 interface SearchHit { id: string; titleHtml: string; snippetHtml: string; titleHit: boolean }
 /** 先转义再标亮：摘要是 markdown 原文，可能含 <kbd> 之类的尖括号。 */
@@ -182,12 +309,15 @@ const searchResults = computed<SearchHit[]>(() => {
       hits.push({ id: s.id, titleHtml: highlightHtml(s.title, q), snippetHtml: '', titleHit: true })
       continue
     }
-    const idx = s.body.toLowerCase().indexOf(kw)
+    const searchableBody = s.body
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<\/?(?:details|summary)\b[^>]*>/gi, ' ')
+    const idx = searchableBody.toLowerCase().indexOf(kw)
     if (idx !== -1) {
       const start = Math.max(0, idx - 20)
-      const end = Math.min(s.body.length, idx + kw.length + 20)
-      const raw = s.body.slice(start, end).replace(/\s+/g, ' ')
-      const snippet = (start > 0 ? '…' : '') + raw + (end < s.body.length ? '…' : '')
+      const end = Math.min(searchableBody.length, idx + kw.length + 20)
+      const raw = searchableBody.slice(start, end).replace(/\s+/g, ' ')
+      const snippet = (start > 0 ? '…' : '') + raw + (end < searchableBody.length ? '…' : '')
       hits.push({ id: s.id, titleHtml: escapeHtmlFull(s.title), snippetHtml: highlightHtml(snippet, q), titleHit: false })
     }
   }
@@ -196,10 +326,220 @@ const searchResults = computed<SearchHit[]>(() => {
   return [...titled, ...bodied]
 })
 
+/* —— 目录悬停预览：完整标题 + 该节正文纯文本摘要（标题被截断、章节折叠时也能看清） —— */
+interface NavPreview {
+  visible: boolean
+  title: string
+  text: string
+  top: number
+  left: number
+  width: number
+}
+const PREVIEW_DELAY_MS = 180
+const preview = ref<NavPreview>({ visible: false, title: '', text: '', top: 0, left: 0, width: 320 })
+const previewEl = ref<HTMLElement | null>(null)
+const previewStyle = computed(() => ({
+  top: `${preview.value.top}px`,
+  left: `${preview.value.left}px`,
+  width: `${preview.value.width}px`,
+}))
+let previewTimer: ReturnType<typeof setTimeout> | null = null
+let previewSeq = 0
+
+function previewTextFor(id: string): string {
+  const own = sectionById.value.get(id)
+  let text = own ? markdownPreview(own.body) : ''
+  if (!text) {
+    const chapter = tocTree.value.find((c) => c.id === id)
+    const firstChild = chapter?.children[0]
+    const childSection = firstChild ? sectionById.value.get(firstChild.id) : undefined
+    if (childSection) text = markdownPreview(childSection.body)
+  }
+  return text
+}
+
+function cancelPreviewTimer() {
+  if (previewTimer !== null) {
+    clearTimeout(previewTimer)
+    previewTimer = null
+  }
+}
+
+function hidePreview() {
+  cancelPreviewTimer()
+  previewSeq++
+  if (preview.value.visible) preview.value = { ...preview.value, visible: false }
+}
+
+function showPreview(item: { id: string; text: string }, el: HTMLElement) {
+  const rect = el.getBoundingClientRect()
+  const navRect = navEl.value?.getBoundingClientRect()
+  const margin = 12
+  const width = Math.min(320, Math.max(220, window.innerWidth - margin * 2))
+  let left = (navRect ? navRect.right : rect.right) + 8
+  if (left + width > window.innerWidth - margin) {
+    left = Math.max(margin, window.innerWidth - width - margin)
+  }
+  preview.value = {
+    visible: true,
+    title: item.text,
+    text: previewTextFor(item.id),
+    top: Math.max(margin, rect.top - 4),
+    left,
+    width,
+  }
+  const seq = previewSeq
+  nextTick(() => {
+    if (seq !== previewSeq || !preview.value.visible) return
+    const card = previewEl.value
+    if (!card) return
+    const maxTop = Math.max(margin, window.innerHeight - card.offsetHeight - margin)
+    if (preview.value.top > maxTop) preview.value = { ...preview.value, top: maxTop }
+  })
+}
+
+function schedulePreview(item: { id: string; text: string }, e: MouseEvent) {
+  cancelPreviewTimer()
+  previewSeq++
+  if (preview.value.visible) preview.value = { ...preview.value, visible: false }
+  const el = e.currentTarget as HTMLElement | null
+  if (!el) return
+  previewTimer = setTimeout(() => {
+    previewTimer = null
+    showPreview(item, el)
+  }, PREVIEW_DELAY_MS)
+}
+
+/* —— 目录宽度拖拽 / 键盘调整 + 持久化 —— */
+const NAV_WIDTH_STORAGE_KEY = 'simmock:manual-nav-width'
+const navWidth = ref(readStoredNavWidth())
+const resizing = ref(false)
+let resizeStartX = 0
+let resizeStartWidth = 0
+
+function readStoredNavWidth(): number {
+  try {
+    return parseManualNavWidth(window.localStorage.getItem(NAV_WIDTH_STORAGE_KEY))
+  } catch {
+    return MANUAL_NAV_DEFAULT_WIDTH
+  }
+}
+
+function persistNavWidth() {
+  try {
+    window.localStorage.setItem(NAV_WIDTH_STORAGE_KEY, String(navWidth.value))
+  } catch {
+    /* 隐私模式写不进去：本次会话仍然生效 */
+  }
+}
+
+/** 容器实际宽度（ResizeObserver 跟踪）：窄屏打开时把过宽的历史偏好压回可用范围。 */
+const wrapWidth = ref(0)
+let wrapObserver: ResizeObserver | null = null
+
+watch(wrapEl, (el) => {
+  wrapObserver?.disconnect()
+  wrapObserver = null
+  if (!el) {
+    wrapWidth.value = 0
+    return
+  }
+  wrapWidth.value = el.clientWidth
+  if (typeof ResizeObserver !== 'undefined') {
+    wrapObserver = new ResizeObserver(() => {
+      wrapWidth.value = el.clientWidth
+    })
+    wrapObserver.observe(el)
+  }
+})
+
+/** 当前抽屉内允许的最大目录宽度：保证正文至少留下 240px。 */
+const maxNavWidth = computed(() => {
+  if (wrapWidth.value <= 0) return MANUAL_NAV_MAX_WIDTH
+  return clampManualNavWidth(wrapWidth.value - 12 - 240)
+})
+
+/** 实际渲染宽度：持久化偏好可能来自更宽的屏幕，这里按当前容器再钳一次。 */
+const displayNavWidth = computed(() => clampManualNavWidth(navWidth.value, maxNavWidth.value))
+
+function onResizerPointerMove(e: PointerEvent) {
+  if (!resizing.value) return
+  navWidth.value = clampManualNavWidth(resizeStartWidth + (e.clientX - resizeStartX), maxNavWidth.value)
+}
+
+function stopNavResize() {
+  if (!resizing.value) return
+  resizing.value = false
+  window.removeEventListener('pointermove', onResizerPointerMove)
+  window.removeEventListener('pointerup', stopNavResize)
+  window.removeEventListener('pointercancel', stopNavResize)
+  persistNavWidth()
+}
+
+function onResizerPointerDown(e: PointerEvent) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return
+  e.preventDefault()
+  hidePreview()
+  resizing.value = true
+  resizeStartX = e.clientX
+  resizeStartWidth = displayNavWidth.value
+  try {
+    resizerEl.value?.setPointerCapture(e.pointerId)
+  } catch {
+    /* 旧内核不支持 pointer capture：退回 window 监听，行为一致 */
+  }
+  window.addEventListener('pointermove', onResizerPointerMove)
+  window.addEventListener('pointerup', stopNavResize)
+  window.addEventListener('pointercancel', stopNavResize)
+}
+
+function onResizerKeyDown(e: KeyboardEvent) {
+  const step = e.shiftKey ? 32 : 16
+  let next: number
+  if (e.key === 'ArrowLeft') next = displayNavWidth.value - step
+  else if (e.key === 'ArrowRight') next = displayNavWidth.value + step
+  else if (e.key === 'Home') next = MANUAL_NAV_MIN_WIDTH
+  else if (e.key === 'End') next = maxNavWidth.value
+  else return
+  e.preventDefault()
+  navWidth.value = clampManualNavWidth(next, maxNavWidth.value)
+  persistNavWidth()
+}
+
+function resetNavWidth() {
+  navWidth.value = MANUAL_NAV_DEFAULT_WIDTH
+  persistNavWidth()
+}
+
+/* —— 交互式代码块（live-template / ai-prompt）状态与控制器 —— */
+const liveBlocks = new Map<string, LiveTemplateBlock>()
+const promptBlocks = new Map<string, AiPromptBlock>()
+const liveOutputs = new Map<string, string>()
+const liveControllers = new Map<string, AbortController>()
+const liveRunSeq = new Map<string, number>()
+let parsedLiveCtxSeq: Array<string | null> = []
+let parsedLiveIdx = 0
+let parsedPromptIdx = 0
+
+function cancelAllLivePreviews() {
+  for (const controller of liveControllers.values()) {
+    controller.abort()
+  }
+  liveControllers.clear()
+  liveRunSeq.clear()
+  liveOutputs.clear()
+}
+
 const manualMarked = new Marked({
   hooks: {
     preprocess(md: string) {
       toc.value = []
+      liveBlocks.clear()
+      promptBlocks.clear()
+      liveOutputs.clear()
+      parsedLiveCtxSeq = extractLiveTemplateCtxSequence(md)
+      parsedLiveIdx = 0
+      parsedPromptIdx = 0
       return md
     },
   },
@@ -216,8 +556,247 @@ const manualMarked = new Marked({
       const id = slugify(tokensToText(tokens))
       return `<h${depth} id="${id}">${stripSlugMarker(inner)}</h${depth}>`
     },
+    code({ text, lang }: { text: string; lang?: string }) {
+      const kind = classifyFenceLang(lang)
+      const escapedCode = escapeHtmlFull(text)
+      if (kind === 'live-template') {
+        const id = `live-${parsedLiveIdx}`
+        const ctxJson = parsedLiveCtxSeq[parsedLiveIdx] ?? null
+        parsedLiveIdx += 1
+        const { request, error } = parseLiveCtxToRequest(ctxJson)
+        liveBlocks.set(id, {
+          id,
+          code: text,
+          lang: (lang ?? 'json').trim(),
+          ctxJson,
+          requestCtx: request,
+          ctxError: error,
+        })
+        const ctxPill = ctxJson
+          ? `<span class="manual-card-ctx">${escapeHtmlFull(t('workbench.manual.liveCtxHint'))}</span>`
+          : ''
+        return [
+          `<div class="manual-card manual-card--live" data-block-id="${id}">`,
+          '<div class="manual-card-head">',
+          `<div class="manual-card-meta"><span class="manual-card-badge manual-card-badge--live">${escapeHtmlFull(t('workbench.manual.liveBadge'))}</span>${ctxPill}</div>`,
+          '<div class="manual-card-actions">',
+          `<button type="button" class="manual-card-btn" data-manual-action="copy-live" data-block-id="${id}">${escapeHtmlFull(t('workbench.manual.copyCode'))}</button>`,
+          `<button type="button" class="manual-card-btn manual-card-btn--primary" data-manual-action="run-live" data-block-id="${id}">${escapeHtmlFull(t('workbench.manual.runPreview'))}</button>`,
+          '</div>',
+          '</div>',
+          `<pre class="manual-card-code"><code class="language-json">${escapedCode}</code></pre>`,
+          `<div class="manual-live-slot" data-live-slot="${id}" hidden></div>`,
+          '</div>',
+        ].join('')
+      }
+      if (kind === 'ai-prompt') {
+        const id = `prompt-${parsedPromptIdx}`
+        parsedPromptIdx += 1
+        promptBlocks.set(id, { id, prompt: text.trim() })
+        return [
+          `<div class="manual-card manual-card--prompt" data-block-id="${id}">`,
+          '<div class="manual-card-head">',
+          `<div class="manual-card-meta"><span class="manual-card-badge manual-card-badge--prompt">${escapeHtmlFull(t('workbench.manual.promptBadge'))}</span></div>`,
+          '<div class="manual-card-actions">',
+          `<button type="button" class="manual-card-btn" data-manual-action="copy-prompt" data-block-id="${id}">${escapeHtmlFull(t('workbench.manual.copyPrompt'))}</button>`,
+          `<button type="button" class="manual-card-btn manual-card-btn--primary" data-manual-action="send-prompt" data-block-id="${id}">${escapeHtmlFull(t('workbench.manual.sendToAi'))}</button>`,
+          '</div>',
+          '</div>',
+          `<pre class="manual-card-code manual-card-code--prompt"><code>${escapedCode}</code></pre>`,
+          '</div>',
+        ].join('')
+      }
+      const primaryLang = (lang ?? '').trim().split(/\s+/)[0] ?? ''
+      const langAttr = primaryLang ? ` class="language-${escapeHtmlFull(primaryLang)}"` : ''
+      return `<pre><code${langAttr}>${escapedCode}</code></pre>\n`
+    },
   },
 })
+
+function findLiveSlot(blockId: string): HTMLElement | null {
+  return bodyRef.value?.querySelector<HTMLElement>(
+    `.manual-live-slot[data-live-slot="${CSS.escape(blockId)}"]`,
+  ) ?? null
+}
+
+function findRunButton(blockId: string): HTMLButtonElement | null {
+  return bodyRef.value?.querySelector<HTMLButtonElement>(
+    `button[data-manual-action="run-live"][data-block-id="${CSS.escape(blockId)}"]`,
+  ) ?? null
+}
+
+function makeActionButton(label: string, action: string, blockId: string): HTMLButtonElement {
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'manual-card-btn'
+  btn.dataset.manualAction = action
+  btn.dataset.blockId = blockId
+  btn.textContent = label
+  return btn
+}
+
+function renderLiveOutputIntoSlot(slot: HTMLElement, blockId: string, outputText: string) {
+  slot.replaceChildren()
+  const bar = document.createElement('div')
+  bar.className = 'manual-live-bar'
+
+  const title = document.createElement('span')
+  title.className = 'manual-live-title'
+  title.textContent = t('workbench.manual.previewOutputTitle')
+
+  const actions = document.createElement('div')
+  actions.className = 'manual-card-actions'
+  actions.append(
+    makeActionButton(t('workbench.manual.copyOutput'), 'copy-live-output', blockId),
+    makeActionButton(t('workbench.manual.collapsePreview'), 'collapse-live', blockId),
+  )
+
+  bar.append(title, actions)
+
+  const pre = document.createElement('pre')
+  pre.className = 'manual-live-output'
+  const codeEl = document.createElement('code')
+  codeEl.textContent = outputText
+  pre.append(codeEl)
+
+  slot.append(bar, pre)
+  slot.hidden = false
+}
+
+function renderLiveErrorIntoSlot(slot: HTMLElement, blockId: string, message: string) {
+  slot.replaceChildren()
+  const box = document.createElement('div')
+  box.className = 'manual-live-error'
+
+  const msgSpan = document.createElement('span')
+  msgSpan.className = 'manual-live-error-text'
+  msgSpan.textContent = message
+
+  const actions = document.createElement('div')
+  actions.className = 'manual-card-actions'
+  actions.append(
+    makeActionButton(t('workbench.manual.retryPreview'), 'run-live', blockId),
+    makeActionButton(t('workbench.manual.collapsePreview'), 'collapse-live', blockId),
+  )
+
+  box.append(msgSpan, actions)
+  slot.append(box)
+  slot.hidden = false
+}
+
+async function handleCopyText(text: string) {
+  try {
+    await copyToClipboard(text)
+    ElMessage.success(t('workbench.manual.copied'))
+  } catch {
+    ElMessage.error(t('workbench.manual.copyFailed'))
+  }
+}
+
+async function runLiveBlockPreview(blockId: string) {
+  const block = liveBlocks.get(blockId)
+  const slot = findLiveSlot(blockId)
+  if (!block || !slot) return
+
+  if (block.ctxError) {
+    renderLiveErrorIntoSlot(slot, blockId, t('workbench.manual.invalidLiveCtx'))
+    return
+  }
+
+  liveControllers.get(blockId)?.abort()
+  const controller = new AbortController()
+  liveControllers.set(blockId, controller)
+  const seq = (liveRunSeq.get(blockId) ?? 0) + 1
+  liveRunSeq.set(blockId, seq)
+
+  const runBtn = findRunButton(blockId)
+  const hadPrevious = liveOutputs.has(blockId)
+  if (runBtn) {
+    runBtn.disabled = true
+    runBtn.textContent = t('workbench.manual.runningPreview')
+  }
+
+  let succeeded = false
+  try {
+    // 只读试跑：绝不传入 project_id / api_id，避免暴露真实环境/持久敏感变量
+    const res = await previewTemplate(
+      {
+        template: block.code,
+        mode: 'auto',
+        request: block.requestCtx,
+      },
+      { signal: controller.signal },
+    )
+    if (liveRunSeq.get(blockId) !== seq) return
+    const data = res.data
+    if (data.ok) {
+      const formatted = formatPreviewOutput(data.output ?? '', data.mode)
+      liveOutputs.set(blockId, formatted)
+      renderLiveOutputIntoSlot(slot, blockId, formatted)
+      succeeded = true
+    } else {
+      const detail = templateErrorText(data.error) || t('workbench.manual.previewFailed')
+      renderLiveErrorIntoSlot(slot, blockId, detail)
+    }
+  } catch (err) {
+    if (liveRunSeq.get(blockId) !== seq || isCanceledError(err)) return
+    const detail = specificErrorText(err) || t('workbench.manual.unknownError')
+    renderLiveErrorIntoSlot(slot, blockId, `${t('workbench.manual.previewFailed')}: ${detail}`)
+  } finally {
+    if (liveControllers.get(blockId) === controller) {
+      liveControllers.delete(blockId)
+    }
+    if (runBtn && liveRunSeq.get(blockId) === seq) {
+      runBtn.disabled = false
+      runBtn.textContent = (succeeded || hadPrevious)
+        ? t('workbench.manual.randomizeAgain')
+        : t('workbench.manual.runPreview')
+    }
+  }
+}
+
+function onMarkdownClick(e: MouseEvent) {
+  const target = e.target as HTMLElement | null
+  const btn = target?.closest<HTMLButtonElement>('button[data-manual-action]')
+  if (!btn) return
+  const action = btn.dataset.manualAction
+  const blockId = btn.dataset.blockId ?? ''
+  if (!action || !blockId) return
+
+  if (action === 'copy-live') {
+    const block = liveBlocks.get(blockId)
+    if (block) void handleCopyText(block.code)
+    return
+  }
+  if (action === 'copy-live-output') {
+    const out = liveOutputs.get(blockId)
+    if (out != null) void handleCopyText(out)
+    return
+  }
+  if (action === 'collapse-live') {
+    liveControllers.get(blockId)?.abort()
+    liveControllers.delete(blockId)
+    const slot = findLiveSlot(blockId)
+    if (slot) {
+      slot.replaceChildren()
+      slot.hidden = true
+    }
+    return
+  }
+  if (action === 'run-live') {
+    void runLiveBlockPreview(blockId)
+    return
+  }
+  if (action === 'copy-prompt') {
+    const block = promptBlocks.get(blockId)
+    if (block) void handleCopyText(block.prompt)
+    return
+  }
+  if (action === 'send-prompt') {
+    const block = promptBlocks.get(blockId)
+    if (block) void assistantStore.openAssistantWithDraft(block.prompt)
+  }
+}
 
 /**
  * ⚠️ 表格包一层横向滚动容器。
@@ -231,6 +810,7 @@ const manualMarked = new Marked({
  * 标签，代码块里的同名文本会被转义成 `&lt;table&gt;`，不会误伤。
  */
 const rendered = computed(() => {
+  void locale.value
   if (!content.value) return ''
   // `async: false` 让 marked 同步返回 string（默认签名是 `string | Promise<string>`）
   const html = manualMarked.parse(content.value, { async: false }) as string
@@ -239,14 +819,51 @@ const rendered = computed(() => {
     .replaceAll('</table>', '</table></div>')
 })
 
+function expandAncestorDetails(el: Element | null) {
+  let cur: Element | null = el?.parentElement ?? null
+  while (cur) {
+    if (cur.tagName === 'DETAILS') {
+      ;(cur as HTMLDetailsElement).open = true
+    }
+    cur = cur.parentElement
+  }
+}
 
+function openMatchingDetailsInSection(heading: HTMLElement, keyword?: string): HTMLDetailsElement | null {
+  expandAncestorDetails(heading)
+  const kw = (keyword ?? '').trim().toLowerCase()
+  if (!kw) return null
+
+  const candidates: HTMLDetailsElement[] = []
+  let el: Element | null = heading.nextElementSibling
+  while (el && el.tagName !== 'H2' && el.tagName !== 'H3') {
+    if (el.tagName === 'DETAILS') candidates.push(el as HTMLDetailsElement)
+    el.querySelectorAll('details').forEach((d) => candidates.push(d as HTMLDetailsElement))
+    el = el.nextElementSibling
+  }
+
+  let firstMatched: HTMLDetailsElement | null = null
+  for (const details of candidates) {
+    if (details.textContent?.toLowerCase().includes(kw)) {
+      details.open = true
+      if (!firstMatched) firstMatched = details
+    }
+  }
+  return firstMatched
+}
 
 function getScrollContainer(): HTMLElement | null {
   // 实际滚动容器就是 manual-body（el-drawer__body 虽然 overflow:auto 但不可写）
   return bodyRef.value
 }
 
-async function scrollToAnchor(anchor?: string) {
+async function scrollToAnchor(anchor?: string, highlightKeyword?: string) {
+  hidePreview()
+  // 目标在折叠章节内时先展开，否则滚到了子节但目录里只看得到折叠的章
+  const parentId = anchor ? parentChapterIdOf(tocTree.value, anchor) : ''
+  if (parentId && !isChapterExpanded(parentId)) {
+    expandedChapters.value = { ...expandedChapters.value, [parentId]: true }
+  }
   // 先设 activeId，让左侧目录立刻高亮
   activeId.value = anchor || ''
   await nextTick()
@@ -262,11 +879,22 @@ async function scrollToAnchor(anchor?: string) {
   }
   const target = container?.querySelector<HTMLElement>('#' + CSS.escape(anchor))
   if (target) {
-    target.scrollIntoView({ behavior, block: 'start' })
+    const matchedDetails = openMatchingDetailsInSection(target, highlightKeyword)
+    await nextTick()
+    if (matchedDetails) {
+      matchedDetails.classList.add('is-search-focus')
+      setTimeout(() => matchedDetails.classList.remove('is-search-focus'), 1600)
+      matchedDetails.scrollIntoView({ behavior, block: 'center' })
+    } else {
+      target.scrollIntoView({ behavior, block: 'start' })
+    }
   }
 }
 
 watch(locale, () => {
+  hidePreview()
+  cancelAllLivePreviews()
+  expandedChapters.value = {}
   content.value = ''
 })
 
@@ -283,6 +911,10 @@ watch(
         _boundScrollEl.removeEventListener('scroll', onScroll)
         _boundScrollEl = null
       }
+      hidePreview()
+      stopNavResize()
+      expandedChapters.value = {}
+      cancelAllLivePreviews()
       return
     }
     if (!content.value) {
@@ -357,8 +989,8 @@ function onScroll() {
     activeId.value = active
     // 如果高亮的目录项不在视野内，左侧自动滚过去
     if (active) {
-      const nav = document.querySelector('.manual-nav')
-      const item = nav?.querySelector<HTMLElement>('.nav-item.is-active')
+      const nav = navEl.value
+      const item = nav?.querySelector<HTMLElement>('.nav-item.is-active, .nav-item.is-active-parent')
       if (nav && item) {
         const navRect = nav.getBoundingClientRect()
         const itemRect = item.getBoundingClientRect()
@@ -382,6 +1014,15 @@ function bindScrollEvent() {
 onMounted(() => {})
 
 onBeforeUnmount(() => {
+  wrapObserver?.disconnect()
+  wrapObserver = null
+  cancelPreviewTimer()
+  cancelAllLivePreviews()
+  previewSeq++
+  stopNavResize()
+  window.removeEventListener('pointermove', onResizerPointerMove)
+  window.removeEventListener('pointerup', stopNavResize)
+  window.removeEventListener('pointercancel', stopNavResize)
   if (_bindScrollTimer) {
     clearTimeout(_bindScrollTimer)
     _bindScrollTimer = null
@@ -400,20 +1041,51 @@ onBeforeUnmount(() => {
 <style scoped>
 .manual-wrap {
   display: grid;
-  grid-template-columns: 160px minmax(0, 1fr);
-  gap: 12px;
+  grid-template-columns: var(--manual-nav-width, 160px) 12px minmax(0, 1fr);
+  gap: 0;
   height: 100%;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
 }
+.manual-wrap.is-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
 .manual-nav {
-  border-right: 1px solid var(--mp-color-border-light);
   padding: 0 8px 12px 0;
   overflow-y: auto;
   overflow-x: hidden;
   min-width: 0;
   min-height: 0;
+}
+.manual-resizer {
+  position: relative;
+  min-height: 0;
+  cursor: col-resize;
+  touch-action: none;
+  border-radius: 3px;
+  outline: none;
+}
+.manual-resizer::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--mp-color-border-light);
+  transition: background .15s, width .15s;
+}
+.manual-resizer:hover::before,
+.manual-resizer:focus-visible::before,
+.manual-resizer.is-dragging::before {
+  width: 2px;
+  background: var(--el-color-primary, #409eff);
+}
+.manual-resizer:focus-visible {
+  background: var(--mp-color-bg-soft);
 }
 .manual-nav :deep(.el-input) {
   max-width: 100%;
@@ -424,6 +1096,18 @@ onBeforeUnmount(() => {
   color: var(--mp-color-text-secondary);
   padding: 4px 6px 6px;
   letter-spacing: 0.05em;
+}
+.nav-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.nav-group-label {
+  padding: 2px 6px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mp-color-text-secondary);
+  letter-spacing: 0.03em;
 }
 .nav-list {
   list-style: none;
@@ -437,16 +1121,65 @@ onBeforeUnmount(() => {
   color: var(--mp-color-text-primary);
   font-size: 13px;
   line-height: 1.5;
+  min-width: 0;
+  transition: background .15s, color .15s;
+}
+.nav-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+}
+.nav-text {
+  flex: 1 1 auto;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  min-width: 0;
-  transition: background .15s, color .15s;
+}
+.nav-toggle {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 19.5px;
+  margin-left: -4px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--mp-color-text-secondary);
+  cursor: pointer;
+}
+.nav-toggle:hover {
+  color: var(--el-color-primary);
+  background: var(--mp-color-bg-soft);
+}
+.nav-toggle:focus-visible {
+  outline: 2px solid var(--el-color-primary, #409eff);
+  outline-offset: 0;
+}
+.nav-toggle--ghost {
+  visibility: hidden;
+  pointer-events: none;
+}
+.nav-chevron {
+  transition: transform .15s;
+}
+.nav-chevron.is-open {
+  transform: rotate(90deg);
 }
 .nav-item.nav-level-3 {
   padding-left: 20px;
   font-size: 12.5px;
   color: var(--mp-color-text-regular);
+}
+.nav-sublist {
+  margin: 1px 0 2px;
+}
+.nav-item.is-active-parent {
+  color: var(--el-color-primary);
+  font-weight: 600;
 }
 .nav-item:hover {
   background: var(--mp-color-bg-soft);
@@ -477,7 +1210,7 @@ onBeforeUnmount(() => {
   padding: 0 1px;
 }
 .manual-body {
-  padding: 0 12px 24px 0;
+  padding: 0 12px 24px 6px;
   font-size: 14px;
   /* 1.75：中文长文的常用行距（1.7 在 47 字/行的旧行宽下更显密）。
      改这里要连带看 .markdown-body 的 font-size —— 两者共同决定每行字数。 */
@@ -665,15 +1398,204 @@ onBeforeUnmount(() => {
   font-size: inherit;
   line-height: inherit;
 }
-/* 折叠块（手册里 1 处：254 个 Faker 方法全表）当控件对待，不能看着像普通粗体行。 */
+/* 折叠块（高阶参数 / 异常排查细节 / 兼容性说明）按交互卡片对待。 */
+.markdown-body :deep(details) {
+  margin: 10px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--mp-color-border-light);
+  border-radius: 6px;
+  background: var(--mp-color-bg-soft);
+  background: color-mix(in srgb, var(--mp-color-bg-soft) 55%, transparent);
+  transition: border-color .2s, box-shadow .2s;
+}
+.markdown-body :deep(details.is-search-focus) {
+  border-color: var(--el-color-primary);
+  box-shadow: 0 0 0 2px var(--mp-color-primary-soft);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--el-color-primary) 18%, transparent);
+}
 .markdown-body :deep(summary) {
   cursor: pointer;
   font-weight: 600;
-  padding: 4px 0;
+  padding: 2px 0;
   color: var(--el-color-primary);
+  user-select: none;
 }
 .markdown-body :deep(summary:hover) { text-decoration: underline; }
 .markdown-body :deep(details[open] > summary) { margin-bottom: 8px; }
+
+/* 交互式活示例 & AI 提示词卡片 */
+.markdown-body :deep(.manual-card) {
+  margin: 12px 0;
+  border: 1px solid var(--mp-color-border-light);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--mp-color-bg-card);
+}
+.markdown-body :deep(.manual-card--prompt) {
+  border-color: var(--el-color-primary);
+  border-color: color-mix(in srgb, var(--el-color-primary) 32%, var(--mp-color-border-light));
+}
+.markdown-body :deep(.manual-card-head) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  background: var(--mp-color-bg-soft);
+  border-bottom: 1px solid var(--mp-color-border-light);
+}
+.markdown-body :deep(.manual-card-meta) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.markdown-body :deep(.manual-card-badge) {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.markdown-body :deep(.manual-card-badge--live) {
+  background: var(--el-color-success-light-9, var(--mp-color-bg-soft));
+  background: color-mix(in srgb, var(--el-color-success, #67c23a) 15%, transparent);
+  color: var(--el-color-success, #529b2e);
+}
+.markdown-body :deep(.manual-card-badge--prompt) {
+  background: var(--mp-color-primary-soft);
+  background: color-mix(in srgb, var(--el-color-primary) 14%, transparent);
+  color: var(--el-color-primary);
+}
+.markdown-body :deep(.manual-card-ctx) {
+  font-size: 11px;
+  color: var(--mp-color-text-secondary);
+}
+.markdown-body :deep(.manual-card-actions) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.markdown-body :deep(.manual-card-btn) {
+  padding: 3px 10px;
+  border: 1px solid var(--mp-color-border);
+  border-radius: 5px;
+  background: var(--mp-color-bg-card);
+  color: var(--mp-color-text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.markdown-body :deep(.manual-card-btn:hover) {
+  border-color: var(--el-color-primary);
+  color: var(--el-color-primary);
+}
+.markdown-body :deep(.manual-card-btn:disabled) {
+  opacity: 0.6;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+.markdown-body :deep(.manual-card-btn--primary) {
+  border-color: var(--el-color-primary);
+  background: var(--el-color-primary);
+  color: var(--mp-color-on-primary, var(--el-color-white));
+}
+.markdown-body :deep(.manual-card-btn--primary:hover) {
+  filter: brightness(0.94);
+  color: var(--mp-color-on-primary, var(--el-color-white));
+}
+.markdown-body :deep(.manual-card-code) {
+  margin: 0;
+  border-radius: 0;
+}
+.markdown-body :deep(.manual-card-code--prompt) {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.markdown-body :deep(.manual-live-slot) {
+  border-top: 1px solid var(--mp-color-border-light);
+  padding: 8px 12px 10px;
+  background: var(--mp-color-bg-soft);
+}
+.markdown-body :deep(.manual-live-bar) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.markdown-body :deep(.manual-live-title) {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mp-color-text-secondary);
+}
+.markdown-body :deep(.manual-live-output) {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  max-height: 260px;
+  overflow: auto;
+}
+.markdown-body :deep(.manual-live-error) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--el-color-danger, #f56c6c);
+  border: 1px solid color-mix(in srgb, var(--el-color-danger, #f56c6c) 40%, transparent);
+  background: var(--el-color-danger-light-9, var(--mp-color-bg-soft));
+  background: color-mix(in srgb, var(--el-color-danger, #f56c6c) 8%, transparent);
+  color: var(--el-color-danger, #d93025);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.markdown-body :deep(.manual-live-error-text) {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 目录悬停预览卡：Teleport 到 body，z-index 高于手册抽屉（EP 默认 2000+）。 */
+.manual-nav-preview {
+  position: fixed;
+  z-index: 4000;
+  box-sizing: border-box;
+  max-height: 60vh;
+  overflow: hidden;
+  padding: 10px 12px;
+  border: 1px solid var(--mp-color-border-light);
+  border-radius: 6px;
+  background: var(--mp-color-bg-card);
+  box-shadow: var(--mp-shadow-md);
+  color: var(--mp-color-text-primary);
+  pointer-events: none;
+}
+.mnp-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.mnp-text {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--mp-color-text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
 </style>
 
 <!--

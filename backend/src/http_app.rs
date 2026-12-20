@@ -408,6 +408,23 @@ fn check_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<(), Ser
     Ok(())
 }
 
+fn is_long_running_ai_route(raw_path: &str) -> bool {
+    if !raw_path.starts_with("/api/ai/") {
+        return false;
+    }
+    raw_path.ends_with("/plan")
+        || raw_path.ends_with("/compile")
+        || raw_path.ends_with("/replan")
+        || raw_path.ends_with("/continue")
+        || raw_path.ends_with("/execute")
+        || raw_path.ends_with("/stream")
+        || raw_path.ends_with("/test")
+        || raw_path.ends_with("/models")
+        || raw_path.ends_with("/outline/confirm")
+        || raw_path.ends_with("/outline/revise")
+        || raw_path.ends_with("/clarifications")
+}
+
 /// Unified `tower::Service` HTTP router for SimMock Server.
 #[derive(Clone, Debug)]
 pub struct SimMockHttpService {
@@ -474,8 +491,8 @@ impl SimMockHttpService {
                 body: body_bytes,
             };
 
-            let timeout_secs = if raw_path.starts_with("/api/ai/") {
-                200
+            let timeout_secs = if is_long_running_ai_route(&raw_path) {
+                660
             } else {
                 60
             };
@@ -648,6 +665,17 @@ pub async fn handle_incoming_request(
         .await);
     }
 
+    if let Some(route) =
+        gateway::reflection::detect_reflection_route(req.method(), req.uri(), req.headers())
+    {
+        let method = req.method().clone();
+        let raw_path = req.uri().path().to_owned();
+        let resp =
+            gateway::reflection::handle_reflection_request(state, req, route, &request_id).await;
+        log_http_completed(&method, &raw_path, resp.status(), &request_id, started_at);
+        return Ok(resp);
+    }
+
     let (parts, mut body) = req.into_parts();
     let mut buf = BytesMut::new();
     while let Some(frame_res) = body.frame().await {
@@ -765,6 +793,18 @@ async fn route_request(
         }
     }
     let result: Result<Response<Full<Bytes>>, ServerError> = match seg_refs.as_slice() {
+        ["llms.txt"] => match *method {
+            Method::GET => template::llms_txt(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["llms-full.txt"] => match *method {
+            Method::GET => template::llms_full_txt(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["llms", "guides", filename] => match *method {
+            Method::GET => template::llms_guide_card(ctx, filename).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
         ["api", "health"] => match *method {
             Method::GET => Ok(health::get_health(ctx).await),
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
@@ -1322,11 +1362,11 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "plan"] => match *method {
-            Method::POST => ai_workflows::plan_workflow(ctx).await,
+            Method::POST => Box::pin(ai_workflows::plan_workflow(ctx)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "plan", "stream"] => match *method {
-            Method::POST => ai_workflows::plan_workflow_stream(ctx).await,
+            Method::POST => Box::pin(ai_workflows::plan_workflow_stream(ctx)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks"] => match *method {
@@ -1338,35 +1378,35 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "outline", "confirm"] => match *method {
-            Method::POST => ai_workflows::confirm_outline(ctx, task_id).await,
+            Method::POST => Box::pin(ai_workflows::confirm_outline(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "outline", "confirm", "stream"] => {
             match *method {
-                Method::POST => ai_workflows::confirm_outline_stream(ctx, task_id).await,
+                Method::POST => Box::pin(ai_workflows::confirm_outline_stream(ctx, task_id)).await,
                 _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
             }
         }
         ["api", "ai", "workflows", "tasks", task_id, "outline", "revise"] => match *method {
-            Method::POST => ai_workflows::revise_outline(ctx, task_id).await,
+            Method::POST => Box::pin(ai_workflows::revise_outline(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "outline", "revise", "stream"] => {
             match *method {
-                Method::POST => ai_workflows::revise_outline_stream(ctx, task_id).await,
+                Method::POST => Box::pin(ai_workflows::revise_outline_stream(ctx, task_id)).await,
                 _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
             }
         }
         ["api", "ai", "workflows", "tasks", task_id, "plan"] => match *method {
-            Method::PUT => ai_workflows::replace_task_plan(ctx, task_id).await,
+            Method::PUT => Box::pin(ai_workflows::replace_task_plan(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "PUT", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "clarifications"] => match *method {
-            Method::POST => ai_workflows::answer_clarifications(ctx, task_id).await,
+            Method::POST => Box::pin(ai_workflows::answer_clarifications(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "input"] => match *method {
-            Method::PATCH => ai_workflows::patch_step_input(ctx, task_id, step_key).await,
+            Method::PATCH => Box::pin(ai_workflows::patch_step_input(ctx, task_id, step_key)).await,
             _ => return method_not_allowed_response(method, "PATCH", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "body"] => match *method {
@@ -1374,63 +1414,76 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "grant"] => match *method {
-            Method::POST => ai_workflows::grant_workflow_step(ctx, task_id, step_key).await,
+            Method::POST => {
+                Box::pin(ai_workflows::grant_workflow_step(ctx, task_id, step_key)).await
+            }
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "approve"] => {
             match *method {
-                Method::POST => ai_workflows::approve_workflow_step(ctx, task_id, step_key).await,
+                Method::POST => {
+                    Box::pin(ai_workflows::approve_workflow_step(ctx, task_id, step_key)).await
+                }
                 _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
             }
         }
         ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "reject"] => match *method {
-            Method::POST => ai_workflows::reject_workflow_step(ctx, task_id, step_key).await,
+            Method::POST => {
+                Box::pin(ai_workflows::reject_workflow_step(ctx, task_id, step_key)).await
+            }
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "retry"] => match *method {
-            Method::POST => ai_workflows::retry_workflow_step(ctx, task_id, step_key).await,
+            Method::POST => {
+                Box::pin(ai_workflows::retry_workflow_step(ctx, task_id, step_key)).await
+            }
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "run"] => match *method {
-            Method::POST => ai_workflows::run_workflow_step(ctx, task_id).await,
+            Method::POST => Box::pin(ai_workflows::run_workflow_step(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "checkpoints", step_key, "continue"] => {
             match *method {
                 Method::POST => {
-                    ai_workflows::continue_workflow_checkpoint(ctx, task_id, step_key).await
+                    Box::pin(ai_workflows::continue_workflow_checkpoint(
+                        ctx, task_id, step_key,
+                    ))
+                    .await
                 }
                 _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
             }
         }
         ["api", "ai", "workflows", "tasks", task_id, "checkpoints", step_key, "skip"] => {
             match *method {
-                Method::POST => ai_workflows::skip_workflow_checkpoint(ctx, task_id, step_key).await,
+                Method::POST => {
+                    Box::pin(ai_workflows::skip_workflow_checkpoint(ctx, task_id, step_key)).await
+                }
                 _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
             }
         }
         ["api", "ai", "workflows", "tasks", task_id, "reconcile"] => match *method {
-            Method::POST => ai_workflows::reconcile_workflow_task(ctx, task_id).await,
+            Method::POST => Box::pin(ai_workflows::reconcile_workflow_task(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "effects", effect_id, "undo"] => {
             match *method {
                 Method::POST => {
-                    ai_workflows::undo_workflow_effect(ctx, task_id, effect_id).await
+                    Box::pin(ai_workflows::undo_workflow_effect(ctx, task_id, effect_id)).await
                 }
                 _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
             }
         }
         ["api", "ai", "workflows", "tasks", task_id, "replan", "run"] => match *method {
-            Method::POST => ai_workflows::run_replan(ctx, task_id).await,
+            Method::POST => Box::pin(ai_workflows::run_replan(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "replan", "confirm"] => match *method {
-            Method::POST => ai_workflows::confirm_replan(ctx, task_id).await,
+            Method::POST => Box::pin(ai_workflows::confirm_replan(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "replan", "reject"] => match *method {
-            Method::POST => ai_workflows::reject_replan(ctx, task_id).await,
+            Method::POST => Box::pin(ai_workflows::reject_replan(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "pause"] => match *method {
@@ -1442,7 +1495,7 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "cancel"] => match *method {
-            Method::POST => ai_workflows::cancel_workflow_task(ctx, task_id).await,
+            Method::POST => Box::pin(ai_workflows::cancel_workflow_task(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         _ => {

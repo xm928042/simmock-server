@@ -13,7 +13,7 @@
       v-if="!store.open"
       ref="ballEl"
       class="ai-ball"
-      :class="{ dragging: ballDragging, 'is-overlay-open': overlayOpen }"
+      :class="{ dragging: ballDragging }"
       type="button"
       :style="ballStyle"
       :aria-label="t('aiAssistant.button')"
@@ -418,6 +418,25 @@
     :capability="hintCapability"
     @submit="onGenerationHintSubmit"
   />
+  <el-dialog
+    v-model="draftConflictOpen"
+    :title="t('aiAssistant.draftConflictTitle')"
+    width="460px"
+    :z-index="3200"
+    append-to-body
+    destroy-on-close
+    @closed="incomingManualDraft = ''"
+  >
+    <div class="ai-draft-conflict-body">
+      <p class="ai-draft-conflict-desc">{{ t('aiAssistant.draftConflictDesc') }}</p>
+      <pre class="ai-draft-conflict-preview">{{ incomingManualDraft }}</pre>
+    </div>
+    <template #footer>
+      <el-button :icon="Close" @click="onDraftConflictCancel">{{ t('aiAssistant.draftConflictCancel') }}</el-button>
+      <el-button :icon="Plus" @click="onDraftConflictAppend">{{ t('aiAssistant.draftConflictAppend') }}</el-button>
+      <el-button type="primary" :icon="Check" @click="onDraftConflictReplace">{{ t('aiAssistant.draftConflictReplace') }}</el-button>
+    </template>
+  </el-dialog>
   <AssistantImagePreview
     :open="previewOpen"
     :src="previewSrc"
@@ -465,9 +484,9 @@ import { useAssistantPageBridgeStore } from '@/stores/assistantPageBridge'
 import {
   isNavigationIntent, mayBeCallLogQuery, mayBeCapabilityOverview,
 } from '@/utils/assistantIntents'
-import { consumeAskAiDraft, mergeAskAiDraft } from '@/utils/askAiHandoff'
+import { ASK_AI_DRAFT_LIMIT, consumeAskAiDraft, mergeAskAiDraft } from '@/utils/askAiHandoff'
 import { AIInputImageError, compressImageFile } from '@/utils/aiImage'
-import { specificErrorText } from '@/utils/errorText'
+import { specificErrorText, userFacingErrorText } from '@/utils/errorText'
 import { nextPendingHint, pageStateRecord } from '@/utils/generationHint'
 import { formatHistoryTime } from '@/utils/datetime'
 import {
@@ -539,9 +558,6 @@ function onWindowResize(): void {
     clampBallIntoViewport()
   })
 }
-/** 有全屏抽屉/弹窗时把悬浮球让开：评论抽屉的发送按钮就在右下角。 */
-const overlayOpen = computed(() => overlayStore.current != null)
-
 const ballStyle = computed(() => ballPos.value
   ? {
       left: `${ballPos.value.x}px`,
@@ -552,6 +568,27 @@ const ballStyle = computed(() => ballPos.value
   : undefined)
 
 const draft = ref('')
+const draftConflictOpen = ref(false)
+const incomingManualDraft = ref('')
+
+function onDraftConflictCancel() {
+  draftConflictOpen.value = false
+  incomingManualDraft.value = ''
+}
+
+function onDraftConflictAppend() {
+  draft.value = mergeAskAiDraft(draft.value, incomingManualDraft.value)
+  draftConflictOpen.value = false
+  incomingManualDraft.value = ''
+  void nextTick(() => inputRef.value?.focus?.())
+}
+
+function onDraftConflictReplace() {
+  draft.value = incomingManualDraft.value.slice(0, ASK_AI_DRAFT_LIMIT)
+  draftConflictOpen.value = false
+  incomingManualDraft.value = ''
+  void nextTick(() => inputRef.value?.focus?.())
+}
 const planning = ref(false)
 /* 已上传、待随本条消息发送的图片。 */
 interface PendingImage {
@@ -1568,6 +1605,8 @@ async function submit() {
   const seq = ++planSeq
   abortInFlightPlan()
   const controller = new AbortController()
+  let cancelled = false
+  controller.signal.addEventListener('abort', () => { cancelled = true }, { once: true })
   planAbortController = controller
   try {
     // 会话先落库：plan 可能跑数秒，历史列表不能等它。返回的 id 直接用于
@@ -1779,9 +1818,18 @@ async function submit() {
       void store.refreshConversations()
       }
     }
-  } catch {
-    dropLocal()
+  } catch (err) {
     if (controller.signal.aborted && seq !== planSeq) return
+    if (cancelled && seq === planSeq) {
+      pending.pending = false
+      dropLocal()
+      return
+    }
+    if (!cancelled) {
+      pending.pending = false
+      pending.loadingText = undefined
+      pending.error = userFacingErrorText(err)
+    }
     // 失败时后端没有可找回的用户消息；即便用户已切走，也不能让
     // planSeq 作废把已清空的草稿一起丢掉。
     if (!draft.value) draft.value = text
@@ -2165,6 +2213,15 @@ watch(
       // 合并后按 3900 预算截断，避免程序化赋值绕过 maxlength 撞后端 422。
       draft.value = mergeAskAiDraft(draft.value, handoff)
     }
+    const manualDraft = store.consumePendingManualDraft()
+    if (manualDraft) {
+      if (!draft.value.trim()) {
+        draft.value = manualDraft.slice(0, ASK_AI_DRAFT_LIMIT)
+      } else {
+        incomingManualDraft.value = manualDraft
+        draftConflictOpen.value = true
+      }
+    }
     void nextTick(() => inputRef.value?.focus?.())
     if (!prev?.[0] || !modelOptionsLoaded.value) {
       void loadModelOptions()
@@ -2225,14 +2282,6 @@ watch(
 .ai-ball.dragging { cursor:grabbing; transition:none; }
 .ai-ball.dragging:hover { transform:none; }
 .ai-ball:focus-visible { outline:2px solid var(--mp-color-text-primary); outline-offset:3px; }
-/* 全屏抽屉（评论/历史版本等）打开时让开右下角操作区；窄屏直接隐藏，
-   避免悬浮球压住抽屉自己的发送/回滚按钮。 */
-@media (min-width: 900px) {
-  .ai-ball.is-overlay-open { right: calc(var(--ai-dock-width, 420px) + 24px); }
-}
-@media (max-width: 899px) {
-  .ai-ball.is-overlay-open { display: none; }
-}
 .ai-panel { box-sizing:border-box; display:flex; flex-direction:column; width:var(--ai-dock-width, 420px); height:100%; height:100vh; height:100dvh; border-left:1px solid var(--mp-color-border); background:var(--mp-color-bg-card); box-shadow:var(--mp-shadow-lg); overflow:hidden; }
 .ai-permission-message { margin:8px 0 0; color:var(--mp-color-text-regular); font-size:12px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
 .ai-head { display:flex; flex:0 0 auto; align-items:center; justify-content:space-between; gap:10px; padding:14px 18px; background:var(--mp-color-bg-soft); border-bottom:1px solid var(--mp-color-border-light); }
@@ -2408,4 +2457,13 @@ watch(
 
 /* 待发送图片的保留天数提示（缩略图已移入输入框右下角） */
 .ai-image-notice { flex:0 0 auto; margin:5px 14px 0; color:var(--mp-color-text-secondary); font-size:11px; line-height:1.5; }
+.ai-draft-conflict-body { display:flex; flex-direction:column; gap:10px; }
+.ai-draft-conflict-desc { margin:0; font-size:13px; line-height:1.6; color:var(--mp-color-text-regular); }
+.ai-draft-conflict-preview {
+  margin:0; padding:10px 12px; max-height:180px; overflow:auto;
+  border:1px solid var(--mp-color-border-light); border-radius:8px;
+  background:var(--mp-color-bg-soft); color:var(--mp-color-text-primary);
+  font-size:12.5px; line-height:1.55; white-space:pre-wrap; word-break:break-word;
+  font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
 </style>

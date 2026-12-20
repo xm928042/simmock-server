@@ -39,7 +39,7 @@ const path = require('node:path')
 
 const BASE = process.env.DARK_E2E_BASE || 'http://localhost:5173'
 const USER = process.env.DARK_E2E_USER || 'admin'
-const PASS = process.env.DARK_E2E_PASS || 'admin123'
+const PASS = process.env.DARK_E2E_PASS || 'SimMockDev!2026'
 const THEME = process.env.DARK_E2E_THEME === 'light' ? 'light' : 'dark'
 const SHOTS = process.env.DARK_E2E_SHOTS || `/tmp/dark-shots-${THEME}`
 
@@ -149,7 +149,7 @@ async function main() {
   fs.mkdirSync(SHOTS, { recursive: true })
 
   // 1) 登录拿 token（明文通道，仅本地开发种子账号）
-  const resp = await fetch(`${BASE}/api/v1/auth/login`, {
+  const resp = await fetch(`${BASE}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username: USER, password: PASS }),
@@ -168,17 +168,17 @@ async function main() {
   async function resolveTargets() {
     let pid = process.env.DARK_E2E_PROJECT || ''
     let aid = process.env.DARK_E2E_API || ''
-    const projects = await getJson('/api/v1/projects?page=1&page_size=20')
+    const projects = await getJson('/api/projects?page=1&page_size=20')
     const items = projects.items || []
     if (!pid) {
       for (const p of items) {
-        const ar = await getJson(`/api/v1/projects/${p.id}/apis?page=1&page_size=1`)
+        const ar = await getJson(`/api/projects/${p.id}/apis?page=1&page_size=1`)
         if ((ar.items || []).length) { pid = String(p.id); break }
       }
       if (!pid) throw new Error('找不到含接口的项目，无法扫描工作台')
     }
     if (!aid) {
-      const ar = await getJson(`/api/v1/projects/${pid}/apis?page=1&page_size=1`)
+      const ar = await getJson(`/api/projects/${pid}/apis?page=1&page_size=1`)
       const first = (ar.items || [])[0]
       if (!first) throw new Error(`项目 ${pid} 没有接口，无法扫描接口详情`)
       aid = String(first.id)

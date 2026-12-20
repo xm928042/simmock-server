@@ -7,7 +7,8 @@
 #   DATABASE_URL        外部 PostgreSQL 连接串；设置后不再启动 Docker PG 容器
 #   PG_PORT             Docker PG 映射到宿主的端口（默认 15433，避开 simmock-pg-test 的 15432）
 #   BACKEND_PORT        后端端口（默认 8000；vite 代理固定指向 8000，改动需同步 vite.config.ts）
-#   FRONTEND_PORT       前端端口（默认 5173，唯一前端入口）
+#   FRONTEND_PORT       前端入口端口（默认 5173；HTTP/1.1 页面与 HTTP/2 gRPC 共用）
+#   FRONTEND_INTERNAL_PORT  Vite 实际监听端口（默认 FRONTEND_PORT+1=5174，仅本机内部使用）
 #   SIMMOCK_JWT_SECRET / SIMMOCK_MASTER_KEY   开发期默认值仅限本机，严禁用于生产
 #   DEV_ADMIN_USER / DEV_ADMIN_PASSWORD       首次自动初始化的超级管理员
 set -euo pipefail
@@ -16,6 +17,7 @@ set -m  # 后台任务各自成进程组，退出时整组回收（cargo/vite �
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_PORT="${BACKEND_PORT:-8000}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
+FRONTEND_INTERNAL_PORT="${FRONTEND_INTERNAL_PORT:-$((FRONTEND_PORT + 1))}"
 PG_PORT="${PG_PORT:-15433}"
 PG_CONTAINER="simmock-pg-dev"
 PG_USER="simmock"
@@ -25,7 +27,17 @@ DEV_ADMIN_USER="${DEV_ADMIN_USER:-admin}"
 DEV_ADMIN_PASSWORD="${DEV_ADMIN_PASSWORD:-SimMockDev!2026}"
 BACKEND_PID=""
 FRONTEND_PID=""
+PROXY_PID=""
 CLEANED=0
+
+if [ "$FRONTEND_INTERNAL_PORT" = "$FRONTEND_PORT" ]; then
+  echo "ERROR: FRONTEND_INTERNAL_PORT ($FRONTEND_INTERNAL_PORT) 不能与 FRONTEND_PORT 相同" >&2
+  exit 1
+fi
+if [ "$FRONTEND_INTERNAL_PORT" = "$BACKEND_PORT" ] || [ "$FRONTEND_PORT" = "$BACKEND_PORT" ]; then
+  echo "ERROR: 前端端口 ($FRONTEND_PORT / $FRONTEND_INTERNAL_PORT) 不能与 BACKEND_PORT ($BACKEND_PORT) 相同" >&2
+  exit 1
+fi
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -34,20 +46,20 @@ cleanup() {
   CLEANED=1
   trap - EXIT INT TERM
   local pid
-  for pid in "$FRONTEND_PID" "$BACKEND_PID"; do
+  for pid in "$PROXY_PID" "$FRONTEND_PID" "$BACKEND_PID"; do
     [ -n "$pid" ] || continue
     kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
   done
   for _ in 1 2 3 4 5; do
     local any=0
-    for pid in "$FRONTEND_PID" "$BACKEND_PID"; do
+    for pid in "$PROXY_PID" "$FRONTEND_PID" "$BACKEND_PID"; do
       [ -n "$pid" ] || continue
       if kill -0 "$pid" 2>/dev/null; then any=1; fi
     done
     [ "$any" = 1 ] || break
     sleep 1
   done
-  for pid in "$FRONTEND_PID" "$BACKEND_PID"; do
+  for pid in "$PROXY_PID" "$FRONTEND_PID" "$BACKEND_PID"; do
     [ -n "$pid" ] || continue
     kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
   done
@@ -71,10 +83,13 @@ require_free_port() {
 }
 
 wait_http() {
-  local url="$1" name="$2" seconds="$3" i=0
+  local url="$1" name="$2" seconds="$3" pid="${4:-}" i=0
   while [ "$i" -lt "$seconds" ]; do
     curl -sf --max-time 2 -o /dev/null "$url" && return 0
-    # 进程已死则不再空等
+    if [ -n "$pid" ] && ! alive "$pid"; then
+      echo "ERROR: $name 进程已退出（PID ${pid}）" >&2
+      return 1
+    fi
     i=$((i + 1))
     sleep 1
   done
@@ -91,7 +106,8 @@ alive() {
 echo "=== 1. 端口预检 ==="
 require_free_port "$BACKEND_PORT" backend
 require_free_port "$FRONTEND_PORT" frontend
-echo "ports free: backend=$BACKEND_PORT frontend=$FRONTEND_PORT"
+require_free_port "$FRONTEND_INTERNAL_PORT" vite-internal
+echo "ports free: backend=$BACKEND_PORT frontend=$FRONTEND_PORT vite-internal=$FRONTEND_INTERNAL_PORT"
 
 echo ""
 echo "=== 2. PostgreSQL ==="
@@ -129,7 +145,7 @@ echo "PostgreSQL ready"
 
 echo ""
 echo "=== 3. Backend (cargo run :$BACKEND_PORT) ==="
-export SIMMOCK_BIND_ADDR="0.0.0.0:$BACKEND_PORT"
+export SIMMOCK_BIND_ADDR="${SIMMOCK_BIND_ADDR:-127.0.0.1:$BACKEND_PORT}"
 export SIMMOCK_JWT_SECRET="${SIMMOCK_JWT_SECRET:-dev-only-jwt-secret-change-me-0123456789abcdef}"
 export SIMMOCK_MASTER_KEY="${SIMMOCK_MASTER_KEY:-dev-only-master-key-change-me-0123456789abcdef}"
 export SIMMOCK_SERVE_STATIC="false"   # 开发期前端由 vite(5173) 提供
@@ -158,24 +174,34 @@ else
 fi
 
 echo ""
-echo "=== 4. Frontend (vite :$FRONTEND_PORT) ==="
+echo "=== 4. Frontend (vite :$FRONTEND_INTERNAL_PORT + dev-proxy :$FRONTEND_PORT) ==="
 cd "$ROOT/frontend"
 [ -d node_modules ] || npm install
-npm run dev -- --strictPort --port "$FRONTEND_PORT" --host 127.0.0.1 &
+npm run dev -- --strictPort --port "$FRONTEND_INTERNAL_PORT" --host 127.0.0.1 &
 FRONTEND_PID=$!
-echo "Frontend PID: $FRONTEND_PID"
-wait_http "http://127.0.0.1:$FRONTEND_PORT/" frontend 60 || exit 1
+echo "Vite PID: $FRONTEND_PID (internal :$FRONTEND_INTERNAL_PORT)"
+wait_http "http://127.0.0.1:$FRONTEND_INTERNAL_PORT/" vite 60 "$FRONTEND_PID" || exit 1
+
+# 入口代理：5173 同时承接 HTTP/1.1（透传 Vite）与 HTTP/2 gRPC（h2c 转发后端 :8000）
+PROXY_PORT="$FRONTEND_PORT" PROXY_HOST=127.0.0.1 \
+  VITE_INTERNAL_PORT="$FRONTEND_INTERNAL_PORT" VITE_HOST=127.0.0.1 \
+  BACKEND_PORT="$BACKEND_PORT" BACKEND_HOST=127.0.0.1 \
+  node "$ROOT/scripts/dev-proxy.mjs" &
+PROXY_PID=$!
+echo "Frontend proxy PID: $PROXY_PID (entry :$FRONTEND_PORT, HTTP/1.1 + gRPC h2c)"
+wait_http "http://127.0.0.1:$FRONTEND_PORT/" frontend 30 "$PROXY_PID" || exit 1
 
 echo ""
 echo "=== All services ready ==="
 echo "Backend:  http://127.0.0.1:$BACKEND_PORT   (health: /api/health/ready)"
-echo "Frontend: http://127.0.0.1:$FRONTEND_PORT"
+echo "Frontend: http://127.0.0.1:$FRONTEND_PORT   (gRPC h2c 同端口，Postman 关 TLS 直连)"
 echo "Login:    $DEV_ADMIN_USER / ${DEV_ADMIN_PASSWORD}（首次初始化账号）"
-echo "DB:       ${DATABASE_URL//:$PG_PASSWORD@/:***@}"
+echo "DB:       $(printf '%s' "$DATABASE_URL" | sed -E 's#(://[^:/@]+:)[^@]*@#\1***@#')"
 echo "Press Ctrl+C to stop."
 
 while :; do
   alive "$BACKEND_PID" || { echo "ERROR: backend 已退出" >&2; exit 1; }
   alive "$FRONTEND_PID" || { echo "ERROR: frontend 已退出" >&2; exit 1; }
+  alive "$PROXY_PID" || { echo "ERROR: frontend dev-proxy 已退出" >&2; exit 1; }
   sleep 1
 done

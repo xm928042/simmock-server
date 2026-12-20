@@ -45,26 +45,54 @@
       <div v-else class="wsr-frame-list">
         <div v-for="(frame, idx) in rules.on_connect" :key="`connect-${idx}`" class="wsr-frame-item">
           <div class="wsr-frame-box">
-            <div class="wsr-frame-addon">
-              <span class="wsr-frame-no">#{{ idx + 1 }}</span>
-              <div class="wsr-type-seg" role="group" :aria-label="t('protocol.wsFrameType')">
-                <button
-                  type="button"
-                  class="wsr-type-btn"
-                  :class="{ 'is-on': frame.frame_type !== 'binary' }"
-                  :disabled="readonly"
-                  :aria-pressed="frame.frame_type !== 'binary' ? 'true' : 'false'"
-                  @click="updateConnectFrame(idx, { frame_type: 'text' })"
-                >{{ t('protocol.wsFrameTypeText') }}</button>
-                <button
-                  type="button"
-                  class="wsr-type-btn"
-                  :class="{ 'is-on': frame.frame_type === 'binary' }"
-                  :disabled="readonly"
-                  :aria-pressed="frame.frame_type === 'binary' ? 'true' : 'false'"
-                  @click="updateConnectFrame(idx, { frame_type: 'binary' })"
-                >{{ t('protocol.wsFrameTypeBinary') }}</button>
-              </div>
+            <div class="wsr-frame-bar">
+              <span class="wsr-frame-id">
+                <span class="wsr-frame-no">#{{ idx + 1 }}</span>
+                <span class="wsr-frame-label">{{ t('protocol.wsPayload') }}</span>
+              </span>
+              <span class="wsr-frame-tools">
+                <div class="wsr-type-seg" role="group" :aria-label="t('protocol.wsFrameType')">
+                  <button
+                    type="button"
+                    class="wsr-type-btn"
+                    :class="{ 'is-on': frame.frame_type !== 'binary' }"
+                    :disabled="readonly"
+                    :aria-pressed="frame.frame_type !== 'binary' ? 'true' : 'false'"
+                    @click="updateConnectFrame(idx, { frame_type: 'text' })"
+                  >{{ t('protocol.wsFrameTypeText') }}</button>
+                  <button
+                    type="button"
+                    class="wsr-type-btn"
+                    :class="{ 'is-on': frame.frame_type === 'binary' }"
+                    :disabled="readonly"
+                    :aria-pressed="frame.frame_type === 'binary' ? 'true' : 'false'"
+                    @click="updateConnectFrame(idx, { frame_type: 'binary' })"
+                  >{{ t('protocol.wsFrameTypeBinary') }}</button>
+                </div>
+                <div class="wsr-frame-ops">
+                  <el-button
+                    size="small" link :icon="ArrowUpBold"
+                    :disabled="readonly || idx === 0"
+                    :aria-label="t('protocol.actionMoveUp')"
+                    :title="t('protocol.actionMoveUp')"
+                    @click="moveConnectFrame(idx, -1)"
+                  />
+                  <el-button
+                    size="small" link :icon="ArrowDownBold"
+                    :disabled="readonly || idx === rules.on_connect.length - 1"
+                    :aria-label="t('protocol.actionMoveDown')"
+                    :title="t('protocol.actionMoveDown')"
+                    @click="moveConnectFrame(idx, 1)"
+                  />
+                  <el-button
+                    v-if="!readonly"
+                    size="small" link class="wsr-remove" :icon="Delete"
+                    :aria-label="t('protocol.actionRemove')"
+                    :title="t('protocol.actionRemove')"
+                    @click="removeConnectFrame(idx)"
+                  />
+                </div>
+              </span>
             </div>
             <div class="wsr-frame-editor">
               <var-text-area
@@ -75,29 +103,6 @@
                 :project-id="props.projectId"
                 :api-id="props.apiId"
                 @update:model-value="(val: string) => updateConnectFrame(idx, { payload: val })"
-              />
-            </div>
-            <div class="wsr-frame-ops">
-              <el-button
-                size="small" link :icon="ArrowUpBold"
-                :disabled="readonly || idx === 0"
-                :aria-label="t('protocol.actionMoveUp')"
-                :title="t('protocol.actionMoveUp')"
-                @click="moveConnectFrame(idx, -1)"
-              />
-              <el-button
-                size="small" link :icon="ArrowDownBold"
-                :disabled="readonly || idx === rules.on_connect.length - 1"
-                :aria-label="t('protocol.actionMoveDown')"
-                :title="t('protocol.actionMoveDown')"
-                @click="moveConnectFrame(idx, 1)"
-              />
-              <el-button
-                v-if="!readonly"
-                size="small" link class="wsr-remove" :icon="Delete"
-                :aria-label="t('protocol.actionRemove')"
-                :title="t('protocol.actionRemove')"
-                @click="removeConnectFrame(idx)"
               />
             </div>
           </div>
@@ -202,26 +207,39 @@
               <div v-else class="wsr-reply-list">
                 <div v-for="(reply, replyIdx) in rule.replies" :key="`reply-${ruleIdx}-${replyIdx}`" class="wsr-frame-item">
                   <div class="wsr-frame-box">
-                    <div class="wsr-frame-addon">
-                      <span class="wsr-frame-no">#{{ replyIdx + 1 }}</span>
-                      <div class="wsr-type-seg" role="group" :aria-label="t('protocol.wsFrameType')">
-                        <button
-                          type="button"
-                          class="wsr-type-btn"
-                          :class="{ 'is-on': reply.frame_type !== 'binary' }"
-                          :disabled="readonly"
-                          :aria-pressed="reply.frame_type !== 'binary' ? 'true' : 'false'"
-                          @click="updateReply(ruleIdx, replyIdx, { frame_type: 'text' })"
-                        >{{ t('protocol.wsFrameTypeText') }}</button>
-                        <button
-                          type="button"
-                          class="wsr-type-btn"
-                          :class="{ 'is-on': reply.frame_type === 'binary' }"
-                          :disabled="readonly"
-                          :aria-pressed="reply.frame_type === 'binary' ? 'true' : 'false'"
-                          @click="updateReply(ruleIdx, replyIdx, { frame_type: 'binary' })"
-                        >{{ t('protocol.wsFrameTypeBinary') }}</button>
-                      </div>
+                    <div class="wsr-frame-bar">
+                      <span class="wsr-frame-id">
+                        <span class="wsr-frame-no">#{{ replyIdx + 1 }}</span>
+                        <span class="wsr-frame-label">{{ t('protocol.wsPayload') }}</span>
+                      </span>
+                      <span class="wsr-frame-tools">
+                        <div class="wsr-type-seg" role="group" :aria-label="t('protocol.wsFrameType')">
+                          <button
+                            type="button"
+                            class="wsr-type-btn"
+                            :class="{ 'is-on': reply.frame_type !== 'binary' }"
+                            :disabled="readonly"
+                            :aria-pressed="reply.frame_type !== 'binary' ? 'true' : 'false'"
+                            @click="updateReply(ruleIdx, replyIdx, { frame_type: 'text' })"
+                          >{{ t('protocol.wsFrameTypeText') }}</button>
+                          <button
+                            type="button"
+                            class="wsr-type-btn"
+                            :class="{ 'is-on': reply.frame_type === 'binary' }"
+                            :disabled="readonly"
+                            :aria-pressed="reply.frame_type === 'binary' ? 'true' : 'false'"
+                            @click="updateReply(ruleIdx, replyIdx, { frame_type: 'binary' })"
+                          >{{ t('protocol.wsFrameTypeBinary') }}</button>
+                        </div>
+                        <div v-if="!readonly" class="wsr-frame-ops">
+                          <el-button
+                            size="small" link class="wsr-remove" :icon="Delete"
+                            :aria-label="t('protocol.actionRemove')"
+                            :title="t('protocol.actionRemove')"
+                            @click="removeReply(ruleIdx, replyIdx)"
+                          />
+                        </div>
+                      </span>
                     </div>
                     <div class="wsr-frame-editor">
                       <var-text-area
@@ -232,14 +250,6 @@
                         :project-id="props.projectId"
                         :api-id="props.apiId"
                         @update:model-value="(val: string) => updateReply(ruleIdx, replyIdx, { payload: val })"
-                      />
-                    </div>
-                    <div v-if="!readonly" class="wsr-frame-ops">
-                      <el-button
-                        size="small" link class="wsr-remove" :icon="Delete"
-                        :aria-label="t('protocol.actionRemove')"
-                        :title="t('protocol.actionRemove')"
-                        @click="removeReply(ruleIdx, replyIdx)"
                       />
                     </div>
                   </div>
@@ -287,25 +297,30 @@
           <p v-if="intervalError()" class="wsr-warn" role="status">{{ intervalError() }}</p>
           <div class="wsr-frame-item">
             <div class="wsr-frame-box">
-              <div class="wsr-frame-addon">
-                <div class="wsr-type-seg" role="group" :aria-label="t('protocol.wsFrameType')">
-                  <button
-                    type="button"
-                    class="wsr-type-btn"
-                    :class="{ 'is-on': interval.frame_type !== 'binary' }"
-                    :disabled="readonly"
-                    :aria-pressed="interval.frame_type !== 'binary' ? 'true' : 'false'"
-                    @click="updateInterval({ frame_type: 'text' })"
-                  >{{ t('protocol.wsFrameTypeText') }}</button>
-                  <button
-                    type="button"
-                    class="wsr-type-btn"
-                    :class="{ 'is-on': interval.frame_type === 'binary' }"
-                    :disabled="readonly"
-                    :aria-pressed="interval.frame_type === 'binary' ? 'true' : 'false'"
-                    @click="updateInterval({ frame_type: 'binary' })"
-                  >{{ t('protocol.wsFrameTypeBinary') }}</button>
-                </div>
+              <div class="wsr-frame-bar">
+                <span class="wsr-frame-id">
+                  <span class="wsr-frame-label">{{ t('protocol.wsIntervalPayload') }}</span>
+                </span>
+                <span class="wsr-frame-tools">
+                  <div class="wsr-type-seg" role="group" :aria-label="t('protocol.wsFrameType')">
+                    <button
+                      type="button"
+                      class="wsr-type-btn"
+                      :class="{ 'is-on': interval.frame_type !== 'binary' }"
+                      :disabled="readonly"
+                      :aria-pressed="interval.frame_type !== 'binary' ? 'true' : 'false'"
+                      @click="updateInterval({ frame_type: 'text' })"
+                    >{{ t('protocol.wsFrameTypeText') }}</button>
+                    <button
+                      type="button"
+                      class="wsr-type-btn"
+                      :class="{ 'is-on': interval.frame_type === 'binary' }"
+                      :disabled="readonly"
+                      :aria-pressed="interval.frame_type === 'binary' ? 'true' : 'false'"
+                      @click="updateInterval({ frame_type: 'binary' })"
+                    >{{ t('protocol.wsFrameTypeBinary') }}</button>
+                  </div>
+                </span>
               </div>
               <div class="wsr-frame-editor">
                 <var-text-area
@@ -327,6 +342,54 @@
     </div>
   </section>
 </template>
+
+<script lang="ts">
+import type { WsRulesSpec as WsRulesSpecType } from '@/api/examples'
+
+export function isValidWsBase64Content(raw: string): boolean {
+  let encoded = (raw || '').trim()
+  if (/^base64:/i.test(encoded)) encoded = encoded.slice('base64:'.length)
+  encoded = encoded.replace(/\s+/g, '')
+  if (!encoded || encoded.length % 4 !== 0) return false
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) return false
+  try {
+    atob(encoded)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function validateWsRules(rules?: WsRulesSpecType | null): string | null {
+  if (!rules) return null
+  const checkBinary = (frameType?: string, payload?: string): boolean => {
+    if (frameType !== 'binary') return true
+    const text = (payload || '').trim()
+    if (!text) return true
+    if (!/^base64:/i.test(text)) return false
+    if (text.includes('${')) return true
+    return isValidWsBase64Content(text)
+  }
+  for (const frame of rules.on_connect || []) {
+    if (!checkBinary(frame?.frame_type, frame?.payload)) return 'protocol.wsBinaryInvalid'
+  }
+  for (const rule of rules.on_message || []) {
+    const delay = Number(rule?.reply_delay_ms ?? 0)
+    if (!Number.isFinite(delay) || delay < 0 || delay > 30000) return 'protocol.wsReplyDelayRangeError'
+    for (const reply of rule?.replies || []) {
+      if (!checkBinary(reply?.frame_type, reply?.payload)) return 'protocol.wsBinaryInvalid'
+    }
+  }
+  if (rules.interval_push?.enabled) {
+    const ms = Number(rules.interval_push.interval_ms)
+    if (!Number.isFinite(ms) || ms < 10 || ms > 30000) return 'protocol.wsIntervalRangeError'
+    if (!checkBinary(rules.interval_push.frame_type, rules.interval_push.payload)) {
+      return 'protocol.wsBinaryInvalid'
+    }
+  }
+  return null
+}
+</script>
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
@@ -557,17 +620,7 @@ function replyDelayError(rule: WsOnMessageRule): string {
 }
 
 function isValidBase64Content(raw: string): boolean {
-  let encoded = (raw || '').trim()
-  if (/^base64:/i.test(encoded)) encoded = encoded.slice('base64:'.length)
-  encoded = encoded.replace(/\s+/g, '')
-  if (!encoded || encoded.length % 4 !== 0) return false
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) return false
-  try {
-    atob(encoded)
-    return true
-  } catch {
-    return false
-  }
+  return isValidWsBase64Content(raw)
 }
 
 function binaryPayloadError(frameType?: string, payload?: string): string {
@@ -719,7 +772,7 @@ function intervalError(): string {
 }
 .wsr-frame-box {
   display: flex;
-  align-items: stretch;
+  flex-direction: column;
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
@@ -727,45 +780,78 @@ function intervalError(): string {
   border-radius: var(--mp-radius-sm);
   background: var(--code-bg);
   overflow: hidden;
-  transition: border-color 150ms ease;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+.wsr-frame-box:hover {
+  border-color: var(--code-border-strong);
 }
 .wsr-frame-box:focus-within {
   border-color: var(--mp-color-primary);
+  box-shadow: 0 0 0 3px var(--mp-color-primary-soft);
 }
-.wsr-frame-addon {
+.wsr-frame-bar {
   display: flex;
-  flex-direction: column;
-  justify-content: flex-start;
-  gap: 5px;
-  padding: 6px 8px;
-  border-right: 1px solid var(--code-border);
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 5px 8px 5px 10px;
   background: var(--code-bg-chip);
-  flex: 0 0 auto;
+  border-bottom: 1px solid var(--code-border);
+}
+.wsr-frame-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 .wsr-frame-no {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: var(--code-text-secondary);
   line-height: 1;
+  color: var(--code-text-secondary);
+}
+.wsr-frame-label {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--code-text);
+  white-space: nowrap;
+}
+.wsr-frame-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.wsr-frame-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 6px;
+  border-left: 1px solid var(--code-border);
+}
+.wsr-frame-ops :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 .wsr-type-seg {
   display: inline-flex;
   align-items: center;
   padding: 1px;
   border: 1px solid var(--code-border);
-  border-radius: var(--mp-radius-sm);
+  border-radius: 5px;
   background: var(--code-bg);
 }
 .wsr-type-btn {
   appearance: none;
   border: 0;
+  height: 22px;
+  padding: 0 8px;
   border-radius: 3px;
   background: transparent;
   color: var(--code-text-secondary);
-  font-size: 11px;
-  line-height: 18px;
-  padding: 0 6px;
+  font-size: 11.5px;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -787,18 +873,8 @@ function intervalError(): string {
   box-shadow: none !important;
   border-radius: 0 !important;
   background: transparent !important;
-  padding: 6px 8px;
-  min-height: 48px;
-}
-.wsr-frame-ops {
-  display: inline-flex;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 5px 6px 5px 2px;
-  flex: 0 0 auto;
-}
-.wsr-frame-ops :deep(.el-button + .el-button) {
-  margin-left: 0;
+  padding: 8px 10px 10px;
+  min-height: 56px;
 }
 .wsr-field {
   display: flex;
@@ -896,7 +972,6 @@ function intervalError(): string {
 }
 .wsr-editor :deep(.el-textarea__inner) {
   line-height: 18px;
-  padding: 5px 8px;
 }
 @media (max-width: 640px) {
   .wsr-cond-grid,
@@ -904,25 +979,16 @@ function intervalError(): string {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-@media (max-width: 600px) {
-  .wsr-frame-box {
-    flex-wrap: wrap;
+@media (max-width: 460px) {
+  .wsr-frame-id {
+    width: 100%;
   }
-  .wsr-frame-addon {
-    flex-direction: row;
-    align-items: center;
-    flex: 1 1 auto;
-    border-right: 0;
-    border-bottom: 1px solid var(--code-border);
+  .wsr-frame-tools {
+    width: 100%;
+    justify-content: space-between;
   }
-  .wsr-frame-editor {
-    flex: 1 1 100%;
-    order: 3;
-  }
-  .wsr-frame-ops {
-    order: 2;
-    border-bottom: 1px solid var(--code-border);
-    background: var(--code-bg-chip);
+  .wsr-type-btn {
+    padding: 0 7px;
   }
 }
 </style>

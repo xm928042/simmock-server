@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -30,12 +30,17 @@ use super::{
     AiGatewayAttribution, bilingual_error_json, build_full_response, build_template_context, elapsed_ms_i32,
     execute_pre_steps, extract_string_operator_and_value, gateway_error_status,
     json_content_type_headers, match_protocol_table, merge_api_scoped_vars, merge_headers,
-    non_empty_owned, render_text_async, scrub_bilingual_error, scrub_headers_map, BoxBody,
-    GatewayApiEntry, GatewayExampleEntry, GatewayProjectData, MAX_GATEWAY_DELAY_MS,
-    TemplateRequestContext,
+    non_empty_owned, render_response_headers_async, render_text_async, scrub_bilingual_error,
+    scrub_headers_map, BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData,
+    MAX_GATEWAY_DELAY_MS, TemplateRequestContext,
 };
 
 const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_WS_CONCURRENT_CONNECTIONS: usize = 256;
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+static WS_CONN_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_WS_CONCURRENT_CONNECTIONS)));
 
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_ws_request(
@@ -255,22 +260,15 @@ pub async fn handle_ws_request(
         None
     };
 
-    let accept_value = compute_ws_accept_key(ws_key);
-    let mut resp_headers = merge_headers(&data.global_headers, &stub.response_headers);
-    scrub_headers_map(&mut resp_headers, &data.secret_values);
-    resp_headers.insert("upgrade".to_owned(), "websocket".to_owned());
-    resp_headers.insert("connection".to_owned(), "Upgrade".to_owned());
-    resp_headers.insert("sec-websocket-accept".to_owned(), accept_value);
-
-    let negotiated_proto = selected_subprotocol.or_else(|| {
-        lookup_case_insensitive(&stub.response_headers, "sec-websocket-protocol")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    });
-    if let Some(proto) = &negotiated_proto {
-        resp_headers.insert("sec-websocket-protocol".to_owned(), proto.clone());
-    }
+    let Ok(conn_permit) = Arc::clone(&WS_CONN_SEMAPHORE).try_acquire_owned() else {
+        let resp_body = bilingual_error_json(&BilingualError::new(
+            "mock.ws_too_many_connections",
+            "WebSocket 并发连接数已达上限，请稍后重试",
+            "Too many concurrent WebSocket connections",
+        ));
+        let resp_headers = json_content_type_headers();
+        return build_full_response(503, &resp_headers, Bytes::from(resp_body));
+    };
 
     let template_ctx = build_template_context(&TemplateRequestContext {
         method: method.clone(),
@@ -283,6 +281,37 @@ pub async fn handle_ws_request(
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
+
+    let accept_value = compute_ws_accept_key(ws_key);
+    let merged_headers = merge_headers(&data.global_headers, &stub.response_headers);
+    let mut resp_headers = render_response_headers_async(
+        merged_headers,
+        template_ctx.clone(),
+        faker_locale.clone(),
+        Arc::clone(&state.outbound_policy),
+        Arc::clone(&state.template_render_semaphore),
+    )
+    .await;
+    scrub_headers_map(&mut resp_headers, &data.secret_values);
+    let negotiated_proto = selected_subprotocol.or_else(|| {
+        lookup_case_insensitive(&resp_headers, "sec-websocket-protocol")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    resp_headers.retain(|k, _| {
+        !matches!(
+            k.to_ascii_lowercase().as_str(),
+            "upgrade" | "connection" | "sec-websocket-accept" | "sec-websocket-protocol"
+        )
+    });
+    resp_headers.insert("upgrade".to_owned(), "websocket".to_owned());
+    resp_headers.insert("connection".to_owned(), "Upgrade".to_owned());
+    resp_headers.insert("sec-websocket-accept".to_owned(), accept_value);
+    if let Some(proto) = &negotiated_proto {
+        resp_headers.insert("sec-websocket-protocol".to_owned(), proto.clone());
+    }
+
     let ws_rules = stub.ws_rules.clone().unwrap_or(WsRulesSpec {
         on_connect: Vec::new(),
         on_message: Vec::new(),
@@ -293,6 +322,7 @@ pub async fn handle_ws_request(
     let secret_values = data.secret_values.clone();
 
     tokio::spawn(async move {
+        let _conn_permit = conn_permit;
         let Ok(upgraded) = on_upgrade.await else {
             return;
         };
@@ -335,8 +365,14 @@ pub async fn handle_ws_request(
                 (ticker, frame_spec)
             });
 
+        let mut last_activity = tokio::time::Instant::now();
         loop {
+            let idle_deadline = last_activity + WS_IDLE_TIMEOUT;
             tokio::select! {
+                _ = tokio::time::sleep_until(idle_deadline) => {
+                    let _ = ws.close(None).await;
+                    break;
+                }
                 _ = async {
                     if let Some((ticker, _)) = interval_state.as_mut() {
                         ticker.tick().await;
@@ -360,6 +396,7 @@ pub async fn handle_ws_request(
                     }
                 }
                 maybe_msg = ws.next() => {
+                    last_activity = tokio::time::Instant::now();
                     match maybe_msg {
                         Some(Ok(Message::Text(text))) => {
                             let inbound = WsFrameMessage {
@@ -476,6 +513,7 @@ where
             json!({
                 "frame_type": inbound.frame_type,
                 "payload": inbound.payload,
+                "text": inbound.payload,
                 "json": parsed_json,
             }),
         );

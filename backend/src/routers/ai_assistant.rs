@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -15,6 +15,8 @@ use sqlx::{FromRow, Postgres, QueryBuilder};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::ai::compiler::{build_ai_preview_context, format_template_repair_hint};
+use crate::ai::guide::{self, GuideIntent};
 use crate::ai::log_analyzer;
 use crate::ai::manual_rag::{self, ManualCitationHit};
 use crate::ai::planner;
@@ -1372,15 +1374,14 @@ fn build_log_report_prompt_block(locale: &str, markdown: &str) -> String {
     if markdown.trim().is_empty() {
         return String::new();
     }
+    let diagnosis_guide = guide::log_diagnosis_guide().trim();
     if locale == "zh" {
         format!(
-            "\n\n## 调用日志确定性诊断报告（权威事实，禁止编造）\n以下报告由后端基于 PostgreSQL 调用日志按确定性规则聚合生成，是本轮回答唯一数字来源。\n- 必须直接引用报告中的精确数字、样本数、状态码、规则与时间，不得自行估算或改写。\n- 当报告显示无延迟样本（latency_sample_count = 0 / P95、P99 无法计算）时，绝不允许编造 P95/P99，也不得把 0 当作结果。\n- 必须区分 HTTP 504 / X-Mock-Fallback: timeout 上游请求超时与 HTTP 502 上游连接失败。\n- 对「示例配置的状态码」只能说明存在示例证据、可能是有意配置，不得臆测业务原因；对「未记录失败规则的状态码」按待排查处理，不得猜测业务原因。\n\n{}",
-            markdown
+            "\n\n{diagnosis_guide}\n\n## 调用日志确定性诊断报告（权威事实，禁止编造）\n以下报告由后端基于 PostgreSQL 调用日志按确定性规则聚合生成，是本轮回答唯一数字来源。\n\n{markdown}"
         )
     } else {
         format!(
-            "\n\n## Deterministic Call-Log Diagnostic Report (authoritative facts)\nThe report below was aggregated deterministically from PostgreSQL request logs by the backend and is the only source of numbers for this answer.\n- Cite the exact numbers, sample count, status codes, rules and timestamps from the report; never estimate or rewrite them.\n- When the report says there are no latency samples (latency_sample_count = 0 / P95 and P99 unable to calculate), never invent P95/P99 and never report 0 as the result.\n- Distinguish HTTP 504 / X-Mock-Fallback: timeout upstream request timeout from HTTP 502 upstream connection failure.\n- For \"status configured by an example\", only state that example evidence exists and it may be intentional; never guess a business reason. For \"status without a recorded failure rule\", leave it pending investigation and never guess a business cause.\n\n{}",
-            markdown
+            "\n\n{diagnosis_guide}\n\n## Deterministic Call-Log Diagnostic Report (authoritative facts)\nThe report below was aggregated deterministically from PostgreSQL request logs by the backend and is the only source of numbers for this answer.\n\n{markdown}"
         )
     }
 }
@@ -1924,22 +1925,25 @@ fn extract_template_generation_payload(
 }
 
 fn is_ignorable_template_error(err: &BilingualError) -> bool {
-    err.code == "template.undefined_variable"
-        || err.code == "template.http_disabled"
-        || err.code == "template.http_failed"
+    err.code == "template.http_disabled" || err.code == "template.http_failed"
+}
+
+fn format_template_validation_error(err: &BilingualError) -> String {
+    let (zh, en) = format_template_repair_hint(err);
+    format!("[{}] {} / {}", err.code, zh, en)
 }
 
 fn render_template_fragment(
     engine: &mut TemplateEngine,
     text: &str,
     label: &str,
+    preview_ctx: &Value,
     errors: &mut Vec<String>,
 ) -> Option<String> {
-    let empty = Value::Object(Map::new());
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(parsed) = serde_json::from_str::<Value>(text) {
-            match engine.render_json(&parsed, &empty) {
+            match engine.render_json(&parsed, preview_ctx) {
                 Ok(rendered) => {
                     return Some(
                         serde_json::to_string(&rendered)
@@ -1948,18 +1952,18 @@ fn render_template_fragment(
                 }
                 Err(err) => {
                     if !is_ignorable_template_error(&err) {
-                        errors.push(format!("{label}: [{}] {} / {}", err.code, err.zh, err.en));
+                        errors.push(format!("{label}: {}", format_template_validation_error(&err)));
                     }
                     return None;
                 }
             }
         }
     }
-    match engine.render_text(text, &empty) {
+    match engine.render_text(text, preview_ctx) {
         Ok(rendered) => Some(rendered),
         Err(err) => {
             if !is_ignorable_template_error(&err) {
-                errors.push(format!("{label}: [{}] {} / {}", err.code, err.zh, err.en));
+                errors.push(format!("{label}: {}", format_template_validation_error(&err)));
             }
             None
         }
@@ -1969,6 +1973,7 @@ fn render_template_fragment(
 fn validate_sse_template(
     engine: &mut TemplateEngine,
     template: &str,
+    preview_ctx: &Value,
     errors: &mut Vec<String>,
 ) -> Option<String> {
     let parsed = match serde_json::from_str::<Value>(template) {
@@ -2013,8 +2018,13 @@ fn validate_sse_template(
             errors.push(format!("sse_events[{idx}].data 必须为字符串"));
             continue;
         };
-        let rendered_data =
-            render_template_fragment(engine, data, &format!("sse_events[{idx}].data"), errors);
+        let rendered_data = render_template_fragment(
+            engine,
+            data,
+            &format!("sse_events[{idx}].data"),
+            preview_ctx,
+            errors,
+        );
         let mut rendered_frame = obj.clone();
         if let Some(text) = rendered_data {
             rendered_frame.insert("data".to_string(), json!(text));
@@ -2035,6 +2045,7 @@ fn render_ws_frame(
     engine: &mut TemplateEngine,
     frame: &Value,
     label: &str,
+    preview_ctx: &Value,
     errors: &mut Vec<String>,
 ) -> Option<Value> {
     let Some(obj) = frame.as_object() else {
@@ -2058,8 +2069,13 @@ fn render_ws_frame(
         errors.push(format!("{label}.payload 必须为字符串"));
         return None;
     };
-    let rendered =
-        render_template_fragment(engine, payload_str, &format!("{label}.payload"), errors);
+    let rendered = render_template_fragment(
+        engine,
+        payload_str,
+        &format!("{label}.payload"),
+        preview_ctx,
+        errors,
+    );
     let mut out = obj.clone();
     if let Some(text) = rendered {
         out.insert("payload".to_string(), json!(text));
@@ -2070,6 +2086,8 @@ fn render_ws_frame(
 fn validate_ws_template(
     engine: &mut TemplateEngine,
     template: &str,
+    preview_ctx: &Value,
+    ws_msg_ctx: &Value,
     errors: &mut Vec<String>,
 ) -> Option<String> {
     let parsed = match serde_json::from_str::<Value>(template) {
@@ -2116,6 +2134,7 @@ fn validate_ws_template(
                     engine,
                     frame,
                     &format!("ws_rules.on_connect[{idx}]"),
+                    preview_ctx,
                     errors,
                 ) {
                     out.push(rendered);
@@ -2152,6 +2171,7 @@ fn validate_ws_template(
                                 engine,
                                 reply,
                                 &format!("ws_rules.on_message[{idx}].replies[{ridx}]"),
+                                ws_msg_ctx,
                                 errors,
                             ) {
                                 rendered_replies.push(rendered);
@@ -2200,6 +2220,7 @@ fn validate_ws_template(
                 engine,
                 &Value::Object(frame_map),
                 "ws_rules.interval_push",
+                preview_ctx,
                 errors,
             ) {
                 if let Some(payload) = rendered.get("payload") {
@@ -2246,41 +2267,44 @@ fn validate_template_with_engine(template: &str, page_state: &Value) -> Template
         .and_then(Value::as_str)
         .map(|text| text.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let has_sse_state = page_state
-        .get("sse_events")
-        .is_some_and(|value| !value.is_null());
-    let has_ws_state = page_state
-        .get("ws_rules")
-        .is_some_and(|value| !value.is_null());
+    let has_sse_state = page_state.get("sse_events").is_some_and(|value| {
+        value.as_array().is_some_and(|items| !items.is_empty())
+    });
+    let has_ws_state = page_state.get("ws_rules").is_some_and(|value| {
+        value.as_object().is_some_and(|obj| !obj.is_empty())
+    });
+    let preview_ctx = build_ai_preview_context(BTreeMap::new(), Some(protocol.as_str()), false);
+    let ws_msg_ctx = build_ai_preview_context(BTreeMap::new(), Some("websocket"), true);
     let mut engine = TemplateEngine::new();
     let mut errors = Vec::new();
-    let sample = if protocol == "sse" || format == "sse" || has_sse_state {
-        validate_sse_template(&mut engine, trimmed, &mut errors)
-    } else if matches!(protocol.as_str(), "websocket" | "ws")
-        || matches!(format.as_str(), "websocket" | "ws")
-        || has_ws_state
+    let sample = if protocol == "sse"
+        || (protocol.is_empty() && (format == "sse" || has_sse_state))
     {
-        validate_ws_template(&mut engine, trimmed, &mut errors)
+        validate_sse_template(&mut engine, trimmed, &preview_ctx, &mut errors)
+    } else if matches!(protocol.as_str(), "websocket" | "ws")
+        || (protocol.is_empty() && (matches!(format.as_str(), "websocket" | "ws") || has_ws_state))
+    {
+        validate_ws_template(&mut engine, trimmed, &preview_ctx, &ws_msg_ctx, &mut errors)
     } else if format == "text" {
-        match engine.render_text(trimmed, &Value::Object(Map::new())) {
+        match engine.render_text(trimmed, &preview_ctx) {
             Ok(rendered) => Some(rendered),
             Err(err) => {
                 if !is_ignorable_template_error(&err) {
-                    errors.push(format!("[{}] {} / {}", err.code, err.zh, err.en));
+                    errors.push(format_template_validation_error(&err));
                 }
                 None
             }
         }
     } else if format == "json" || trimmed.starts_with('{') || trimmed.starts_with('[') {
         match serde_json::from_str::<Value>(trimmed) {
-            Ok(parsed) => match engine.render_json(&parsed, &Value::Object(Map::new())) {
+            Ok(parsed) => match engine.render_json(&parsed, &preview_ctx) {
                 Ok(rendered) => Some(
                     serde_json::to_string_pretty(&rendered)
                         .unwrap_or_else(|_| rendered.to_string()),
                 ),
                 Err(err) => {
                     if !is_ignorable_template_error(&err) {
-                        errors.push(format!("[{}] {} / {}", err.code, err.zh, err.en));
+                        errors.push(format_template_validation_error(&err));
                     }
                     None
                 }
@@ -2291,11 +2315,11 @@ fn validate_template_with_engine(template: &str, page_state: &Value) -> Template
             }
         }
     } else {
-        match engine.render_text(trimmed, &Value::Object(Map::new())) {
+        match engine.render_text(trimmed, &preview_ctx) {
             Ok(rendered) => Some(rendered),
             Err(err) => {
                 if !is_ignorable_template_error(&err) {
-                    errors.push(format!("[{}] {} / {}", err.code, err.zh, err.en));
+                    errors.push(format_template_validation_error(&err));
                 }
                 None
             }
@@ -2550,27 +2574,26 @@ fn validate_sql_with_access(sql: &str) -> Result<(), String> {
         .map_err(|err| format!("[{}] {} / {}", err.code, err.zh, err.en))
 }
 
-fn template_generation_system_prompt(locale: &str) -> String {
+fn template_generation_system_prompt(locale: &str, intent: &GuideIntent) -> String {
     let mut prompt = String::from(if locale == "zh" {
         "你是 SimMock 响应模板生成器。请根据用户需求、页面状态（当前正文/协议/选区）、手册小节与补充示例生成最终响应模板。"
     } else {
         "You are the SimMock response-template generator. Generate the final response template from the user request, page state (current body/protocol/selection), manual sections, and sample hint."
     });
-    prompt.push_str(
+    prompt.push_str(&format!(
         r#"
 
 必须只输出一个 JSON 对象（不要 Markdown 围栏或额外解释）：
-{"template":"最终模板文本","explain":"生成说明","syntax_notes":["可选语法说明"]}
+{{"template":"最终模板文本","explain":"生成说明","syntax_notes":["可选语法说明"]}}
 
 规则：
-- 模板支持 ${...} 表达式、${faker.*} 假数据、$set/$if/$switch/$raw 指令。
-- 若 protocol 为 sse 或 page_state 含 sse_events：template 必须是 JSON 数组文本，每帧 {"event":"...","id":"...","delay_ms":0,"data":"..."}，delay_ms 必须在 0..=30000，data 必须为字符串。
-- 若 protocol 为 websocket 或 page_state 含 ws_rules：template 必须是 ws_rules JSON 对象文本（on_connect/on_message/interval_push），reply_delay_ms 必须在 0..=30000，interval_ms 必须在 10..=30000。
+{guide}
 - 若 response_format 为 json：template 必须是合法 JSON 文本；若为 text：template 为纯文本。
 - 若存在 selection，必须在保留其余内容结构的前提下遵守「本次修改尽量只改选中区域」。
 - 若存在 generation_hint，参照其结构但不要原样照抄。
 "#,
-    );
+        guide = guide::assemble_ai_guides(intent)
+    ));
     prompt
 }
 
@@ -2580,11 +2603,13 @@ fn sql_generation_system_prompt(locale: &str) -> String {
     } else {
         "You are the SimMock Data Bank SQL generator. Produce a read-only SQL query from the user request, page state (current SQL/datasource), and sample hint."
     });
-    prompt.push_str(
+    prompt.push_str(&format!(
         r#"
 
 必须只输出一个 JSON 对象（不要 Markdown 围栏或额外解释）：
-{"sql":"SELECT ...","explain":"生成说明","capture_suggestions":[{"var":"id","path":"$.rows[0].id"}]}
+{{"sql":"SELECT ...","explain":"生成说明","capture_suggestions":[{{"var":"id","path":"$.rows[0].id"}}]}}
+
+{}
 
 规则：
 - 只允许只读查询（SELECT / WITH ... SELECT 等），禁止 INSERT/UPDATE/DELETE/DDL/多语句写操作。
@@ -2593,7 +2618,8 @@ fn sql_generation_system_prompt(locale: &str) -> String {
 - 若存在 selection，必须在保留其余内容结构的前提下遵守「本次修改尽量只改选中区域」。
 - 若存在 generation_hint，参照补充示例结构。
 "#,
-    );
+        guide::data_bank_and_steps_guide().trim()
+    ));
     prompt
 }
 
@@ -2615,9 +2641,18 @@ async fn generate_template_with_repair(
     message: &str,
     page_state: &Value,
 ) -> Result<TemplateGenerationOutcome, ServerError> {
+    let mut protocols = guide::detect_protocols_from_text(message);
+    protocols.extend(guide::detect_protocols_from_value(page_state));
+    let intent = GuideIntent {
+        include_template_syntax: true,
+        include_orchestration: false,
+        include_log_diagnosis: false,
+        include_data_bank: guide::detect_data_bank_intent(message, Some(page_state)),
+        protocols,
+    };
     let system_content = format!(
         "{}\n\n{}",
-        template_generation_system_prompt(locale),
+        template_generation_system_prompt(locale, &intent),
         build_generation_user_prompt(message, sections)
     );
     let mut messages = vec![
@@ -3700,4 +3735,34 @@ pub async fn stream_assistant_chat_box(
         )
         .await;
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_template_with_engine_catches_raw_body_and_accepts_preview_safe_fallbacks() {
+        let bad_tpl = r#"{"picker":"${req.body.picker}","time":"${datetime.now}"}"#;
+        let bad_res = validate_template_with_engine(bad_tpl, &json!({ "response_format": "json" }));
+        assert!(!bad_res.render_ok, "raw req.body.picker must fail empty preview validation");
+        assert!(
+            bad_res.errors.iter().any(|e| e.contains("template.undefined_variable")),
+            "expected template.undefined_variable error, got: {:?}",
+            bad_res.errors
+        );
+
+        let good_tpl = r#"{
+            "traceId": "${faker.uuid()}",
+            "picker": "${default(request.body, {}).get('picker', '张三')}",
+            "pickTime": "${date_format(now(), '%Y-%m-%d %H:%M:%S')}",
+            "docNo": "${default(request.query.doc_no, 'LL-20261214')}"
+        }"#;
+        let good_res = validate_template_with_engine(good_tpl, &json!({ "response_format": "json" }));
+        assert!(good_res.render_ok, "preview-safe template should succeed: {:?}", good_res.errors);
+
+        let ws_tpl = r#"{"on_message":[{"match_operator":"contains","match_value":"ping","replies":[{"frame_type":"text","payload":"echo:${default(message.payload, 'pong')}"}]}]}"#;
+        let ws_res = validate_template_with_engine(ws_tpl, &json!({ "protocol": "websocket" }));
+        assert!(ws_res.render_ok, "ws on_message template should validate cleanly: {:?}", ws_res.errors);
+    }
 }

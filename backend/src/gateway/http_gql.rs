@@ -59,7 +59,7 @@ pub async fn handle_http_or_graphql_request(
 
     let prefer_graphql = match (&gql_match, &http_match) {
         (Some(_), None) => true,
-        (Some(_), Some(_)) => looks_like_graphql_payload(&method, body_json.as_ref()),
+        (Some(_), Some(_)) => looks_like_graphql_payload(&method, body_json.as_ref(), &query),
         _ => false,
     };
 
@@ -642,6 +642,11 @@ async fn handle_graphql(
 
     let stub = &ex_entry.stub;
     let faker_locale = non_empty_owned(&data.project.faker_locale);
+    let template_body_json = enrich_graphql_body_json(
+        body_json,
+        resolved_operation_name.as_deref(),
+        &gql_req,
+    );
 
     let mut pre_ctx = build_template_context(&TemplateRequestContext {
         method: method.clone(),
@@ -650,7 +655,7 @@ async fn handle_graphql(
         query: query.clone(),
         path_params: path_params.clone(),
         metadata: headers.clone(),
-        body_json: body_json.clone(),
+        body_json: template_body_json.clone(),
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
         vars: vars.clone(),
@@ -744,7 +749,7 @@ async fn handle_graphql(
         query: query.clone(),
         path_params: path_params.clone(),
         metadata: headers.clone(),
-        body_json,
+        body_json: template_body_json,
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
         vars: vars.clone(),
@@ -1074,4 +1079,162 @@ fn select_graphql_stub<'a>(
     });
 
     hits.into_iter().next().map(|(entry, _, op)| (entry, op))
+}
+
+/// GraphQL 的 `operationName` 可以省略在 JSON 请求体里（例如 Postman 的 GraphQL Body
+/// 只在 query 文本中写 `query GetUser { ... }`，由服务端从 query 推断）。
+/// 匹配阶段已按推断出的 operationName 命中示例桩；模板上下文补回 `request.body.operationName`，
+/// 避免模板 `${request.body.operationName}` 报 undefined。
+pub(crate) fn enrich_graphql_body_json(
+    mut body_json: Option<Value>,
+    resolved_operation_name: Option<&str>,
+    gql_request: &GraphQlRequest,
+) -> Option<Value> {
+    // GraphQL GET（以及 query 串传输）没有 JSON 请求体：用解析出的 query /
+    // operationName / variables 补出一份 request.body，模板里的
+    // `${request.body.operationName}` / `${request.body.variables.*}` 才可用。
+    if body_json.is_none() {
+        let mut synthesized = serde_json::Map::new();
+        if let Some(query) = gql_request
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            synthesized.insert("query".to_owned(), Value::String(query.to_owned()));
+        }
+        if let Some(op) = resolved_operation_name
+            .map(str::trim)
+            .filter(|op| !op.is_empty())
+            .or(gql_request.operation_name.as_deref())
+        {
+            synthesized.insert("operationName".to_owned(), Value::String(op.to_owned()));
+        }
+        if let Some(variables) = gql_request.variables.clone() {
+            synthesized.insert("variables".to_owned(), variables);
+        }
+        if !synthesized.is_empty() {
+            body_json = Some(Value::Object(synthesized));
+        }
+    }
+    let Some(Value::Object(map)) = body_json.as_mut() else {
+        return body_json;
+    };
+    let explicit_op = map
+        .get("operationName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    if explicit_op.is_none() {
+        let fallback_op = map
+            .get("operation_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                resolved_operation_name
+                    .map(str::trim)
+                    .filter(|op| !op.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| {
+                gql_request
+                    .operation_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|op| !op.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        if let Some(op_name) = fallback_op {
+            map.insert("operationName".to_owned(), Value::String(op_name));
+        }
+    }
+    if !map.contains_key("variables") {
+        if let Some(variables) = gql_request.variables.clone() {
+            map.insert("variables".to_owned(), variables);
+        }
+    }
+    body_json
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enrich_graphql_body_json;
+    use serde_json::json;
+    use simmock_matcher::GraphQlRequest;
+
+    fn gql_req(
+        query: Option<&str>,
+        operation_name: Option<&str>,
+        variables: Option<serde_json::Value>,
+    ) -> GraphQlRequest {
+        GraphQlRequest {
+            method: "POST".to_owned(),
+            path: "/graphql".to_owned(),
+            headers: Default::default(),
+            body: None,
+            query: query.map(ToOwned::to_owned),
+            variables,
+            operation_name: operation_name.map(ToOwned::to_owned),
+        }
+    }
+
+    #[test]
+    fn enrich_body_json_inserts_inferred_operation_name_when_missing() {
+        let body = json!({"query": "query GetUser { hello }", "variables": {"id": "42"}});
+        let enriched = enrich_graphql_body_json(
+            Some(body),
+            Some("GetUser"),
+            &gql_req(None, None, None),
+        )
+        .expect("enriched");
+        assert_eq!(enriched["operationName"], json!("GetUser"));
+        assert_eq!(enriched["variables"], json!({"id": "42"}));
+    }
+
+    #[test]
+    fn enrich_body_json_keeps_explicit_operation_name() {
+        let body = json!({"query": "query Other { hello }", "operationName": "Other"});
+        let enriched = enrich_graphql_body_json(
+            Some(body),
+            Some("GetUser"),
+            &gql_req(None, None, None),
+        )
+        .expect("enriched");
+        assert_eq!(enriched["operationName"], json!("Other"));
+    }
+
+    #[test]
+    fn enrich_body_json_synthesizes_request_body_for_graphql_get() {
+        let req = gql_req(
+            Some("query GetUser { hello }"),
+            Some("GetUser"),
+            Some(json!({"id": "42"})),
+        );
+        let enriched = enrich_graphql_body_json(None, Some("GetUser"), &req).expect("synthesized");
+        assert_eq!(enriched["operationName"], json!("GetUser"));
+        assert_eq!(enriched["query"], json!("query GetUser { hello }"));
+        assert_eq!(enriched["variables"], json!({"id": "42"}));
+    }
+
+    #[test]
+    fn enrich_body_json_leaves_non_objects_and_empty_operation_alone() {
+        assert_eq!(
+            enrich_graphql_body_json(None, Some("GetUser"), &gql_req(None, None, None)),
+            Some(json!({"operationName": "GetUser"}))
+        );
+        assert!(enrich_graphql_body_json(None, None, &gql_req(None, None, None)).is_none());
+        let array = json!([1, 2]);
+        assert_eq!(
+            enrich_graphql_body_json(Some(array.clone()), Some("GetUser"), &gql_req(None, None, None)),
+            Some(array)
+        );
+        let body = json!({"query": "query GetUser { hello }"});
+        assert_eq!(
+            enrich_graphql_body_json(Some(body.clone()), None, &gql_req(None, None, None)),
+            Some(body)
+        );
+    }
 }

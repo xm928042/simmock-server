@@ -9,7 +9,7 @@
  * 跑法：
  *   cd frontend && node scripts/verify-databank-iface-default.mjs
  * 可用环境变量覆盖：
- *   MOCK_TOKEN（默认用 admin/admin123 登录取真 token；仅开发环境）
+ *   MOCK_TOKEN（默认用 admin/SimMockDev!2026 登录取真 token；仅开发环境）
  *   PID / AID（默认 60/468，种子数据里该接口有 2 个接口变量）
  *
  * 断言（对着真实 DOM + 网络请求，不看源码）：
@@ -46,12 +46,12 @@ function ok(cond, label, extra = '') {
 
 async function getToken() {
   if (process.env.MOCK_TOKEN) return process.env.MOCK_TOKEN
-  const r = await fetch(`${BE}/api/v1/auth/login`, {
+  const r = await fetch(`${BE}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       username: process.env.MOCK_USERNAME || 'admin',
-      password: process.env.MOCK_PASSWORD || 'admin123',
+      password: process.env.MOCK_PASSWORD || 'SimMockDev!2026',
     }),
   })
   if (!r.ok) throw new Error(`登录失败 ${r.status}: ${(await r.text()).slice(0, 200)}`)
@@ -65,13 +65,13 @@ async function main() {
   const token = await getToken()
   const H = { Authorization: `Bearer ${token}` }
   const pre = await fetch(
-    `${BE}/api/v1/projects/${PID}/bank-variables?scope=interface&api_id=${AID}&page=1&page_size=200`,
+    `${BE}/api/projects/${PID}/bank-variables?scope=interface&api_id=${AID}&page=1&page_size=200`,
     { headers: H },
   )
   if (!pre.ok) throw new Error(`预检接口变量失败 ${pre.status}: ${(await pre.text()).slice(0, 200)}`)
   const expected = await pre.json()
   // 接口下拉 label 与前端 apiLabel() 同口径：name（method path） / method path
-  const apis = await (await fetch(`${BE}/api/v1/projects/${PID}/apis?page=1&page_size=200`, { headers: H })).json()
+  const apis = await (await fetch(`${BE}/api/projects/${PID}/apis?page=1&page_size=200`, { headers: H })).json()
   const api = apis.items.find((a) => a.id === AID)
   if (!api) throw new Error(`项目 ${PID} 下找不到接口 ${AID}`)
   const apiLabel = api.name ? `${api.name}（${api.method} ${api.path}）` : `${api.method} ${api.path}`

@@ -30,7 +30,7 @@ const API_ID = process.env.UI_SMOKE_API || '375'
 await page.goto(`${BASE}/login`, { waitUntil: 'domcontentloaded' })
 await page.waitForTimeout(800)
 const inputs = page.locator('input')
-await inputs.nth(0).fill('admin'); await inputs.nth(1).fill('admin123')
+await inputs.nth(0).fill('admin'); await inputs.nth(1).fill('SimMockDev!2026')
 await page.getByRole('button', { name: /登录/ }).first().click()
 await page.waitForTimeout(1800)
 await page.goto(`${BASE}/projects/95/workbench/apis/${API_ID}`, { waitUntil: 'domcontentloaded' })

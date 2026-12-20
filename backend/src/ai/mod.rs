@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod compiler;
 pub mod forms;
+pub mod guide;
 pub mod log_analyzer;
 pub mod manual_rag;
 pub mod planner;
@@ -131,6 +132,12 @@ pub fn validate_http_url(
         return Err(ServerError::validation_failed(
             format!("{field_zh}仅支持 http:// 或 https:// 协议并需包含主机名"),
             format!("{field_en} must use http:// or https:// and include a host"),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ServerError::validation_failed(
+            format!("{field_zh}不允许在 URL 中内嵌用户名或密码"),
+            format!("{field_en} must not embed userinfo credentials in the URL"),
         ));
     }
     Ok(trimmed.to_string())

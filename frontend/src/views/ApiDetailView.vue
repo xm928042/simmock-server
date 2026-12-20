@@ -89,8 +89,8 @@
         <div class="ad-meta-cell">
           <div class="ad-field-label">{{ t('apiDetail.mockCall') }}</div>
           <div class="ad-url-box">
-            <code class="mock-url-text" @click="onCopyMockUrl" :title="t('apiDetail.copyMockUrlTitle')">
-              <span class="mock-url-value" :title="mockUrl">{{ mockUrl }}</span>
+            <code class="mock-url-text" @click="onCopyMockUrl" :title="mockCallCopyTip">
+              <span class="mock-url-value" :title="mockCallTitle">{{ mockCallDisplay }}</span>
               <el-icon class="mock-url-copy-icon"><document-copy /></el-icon>
             </code>
             <el-tooltip :content="copyCommandTip" placement="top">
@@ -349,6 +349,7 @@
           :api-match-type="form.match_type || 'exact'"
           :api-protocol="currentProtocol"
           :api-grpc-spec="form.grpc_spec ?? null"
+          :proto-filename="grpcProtoFilename"
           :readonly="!canEdit"
           :api-pre-steps="form.pre_steps"
           :api-post-steps="form.post_steps"
@@ -384,6 +385,7 @@ import {
   type MatchType,
 } from '@/api/apis'
 import { loadStoredToken } from '@/api/client'
+import { listAssets } from '@/api/assets'
 import type { Project } from '@/api/projects'
 import {
   cloneExample,
@@ -407,14 +409,17 @@ import ExampleEditor from '@/components/workbench/ExampleEditor.vue'
 import GrpcSpecBar from '@/components/workbench/GrpcSpecBar.vue'
 import { isCanceledError } from '@/utils/errorText'
 import { clearOtherDefaults, effectiveDefaultId as resolveEffectiveDefaultId } from '@/utils/effectiveDefault'
-import { buildMockBaseUrl, buildProtocolMockUrl } from '@/utils/mockUrl'
+import { buildGrpcEndpointUrl, buildMockBaseUrl, buildProtocolMockUrl } from '@/utils/mockUrl'
 import {
   PROTOCOL_OPTIONS,
+  buildMatchBodyPayload,
   buildProtocolCopyCommand,
   isMethodLocked,
+  matchConditionString,
   normalizeProtocol,
   protocolAllowedMethods,
   protocolPathPlaceholder,
+  resolvePathParamsInUrl,
 } from '@/utils/protocolMeta'
 import { stubTemplates, type StubTemplateKind } from '@/utils/stubTemplates'
 import { copyToClipboard } from '@/utils/clipboard'
@@ -654,7 +659,9 @@ async function loadExampleHits(targetId = apiId.value, signal?: AbortSignal) {
   if (!pid || !targetId) return
   const seq = ++hitsSeq
   try {
-    const { data } = await getExampleHits(pid, targetId, 7, { signal })
+    // 静默：接口被删/无权时只保留 load() catch 里那条 apiGone 提示，
+    // 否则 example-hits 的 404 会在它上面再叠一条红色原始报错。
+    const { data } = await getExampleHits(pid, targetId, 7, { signal, silent: true })
     if (apiDetailUnmounted || seq !== hitsSeq || signal?.aborted) return
     exampleHits.value = data || {}
   } catch (e: any) {
@@ -782,6 +789,23 @@ const mockUrl = computed(() => buildProtocolMockUrl(workbenchProject?.value, for
 const workbenchProjectCode = computed(() => workbenchProject?.value?.code || '')
 /* 复制用 URL——{param} 占位替换为示例值 1，直接 curl 可调通 */
 const mockUrlForCopy = computed(() => mockUrl.value.replace(/\{[^/]+\}/g, '1'))
+/** gRPC 没有 `/mock/{code}/...` 形式的调用 URL：展示 host:port，项目通过 Metadata 路由 */
+const grpcEndpoint = computed(() => (currentProtocol.value === 'grpc' ? buildGrpcEndpointUrl() : ''))
+const mockCallDisplay = computed(() => (currentProtocol.value === 'grpc' ? grpcEndpoint.value : mockUrl.value))
+const mockCallTitle = computed(() =>
+  currentProtocol.value === 'grpc'
+    ? t('apiDetail.grpcEndpointTip', {
+        endpoint: grpcEndpoint.value,
+        project: workbenchProject?.value?.code || '',
+        path: form.path || '',
+      })
+    : mockUrl.value,
+)
+const mockCallCopyTip = computed(() =>
+  currentProtocol.value === 'grpc'
+    ? t('apiDetail.copyGrpcEndpointTitle')
+    : t('apiDetail.copyMockUrlTitle'),
+)
 const mockUrlHasParams = computed(() => /\{[^/]+\}/.test(mockUrl.value))
 const copyCommandLabel = computed(() => {
   if (currentProtocol.value === 'websocket') return t('protocol.btnWebsocat')
@@ -801,6 +825,38 @@ const copyCommandTip = computed(() => {
  */
 const mockBaseUrl = computed(() => buildMockBaseUrl(workbenchProject?.value))
 
+/** 当前 gRPC 接口所选 .proto 资产的文件名（grpcurl -proto 用）；解析不到为空串 */
+const grpcProtoFilename = ref('')
+let grpcProtoFilenameSeq = 0
+async function resolveGrpcProtoFilename(): Promise<void> {
+  const seq = ++grpcProtoFilenameSeq
+  const key = (form.grpc_spec?.proto_asset_key || '').trim()
+  const pid = form.project_id || projectId.value
+  if (currentProtocol.value !== 'grpc' || !key || !pid) {
+    grpcProtoFilename.value = ''
+    return
+  }
+  try {
+    const { data } = await listAssets(pid, { page: 1, pageSize: 200 }, { silent: true })
+    if (seq !== grpcProtoFilenameSeq) return
+    const items = data?.items ?? []
+    const hit = items.find(
+      (a) => (a.asset_key || '') === key || a.filename === key || a.name === key,
+    )
+    grpcProtoFilename.value = hit?.filename || ''
+  } catch {
+    if (seq === grpcProtoFilenameSeq) grpcProtoFilename.value = ''
+  }
+}
+
+watch(
+  () => [currentProtocol.value, form.project_id, form.grpc_spec?.proto_asset_key] as const,
+  () => {
+    void resolveGrpcProtoFilename()
+  },
+  { immediate: true },
+)
+
 /**
  * Mock URL 横向滚轮：URL 超长被截断时，悬浮上去滚滚轮即可横向查看全文。
  * 只靠 CSS 的 overflow-x 在部分浏览器（Safari）下竖滚轮不会自动转横滚，
@@ -809,6 +865,17 @@ const mockBaseUrl = computed(() => buildMockBaseUrl(workbenchProject?.value))
 
 async function onCopyMockUrl() {
   try {
+    if (currentProtocol.value === 'grpc') {
+      const endpoint = grpcEndpoint.value
+      await copyToClipboard(endpoint)
+      ElMessage.success(
+        t('apiDetail.copyGrpcEndpoint', {
+          endpoint,
+          project: workbenchProject?.value?.code || '',
+        }),
+      )
+      return
+    }
     await copyToClipboard(mockUrlForCopy.value)
     ElMessage.success(
       mockUrlHasParams.value
@@ -825,32 +892,60 @@ function condEqualPairs(obj: any): [string, string][] {
   const out: [string, string][] = []
   if (obj && typeof obj === 'object') {
     for (const [k, v] of Object.entries(obj)) {
-      const vv: any = v
-      if (vv && typeof vv === 'object' && (vv.operator || 'equalTo') === 'equalTo') {
-        out.push([k, String(vv.value ?? '')])
-      } else if (typeof vv === 'string') {
-        out.push([k, vv])
-      }
+      const value = matchConditionString(v)
+      if (value !== undefined) out.push([k, value])
     }
   }
   return out
 }
 
-/** 从当前模板 match_body 里读取 GraphQL operationName（字符串或条件对象） */
+/** 单个匹配条件的值（兼容 {operator:'equalTo', value} 形态） */
+function matchConditionScalar(raw: any): unknown {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && 'value' in raw) {
+    return (raw as any).value
+  }
+  return raw
+}
+
+/** 从当前模板 match_body 的 jsonpath:$.variables.* / $.variables.* / variables.* 条件重建 variables */
+function graphqlVariablesFromExample(ex: ApiExample | null): Record<string, unknown> {
+  const payload = buildMatchBodyPayload((ex as any)?.match_body)
+  const vars = payload.variables
+  return vars && typeof vars === 'object' && !Array.isArray(vars)
+    ? (vars as Record<string, unknown>)
+    : {}
+}
+
+function scalarString(raw: unknown): string | undefined {
+  const value = matchConditionScalar(raw)
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed || undefined
+}
+
+/** 从当前模板 match_body 里读取 GraphQL operationName（兼容各路径别名与条件对象） */
 function graphqlOperationFromExample(ex: ApiExample | null): string | undefined {
   const body = (ex as any)?.match_body
   if (!body || typeof body !== 'object') return undefined
-  const raw = (body as any).operationName ?? (body as any).operation_name
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim()
-    return trimmed || undefined
+  for (const key of [
+    'operationName',
+    'operation_name',
+    '$.operationName',
+    '$.operation_name',
+    'jsonpath:$.operationName',
+    'jsonpath:$.operation_name',
+  ]) {
+    if (key in body) return scalarString((body as any)[key])
   }
-  if (raw && typeof raw === 'object') {
-    const value = (raw as any).value
-    if (typeof value === 'string') {
-      const trimmed = value.trim()
-      return trimmed || undefined
-    }
+  return undefined
+}
+
+/** 从当前模板 match_body 里读取 GraphQL query 条件（有则复制命令直接用该 query） */
+function graphqlQueryFromExample(ex: ApiExample | null): string | undefined {
+  const body = (ex as any)?.match_body
+  if (!body || typeof body !== 'object') return undefined
+  for (const key of ['query', '$.query', 'jsonpath:$.query']) {
+    if (key in body) return scalarString((body as any)[key])
   }
   return undefined
 }
@@ -858,12 +953,8 @@ function graphqlOperationFromExample(ex: ApiExample | null): string | undefined 
 async function onCopyCurl() {
   const ex = currentExample.value
   const qrys = condEqualPairs((ex as any)?.match_query)
-  const allowQuery = (
-    currentProtocol.value === 'http'
-    || currentProtocol.value === 'sse'
-    || currentProtocol.value === 'websocket'
-  )
-  let url = mockUrlForCopy.value
+  const allowQuery = currentProtocol.value !== 'grpc'
+  let url = resolvePathParamsInUrl(mockUrl.value, (ex as any)?.match_path_params)
   if (allowQuery && qrys.length) {
     const sep = url.includes('?') ? '&' : '?'
     url += sep + qrys.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')
@@ -874,7 +965,11 @@ async function onCopyCurl() {
     url,
     headers: condEqualPairs((ex as any)?.match_headers),
     grpcSpec: form.grpc_spec ?? null,
+    protoFileName: grpcProtoFilename.value,
     graphqlOperation: graphqlOperationFromExample(ex),
+    graphqlVariables: graphqlVariablesFromExample(ex),
+    graphqlQuery: graphqlQueryFromExample(ex),
+    requestBody: buildMatchBodyPayload((ex as any)?.match_body),
     projectCode: workbenchProject?.value?.code || '',
   })
   try {

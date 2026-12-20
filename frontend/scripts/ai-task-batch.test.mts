@@ -13,12 +13,16 @@ assert.equal(hasMultiStepBatchToggle({ steps: [] }), false)
 assert.equal(hasMultiStepBatchToggle({ steps: [{ step_key: 's1' } as any] }), false)
 assert.equal(hasMultiStepBatchToggle({ steps: [{ step_key: 's1' } as any, { step_key: 's2' } as any] }), true)
 
-// 2. 删除等高危步骤识别（三道判据任意命中即暂停批量批准）
+// 2. 删除等高危步骤识别（update_* 带 target impact 不得误判为删除）
 assert.equal(isHighRiskDeleteStep({ tool_name: 'api.create', grant_mode: 'conversation_grant', impact: null }), false)
 assert.equal(isHighRiskDeleteStep({ tool_name: 'api.try_send', grant_mode: 'conversation_grant', impact: null }), false)
+assert.equal(isHighRiskDeleteStep({ tool_name: 'update_api', grant_mode: 'session_grantable', impact: { target_type: 'api', names: ['WebSocket 聊天'] } }), false)
+assert.equal(isHighRiskDeleteStep({ tool_name: 'update_project', grant_mode: 'session_grantable', impact: { target_type: 'project', names: ['demo'] } }), false)
 assert.equal(isHighRiskDeleteStep({ tool_name: 'api.delete', grant_mode: 'per_action', impact: null }), true)
 assert.equal(isHighRiskDeleteStep({ tool_name: 'api.delete', grant_mode: 'conversation_grant', impact: null }), true)
-assert.equal(isHighRiskDeleteStep({ tool_name: 'custom.op', grant_mode: 'conversation_grant', impact: { counts: { api: 1 } } }), true)
+assert.equal(isHighRiskDeleteStep({ tool_name: 'delete_api', grant_mode: 'session_grantable', impact: { counts: { api: 1 } } }), true)
+assert.equal(isHighRiskDeleteStep({ tool_name: 'project_delete', grant_mode: 'session_grantable', impact: null }), true)
+assert.equal(isHighRiskDeleteStep({ tool_name: 'custom.op', grant_mode: 'per_action', impact: { counts: { api: 1 } } }), true)
 
 // 3. nextBatchApprovableStep 顺序推进，遇到删除步骤立即暂停
 const stepCreate: any = {

@@ -98,6 +98,7 @@ docker run -d \
 | `SIMMOCK_TRUSTED_PROXIES` | Optional | Empty | Comma-separated trusted proxy IPs/CIDRs (`Forwarded`/`X-Forwarded-For` honored only from trusted peers) |
 | `SIMMOCK_STATIC_DIR` | Optional | Unset (`/app/static` in container) | Read-only directory hosting built Vue 3 `dist/` assets |
 | `SIMMOCK_SERVE_STATIC` | Optional | `true` | Enable static SPA hosting (`false`/`0` disables; always preserves `/api/*` & `/mock/*` JSON 404s and blocks traversal/escaping symlinks) |
+| `SIMMOCK_PUBLIC_LLMS_TXT` | Optional | `true` | Expose public external LLM guide endpoints (`/llms.txt`, `/llms-full.txt`, `/llms/guides/*`; set `false`/`0` to disable with 404) |
 | `SIMMOCK_JWT_TTL_SECS` | Optional | `86400` | JWT lifetime in seconds |
 | `SIMMOCK_MAX_DB_CONNECTIONS` | Optional | `20` | SQLx PostgreSQL connection pool cap |
 | `RUST_LOG` | Optional | `info` | `tracing` log filter directive |
@@ -111,6 +112,26 @@ When placing Nginx or a cloud load balancer in front of `simmock-server`:
 2. Disable proxy buffering for SSE streams (`/api/ai/assistant/stream`, `/api/ai/workflows/*/stream`, and `/mock/...` SSE): `proxy_buffering off;`;
 3. For HTTP/2 gRPC mock traffic (`x-simmock-project` metadata or `<project_code>.grpc.<domain>` authority), enable downstream HTTP/2 pass-through;
 4. Content-addressed asset blob uploads allow up to 32 MiB (10 MiB for AI raster images), so configure `client_max_body_size 40m;` accordingly.
+
+**gRPC mock reverse-proxy example:** The default Docker Compose setup maps the single container's `:8000` straight to the host (`SIMMOCK_PORT`), so Postman / grpcurl can connect to `host:8000` with TLS off and use plaintext h2c directly. When Nginx terminates HTTPS in front, `grpc_pass` cannot share a location with regular `proxy_pass`; expose gRPC on a dedicated HTTP/2 server (e.g. `8443`):
+
+```nginx
+server {
+    listen 8443 ssl;
+    http2 on;                       # Nginx < 1.25: listen 8443 ssl http2;
+    server_name simmock.example.com;
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+    location / {
+        grpc_pass grpc://127.0.0.1:8000;
+        grpc_read_timeout 3600s;
+        grpc_send_timeout 3600s;
+        grpc_socket_keepalive on;
+    }
+}
+```
+
+Pages and `/api` remain on the existing `proxy_pass http://127.0.0.1:8000` server; gRPC clients connect to `simmock.example.com:8443` (TLS on) with metadata `x-simmock-project: <project_code>`. For Caddy, enable h2c to the upstream with `reverse_proxy 127.0.0.1:8000 { transport http { versions h2c 2 } }`; an L4 TLS-passthrough load balancer can also forward TCP straight to `:8000`.
 
 ---
 
