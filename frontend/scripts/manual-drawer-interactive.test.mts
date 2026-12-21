@@ -137,6 +137,41 @@ console.log('== 1) buildManualNavGroups：4 分组与真实 24 章对账')
       `${label}第 7 章小节顺序严格递增（含 7.1b / 7.2b 归位）`,
     )
   }
+
+  // 永久防回退：README.md / README.en.md 中所有指向 user-manual(.en)?.md#... 的锚点必须精确命中且章号一致
+  // 与 GitHub Flavored Markdown 规则对齐：标点移除，单个空格转单个 `-`（不合并连续空格，故 ` / ` -> `--`）
+  const githubAnchor = (heading: string): string =>
+    heading
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s_-]/gu, '')
+      .replace(/ /g, '-')
+
+  for (const [readmeLabel, readmeRel, manualRel, expectedTarget] of [
+    ['README.md', '../../README.md', '../../docs/user-manual.md', 'docs/user-manual.md'],
+    ['README.en.md', '../../README.en.md', '../../docs/user-manual.en.md', 'docs/user-manual.en.md'],
+  ] as const) {
+    const readmeText = readFileSync(new URL(readmeRel, import.meta.url), 'utf8')
+    const manualText = readFileSync(new URL(manualRel, import.meta.url), 'utf8')
+    const headingByAnchor = new Map<string, string>()
+    for (const m of manualText.matchAll(/^#{2,3} (.+)$/gm)) {
+      headingByAnchor.set(githubAnchor(m[1]), m[1].trim())
+    }
+    const linkRe = new RegExp(`\\[§([0-9]+(?:\\.[0-9]+[a-z]?)?)\\]\\(${expectedTarget.replace('.', '\\.')}#([^)]+)\\)`, 'g')
+    const links = [...readmeText.matchAll(linkRe)]
+    yes(links.length >= 10, `${readmeLabel} 扫描到 ${links.length} 条手册锚点链接`)
+    for (const [, secNum, anchor] of links) {
+      const targetHeading = headingByAnchor.get(anchor)
+      yes(
+        Boolean(targetHeading),
+        `${readmeLabel} 链接 §${secNum} -> #${anchor} 命中真实标题`,
+      )
+      if (targetHeading) {
+        const headingNum = targetHeading.match(/^([0-9]+(?:\.[0-9]+[a-z]?)?)/)?.[1]
+        eq(headingNum, secNum, `${readmeLabel} 链接文字 §${secNum} 与目标标题序号一致（${targetHeading}）`)
+      }
+    }
+  }
 }
 
 console.log('\n== 2) classifyFenceLang / extractLiveTemplateCtxSequence')

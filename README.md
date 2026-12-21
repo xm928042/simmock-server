@@ -182,12 +182,12 @@ curl -H 'X-Mock-Session: s-1001' 'http://localhost:8000/mock/demo/orders/status'
 | **可编程模板引擎 & Faker** | `minijinja` 纯 Rust 沙箱 + `$if / $repeat / $set / $switch / $raw` JSON 指令 + 30+ 内置函数 + 中文真校验位与 12 主流语种内嵌 Faker | [§7](docs/user-manual.md#7-模板语法template-syntax) · [§8](docs/user-manual.md#8-内置函数库functions) |
 | **跨接口联动与前后置步骤** | 结构化三段式步骤与上下文提取；支持 MySQL / PostgreSQL / SQLite / Redis 与 HTTP 步骤（受 `ServerStrictPolicy` 与 `is_write` 词法门禁约束） | [§7.9b](docs/user-manual.md#79b-上游响应引用upstream-response) |
 | **数据银行与变量体系** | 外部数据源只读/受控操作与全局/接口两级唯一作用域变量（`${vars.interface.*}` / `${vars.global.*}`） | [§7.9](docs/user-manual.md#79-变量与数据银行data-bank) |
-| **多协议契约与 `simmock-cli`** | 原生项目 JSON、Postman、OpenAPI 3/Swagger、`.proto` 转换；配套 `simmock-cli` 执行 `validate / sync / run` | [§17](docs/user-manual.md#17-导入与导出port) · [§22](docs/user-manual.md#22-命令行openapi--cicli-openapi) |
+| **多协议契约与 `simmock-cli`** | 原生项目 JSON、Postman、OpenAPI 3/Swagger、`.proto` 转换；配套 `simmock-cli` 执行 `validate / sync / run` | [§9](docs/user-manual.md#9-多协议支持multi-protocol) · [§19](docs/user-manual.md#19-导入与导出port) · [§24](docs/user-manual.md#24-命令行openapi--cicli-openapi) |
 | **延迟模拟与资源库响应** | 固定延迟 / 区间随机 / 弱网模拟；内容寻址资源库内联图片与二进制附件响应 | [§7.12](docs/user-manual.md#712-延迟模拟delay) · [§7.13](docs/user-manual.md#713-资源库与资源响应assets) |
-| **全局 AI 助手（含多步编排）** | OpenAI 兼容多供应商、多步规划器（Planner/Reconcile/Replan）、4-Digest 审批绑定与 LIFO 副作用撤回 | [§23](docs/user-manual.md#23-ai-助手ai-assistant) |
-| **团队协作、双轨同步与审计** | `super_admin` 与 4 级项目角色（`viewer < member < admin < owner`）、`smp_` 令牌、42 表持久化底座、双轨环境管理、桌面端/`simmock-cli` 双向同步（`/sync/pull` · `/sync/push` · 32 MiB `assets/blobs`）与操作审计日志脱敏 | [§4.7](docs/user-manual.md#47-协作评论版本-diff-与乐观锁collaboration) · [§16](docs/user-manual.md#16-成员与权限members) · [§18](docs/user-manual.md#18-审计日志与变更历史audit) |
-| **试一试与可观测性** | 分区化请求日志（`PARTITION BY RANGE (created_at)`）、`pg_trgm` 检索与调用统计 | [§9](docs/user-manual.md#9-试一试抽屉try-runner) · [§10](docs/user-manual.md#10-调用日志log-rules) |
-| **安全与渲染护栏** | RFC 9106 Argon2id、HKDF+AES-256-GCM AAD 密文、HS256 JWT 会话版本吊销、`smp_` 项目令牌与审计脱敏；出站 SSRF 防护与渲染超时/深度护栏 | [§13](docs/user-manual.md#13-ssrf-与安全safety) |
+| **全局 AI 助手（含多步编排）** | OpenAI 兼容多供应商、多步规划器（Planner/Reconcile/Replan）、4-Digest 审批绑定与 LIFO 副作用撤回 | [§16](docs/user-manual.md#16-ai-助手ai-assistant) |
+| **团队协作、双轨同步与审计** | `super_admin` 与 4 级项目角色（`viewer < member < admin < owner`）、`smp_` 令牌、42 表持久化底座、双轨环境管理、桌面端/`simmock-cli` 双向同步（`/sync/pull` · `/sync/push` · 32 MiB `assets/blobs`）与操作审计日志脱敏 | [§4.7](docs/user-manual.md#47-协作评论版本-diff-与乐观锁collaboration) · [§18](docs/user-manual.md#18-成员与权限members) · [§20](docs/user-manual.md#20-审计日志与变更历史audit) |
+| **试一试与可观测性** | 分区化请求日志（`PARTITION BY RANGE (created_at)`）、`pg_trgm` 检索与调用统计 | [§11](docs/user-manual.md#11-试一试抽屉try-runner) · [§12](docs/user-manual.md#12-调用日志log-rules) |
+| **安全与渲染护栏** | RFC 9106 Argon2id、HKDF+AES-256-GCM AAD 密文、HS256 JWT 会话版本吊销、`smp_` 项目令牌与审计脱敏；出站 SSRF 防护与渲染超时/深度护栏 | [§15](docs/user-manual.md#15-ssrf-与安全safety) |
 | **PostgreSQL 16 容器化部署** | 纯 Rust + Vue 3 SPA 多阶段 Docker 镜像与 `docker compose up -d`（PostgreSQL 16 + `sqlx::migrate!` 自动建表 + `/api/health/ready` 探针） | [DEPLOY.md](DEPLOY.md) |
 
 ---
@@ -316,8 +316,8 @@ curl -f http://127.0.0.1:8000/api/health/ready
 ## 文档
 
 - 英文 README：[README.en.md](README.en.md)
-- 中文用户手册（23 章完整指南）：[docs/user-manual.md](docs/user-manual.md)
-- 英文用户手册（23 Chapters）：[docs/user-manual.en.md](docs/user-manual.en.md)
+- 中文用户手册（24 章完整指南）：[docs/user-manual.md](docs/user-manual.md)
+- 英文用户手册（24 Chapters）：[docs/user-manual.en.md](docs/user-manual.en.md)
 - 生产部署指南：[DEPLOY.md](DEPLOY.md) · [English](DEPLOY.en.md)
 - 数据库架构与表结构文档：[docs/database.md](docs/database.md) · [English](docs/database.en.md)
 

@@ -174,16 +174,16 @@ API B template (reads API A's actual response in the same session and branches a
 | Module | Capabilities | Manual |
 |---|---|---|
 | **Multi-Stub Routing** | Project -> Directory -> API -> Multiple Stubs; Header / Query / Path / Body condition matching (`all` / `any`), priority, default fallback | [§4](docs/user-manual.en.md#4-apis-and-templates-api-and-stubs) · [§5](docs/user-manual.en.md#5-match-conditions-match-conditions) |
-| **Upstream Proxy & Recording** | Forward misses via upstream `base_url`; automatic miss recording & one-click stub promotion (protected by `ServerStrictPolicy`) | [§4.5](docs/user-manual.en.md#45-fallback-upstream-proxy-and-recording-fallback-upstream) |
+| **Upstream Proxy & Recording** | Forward misses via upstream `base_url`; automatic miss recording & one-click stub promotion (protected by `ServerStrictPolicy`) | [§4.5](docs/user-manual.en.md#45-upstream-fallback-and-recording-fallback-upstream) |
 | **Rust Template Engine & Faker** | Sandboxed `minijinja` + `$if / $repeat / $set / $switch / $raw` directives + 30+ helpers + checksum-valid CN & 12-locale Faker | [§7](docs/user-manual.en.md#7-template-syntax-template-syntax) · [§8](docs/user-manual.en.md#8-built-in-function-library-functions) |
-| **Cross-API Chaining & Steps** | Structured three-phase steps and context extraction; MySQL / PostgreSQL / SQLite / Redis & HTTP steps (`ServerStrictPolicy` + lexical write gates) | [§7.9b](docs/user-manual.en.md#79b-upstream-response-references-upstream-response) |
-| **Data Bank & Variables** | External datasource controlled operations plus global and interface variables (`${vars.interface.*}` / `${vars.global.*}`) | [§7.9](docs/user-manual.en.md#79-variables-and-data-bank-data-bank) |
-| **Multi-Format Contracts & CLI** | Native JSON, Postman, OpenAPI 3/Swagger, cURL, HAR, `.proto`; `simmock-cli` (`validate` / `run` / `sync`) | [§17](docs/user-manual.en.md#17-import-and-export-port) · [§22](docs/user-manual.en.md#22-command-line-openapi--ci-cli-openapi) |
-| **Latency & Asset Library** | Fixed, ranged random, and weak-network latency simulation; content-addressed inline image and binary asset responses | [§7.12](docs/user-manual.en.md#712-latency-simulation-delay) · [§7.13](docs/user-manual.en.md#713-asset-library-and-asset-responses-assets) |
-| **Global AI Assistant (Multi-Step Orchestration)** | Multi-provider chat, replay-protected Confirm Tokens, and DAG Workflows with 4-digest approvals, scope locks & LIFO undo | [§23](docs/user-manual.en.md#23-ai-assistant-ai-assistant) |
-| **Collaboration, Sync & Audit** | `super_admin` + 4-tier RBAC, `smp_` tokens, 42-table PG16 schema, dual-track sync (`/sync/pull` · `/sync/push` · 32 MiB blobs), and audit logs | [§4.7](docs/user-manual.en.md#47-collaboration-comments-version-diff-and-optimistic-locking-collaboration) · [§16](docs/user-manual.en.md#16-members-and-permissions-members) · [§18](docs/user-manual.en.md#18-audit-log-and-change-history-audit) |
-| **Try It & Observability** | Partitioned call logs (`PARTITION BY RANGE`), `pg_trgm` search, and traffic stats | [§9](docs/user-manual.en.md#9-try-it-drawer-try-runner) · [§10](docs/user-manual.en.md#10-call-logs-log-rules) |
-| **Security & Render Guardrails** | RFC 9106 Argon2id, HKDF+AES-256-GCM AAD, HS256 JWT revocation, `smp_` tokens, audit scrubbing, SSRF & render budgets | [§13](docs/user-manual.en.md#13-ssrf-and-security-safety) |
+| **Cross-API Chaining & Steps** | Structured three-phase steps and context extraction; MySQL / PostgreSQL / SQLite / Redis & HTTP steps (`ServerStrictPolicy` + lexical write gates) | [§7.9b](docs/user-manual.en.md#79b-referencing-upstream-responses-upstream-response) |
+| **Data Bank & Variables** | External datasource controlled operations plus global and interface variables (`${vars.interface.*}` / `${vars.global.*}`) | [§7.9](docs/user-manual.en.md#79-variables-and-the-data-bank-data-bank) |
+| **Multi-Format Contracts & CLI** | Native JSON, Postman, OpenAPI 3/Swagger, cURL, HAR, `.proto`; `simmock-cli` (`validate` / `run` / `sync`) | [§9](docs/user-manual.en.md#9-multi-protocol-support-multi-protocol) · [§19](docs/user-manual.en.md#19-import-and-export-port) · [§24](docs/user-manual.en.md#24-command-line-openapi--ci-cli-openapi) |
+| **Latency & Asset Library** | Fixed, ranged random, and weak-network latency simulation; content-addressed inline image and binary asset responses | [§7.12](docs/user-manual.en.md#712-delay-simulation-delay) · [§7.13](docs/user-manual.en.md#713-asset-library-and-asset-responses-assets) |
+| **Global AI Assistant (Multi-Step Orchestration)** | Multi-provider chat, replay-protected Confirm Tokens, and DAG Workflows with 4-digest approvals, scope locks & LIFO undo | [§16](docs/user-manual.en.md#16-ai-assistant-ai-assistant) |
+| **Collaboration, Sync & Audit** | `super_admin` + 4-tier RBAC, `smp_` tokens, 42-table PG16 schema, dual-track sync (`/sync/pull` · `/sync/push` · 32 MiB blobs), and audit logs | [§4.7](docs/user-manual.en.md#47-collaboration-comments-version-diff-optimistic-locking-collaboration) · [§18](docs/user-manual.en.md#18-members-and-permissions-members) · [§20](docs/user-manual.en.md#20-audit-log-and-change-history-audit) |
+| **Try It & Observability** | Partitioned call logs (`PARTITION BY RANGE`), `pg_trgm` search, and traffic stats | [§11](docs/user-manual.en.md#11-try-it-drawer-try-runner) · [§12](docs/user-manual.en.md#12-call-logs-log-rules) |
+| **Security & Render Guardrails** | RFC 9106 Argon2id, HKDF+AES-256-GCM AAD, HS256 JWT revocation, `smp_` tokens, audit scrubbing, SSRF & render budgets | [§15](docs/user-manual.en.md#15-ssrf-and-security-safety) |
 | **Container & Compose Delivery** | Multi-stage Rust + Vue 3 SPA image (`SIMMOCK_STATIC_DIR`), `/api/health/ready`, and `docker compose up -d` | [DEPLOY.en.md](DEPLOY.en.md) |
 
 ---
@@ -293,7 +293,7 @@ Recorded from the running system (English UI, data from the showcase project):
 ## Documentation
 
 - Simplified Chinese README: [README.md](README.md)
-- User Manual (23 Chapters): [docs/user-manual.en.md](docs/user-manual.en.md) · [简体中文](docs/user-manual.md)
+- User Manual (24 Chapters): [docs/user-manual.en.md](docs/user-manual.en.md) · [简体中文](docs/user-manual.md)
 - Deployment Guide: [DEPLOY.en.md](DEPLOY.en.md) · [简体中文](DEPLOY.md)
 - Database Architecture: [docs/database.en.md](docs/database.en.md) · [简体中文](docs/database.md)
 
