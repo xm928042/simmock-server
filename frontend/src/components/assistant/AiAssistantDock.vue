@@ -215,7 +215,14 @@
 
       <div v-if="!noModelAvailable" class="ai-model-row">
         <span>{{ t('aiAssistant.modelLabel') }}</span>
-        <el-dropdown ref="modelDropdownRef" trigger="click" popper-class="ai-dock-popper ai-model-popper" :popper-options="{ strategy: 'fixed' }" @command="onModelSelect">
+        <el-dropdown
+          ref="modelDropdownRef"
+          trigger="click"
+          placement="top-end"
+          popper-class="ai-dock-popper ai-model-popper"
+          :popper-options="{ strategy: 'fixed', modifiers: [{ name: 'preventOverflow', options: { padding: 12 } }] }"
+          @command="onModelSelect"
+        >
           <button class="model-trigger" type="button" :title="selectedModelTitle">
             <span>{{ selectedModelLabel }}</span>
             <el-icon><ArrowDown /></el-icon>
@@ -288,7 +295,19 @@
             @click="removeItem(ctx.client_id)"
           ><el-icon><Close /></el-icon></button>
         </span>
-        <el-dropdown trigger="click" popper-class="ai-context-menu ai-dock-popper" :popper-options="{ strategy: 'fixed' }" @command="onContextCommand">
+        <el-dropdown
+          trigger="click"
+          placement="top-start"
+          popper-class="ai-context-popper ai-context-menu ai-dock-popper"
+          :popper-options="{
+            strategy: 'fixed',
+            modifiers: [
+              { name: 'preventOverflow', options: { padding: 12 } },
+              { name: 'flip', options: { fallbackPlacements: ['top-start', 'top-end', 'bottom-start'] } },
+            ],
+          }"
+          @command="onContextCommand"
+        >
           <button class="ai-context-add" type="button" :aria-label="t('aiAssistant.contextAdd')">
             <el-icon><Plus /></el-icon>
             <span>{{ t('aiAssistant.contextAdd') }}</span>
@@ -2306,8 +2325,19 @@ watch(
 .ai-context-add { display:inline-flex; align-items:center; gap:3px; padding:3px 8px; border:1px dashed var(--mp-color-border); border-radius:999px; background:transparent; color:var(--mp-color-text-secondary); font-size:11px; cursor:pointer; }
 .ai-context-add:hover { border-color:var(--mp-color-border-strong); color:var(--mp-color-text-primary); }
 /* 下拉菜单 teleported 到 body，scoped 属性匹配不到，走 popper-class + :global。 */
+:global(.ai-dock-popper.ai-context-popper),
+:global(.ai-dock-popper.ai-model-popper) {
+  overflow: visible;
+}
+:global(.ai-context-popper .el-dropdown-menu) {
+  max-height: min(320px, calc(100vh - 180px));
+  max-height: min(320px, calc(100dvh - 180px));
+  max-width: min(360px, calc(100vw - 32px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 :global(.ai-context-menu .ai-context-group) { color:var(--mp-color-text-secondary); font-size:10px; }
-:global(.ai-context-menu .ai-context-option) { margin-right:18px; }
+:global(.ai-context-menu .ai-context-option) { margin-right:18px; min-width:0; overflow-wrap:anywhere; }
 :global(.ai-context-menu .ai-context-check) { color:var(--mp-color-text-primary); }
 /* 下拉 popper teleport 到 body，默认 z-index 2000+；.ai-dock 是 3000，
    不抬高层级时菜单会开在面板背后（看起来像「点击无响应」）。

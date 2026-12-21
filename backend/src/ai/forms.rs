@@ -683,6 +683,17 @@ pub async fn build_step_form(
     step: &WorkflowStepRow,
     plan_step_meta: Option<&CompiledStepMeta>,
 ) -> Value {
+    build_step_form_with_locale(pool, project_id, step, plan_step_meta, None).await
+}
+
+/// Builds the step form projection with an optional UI/session locale hint for defaults.
+pub async fn build_step_form_with_locale(
+    pool: &PgPool,
+    project_id: Option<Uuid>,
+    step: &WorkflowStepRow,
+    plan_step_meta: Option<&CompiledStepMeta>,
+    ui_locale: Option<&str>,
+) -> Value {
     let _ = plan_step_meta;
     let input = &step.input_json;
     let pid = effective_project_id(project_id, input);
@@ -740,9 +751,13 @@ pub async fn build_step_form(
             let faker_locale = input
                 .get("faker_locale")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| current.as_ref().map(|p| p.faker_locale.clone()))
-                .unwrap_or_else(|| "zh_CN".to_string());
+                .unwrap_or_else(|| {
+                    crate::ai::workflow::default_faker_locale_for_ui(ui_locale).to_string()
+                });
             let base_path = input
                 .get("base_path")
                 .and_then(Value::as_str)

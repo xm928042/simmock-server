@@ -2269,6 +2269,14 @@ struct AssetUrlCanonicalPayload<'a> {
     metadata_json: &'a Value,
 }
 
+/// Maps a UI/session locale tag to the default project `faker_locale`.
+pub fn default_faker_locale_for_ui(ui_locale: Option<&str>) -> &'static str {
+    match ui_locale.map(str::trim) {
+        Some(loc) if loc.to_ascii_lowercase().starts_with("en") => "en",
+        _ => "zh_CN",
+    }
+}
+
 /// Executes a concrete workflow step mutation and returns `(target_type, target_id, output_json, snapshot_before, snapshot_after)`.
 pub async fn execute_workflow_tool_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -2276,6 +2284,18 @@ pub async fn execute_workflow_tool_tx(
     project_id: Option<Uuid>,
     tool_name: &str,
     input: &Value,
+) -> Result<(String, Option<Uuid>, Value, Value, Value), ServerError> {
+    execute_workflow_tool_tx_with_locale(tx, principal, project_id, tool_name, input, None).await
+}
+
+/// Executes a concrete workflow step mutation with an optional UI/session locale hint for defaults.
+pub async fn execute_workflow_tool_tx_with_locale(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &AuthPrincipal,
+    project_id: Option<Uuid>,
+    tool_name: &str,
+    input: &Value,
+    ui_locale: Option<&str>,
 ) -> Result<(String, Option<Uuid>, Value, Value, Value), ServerError> {
     match tool_name {
         "create_project" => {
@@ -2307,7 +2327,7 @@ pub async fn execute_workflow_tool_tx(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("zh_CN")
+                .unwrap_or_else(|| default_faker_locale_for_ui(ui_locale))
                 .to_string();
             validate_max_chars(&faker_locale, 16, "Faker 语言区域", "faker_locale")?;
             let base_path = input
@@ -5779,4 +5799,20 @@ pub fn verify_approval_digest_match(expected: &str, recomputed: &str) -> Result<
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_faker_locale_for_ui;
+
+    #[test]
+    fn default_faker_locale_follows_ui_locale() {
+        assert_eq!(default_faker_locale_for_ui(Some("en")), "en");
+        assert_eq!(default_faker_locale_for_ui(Some("en-US")), "en");
+        assert_eq!(default_faker_locale_for_ui(Some(" EN_GB ")), "en");
+        assert_eq!(default_faker_locale_for_ui(Some("zh-CN")), "zh_CN");
+        assert_eq!(default_faker_locale_for_ui(Some("zh")), "zh_CN");
+        assert_eq!(default_faker_locale_for_ui(Some("")), "zh_CN");
+        assert_eq!(default_faker_locale_for_ui(None), "zh_CN");
+    }
 }

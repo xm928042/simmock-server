@@ -471,13 +471,13 @@ mod tests {
             .iter()
             .find(|s| s.anchor == "ai-assistant-scope")
             .expect("zh scope section");
-        assert_eq!(zh_scope.title, "23.2 授权边界");
+        assert_eq!(zh_scope.title, "16.2 授权边界");
         let en_scope = corpus
             .en
             .iter()
             .find(|s| s.anchor == "ai-assistant-scope")
             .expect("en scope section");
-        assert_eq!(en_scope.title, "23.2 Authorization boundary");
+        assert_eq!(en_scope.title, "16.2 Authorization boundary");
     }
 
     #[test]

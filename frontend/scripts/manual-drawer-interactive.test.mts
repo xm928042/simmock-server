@@ -11,8 +11,14 @@ import { readFileSync } from 'node:fs'
 
 import { buildManualNavGroups, buildManualNavTree, type ManualNavEntry } from '../src/utils/manualNav.ts'
 import {
+  EMBEDDED_FAKER_LOCALE_FALLBACKS,
+  buildLiveRequestCurl,
+  buildPreviewHeaderRows,
   classifyFenceLang,
+  describeLiveRequest,
+  detectLiveFakerLocaleMode,
   extractLiveTemplateCtxSequence,
+  formatPreviewHeadersText,
   formatPreviewOutput,
   parseLiveCtxToRequest,
 } from '../src/utils/manualInteractive.ts'
@@ -87,6 +93,50 @@ console.log('== 1) buildManualNavGroups：4 分组与真实 24 章对账')
   ])
   eq(withUnknown.map((g) => g.key), ['getting_started', 'team_and_ops'], '未知章不会建空组并稳妥归入 team_and_ops')
   eq(withUnknown[1].chapters[0].id, 'brand-new-future-chapter', '未知章保留原条目内容')
+
+  // 永久防回退：中英文手册正文序 == 目录分组序，章号 1..24 连续递增，h3 前缀与父章一致
+  for (const [label, rel] of [
+    ['中文手册', '../../docs/user-manual.md'],
+    ['英文手册', '../../docs/user-manual.en.md'],
+  ] as const) {
+    const md = readFileSync(new URL(rel, import.meta.url), 'utf8')
+    const mdEntries: ManualNavEntry[] = []
+    for (const m of md.matchAll(/^(#{2,3}) (.+)$/gm)) {
+      const level = m[1].length
+      const raw = m[2].trim()
+      mdEntries.push({ id: slugify(raw), text: stripSlugMarker(raw), level })
+    }
+    const mdTree = buildManualNavTree(mdEntries)
+    const mdGroups = buildManualNavGroups(mdTree)
+    eq(
+      mdGroups.flatMap((g) => g.chapters.map((c) => c.id)),
+      mdTree.map((c) => c.id),
+      `${label}目录分组展平顺序与文档原始章顺序完全一致（零跨组跳号）`,
+    )
+    eq(
+      mdTree.map((c) => Number(c.text.match(/^(\d+)\./)?.[1])),
+      Array.from({ length: 24 }, (_, i) => i + 1),
+      `${label} 24 个 h2 章号严格按 1..24 连续递增`,
+    )
+    for (const ch of mdTree) {
+      const chNum = Number(ch.text.match(/^(\d+)\./)?.[1])
+      for (const child of ch.children) {
+        const subPrefix = child.text.match(/^(\d+)\.\d+[a-z]?/)?.[1]
+        if (subPrefix !== undefined) {
+          eq(Number(subPrefix), chNum, `${label}小节「${child.text}」前缀章号与父章 ${chNum} 一致`)
+        }
+      }
+    }
+    const ch7 = mdTree.find((c) => c.id === 'template-syntax')
+    eq(
+      ch7?.children.map((s) => s.text.match(/^(\d+\.\d+[a-z]?)/)?.[1]),
+      [
+        '7.1', '7.1b', '7.2', '7.2b', '7.3', '7.4', '7.4b', '7.5',
+        '7.6', '7.7', '7.8', '7.9', '7.9b', '7.10', '7.11', '7.12', '7.13',
+      ],
+      `${label}第 7 章小节顺序严格递增（含 7.1b / 7.2b 归位）`,
+    )
+  }
 }
 
 console.log('\n== 2) classifyFenceLang / extractLiveTemplateCtxSequence')
@@ -154,10 +204,11 @@ console.log('\n== 3) parseLiveCtxToRequest / formatPreviewOutput')
   eq(parseLiveCtxToRequest('[1,2]'), { request: undefined, error: 'invalid_ctx_json' }, '非对象 JSON 返回错误码')
 
   const parsed = parseLiveCtxToRequest(
-    '{"method":"POST","query":{"who":"alice"},"body":{"x":1},"project_id":"leak-id","api_id":"leak-api"}',
+    '{"method":"POST","protocol":"graphql","query":{"who":"alice"},"body":{"x":1},"project_id":"leak-id","api_id":"leak-api"}',
   )
   eq(parsed.error, null, '合法 live-ctx 解析无错误')
   eq(parsed.request?.method, 'POST', '保留白名单 method 字段')
+  eq(parsed.request?.protocol, 'graphql', '保留白名单 protocol 字段')
   eq(parsed.request?.query, { who: 'alice' }, '保留白名单 query 字段')
   eq(parsed.request?.body, '{"x":1}', '对象 body 序列化为 JSON 字符串')
   eq((parsed.request as Record<string, unknown>)?.project_id, undefined, '剥离敏感 project_id 字段')
@@ -165,6 +216,64 @@ console.log('\n== 3) parseLiveCtxToRequest / formatPreviewOutput')
 
   eq(formatPreviewOutput('{"a":1,"b":[2]}', 'json'), '{\n  "a": 1,\n  "b": [\n    2\n  ]\n}', 'JSON 输出格式化缩进')
   eq(formatPreviewOutput('plain text', 'text'), 'plain text', '纯文本输出保持原样')
+
+  eq(EMBEDDED_FAKER_LOCALE_FALLBACKS.length, 12, '内置兜底语种表包含 12 个核心语种')
+
+  const defaultDesc = describeLiveRequest(undefined)
+  eq(defaultDesc.method, 'GET', '空上下文默认推导为 GET')
+  eq(defaultDesc.path, '/mock/<project>/<api>', '空上下文默认占位路径')
+  eq(defaultDesc.hasCustomInput, false, '空上下文标记无自定义入参')
+
+  const gqlDesc = describeLiveRequest({ protocol: 'graphql', body: '{"query":"{ me { id } }"}' })
+  eq(gqlDesc.method, 'POST', 'GraphQL 上下文默认推导为 POST')
+  eq(gqlDesc.path, '/mock/<project>/graphql', 'GraphQL 上下文默认路径')
+  eq(gqlDesc.bodyIsJson, true, 'GraphQL JSON 请求体识别正确')
+
+  const getCurl = buildLiveRequestCurl({ query: { who: "a'b" } }, 'https://demo.local/')
+  yes(getCurl.includes("curl -X GET 'https://demo.local/mock/<project>/<api>?who=a%27b'"), 'GET cURL 正确编码 query 与 origin')
+
+  const postCurl = buildLiveRequestCurl(
+    { method: 'POST', path: '/mock/shop/orders', body: '{"note":"it\'s ok"}' },
+    'https://demo.local',
+  )
+  yes(postCurl.includes("-H 'Content-Type: application/json'"), 'POST JSON body 自动补齐 Content-Type')
+  yes(postCurl.includes(`-d '{"note":"it'\\''s ok"}'`), 'POST cURL 对单引号做 POSIX 安全转义')
+
+  const hdrSummary = buildPreviewHeaderRows({
+    mode: 'json',
+    fakerLocale: 'en',
+    fakerLocaleLabel: 'English (Neutral)',
+    responseHeaders: { 'X-Demo': '1' },
+  })
+  eq(hdrSummary.headers[0], { name: 'Content-Type', value: 'application/json; charset=utf-8' }, '响应头摘要补齐默认 Content-Type')
+  eq(hdrSummary.headers[1], { name: 'X-Demo', value: '1' }, '响应头摘要保留额外响应头')
+  eq(hdrSummary.metaRows[0], { key: 'locale', value: 'English (Neutral) (en)' }, '响应头元信息回显生效语种')
+  yes(formatPreviewHeadersText({ mode: 'text', fakerLocale: 'ja_JP' }).includes('Content-Type: text/plain; charset=utf-8'),
+    '响应头纯文本格式化可用于复制')
+
+  eq(detectLiveFakerLocaleMode('{ "hello": "${default(request.query.who, \'world\')}" }'), 'none',
+    '不含 faker.* 的模板判定为 none（不渲染语种选择器）')
+  eq(detectLiveFakerLocaleMode('{ "email": "${faker_en.email()}" }'), 'none',
+    '仅含固定语种前缀 faker_en.* 的模板判定为 none')
+  eq(detectLiveFakerLocaleMode('{ "city": "${faker.city()}", "phone": "${faker.phone()}" }'), 'multi',
+    '含通用 faker.* 的模板判定为 multi（渲染 12 语种选择器）')
+  eq(detectLiveFakerLocaleMode('{ "id": "${faker.id_card_cn()}", "name": "${faker.name()}" }'), 'zh_CN_only',
+    '含 cn_only 方法的模板判定为 zh_CN_only（锁定 zh_CN 只读胶囊）')
+
+  for (const [label, rel] of [
+    ['中文手册', '../../docs/user-manual.md'],
+    ['英文手册', '../../docs/user-manual.en.md'],
+  ] as const) {
+    const md = readFileSync(new URL(rel, import.meta.url), 'utf8')
+    const modes: string[] = []
+    const fenceRe = /```json\s+live-template\r?\n([\s\S]*?)```/g
+    for (const m of md.matchAll(fenceRe)) {
+      modes.push(detectLiveFakerLocaleMode(m[1]))
+    }
+    eq(modes.filter((x) => x === 'none').length, 6, `${label}恰好 6 个示例无需语种选择器`)
+    eq(modes.filter((x) => x === 'multi').length, 3, `${label}恰好 3 个示例提供 12 语种选择器`)
+    eq(modes.filter((x) => x === 'zh_CN_only').length, 0, `${label}已无锁定 zh_CN 的示例`)
+  }
 }
 
 console.log('\n== 4) 组件接线与安全边界检查')
@@ -181,6 +290,23 @@ console.log('\n== 4) 组件接线与安全边界检查')
 
   yes(drawerCode.includes('buildManualNavGroups(tocTree.value)'), 'ManualDrawer 使用 4 分组目录')
   yes(drawerCode.includes('previewTemplate('), 'ManualDrawer 调用 previewTemplate 只读预览')
+  yes(drawerCode.includes('faker_locale: activeLocale'), 'ManualDrawer 试跑显式传 faker_locale')
+  yes(drawerCode.includes('defaultFakerLocale()'), 'ManualDrawer 默认语种复用 defaultFakerLocale()')
+  yes(drawerCode.includes('detectLiveFakerLocaleMode(text)'), 'ManualDrawer 按模板是否含 faker.* 决定是否展示语种控件')
+  yes(drawerCode.includes("fakerLocaleMode === 'zh_CN_only'") && drawerCode.includes("fakerLocaleMode === 'multi'"),
+    'ManualDrawer 区分 multi 下拉 / zh_CN_only 只读胶囊 / none 隐藏控件')
+  yes(drawerCode.includes('@change="onMarkdownChange"'), 'ManualDrawer 绑定 @change="onMarkdownChange"')
+  yes(
+    drawerCode.includes('toggle-live-ctx')
+    && drawerCode.includes('change-live-locale')
+    && drawerCode.includes('copy-live-curl')
+    && drawerCode.includes('switch-live-tab'),
+    'ManualDrawer 接齐展开请求示例 / 切换语种 / 复制 cURL / 切换响应体与响应头动作',
+  )
+  yes(
+    !/previewTemplate\s*\(\s*\{[\s\S]*?(project_id|api_id)/.test(drawerCode),
+    'ManualDrawer previewTemplate 调用绝不传 project_id 或 api_id',
+  )
   yes(drawerCode.includes('new AbortController()'), 'ManualDrawer 绑定 AbortController 取消在途请求')
   yes(drawerCode.includes('cancelAllLivePreviews()'), 'ManualDrawer 抽屉关闭/切换语言/卸载时取消在途预览')
   yes(drawerCode.includes('codeEl.textContent = outputText'), '实时预览输出走 textContent 纯文本写入（零 innerHTML）')

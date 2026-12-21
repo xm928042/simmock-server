@@ -61,6 +61,7 @@ export default {
     nameRequired: '请输入项目名称',
     networkError: '网络或后端服务异常',
     success: '创建成功',
+    fakerHint: '默认跟随当前界面语言，可按项目需要切换，创建后也可在项目设置中修改',
   },
   settings: {
     title: '项目设置',

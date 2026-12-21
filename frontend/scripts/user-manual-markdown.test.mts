@@ -193,10 +193,10 @@ console.log('\n== 6) 手册表格：横向滚动容器')
  * 两条 `faker.pricetag()` 是无关的模板示例，必须保留（删词不能全局做）。
  * ------------------------------------------------------------------------ */
 console.log('\n== 7) 操作权限说明与个人 AI 价格字段下线')
-eq(src.includes('### 23.11 操作权限（ai-assistant-permissions）'), true,
-  '7.1 中文手册有 §23.11 操作权限小节')
-eq(enSrc.includes('### 23.11 Operation permissions (ai-assistant-permissions)'), true,
-  '7.2 英文手册有 §23.11 操作权限小节')
+eq(src.includes('### 16.11 操作权限（ai-assistant-permissions）'), true,
+  '7.1 中文手册有 §16.11 操作权限小节')
+eq(enSrc.includes('### 16.11 Operation permissions (ai-assistant-permissions)'), true,
+  '7.2 英文手册有 §16.11 操作权限小节')
 eq(src.includes('**默认全部关闭**'), true, '7.3 中文手册写明四项权限默认全部关闭')
 eq(enSrc.includes('**all are off by default**'), true, '7.4 英文手册写明四项权限默认全部关闭')
 eq(src.includes('原有「先规划、再批准」的授权与二次确认流程不变'), true,
@@ -259,11 +259,11 @@ eq(/input\s+price\s*\/\s*output\s+price/i.test(enSrc), false,
  * 不许出现「查看」按钮的承诺；守卫钉住的是已实现口径的锚点，锚点带 bullet
  * 前缀防同义句在别的章节误命中（7.13 的教训）。
  * ------------------------------------------------------------------------ */
-console.log('\n== 8) 数据银行写操作与页面回显（中英 §23.12）')
-eq(src.includes('### 23.12 数据银行写操作与页面回显（ai-assistant-write-echo）'), true,
-  '8.1 中文手册有 §23.12 小节（slug 靠括号内 ASCII 片段）')
-eq(enSrc.includes('### 23.12 Data bank writes and page echo (ai-assistant-write-echo)'), true,
-  '8.2 英文手册有 §23.12 小节（与中文同一 slug）')
+console.log('\n== 8) 数据银行写操作与页面回显（中英 §16.12）')
+eq(src.includes('### 16.12 数据银行写操作与页面回显（ai-assistant-write-echo）'), true,
+  '8.1 中文手册有 §16.12 小节（slug 靠括号内 ASCII 片段）')
+eq(enSrc.includes('### 16.12 Data bank writes and page echo (ai-assistant-write-echo)'), true,
+  '8.2 英文手册有 §16.12 小节（与中文同一 slug）')
 eq(src.includes('回执显示「已填入当前弹窗，尚未保存」'), true,
   '8.3 中文手册写明 prefill 只是代填尚未保存')
 eq(enSrc.includes('the receipt says "Filled the open form; not saved yet"'), true,
@@ -285,14 +285,20 @@ eq(src.includes('项目只读或存在未保存表单时不自动打开'), true,
 eq(enSrc.includes('nothing opens automatically when the project is read-only or an unsaved form exists'), true,
   '8.12 英文手册写明只读/未保存表单不自动打开')
 eq(src.includes('- **弹窗打开时是代填，不是保存**：'), true,
-  '8.13 中文 §23.12 的代填 bullet 存在（防同义句只命中别处）')
+  '8.13 中文 §16.12 的代填 bullet 存在（防同义句只命中别处）')
 eq(enSrc.includes('- **With the dialog open it is a prefill, not a save**'), true,
-  '8.14 英文 §23.12 的 prefill bullet 存在')
+  '8.14 英文 §16.12 的 prefill bullet 存在')
 // 诚实边界（P3-5）：手册不得声称已有「查看」按钮/批量汇总。
-eq(/「查看」|查看按钮/.test(src.slice(src.indexOf('### 23.12'))), false,
-  '8.15 中文 §23.12 不承诺未实现的「查看」按钮')
-eq(/"View" button|view button/i.test(enSrc.slice(enSrc.indexOf('### 23.12'))), false,
-  '8.16 英文 §23.12 不承诺未实现的 View 按钮')
+const zhCh1612Start = src.indexOf('### 16.12')
+const zhCh1612End = src.indexOf('\n## ', zhCh1612Start)
+const zhCh1612 = src.slice(zhCh1612Start, zhCh1612End < 0 ? undefined : zhCh1612End)
+const enCh1612Start = enSrc.indexOf('### 16.12')
+const enCh1612End = enSrc.indexOf('\n## ', enCh1612Start)
+const enCh1612 = enSrc.slice(enCh1612Start, enCh1612End < 0 ? undefined : enCh1612End)
+eq(/「查看」|查看按钮/.test(zhCh1612), false,
+  '8.15 中文 §16.12 不承诺未实现的「查看」按钮')
+eq(/"View" button|view button/i.test(enCh1612), false,
+  '8.16 英文 §16.12 不承诺未实现的 View 按钮')
 
 console.log('\n== 9) 资源格式工具栏口径（隐藏而非禁用）')
 eq(src.includes('与之同时被隐藏的还有「格式化」'), true,

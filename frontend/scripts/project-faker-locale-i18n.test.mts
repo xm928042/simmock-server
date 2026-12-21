@@ -323,6 +323,61 @@ yes(ifaceProp('label_en')?.optional === true, '4.11 FakerLocale 声明了可选 
 yes(ifaceProp('deprecated_en')?.optional === true, '4.12 FakerLocale 声明了可选 deprecated_en')
 
 /* ===========================================================================
+ * 4b) 新建项目弹窗接线：ProjectListView.vue 必须复用同一套 fakerLocale 入口
+ * ========================================================================= */
+{
+  const createSfcPath = 'views/ProjectListView.vue'
+  const { descriptor: createDesc, errors: createErrors } = parseSfc(readSrc(createSfcPath), { filename: createSfcPath })
+  yes(createErrors.length === 0, '4b.1 ProjectListView.vue 可被 SFC 解析器读取')
+
+  const createExprs: string[] = []
+  const collectCreateExprs = (node: any): void => {
+    if (!node) return
+    if (node.type === 5 && node.content?.content) createExprs.push(node.content.content)
+    if (node.type === 7 && node.exp?.content) createExprs.push(node.exp.content)
+    for (const p of node.props ?? []) {
+      if (p.type === 7 && p.exp?.content) createExprs.push(p.exp.content)
+    }
+    for (const c of node.children ?? []) collectCreateExprs(c)
+  }
+  collectCreateExprs(createDesc.template?.ast)
+
+  const createDirectiveArgs = (tag: string, dirName: string, argName?: string): string[] => {
+    const hits: string[] = []
+    const visit = (node: any): void => {
+      if (!node) return
+      if (node.type === 1 && node.tag === tag) {
+        for (const p of node.props ?? []) {
+          if (p.type === 7 && p.name === dirName && p.exp?.content
+              && (argName === undefined || p.arg?.content === argName)) {
+            hits.push(p.exp.content)
+          }
+        }
+      }
+      for (const c of node.children ?? []) visit(c)
+    }
+    visit(createDesc.template?.ast)
+    return hits
+  }
+
+  yes(createDirectiveArgs('el-option', 'bind', 'label').includes('fakerLocaleLabel(it)'),
+    '4b.2 ProjectListView el-option 的 label 走 fakerLocaleLabel(it)')
+  yes(createDirectiveArgs('el-option', 'for').map(normExpr).includes('it in filteredLocales'),
+    '4b.3 ProjectListView el-option 遍历 filteredLocales')
+  eq(createDirectiveArgs('el-select', 'bind', 'filter-method').map(normExpr), ['onLocaleFilter'],
+    '4b.4 ProjectListView el-select 绑定 filter-method=onLocaleFilter')
+  yes(createExprs.some((e) => e === 'selectedLocaleLabel(value)'),
+    '4b.5 ProjectListView 折叠态使用 selectedLocaleLabel(value)')
+  eq(createExprs.filter((e) => /\bit\.label\b/.test(e)).length, 0,
+    '4b.6 ProjectListView 模板无直读 it.label')
+
+  const createScript = createDesc.scriptSetup?.content ?? ''
+  yes(createScript.includes('defaultFakerLocale()'), '4b.7 ProjectListView 默认语种复用 defaultFakerLocale()')
+  yes(/onMounted\s*\([\s\S]*loadFakerLocales\s*\(/.test(createScript),
+    '4b.8 ProjectListView 挂载时预加载 locale 清单')
+}
+
+/* ===========================================================================
  * 5) 自证：判据不是恒真
  * ========================================================================= */
 setLocale('en')

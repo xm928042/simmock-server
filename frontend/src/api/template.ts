@@ -26,12 +26,17 @@ export interface RequestCtx {
   body_raw_type?: 'json' | 'text' | 'xml'
   /** urlencoded / form_data 的键值行（有序、可停用）。 */
   body_rows?: { key: string; value: string; enabled?: boolean; type?: string }[]
+  /** 可选协议提示（如 `graphql`）。 */
+  protocol?: string
 }
 
 export interface PreviewResult {
   ok: boolean
   mode: 'json' | 'text' | string
   output?: string | null
+  faker_locale?: string | null
+  content_type?: string | null
+  response_headers?: Record<string, string> | null
   error?: { code: string; message: string; message_en?: string | null; path?: string | null } | null
 }
 
@@ -145,6 +150,12 @@ export function previewTemplate(
      * 前端自算对不齐模板渲染/空串回落/禁用行等边界。
      */
     response_headers?: Record<string, unknown> | null
+    /**
+     * 可选显式 Faker 语种（如 `zh_CN` / `en` / `ja_JP`）。
+     * 手册预览等不传 `project_id` 的只读试跑场景可通过它控制假数据语种，
+     * 不读取任何项目持久变量。
+     */
+    faker_locale?: string | null
   },
   config?: AxiosRequestConfig,
 ) {

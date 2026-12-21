@@ -16,7 +16,7 @@ use crate::ai::stream::{spawn_sse_stream, SseFrameSender};
 use crate::ai::try_send;
 use crate::ai::workflow::{
     check_step_permissions_resolved, compute_allowed_actions, compute_step_four_digests,
-    contains_unresolved_ref, effective_project_id, execute_workflow_tool_tx, is_delete_tool,
+    contains_unresolved_ref, effective_project_id, execute_workflow_tool_tx_with_locale, is_delete_tool,
     random_token_hex, resolve_step_project_id, resolve_step_refs, undo_workflow_effect_tx,
     validate_step_dag, verify_approval_digest_match, workflow_scope_key, ClarificationItem,
     EffectScopeRow, FourDigests, PlannedStepInput, WorkflowEffectRow, WorkflowStepRow,
@@ -920,7 +920,14 @@ async fn assemble_task_payload(
         let mut resolved_step = step.clone();
         resolved_step.input_json = resolved_input.clone();
         let form = if step_authorized {
-            forms::build_step_form(pool, step_pid, &resolved_step, Some(&meta)).await
+            forms::build_step_form_with_locale(
+                pool,
+                step_pid,
+                &resolved_step,
+                Some(&meta),
+                task_locale(task).as_deref(),
+            )
+            .await
         } else {
             Value::Null
         };
@@ -3270,7 +3277,15 @@ pub async fn run_workflow_step(
     }
 
     let (target_type, target_id, output_json, snap_before, snap_after) =
-        execute_workflow_tool_tx(&mut tx, &principal, proj_id, &next_step.tool_name, &resolved_input).await?;
+        execute_workflow_tool_tx_with_locale(
+            &mut tx,
+            &principal,
+            proj_id,
+            &next_step.tool_name,
+            &resolved_input,
+            task_locale(&task).as_deref(),
+        )
+        .await?;
     let created_project_id = output_json
         .get("project_id")
         .and_then(Value::as_str)

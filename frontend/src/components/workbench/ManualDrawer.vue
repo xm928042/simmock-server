@@ -111,7 +111,13 @@
         @dblclick="resetNavWidth"
       ></div>
       <div class="manual-body" ref="bodyRef" v-loading="loading" @scroll.passive="hidePreview">
-        <div v-if="content" class="markdown-body" v-html="rendered" @click="onMarkdownClick" />
+        <div
+          v-if="content"
+          class="markdown-body"
+          v-html="rendered"
+          @click="onMarkdownClick"
+          @change="onMarkdownChange"
+        />
         <el-empty v-else :description="t('workbench.manual.loadFailed')" />
       </div>
     </div>
@@ -151,15 +157,23 @@ import {
   type ManualNavChapter,
 } from '@/utils/manualNav'
 import {
+  EMBEDDED_FAKER_LOCALE_FALLBACKS,
+  buildLiveRequestCurl,
+  buildPreviewHeaderRows,
   classifyFenceLang,
+  describeLiveRequest,
+  detectLiveFakerLocaleMode,
   extractLiveTemplateCtxSequence,
+  formatPreviewHeadersText,
   formatPreviewOutput,
   parseLiveCtxToRequest,
   type AiPromptBlock,
   type LiveTemplateBlock,
 } from '@/utils/manualInteractive'
 
-import { getManual, previewTemplate } from '@/api/template'
+import { defaultFakerLocale } from '@/api/projects'
+import { getManual, listFakerLocales, previewTemplate, type FakerLocale } from '@/api/template'
+import { fakerLocaleLabel, fakerLocaleLabelOf } from '@/utils/fakerLocale'
 import { useAssistantStore } from '@/stores/assistant'
 import { useI18n } from 'vue-i18n'
 import { useDrawerSize } from '@/composables/useDrawerSize'
@@ -512,9 +526,62 @@ function resetNavWidth() {
 }
 
 /* —— 交互式代码块（live-template / ai-prompt）状态与控制器 —— */
+interface LivePreviewMeta {
+  mode: string
+  contentType: string | null
+  responseHeaders: Record<string, string> | null
+  fakerLocale: string
+  localeUnapplied: boolean
+}
+
+const fakerLocales = ref<FakerLocale[]>([...EMBEDDED_FAKER_LOCALE_FALLBACKS])
+let fakerLocalesLoaded = false
+
+async function ensureFakerLocalesLoaded() {
+  if (fakerLocalesLoaded) return
+  fakerLocalesLoaded = true
+  try {
+    const res = await listFakerLocales()
+    const list = res.data?.locales
+    if (Array.isArray(list) && list.length > 0) {
+      fakerLocales.value = list
+      syncLiveLocaleSelectLabels()
+    }
+  } catch {
+    fakerLocalesLoaded = false
+    /* 网络异常保留 12 语种内置兜底表，不阻断手册浏览与试跑 */
+  }
+}
+
+function activeLocaleForBlock(blockId: string): string {
+  const block = liveBlocks.get(blockId)
+  if (block?.fakerLocaleMode === 'zh_CN_only') return 'zh_CN'
+  return liveBlockLocales.get(blockId) || defaultFakerLocale()
+}
+
+function displayLocaleText(code: string): string {
+  const label = fakerLocaleLabelOf(fakerLocales.value, code)
+  return label ? `${label} · ${code}` : code
+}
+
+function syncLiveLocaleSelectLabels() {
+  const root = bodyRef.value
+  if (!root) return
+  root.querySelectorAll<HTMLSelectElement>('select[data-manual-action="change-live-locale"]').forEach((sel) => {
+    for (const opt of Array.from(sel.options)) {
+      opt.textContent = displayLocaleText(opt.value)
+    }
+  })
+}
+
 const liveBlocks = new Map<string, LiveTemplateBlock>()
 const promptBlocks = new Map<string, AiPromptBlock>()
 const liveOutputs = new Map<string, string>()
+const livePreviewMeta = new Map<string, LivePreviewMeta>()
+const livePreviewTab = new Map<string, 'body' | 'headers'>()
+const liveBlockLocales = new Map<string, string>()
+const liveCtxOpen = new Map<string, boolean>()
+const liveCtxTab = new Map<string, 'params' | 'curl'>()
 const liveControllers = new Map<string, AbortController>()
 const liveRunSeq = new Map<string, number>()
 let parsedLiveCtxSeq: Array<string | null> = []
@@ -528,6 +595,11 @@ function cancelAllLivePreviews() {
   liveControllers.clear()
   liveRunSeq.clear()
   liveOutputs.clear()
+  livePreviewMeta.clear()
+  livePreviewTab.clear()
+  liveBlockLocales.clear()
+  liveCtxOpen.clear()
+  liveCtxTab.clear()
 }
 
 const manualMarked = new Marked({
@@ -564,6 +636,7 @@ const manualMarked = new Marked({
         const ctxJson = parsedLiveCtxSeq[parsedLiveIdx] ?? null
         parsedLiveIdx += 1
         const { request, error } = parseLiveCtxToRequest(ctxJson)
+        const fakerLocaleMode = detectLiveFakerLocaleMode(text)
         liveBlocks.set(id, {
           id,
           code: text,
@@ -571,19 +644,45 @@ const manualMarked = new Marked({
           ctxJson,
           requestCtx: request,
           ctxError: error,
+          fakerLocaleMode,
         })
-        const ctxPill = ctxJson
-          ? `<span class="manual-card-ctx">${escapeHtmlFull(t('workbench.manual.liveCtxHint'))}</span>`
-          : ''
+        const ctxBtnLabel = ctxJson
+          ? t('workbench.manual.inspectRequest')
+          : t('workbench.manual.inspectDefaultRequest')
+        const ctxToggleBtn = [
+          `<button type="button" class="manual-card-ctx-btn" data-manual-action="toggle-live-ctx" data-block-id="${id}" aria-expanded="false">`,
+          `${escapeHtmlFull(ctxBtnLabel)} ▾`,
+          '</button>',
+        ].join('')
+        let localeControl = ''
+        if (fakerLocaleMode === 'multi') {
+          const activeLoc = defaultFakerLocale()
+          const optionsHtml = fakerLocales.value
+            .map((it) => {
+              const label = fakerLocaleLabel(it)
+              const optText = label ? `${label} · ${it.code}` : it.code
+              const selected = it.code === activeLoc ? ' selected' : ''
+              return `<option value="${escapeHtmlFull(it.code)}"${selected}>${escapeHtmlFull(optText)}</option>`
+            })
+            .join('')
+          localeControl = [
+            `<select class="manual-locale-select" data-manual-action="change-live-locale" data-block-id="${id}" aria-label="${escapeHtmlFull(t('workbench.manual.localeSelectLabel'))}">`,
+            optionsHtml,
+            '</select>',
+          ].join('')
+        } else if (fakerLocaleMode === 'zh_CN_only') {
+          localeControl = `<span class="manual-locale-pill manual-locale-pill--locked" title="${escapeHtmlFull(t('workbench.manual.localeZhCnOnlyTitle'))}">${escapeHtmlFull(t('workbench.manual.localeZhCnOnly'))}</span>`
+        }
         return [
           `<div class="manual-card manual-card--live" data-block-id="${id}">`,
           '<div class="manual-card-head">',
-          `<div class="manual-card-meta"><span class="manual-card-badge manual-card-badge--live">${escapeHtmlFull(t('workbench.manual.liveBadge'))}</span>${ctxPill}</div>`,
+          `<div class="manual-card-meta"><span class="manual-card-badge manual-card-badge--live">${escapeHtmlFull(t('workbench.manual.liveBadge'))}</span>${ctxToggleBtn}${localeControl}</div>`,
           '<div class="manual-card-actions">',
           `<button type="button" class="manual-card-btn" data-manual-action="copy-live" data-block-id="${id}">${escapeHtmlFull(t('workbench.manual.copyCode'))}</button>`,
           `<button type="button" class="manual-card-btn manual-card-btn--primary" data-manual-action="run-live" data-block-id="${id}">${escapeHtmlFull(t('workbench.manual.runPreview'))}</button>`,
           '</div>',
           '</div>',
+          `<div class="manual-ctx-panel" data-ctx-panel="${id}" hidden></div>`,
           `<pre class="manual-card-code"><code class="language-json">${escapedCode}</code></pre>`,
           `<div class="manual-live-slot" data-live-slot="${id}" hidden></div>`,
           '</div>',
@@ -619,30 +718,198 @@ function findLiveSlot(blockId: string): HTMLElement | null {
   ) ?? null
 }
 
+function findCtxPanel(blockId: string): HTMLElement | null {
+  return bodyRef.value?.querySelector<HTMLElement>(
+    `.manual-ctx-panel[data-ctx-panel="${CSS.escape(blockId)}"]`,
+  ) ?? null
+}
+
+function findCtxToggleBtn(blockId: string): HTMLButtonElement | null {
+  return bodyRef.value?.querySelector<HTMLButtonElement>(
+    `button[data-manual-action="toggle-live-ctx"][data-block-id="${CSS.escape(blockId)}"]`,
+  ) ?? null
+}
+
 function findRunButton(blockId: string): HTMLButtonElement | null {
   return bodyRef.value?.querySelector<HTMLButtonElement>(
     `button[data-manual-action="run-live"][data-block-id="${CSS.escape(blockId)}"]`,
   ) ?? null
 }
 
-function makeActionButton(label: string, action: string, blockId: string): HTMLButtonElement {
+function makeActionButton(label: string, action: string, blockId: string, extra?: Record<string, string>): HTMLButtonElement {
   const btn = document.createElement('button')
   btn.type = 'button'
   btn.className = 'manual-card-btn'
   btn.dataset.manualAction = action
   btn.dataset.blockId = blockId
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      btn.dataset[k] = v
+    }
+  }
   btn.textContent = label
   return btn
 }
 
+function makeTabButton(label: string, active: boolean, action: string, blockId: string, tab: string): HTMLButtonElement {
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = active ? 'manual-seg-btn is-active' : 'manual-seg-btn'
+  btn.dataset.manualAction = action
+  btn.dataset.blockId = blockId
+  btn.dataset.tab = tab
+  btn.setAttribute('aria-pressed', active ? 'true' : 'false')
+  btn.textContent = label
+  return btn
+}
+
+function appendKvRow(table: HTMLElement, key: string, value: string, isMonoValue = true) {
+  const row = document.createElement('div')
+  row.className = 'manual-kv-row'
+  const kEl = document.createElement('span')
+  kEl.className = 'manual-kv-key'
+  kEl.textContent = key
+  const vEl = document.createElement('span')
+  vEl.className = isMonoValue ? 'manual-kv-val is-mono' : 'manual-kv-val'
+  vEl.textContent = value
+  row.append(kEl, vEl)
+  table.append(row)
+}
+
+function syncCtxToggleButton(blockId: string) {
+  const block = liveBlocks.get(blockId)
+  const btn = findCtxToggleBtn(blockId)
+  if (!block || !btn) return
+  const opened = liveCtxOpen.get(blockId) === true
+  btn.setAttribute('aria-expanded', opened ? 'true' : 'false')
+  if (opened) {
+    btn.textContent = `${t('workbench.manual.hideRequest')} ▴`
+  } else {
+    const label = block.ctxJson
+      ? t('workbench.manual.inspectRequest')
+      : t('workbench.manual.inspectDefaultRequest')
+    btn.textContent = `${label} ▾`
+  }
+}
+
+function renderLiveCtxPanel(blockId: string) {
+  const block = liveBlocks.get(blockId)
+  const panel = findCtxPanel(blockId)
+  if (!block || !panel) return
+  syncCtxToggleButton(blockId)
+  if (liveCtxOpen.get(blockId) !== true) {
+    panel.replaceChildren()
+    panel.hidden = true
+    return
+  }
+
+  panel.replaceChildren()
+  if (block.ctxError) {
+    const errEl = document.createElement('div')
+    errEl.className = 'manual-ctx-note is-error'
+    errEl.textContent = t('workbench.manual.invalidLiveCtx')
+    panel.append(errEl)
+    panel.hidden = false
+    return
+  }
+
+  const activeTab = liveCtxTab.get(blockId) ?? 'params'
+  const bar = document.createElement('div')
+  bar.className = 'manual-live-bar'
+  const tabs = document.createElement('div')
+  tabs.className = 'manual-seg-tabs'
+  tabs.append(
+    makeTabButton(t('workbench.manual.ctxTabParams'), activeTab === 'params', 'switch-ctx-tab', blockId, 'params'),
+    makeTabButton(t('workbench.manual.ctxTabCurl'), activeTab === 'curl', 'switch-ctx-tab', blockId, 'curl'),
+  )
+  const actions = document.createElement('div')
+  actions.className = 'manual-card-actions'
+  if (activeTab === 'curl') {
+    actions.append(makeActionButton(t('workbench.manual.copyCurl'), 'copy-live-curl', blockId))
+  }
+  bar.append(tabs, actions)
+  panel.append(bar)
+
+  if (activeTab === 'curl') {
+    const pre = document.createElement('pre')
+    pre.className = 'manual-ctx-pre'
+    const code = document.createElement('code')
+    code.textContent = buildLiveRequestCurl(block.requestCtx, window.location.origin)
+    pre.append(code)
+    const hint = document.createElement('div')
+    hint.className = 'manual-ctx-note'
+    hint.textContent = t('workbench.manual.ctxCurlHint')
+    panel.append(pre, hint)
+    panel.hidden = false
+    return
+  }
+
+  const desc = describeLiveRequest(block.requestCtx)
+  const table = document.createElement('div')
+  table.className = 'manual-kv-table'
+  appendKvRow(table, t('workbench.manual.ctxMethodPath'), `${desc.method} ${desc.path}`)
+  if (desc.protocol) {
+    appendKvRow(table, t('workbench.manual.ctxProtocol'), desc.protocol)
+  }
+  if (block.fakerLocaleMode !== 'none') {
+    appendKvRow(table, t('workbench.manual.ctxLocale'), displayLocaleText(activeLocaleForBlock(blockId)), false)
+  }
+  if (Object.keys(desc.query).length > 0) {
+    appendKvRow(table, t('workbench.manual.ctxQuery'), JSON.stringify(desc.query))
+  }
+  if (Object.keys(desc.headers).length > 0) {
+    appendKvRow(table, t('workbench.manual.ctxHeaders'), JSON.stringify(desc.headers))
+  }
+  if (Object.keys(desc.pathParams).length > 0) {
+    appendKvRow(table, t('workbench.manual.ctxPathParams'), JSON.stringify(desc.pathParams))
+  }
+  panel.append(table)
+
+  if (desc.bodyPretty) {
+    const bodyLabel = document.createElement('div')
+    bodyLabel.className = 'manual-ctx-subtitle'
+    bodyLabel.textContent = t('workbench.manual.ctxBody')
+    const pre = document.createElement('pre')
+    pre.className = 'manual-ctx-pre'
+    const code = document.createElement('code')
+    code.textContent = desc.bodyPretty
+    pre.append(code)
+    panel.append(bodyLabel, pre)
+  } else if (!desc.hasCustomInput) {
+    const emptyNote = document.createElement('div')
+    emptyNote.className = 'manual-ctx-note'
+    emptyNote.textContent = t('workbench.manual.ctxEmptyBody')
+    panel.append(emptyNote)
+  }
+  panel.hidden = false
+}
+
 function renderLiveOutputIntoSlot(slot: HTMLElement, blockId: string, outputText: string) {
   slot.replaceChildren()
+  const block = liveBlocks.get(blockId)
+  const usesDynamicFaker = block?.fakerLocaleMode !== 'none'
+  const meta = livePreviewMeta.get(blockId)
+  const activeTab = livePreviewTab.get(blockId) ?? 'body'
   const bar = document.createElement('div')
   bar.className = 'manual-live-bar'
 
-  const title = document.createElement('span')
-  title.className = 'manual-live-title'
-  title.textContent = t('workbench.manual.previewOutputTitle')
+  const left = document.createElement('div')
+  left.className = 'manual-live-left'
+
+  const tabs = document.createElement('div')
+  tabs.className = 'manual-seg-tabs'
+  tabs.append(
+    makeTabButton(t('workbench.manual.previewTabBody'), activeTab === 'body', 'switch-live-tab', blockId, 'body'),
+    makeTabButton(t('workbench.manual.previewTabHeaders'), activeTab === 'headers', 'switch-live-tab', blockId, 'headers'),
+  )
+  left.append(tabs)
+
+  if (usesDynamicFaker && meta?.fakerLocale) {
+    const pill = document.createElement('span')
+    pill.className = 'manual-locale-pill'
+    pill.textContent = displayLocaleText(meta.fakerLocale)
+    left.append(pill)
+  }
 
   const actions = document.createElement('div')
   actions.className = 'manual-card-actions'
@@ -651,7 +918,44 @@ function renderLiveOutputIntoSlot(slot: HTMLElement, blockId: string, outputText
     makeActionButton(t('workbench.manual.collapsePreview'), 'collapse-live', blockId),
   )
 
-  bar.append(title, actions)
+  bar.append(left, actions)
+  slot.append(bar)
+
+  if (usesDynamicFaker && meta?.localeUnapplied) {
+    const warn = document.createElement('div')
+    warn.className = 'manual-ctx-note is-warn'
+    warn.textContent = t('workbench.manual.previewLocaleUnapplied')
+    slot.append(warn)
+  }
+
+  if (activeTab === 'headers') {
+    const summary = buildPreviewHeaderRows({
+      mode: meta?.mode,
+      contentType: meta?.contentType,
+      responseHeaders: meta?.responseHeaders,
+      fakerLocale: usesDynamicFaker ? meta?.fakerLocale : null,
+      fakerLocaleLabel: (usesDynamicFaker && meta?.fakerLocale)
+        ? fakerLocaleLabelOf(fakerLocales.value, meta.fakerLocale)
+        : null,
+    })
+    const table = document.createElement('div')
+    table.className = 'manual-kv-table manual-kv-table--headers'
+    for (const h of summary.headers) {
+      appendKvRow(table, h.name, h.value)
+    }
+    for (const row of summary.metaRows) {
+      const label = row.key === 'locale'
+        ? t('workbench.manual.previewMetaLocale')
+        : t('workbench.manual.previewMetaMode')
+      appendKvRow(table, label, row.value, row.key === 'mode')
+    }
+    const note = document.createElement('div')
+    note.className = 'manual-ctx-note'
+    note.textContent = t('workbench.manual.previewHeadersNote')
+    slot.append(table, note)
+    slot.hidden = false
+    return
+  }
 
   const pre = document.createElement('pre')
   pre.className = 'manual-live-output'
@@ -659,18 +963,27 @@ function renderLiveOutputIntoSlot(slot: HTMLElement, blockId: string, outputText
   codeEl.textContent = outputText
   pre.append(codeEl)
 
-  slot.append(bar, pre)
+  slot.append(pre)
   slot.hidden = false
 }
 
-function renderLiveErrorIntoSlot(slot: HTMLElement, blockId: string, message: string) {
+function renderLiveErrorIntoSlot(slot: HTMLElement, blockId: string, message: string, localeCode?: string) {
   slot.replaceChildren()
   const box = document.createElement('div')
   box.className = 'manual-live-error'
 
+  const msgWrap = document.createElement('div')
+  msgWrap.className = 'manual-live-error-wrap'
   const msgSpan = document.createElement('span')
   msgSpan.className = 'manual-live-error-text'
   msgSpan.textContent = message
+  msgWrap.append(msgSpan)
+  if (localeCode) {
+    const pill = document.createElement('span')
+    pill.className = 'manual-locale-pill'
+    pill.textContent = displayLocaleText(localeCode)
+    msgWrap.append(pill)
+  }
 
   const actions = document.createElement('div')
   actions.className = 'manual-card-actions'
@@ -679,7 +992,7 @@ function renderLiveErrorIntoSlot(slot: HTMLElement, blockId: string, message: st
     makeActionButton(t('workbench.manual.collapsePreview'), 'collapse-live', blockId),
   )
 
-  box.append(msgSpan, actions)
+  box.append(msgWrap, actions)
   slot.append(box)
   slot.hidden = false
 }
@@ -716,6 +1029,7 @@ async function runLiveBlockPreview(blockId: string) {
     runBtn.textContent = t('workbench.manual.runningPreview')
   }
 
+  const activeLocale = activeLocaleForBlock(blockId)
   let succeeded = false
   try {
     // 只读试跑：绝不传入 project_id / api_id，避免暴露真实环境/持久敏感变量
@@ -724,24 +1038,49 @@ async function runLiveBlockPreview(blockId: string) {
         template: block.code,
         mode: 'auto',
         request: block.requestCtx,
+        faker_locale: activeLocale,
       },
       { signal: controller.signal },
     )
     if (liveRunSeq.get(blockId) !== seq) return
     const data = res.data
+    const reportedLocale = typeof data.faker_locale === 'string' && data.faker_locale.trim()
+      ? data.faker_locale.trim()
+      : null
+    const effectiveLocale = reportedLocale || 'zh_CN'
     if (data.ok) {
       const formatted = formatPreviewOutput(data.output ?? '', data.mode)
       liveOutputs.set(blockId, formatted)
+      livePreviewMeta.set(blockId, {
+        mode: data.mode || 'json',
+        contentType: data.content_type ?? null,
+        responseHeaders: data.response_headers ?? null,
+        fakerLocale: effectiveLocale,
+        localeUnapplied: block.fakerLocaleMode !== 'none' && !reportedLocale && activeLocale !== 'zh_CN',
+      })
+      if (!livePreviewTab.has(blockId)) {
+        livePreviewTab.set(blockId, 'body')
+      }
       renderLiveOutputIntoSlot(slot, blockId, formatted)
       succeeded = true
     } else {
       const detail = templateErrorText(data.error) || t('workbench.manual.previewFailed')
-      renderLiveErrorIntoSlot(slot, blockId, detail)
+      renderLiveErrorIntoSlot(
+        slot,
+        blockId,
+        detail,
+        block.fakerLocaleMode === 'none' ? undefined : (reportedLocale || activeLocale),
+      )
     }
   } catch (err) {
     if (liveRunSeq.get(blockId) !== seq || isCanceledError(err)) return
     const detail = specificErrorText(err) || t('workbench.manual.unknownError')
-    renderLiveErrorIntoSlot(slot, blockId, `${t('workbench.manual.previewFailed')}: ${detail}`)
+    renderLiveErrorIntoSlot(
+      slot,
+      blockId,
+      `${t('workbench.manual.previewFailed')}: ${detail}`,
+      block.fakerLocaleMode === 'none' ? undefined : activeLocale,
+    )
   } finally {
     if (liveControllers.get(blockId) === controller) {
       liveControllers.delete(blockId)
@@ -755,6 +1094,21 @@ async function runLiveBlockPreview(blockId: string) {
   }
 }
 
+function onMarkdownChange(e: Event) {
+  const target = e.target as HTMLSelectElement | null
+  if (!target || target.dataset.manualAction !== 'change-live-locale') return
+  const blockId = target.dataset.blockId ?? ''
+  if (!blockId) return
+  liveBlockLocales.set(blockId, target.value)
+  if (liveCtxOpen.get(blockId) === true) {
+    renderLiveCtxPanel(blockId)
+  }
+  const slot = findLiveSlot(blockId)
+  if (slot && !slot.hidden) {
+    void runLiveBlockPreview(blockId)
+  }
+}
+
 function onMarkdownClick(e: MouseEvent) {
   const target = e.target as HTMLElement | null
   const btn = target?.closest<HTMLButtonElement>('button[data-manual-action]')
@@ -763,12 +1117,53 @@ function onMarkdownClick(e: MouseEvent) {
   const blockId = btn.dataset.blockId ?? ''
   if (!action || !blockId) return
 
+  if (action === 'toggle-live-ctx') {
+    liveCtxOpen.set(blockId, liveCtxOpen.get(blockId) !== true)
+    renderLiveCtxPanel(blockId)
+    return
+  }
+  if (action === 'switch-ctx-tab') {
+    const tab = btn.dataset.tab === 'curl' ? 'curl' : 'params'
+    liveCtxTab.set(blockId, tab)
+    renderLiveCtxPanel(blockId)
+    return
+  }
+  if (action === 'copy-live-curl') {
+    const block = liveBlocks.get(blockId)
+    if (block) void handleCopyText(buildLiveRequestCurl(block.requestCtx, window.location.origin))
+    return
+  }
+  if (action === 'switch-live-tab') {
+    const tab = btn.dataset.tab === 'headers' ? 'headers' : 'body'
+    livePreviewTab.set(blockId, tab)
+    const slot = findLiveSlot(blockId)
+    const out = liveOutputs.get(blockId)
+    if (slot && out != null) {
+      renderLiveOutputIntoSlot(slot, blockId, out)
+    }
+    return
+  }
   if (action === 'copy-live') {
     const block = liveBlocks.get(blockId)
     if (block) void handleCopyText(block.code)
     return
   }
   if (action === 'copy-live-output') {
+    if (livePreviewTab.get(blockId) === 'headers') {
+      const block = liveBlocks.get(blockId)
+      const usesDynamicFaker = block?.fakerLocaleMode !== 'none'
+      const meta = livePreviewMeta.get(blockId)
+      void handleCopyText(formatPreviewHeadersText({
+        mode: meta?.mode,
+        contentType: meta?.contentType,
+        responseHeaders: meta?.responseHeaders,
+        fakerLocale: usesDynamicFaker ? meta?.fakerLocale : null,
+        fakerLocaleLabel: (usesDynamicFaker && meta?.fakerLocale)
+          ? fakerLocaleLabelOf(fakerLocales.value, meta.fakerLocale)
+          : null,
+      }))
+      return
+    }
     const out = liveOutputs.get(blockId)
     if (out != null) void handleCopyText(out)
     return
@@ -917,6 +1312,7 @@ watch(
       cancelAllLivePreviews()
       return
     }
+    void ensureFakerLocalesLoaded()
     if (!content.value) {
       loading.value = true
       try {
@@ -1473,6 +1869,170 @@ onBeforeUnmount(() => {
 .markdown-body :deep(.manual-card-ctx) {
   font-size: 11px;
   color: var(--mp-color-text-secondary);
+}
+.markdown-body :deep(.manual-card-ctx-btn) {
+  padding: 2px 7px;
+  border: 1px solid var(--mp-color-border-light);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--mp-color-text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.markdown-body :deep(.manual-card-ctx-btn:hover),
+.markdown-body :deep(.manual-card-ctx-btn[aria-expanded="true"]) {
+  border-color: var(--el-color-primary);
+  color: var(--el-color-primary);
+  background: var(--mp-color-bg-card);
+}
+.markdown-body :deep(.manual-locale-select) {
+  max-width: 170px;
+  padding: 2px 6px;
+  border: 1px solid var(--mp-color-border);
+  border-radius: 5px;
+  background: var(--mp-color-bg-card);
+  color: var(--mp-color-text-primary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.markdown-body :deep(.manual-locale-select:focus-visible) {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 1px;
+}
+.markdown-body :deep(.manual-ctx-panel) {
+  border-bottom: 1px solid var(--mp-color-border-light);
+  padding: 8px 12px 10px;
+  background: var(--mp-color-bg-card);
+}
+.markdown-body :deep(.manual-seg-tabs) {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--mp-color-border-light);
+  gap: 2px;
+}
+.markdown-body :deep(.manual-seg-btn) {
+  padding: 2px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mp-color-text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.markdown-body :deep(.manual-seg-btn:hover) {
+  color: var(--mp-color-text-primary);
+}
+.markdown-body :deep(.manual-seg-btn.is-active) {
+  background: var(--mp-color-bg-card);
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+.markdown-body :deep(.manual-live-left) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.markdown-body :deep(.manual-locale-pill) {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--mp-color-border);
+  background: var(--mp-color-bg-card);
+  color: var(--mp-color-text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.markdown-body :deep(.manual-locale-pill--locked) {
+  border-style: dashed;
+  cursor: help;
+}
+.markdown-body :deep(.manual-kv-table) {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--mp-color-border-light);
+  background: var(--mp-color-bg-soft);
+}
+.markdown-body :deep(.manual-kv-table--headers) {
+  background: var(--mp-color-bg-card);
+}
+.markdown-body :deep(.manual-kv-row) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.markdown-body :deep(.manual-kv-key) {
+  flex: 0 0 112px;
+  color: var(--mp-color-text-secondary);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.markdown-body :deep(.manual-kv-val) {
+  flex: 1 1 160px;
+  min-width: 0;
+  color: var(--mp-color-text-primary);
+  overflow-wrap: anywhere;
+}
+.markdown-body :deep(.manual-kv-val.is-mono) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+}
+.markdown-body :deep(.manual-ctx-subtitle) {
+  margin: 8px 0 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mp-color-text-secondary);
+}
+.markdown-body :deep(.manual-ctx-pre) {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  max-height: 200px;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.markdown-body :deep(.manual-ctx-note) {
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--mp-color-text-secondary);
+}
+.markdown-body :deep(.manual-ctx-note.is-error) {
+  margin-top: 0;
+  color: var(--el-color-danger, #d93025);
+}
+.markdown-body :deep(.manual-ctx-note.is-warn) {
+  margin: 0 0 6px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--el-color-warning, #e6a23c);
+  border: 1px solid color-mix(in srgb, var(--el-color-warning, #e6a23c) 45%, transparent);
+  background: var(--el-color-warning-light-9, var(--mp-color-bg-soft));
+  background: color-mix(in srgb, var(--el-color-warning, #e6a23c) 10%, transparent);
+  color: var(--el-color-warning-dark-2, #b88230);
+}
+.markdown-body :deep(.manual-live-error-wrap) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 200px;
+  min-width: 0;
 }
 .markdown-body :deep(.manual-card-actions) {
   display: flex;

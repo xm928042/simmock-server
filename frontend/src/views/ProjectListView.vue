@@ -205,8 +205,8 @@
     </div>
 
     <!-- 新建项目对话框 -->
-    <el-dialog v-model="createDialogVisible" :title="t('projects.create.title')" width="480px">
-      <el-form ref="createFormRef" :model="createForm" :rules="createRules" label-width="90px">
+    <el-dialog v-model="createDialogVisible" :title="t('projects.create.title')" width="520px">
+      <el-form ref="createFormRef" :model="createForm" :rules="createRules" label-width="110px">
         <el-form-item :label="t('projects.columns.code')" prop="code">
           <el-input v-model="createForm.code" :placeholder="t('projects.create.codePlaceholder')" />
         </el-form-item>
@@ -219,6 +219,56 @@
             type="textarea"
             :rows="3"
           />
+        </el-form-item>
+        <el-form-item :label="t('projects.settings.fakerLabel')">
+          <el-select
+            v-model="createForm.faker_locale"
+            :disabled="localesLoading"
+            filterable
+            :filter-method="onLocaleFilter"
+            :loading="localesLoading"
+            :placeholder="t('projects.settings.fakerSearchPlaceholder')"
+            style="width: 100%"
+            @visible-change="onLocaleDropdownToggle"
+            @change="localeQuery = ''"
+            @clear="localeQuery = ''"
+          >
+            <template #prefix><el-icon><search /></el-icon></template>
+            <template #label="{ value }">
+              <span v-if="selectedLocaleLabel(value)" class="lo-selected">{{ selectedLocaleLabel(value) }}</span>
+              <span v-if="value" class="lo-selected-code">{{ value }}</span>
+            </template>
+            <el-option
+              v-for="it in filteredLocales"
+              :key="it.code"
+              :label="fakerLocaleLabel(it)"
+              :value="it.code"
+            >
+              <div class="lo-row">
+                <span class="lo-label">
+                  <span v-if="fakerLocaleDeprecated(it)" class="lo-dep" :title="fakerLocaleDeprecated(it)">⚠</span>
+                  <span v-html="highlightMatch(fakerLocaleLabel(it), localeQuery)" />
+                </span>
+                <span class="lo-code">{{ it.code }}</span>
+              </div>
+              <div v-if="localeQuery && matchFakerLocale(it, localeQuery) === 'native'" class="lo-native">
+                {{ t('projects.settings.nativeLabel', { native: it.native }) }}
+              </div>
+              <div v-if="fakerLocaleDeprecated(it)" class="lo-dep-tip">{{ fakerLocaleDeprecated(it) }}</div>
+            </el-option>
+            <template #empty>
+              <div class="lo-empty">
+                {{ t('projects.settings.noLocaleMatch', { query: localeQuery }) }}
+                <div class="lo-empty-tip">
+                  <i18n-t keypath="projects.settings.localeHint" tag="span">
+                    <template #code1><code>de</code></template>
+                    <template #code2><code>Deutsch</code></template>
+                  </i18n-t>
+                </div>
+              </div>
+            </template>
+          </el-select>
+          <div class="create-faker-tip">{{ t('projects.create.fakerHint') }}</div>
         </el-form-item>
         <el-form-item :label="t('projects.columns.visibility')">
           <el-switch v-model="createForm.is_public" :active-text="t('projects.create.publicText')" :inactive-text="t('projects.create.privateText')" />
@@ -248,9 +298,20 @@ import { Close, Monitor, Plus, RefreshLeft, Search, Setting } from '@/components
 import AppShell from '@/components/AppShell.vue'
 import {
   createProject,
+  defaultFakerLocale,
   listProjects,
   type Project,
 } from '@/api/projects'
+import { listFakerLocales, type FakerLocale } from '@/api/template'
+import { escapeHtmlFull } from '@/utils/highlight'
+import {
+  fakerLocaleDeprecated,
+  fakerLocaleLabel,
+  fakerLocaleLabelOf,
+  filterFakerLocales,
+  matchFakerLocale,
+} from '@/utils/fakerLocale'
+import { EMBEDDED_FAKER_LOCALE_FALLBACKS } from '@/utils/manualInteractive'
 import { useAuthStore } from '@/stores/auth'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
 import { onAssistantApplied, shouldReloadProjectList } from '@/utils/assistantApplied'
@@ -308,8 +369,58 @@ const createForm = reactive({
   code: '',
   name: '',
   description: '',
+  faker_locale: defaultFakerLocale(),
   is_public: false,
 })
+
+const localeOptions = ref<FakerLocale[]>([...EMBEDDED_FAKER_LOCALE_FALLBACKS])
+const localesLoading = ref(false)
+const localeQuery = ref('')
+
+async function loadFakerLocales() {
+  localesLoading.value = true
+  try {
+    const { data } = await listFakerLocales()
+    if (Array.isArray(data.locales) && data.locales.length > 0) {
+      localeOptions.value = data.locales
+    }
+  } catch {
+    if (localeOptions.value.length === 0) {
+      localeOptions.value = [...EMBEDDED_FAKER_LOCALE_FALLBACKS]
+    }
+    ElMessage.warning(t('projects.settings.fakerLoadFailed'))
+  } finally {
+    localesLoading.value = false
+  }
+}
+
+function selectedLocaleLabel(code: string): string {
+  return fakerLocaleLabelOf(localeOptions.value, code)
+}
+
+const filteredLocales = computed(() => filterFakerLocales(localeOptions.value, localeQuery.value))
+
+function onLocaleFilter(query: string): void {
+  localeQuery.value = query ?? ''
+}
+
+function highlightMatch(label: string, query: string): string {
+  const safe = escapeHtmlFull(label)
+  const q = query.trim()
+  if (!q) return safe
+  const escapedQ = escapeHtmlFull(q)
+  const idx = safe.toLowerCase().indexOf(escapedQ.toLowerCase())
+  if (idx < 0) return safe
+  return (
+    safe.slice(0, idx)
+    + '<mark>' + safe.slice(idx, idx + escapedQ.length) + '</mark>'
+    + safe.slice(idx + escapedQ.length)
+  )
+}
+
+function onLocaleDropdownToggle(visible: boolean) {
+  if (visible && localeOptions.value.length === 0) void loadFakerLocales()
+}
 
 const createRules = computed<FormRules>(() => ({
   code: [
@@ -402,10 +513,12 @@ function onSizeChange() {
 
 function openCreateDialog() {
   createDialogVisible.value = true
+  localeQuery.value = ''
   Object.assign(createForm, {
     code: '',
     name: '',
     description: '',
+    faker_locale: defaultFakerLocale(),
     is_public: false,
   })
 }
@@ -472,6 +585,7 @@ onMounted(async () => {
   if (!auth.user) {
     await auth.fetchUser()
   }
+  void loadFakerLocales()
   await loadProjects()
 })
 onBeforeUnmount(() => {
@@ -559,5 +673,71 @@ useAssistantOverlay(() => createDialogVisible.value, 'project-create')
   margin-top: 16px;
   justify-content: flex-end;
   padding: 0 16px 16px;
+}
+.create-faker-tip {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--mp-color-text-secondary);
+}
+.lo-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 22px;
+}
+.lo-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.lo-label :deep(mark) {
+  background: var(--el-color-warning-light-9);
+  color: var(--el-color-warning-dark-2);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.lo-code {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--mp-color-text-secondary);
+}
+.lo-dep {
+  color: var(--mp-color-warning);
+  cursor: help;
+}
+.lo-native {
+  font-size: 11px;
+  color: var(--mp-color-text-secondary);
+  padding-left: 2px;
+}
+.lo-dep-tip {
+  font-size: 11px;
+  color: var(--mp-color-warning);
+  padding-left: 2px;
+}
+.lo-empty {
+  padding: 12px 8px;
+  font-size: 13px;
+  color: var(--mp-color-text-secondary);
+  text-align: center;
+}
+.lo-empty-tip {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--mp-color-text-secondary);
+}
+.lo-empty-tip code {
+  background: var(--mp-color-bg-soft, #f5f7fa);
+  padding: 0 4px;
+  border-radius: 3px;
+}
+.lo-selected-code {
+  margin-left: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--mp-color-text-secondary);
 }
 </style>

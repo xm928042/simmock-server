@@ -7,7 +7,7 @@ use http::{Response, StatusCode};
 use http_body_util::Full;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use simmock_faker::locales::{EMBEDDED_LOCALES, DEFAULT_LOCALE_CODE};
+use simmock_faker::locales::{resolve_locale, DEFAULT_LOCALE_CODE, EMBEDDED_LOCALES};
 use simmock_template::{
     build_template_context, builtin_function_catalog, parse_urlencoded_form, TemplateRequestContext,
 };
@@ -19,7 +19,7 @@ use crate::bank::{bank_variable_aad, decrypt_bank_secret, scrub_json_with_secret
 use crate::error::ServerError;
 use crate::gateway::build_template_engine;
 use crate::http_app::json_response;
-use crate::routers::{parse_uuid_param, RequestContext};
+use crate::routers::{parse_uuid_param, validate_max_chars, RequestContext};
 
 #[derive(Debug, Default, Deserialize)]
 struct BodyRowInput {
@@ -389,6 +389,8 @@ struct PreviewTemplateRequest {
     format: Option<String>,
     #[serde(default)]
     response_headers: Option<Value>,
+    #[serde(default)]
+    faker_locale: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +426,65 @@ fn extract_enabled_content_type(headers: Option<&Value>) -> Option<String> {
         return Some(raw.trim().to_owned());
     }
     None
+}
+
+fn extract_preview_header_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.trim().to_owned()),
+        Value::Object(obj) => {
+            let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            if !enabled {
+                return None;
+            }
+            obj.get("value")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn build_preview_response_headers(
+    eff_mode: &str,
+    response_headers: Option<&Value>,
+) -> (String, BTreeMap<String, String>) {
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut explicit_ct: Option<String> = None;
+
+    if let Some(Value::Object(map)) = response_headers {
+        for (k, v) in map {
+            let key = k.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let Some(val) = extract_preview_header_string(v) else {
+                continue;
+            };
+            if key.eq_ignore_ascii_case("content-type") {
+                if !val.is_empty() && !val.contains("${") {
+                    explicit_ct = Some(val.clone());
+                    headers.insert(key.to_owned(), val);
+                }
+                continue;
+            }
+            headers.insert(key.to_owned(), val);
+        }
+    }
+
+    let content_type = explicit_ct.unwrap_or_else(|| match eff_mode {
+        "json" => "application/json; charset=utf-8".to_owned(),
+        "text" => "text/plain; charset=utf-8".to_owned(),
+        "asset" => "application/octet-stream".to_owned(),
+        _ => "text/plain; charset=utf-8".to_owned(),
+    });
+
+    if !headers.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
+        headers.insert("Content-Type".to_owned(), content_type.clone());
+    }
+
+    (content_type, headers)
 }
 
 fn resolve_template_eval_mode(
@@ -874,6 +935,16 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
         None => None,
     };
 
+    let explicit_faker_locale = body
+        .faker_locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref loc) = explicit_faker_locale {
+        validate_max_chars(loc, 16, "Faker 语言区域", "faker_locale")?;
+    }
+
     let eval_mode = resolve_template_eval_mode(
         body.format.as_deref(),
         body.mode.as_deref(),
@@ -883,6 +954,9 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
     );
 
     if eval_mode == TemplateEvalMode::Asset {
+        let resolved_locale = resolve_locale(explicit_faker_locale.as_deref()).locale.code.as_ref();
+        let (content_type, preview_headers) =
+            build_preview_response_headers("asset", body.response_headers.as_ref());
         let trimmed = body.template.trim();
         if trimmed.is_empty() {
             return Ok(json_response(
@@ -894,6 +968,9 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
                     "rendered": "",
                     "rendered_text": "",
                     "output": "",
+                    "faker_locale": resolved_locale,
+                    "content_type": content_type,
+                    "response_headers": preview_headers,
                     "errors": [],
                     "diagnostics": [],
                     "error": null
@@ -910,6 +987,9 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
                     "rendered": trimmed,
                     "rendered_text": trimmed,
                     "output": trimmed,
+                    "faker_locale": resolved_locale,
+                    "content_type": content_type,
+                    "response_headers": preview_headers,
                     "errors": [],
                     "diagnostics": [],
                     "error": null
@@ -932,6 +1012,7 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
                 "rendered": null,
                 "rendered_text": "",
                 "output": null,
+                "faker_locale": resolved_locale,
                 "errors": [err_obj],
                 "diagnostics": [err_obj],
                 "error": err_obj
@@ -941,6 +1022,7 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
 
     if eval_mode == TemplateEvalMode::Text && find_json_only_directive_pos(&body.template).is_some()
     {
+        let resolved_locale = resolve_locale(explicit_faker_locale.as_deref()).locale.code.as_ref();
         let (msg_zh, msg_en) = directives_require_json_messages();
         let err_obj = json!({
             "code": "directives_require_json_format",
@@ -957,6 +1039,7 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
                 "rendered": null,
                 "rendered_text": "",
                 "output": null,
+                "faker_locale": resolved_locale,
                 "errors": [err_obj],
                 "diagnostics": [err_obj],
                 "error": err_obj
@@ -964,8 +1047,10 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
         ));
     }
 
-    let (vars, secrets, faker_locale) =
+    let (vars, secrets, project_faker_locale) =
         load_vars_context(ctx, &principal, project_id, api_id).await?;
+    let requested_locale = explicit_faker_locale.or(project_faker_locale);
+    let resolved_locale = resolve_locale(requested_locale.as_deref()).locale.code.as_ref();
     let api_protocol = lookup_api_protocol(&ctx.state.pool, project_id, api_id).await;
     let eval_ctx = build_ctx_value_with_protocol(
         body.request.as_ref(),
@@ -976,9 +1061,10 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
     let prefer_json = eval_mode == TemplateEvalMode::Json;
     let outbound = Arc::clone(&ctx.state.outbound_policy);
     let template_str = body.template.clone();
+    let engine_locale = resolved_locale.to_owned();
     let _permit = ctx.state.acquire_template_render_permit().await?;
     let render_res = tokio::task::spawn_blocking(move || {
-        let mut engine = build_template_engine(faker_locale.as_deref(), outbound);
+        let mut engine = build_template_engine(Some(engine_locale.as_str()), outbound);
         if prefer_json {
             if let Ok(parsed) = serde_json::from_str::<Value>(&template_str) {
                 let val = engine.render_json(&parsed, &eval_ctx)?;
@@ -998,6 +1084,8 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
         Ok((mut rendered_val, mut rendered_text, eff_mode)) => {
             scrub_json_with_secret_values(&mut rendered_val, &secrets);
             rendered_text = scrub_text_with_secret_values(&rendered_text, &secrets);
+            let (content_type, preview_headers) =
+                build_preview_response_headers(eff_mode, body.response_headers.as_ref());
             Ok(json_response(
                 StatusCode::OK,
                 &json!({
@@ -1007,6 +1095,9 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
                     "rendered": rendered_val,
                     "rendered_text": rendered_text,
                     "output": rendered_text,
+                    "faker_locale": resolved_locale,
+                    "content_type": content_type,
+                    "response_headers": preview_headers,
                     "errors": [],
                     "diagnostics": [],
                     "error": null
@@ -1029,6 +1120,7 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
                     "rendered": null,
                     "rendered_text": "",
                     "output": null,
+                    "faker_locale": resolved_locale,
                     "errors": [err_obj],
                     "diagnostics": [err_obj],
                     "error": err_obj
@@ -2244,5 +2336,97 @@ mod tests {
         assert_eq!(json_mode, TemplateEvalMode::Json);
         assert_eq!(json_bad.len(), 1);
         assert_eq!(json_bad[0]["code"], "template.invalid_json");
+    }
+
+    #[test]
+    fn build_preview_response_headers_derives_content_type_and_skips_disabled() {
+        let (ct_json, h_json) = build_preview_response_headers("json", None);
+        assert_eq!(ct_json, "application/json; charset=utf-8");
+        assert_eq!(h_json.get("Content-Type").map(String::as_str), Some("application/json; charset=utf-8"));
+
+        let (ct_text, _) = build_preview_response_headers("text", None);
+        assert_eq!(ct_text, "text/plain; charset=utf-8");
+
+        let (ct_asset, _) = build_preview_response_headers("asset", None);
+        assert_eq!(ct_asset, "application/octet-stream");
+
+        let custom = json!({
+            "content-type": "application/vnd.demo+json",
+            "X-Trace": { "value": "abc-123", "enabled": true },
+            "X-Disabled": { "value": "skip-me", "enabled": false },
+            "X-Blank": ""
+        });
+        let (ct_custom, h_custom) = build_preview_response_headers("json", Some(&custom));
+        assert_eq!(ct_custom, "application/vnd.demo+json");
+        assert_eq!(h_custom.get("content-type").map(String::as_str), Some("application/vnd.demo+json"));
+        assert!(!h_custom.contains_key("Content-Type"));
+        assert_eq!(h_custom.get("X-Trace").map(String::as_str), Some("abc-123"));
+        assert!(!h_custom.contains_key("X-Disabled"));
+    }
+
+    #[test]
+    fn explicit_faker_locale_controls_preview_rendering_and_cn_only_guard() {
+        let outbound: Arc<dyn simmock_template::OutboundPolicy> =
+            Arc::new(crate::settings_registry::DynamicServerOutboundPolicy::new());
+        let ctx = json!({});
+
+        let en_locale = resolve_locale(Some("en")).locale.code.as_ref();
+        let mut en_engine = build_template_engine(Some(en_locale), Arc::clone(&outbound));
+        let en_city = en_engine
+            .render_text("${faker.city()}", &ctx)
+            .expect("en city renders");
+        assert!(
+            en_city.is_ascii() && !en_city.is_empty(),
+            "expected ASCII English city, got: {en_city}"
+        );
+        assert!(
+            en_engine.render_text("${faker.mobile()}", &ctx).is_err(),
+            "faker.mobile() must reject non-zh_CN locale"
+        );
+
+        let ja_locale = resolve_locale(Some("ja_JP")).locale.code.as_ref();
+        let mut ja_engine = build_template_engine(Some(ja_locale), Arc::clone(&outbound));
+        let ja_city = ja_engine
+            .render_text("${faker.city()}", &ctx)
+            .expect("ja_JP city renders");
+        assert!(!ja_city.is_empty());
+
+        let ja_tpl = json!({
+            "items": [
+                "${repeat(2)}",
+                {
+                    "id": "${loop.index1}",
+                    "name": "${faker.name()}",
+                    "mobile": "${faker.phone()}",
+                    "city": "${faker.city()}"
+                }
+            ]
+        });
+        let ja_rendered = ja_engine
+            .render_json(&ja_tpl, &ctx)
+            .expect("ja_JP JSON AST renders");
+        let ja_items = ja_rendered["items"].as_array().expect("items array");
+        assert_eq!(ja_items.len(), 2);
+        for item in ja_items {
+            let mobile = item["mobile"].as_str().expect("mobile string");
+            assert!(
+                mobile.starts_with("090-")
+                    || mobile.starts_with("080-")
+                    || mobile.starts_with("070-"),
+                "expected ja_JP mobile prefix, got: {mobile}"
+            );
+            let city = item["city"].as_str().expect("city string");
+            assert!(!city.is_empty());
+        }
+
+        let zh_locale = resolve_locale(Some("zh_CN")).locale.code.as_ref();
+        let mut zh_engine = build_template_engine(Some(zh_locale), outbound);
+        let zh_city = zh_engine
+            .render_text("${faker.city()}", &ctx)
+            .expect("zh_CN city renders");
+        assert!(
+            !zh_city.is_ascii() && !zh_city.is_empty(),
+            "expected Chinese city for zh_CN, got: {zh_city}"
+        );
     }
 }

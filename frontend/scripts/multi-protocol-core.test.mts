@@ -1077,8 +1077,8 @@ console.log('\n== 11) 调用日志协议展示与用户手册多协议章节 =='
 
   const zhManual = readFileSync(new URL('../../docs/user-manual.md', import.meta.url), 'utf8')
   const enManual = readFileSync(new URL('../../docs/user-manual.en.md', import.meta.url), 'utf8')
-  yes(/^## 24\. .*（multi-protocol）$/m.test(zhManual)
-    && /^## 24\. .*\(multi-protocol\)$/m.test(enManual),
+  yes(/^## 9\. .*（multi-protocol）$/m.test(zhManual)
+    && /^## 9\. .*\(multi-protocol\)$/m.test(enManual),
     '中英文用户手册都有第 24 章 multi-protocol')
   for (const slug of ['protocol-types', 'graphql-mock', 'sse-mock', 'websocket-mock', 'grpc-mock']) {
     yes(zhManual.includes(`（${slug}）`) && enManual.includes(`(${slug})`),

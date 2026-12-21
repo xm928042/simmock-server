@@ -61,6 +61,7 @@ export default {
     nameRequired: 'Enter a project name',
     networkError: 'Network or backend service error',
     success: 'Project created',
+    fakerHint: 'Defaults to the current interface language; you can choose another language now or change it later in Project Settings.',
   },
   settings: {
     title: 'Project Settings',

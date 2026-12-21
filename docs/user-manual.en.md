@@ -3,7 +3,6 @@
 > This manual tracks each release; the actual pages are the source of truth for behavior.
 
 ---
-
 ## 1. Terminology (terminology)
 
 | Term | Meaning |
@@ -16,7 +15,6 @@
 | Template body | The template's response body; it may contain `${...}` expressions and JSON directives such as `$if / $set / $switch / $raw` (array loops use `${repeat(...)}`) |
 
 ---
-
 ## 2. Quickstart (quickstart)
 
 Get your first mock API running in three minutes:
@@ -153,7 +151,6 @@ Set up WebSocket welcome/ping-pong/heartbeat rules and gRPC APIs (upload `.proto
 ```text ai-prompt
 Create a WebSocket API `/ws/notify` (welcome on connect, echo `pong` on `ping`, 5s heartbeat push) and a gRPC unary API `/InventoryService/Deduct` in the current project.
 ```
-
 ## 3. Workbench (workbench)
 
 The workbench is split into top and bottom areas:
@@ -181,7 +178,6 @@ results are grouped into four sections. Use ↑/↓ to move, Enter to open, Esc 
 The box is hidden when the rail is narrow (collapsed manually, or viewport width <960px).
 
 The account area at the bottom of the rail opens a menu with "Personal center" and "Sign out".
-
 ## 4. APIs and templates (api-and-stubs)
 
 One API can host several templates. Rules:
@@ -191,7 +187,7 @@ One API can host several templates. Rules:
 - **When there is no explicit default, the template with the smallest ID automatically takes over as the default**
   ("the first one is the default"); the same applies after deleting the default — the remaining template with
   the smallest ID takes over. The stand-in's condition evaluation is identical to a real default
-- When several templates match, the best one wins by **condition precision**; on a tie, non-default wins, then drag order (see chapter 12)
+- When several templates match, the best one wins by **condition precision**; on a tie, non-default wins, then drag order (see chapter 14)
 
 ### 4.1 Save and switch (stub-save)
 
@@ -254,7 +250,7 @@ The response template editor is a dark rounded code card that holds everything i
 > while editor icons such as Snippet / Format / Copy / Zoom / Word wrap / Function library are **hidden**.
 >
 > **The "Try It" button sits on the right side of the tab row** (the far right of the match conditions / response / pre-steps / post-steps row),
-> and is clickable under all four tabs — while filling in match conditions you can still fire a real request to verify them (see §9.1).
+> and is clickable under all four tabs — while filling in match conditions you can still fire a real request to verify them (see §11.1).
 
 ### 4.4.1 How "all must match / any may match" actually works (match-all-vs-any)
 
@@ -328,10 +324,9 @@ The project setting "upstream fallback" can forward requests that hit no mock to
 - **Version diff**: `GET /api/examples/{id}/versions/{base}/diff/{target}` returns `changes[]` (field/base/target) listing only the fields that differ; each row in the version history dialog has a "Compare" button that shows the left/right field differences.
 - **Optimistic locking**: `PUT /api/examples/{id}` supports `If-Match: "<version>"` (also accepts `W/"..."`). The version number is the `latest_version_no` counter on the example row (the single source of truth since 0072; normally equal to the latest `ExampleVersion.version_no`); a mismatch returns 409 and reports the current version. Successful responses carry `ETag: "<new version>"`. Without `If-Match` the old behavior (last-write-wins) is preserved for existing callers.
 
-For creating, matching and debugging multi-protocol APIs (GraphQL / SSE / WebSocket / gRPC), see Chapter 24 (multi-protocol).
+For creating, matching and debugging multi-protocol APIs (GraphQL / SSE / WebSocket / gRPC), see Chapter 9 (multi-protocol).
 
 ---
-
 ## 5. Match conditions (match-conditions)
 
 Match conditions have two layers: API-level path matching decides which API is hit; template-level condition matching decides which template is routed to within the same API.
@@ -637,7 +632,6 @@ Request Body (plain text):
 2024-01-01 ERROR boom
 ```
 → ✅ match (`$raw` does a substring match on the whole raw text)
-
 ## 6. Response headers (response-headers)
 
 A template's response headers are merged from two parts:
@@ -730,7 +724,6 @@ A template's own response header values support `${...}` template expressions, r
   the client receives not a single byte). (A tab `\t` is allowed in a **value** but not in a **name**.)
 
 ---
-
 ## 7. Template syntax (template-syntax)
 
 The response body is a "template" with two modes:
@@ -785,6 +778,22 @@ The response body is a "template" with two modes:
 ```
 
 Supported: variable lookup, arithmetic, comparison, string concatenation, built-in function calls (chapter 8).
+
+### 7.1b Expression operators quick reference (python-expressions)
+
+Inside `${...}` and in `$if` condition values, SimMock uses **native sandbox expressions** (JavaScript syntax such as `&&`, `||`, `? :` is not supported):
+
+| Intent | Do not write | Write |
+|---|---|---|
+| Logical AND | `a && b` | `a and b` |
+| Logical OR | `a \|\| b` | `a or b` |
+| Logical NOT | `!a` | `not a` |
+| Ternary | `cond ? x : y` | `x if cond else y` |
+
+**Key points**:
+
+- Writing `&&` raises a syntax error; for complex branching prefer `$if` / `$switch` directives instead of stuffing long conditions into one line;
+- Comparison uses `==` `!=` `>` `<` `>=` `<=`; containment uses `in`; emptiness checks use `== None` or `default(val, fallback)`.
 
 ### 7.2 Request context (request-context)
 
@@ -846,6 +855,24 @@ Key points:
   `vars.global` is **project level** (persisted in the data bank, shared across APIs). The two do not affect each other,
   and are not an old/new relationship.
 - When a string contains **only a single** `${...}` the original type is kept (e.g. boolean/number); mixed concatenation always converts to string
+
+### 7.2b Fields that may be missing must be covered by default() (default-fallback)
+
+Fields that **may not be sent** in a request (query parameters, optional body fields, optional headers) report "variable undefined" when referenced directly in an expression — they do **not** fall into `$else` automatically, nor become an empty string. In live preview or empty requests `request.body` is `null`, so body fields must use `default(request.body, {}).get('field', 'fallback')`:
+
+<!-- live-ctx: {"query":{"keyword":"books","sort":"price"},"body":{"remark":"rush"}} -->
+```json live-template
+{
+  "keyword": "${default(request.query.keyword, 'all')}",
+  "sorted_by": "${'price' if default(request.query.sort, '') == 'price' else ''}",
+  "remark": "${default(request.body, {}).get('remark', 'none')}"
+}
+```
+
+**Key points**:
+
+- `default(val, fallback)` requires 2 arguments; wrap every optional field reference in `default(...)`;
+- ⚠️ **Check two things before wrapping `default()`**: ① is the field/function name spelled correctly; ② is the namespace written correctly (`vars.global` and `vars.interface` are two different levels). With a typo or the wrong level, `default()` only hides the problem, it does not fix it.
 
 ### 7.3 Local variables `$set` (set-vars)
 
@@ -938,40 +965,6 @@ checking one header then another, tier then channel and similar combinations all
   and sibling keys are **silently dropped without an error**
 - When the condition is false and you want no fields at all, give the branch an empty object `{}`
 - Fields that may be missing and are referenced in a condition must be covered by `default()` first (see §7.2b)
-
-### 7.2b Fields that may be missing must be covered by default() (default-fallback)
-
-Fields that **may not be sent** in a request (query parameters, optional body fields, optional headers) report "variable undefined" when referenced directly in an expression — they do **not** fall into `$else` automatically, nor become an empty string. In live preview or empty requests `request.body` is `null`, so body fields must use `default(request.body, {}).get('field', 'fallback')`:
-
-<!-- live-ctx: {"query":{"keyword":"books","sort":"price"},"body":{"remark":"rush"}} -->
-```json live-template
-{
-  "keyword": "${default(request.query.keyword, 'all')}",
-  "sorted_by": "${'price' if default(request.query.sort, '') == 'price' else ''}",
-  "remark": "${default(request.body, {}).get('remark', 'none')}"
-}
-```
-
-**Key points**:
-
-- `default(val, fallback)` requires 2 arguments; wrap every optional field reference in `default(...)`;
-- ⚠️ **Check two things before wrapping `default()`**: ① is the field/function name spelled correctly; ② is the namespace written correctly (`vars.global` and `vars.interface` are two different levels). With a typo or the wrong level, `default()` only hides the problem, it does not fix it.
-
-### 7.1b Expression operators quick reference (python-expressions)
-
-Inside `${...}` and in `$if` condition values, SimMock uses **native sandbox expressions** (JavaScript syntax such as `&&`, `||`, `? :` is not supported):
-
-| Intent | Do not write | Write |
-|---|---|---|
-| Logical AND | `a && b` | `a and b` |
-| Logical OR | `a \|\| b` | `a or b` |
-| Logical NOT | `!a` | `not a` |
-| Ternary | `cond ? x : y` | `x if cond else y` |
-
-**Key points**:
-
-- Writing `&&` raises a syntax error; for complex branching prefer `$if` / `$switch` directives instead of stuffing long conditions into one line;
-- Comparison uses `==` `!=` `>` `<` `>=` `<=`; containment uses `in`; emptiness checks use `== None` or `default(val, fallback)`.
 
 ### 7.5 `$repeat` (repeat)
 
@@ -1461,7 +1454,7 @@ Everywhere you inspect bodies (live template preview, Data Bank test runs, funct
 
 ### 7.11 AI template generation (ai-assist)
 
-Template generation is handled by the global AI assistant at the bottom right (see chapter 23).
+Template generation is handled by the global AI assistant at the bottom right (see chapter 16).
 
 - **How to start**: open the assistant on the response template page. It automatically carries the current API and page state; just describe the response you want.
 - **Sample hint dialog**: when the assistant determines that this round is template generation, it first opens the "sample hint" dialog. Switch between "sample request / expected sample" and add a note;
@@ -1471,7 +1464,7 @@ Template generation is handled by the global AI assistant at the bottom right (s
   Read-only members can only use "Apply to editor"; test run and save are rejected with the reason.
 - **Closing the overlay does not lose the result**: the generation round still enters conversation history; history restores text only, not action cards, so generate another round when you need to apply again.
 
-See §23 for configuration resolution, page context and FAQ.
+See §16 for configuration resolution, page context and FAQ.
 
 ### 7.12 Delay simulation (delay)
 
@@ -1489,7 +1482,7 @@ Note: artificial delay is **not counted** in the call log's `latency_ms` field. 
 ### 7.13 Asset library and asset responses (assets)
 
 Sidebar "Current project → Asset library" is the media entry point, next to "Global variables". Response templates gain an "Asset"
-format used to send back the media stored here. Usage see §9.0 (Try It) and §10.1 (call logs).
+format used to send back the media stored here. Usage see §11.0 (Try It) and §12.1 (call logs).
 
 **An asset response is a static reference and is never rendered**: with the
 "Asset" format the body must be **a whole** static `asset:<positive integer>`
@@ -1606,7 +1599,7 @@ The asset library list and the preview card only give URL-type assets a **clicka
 In the platform UI, the only way to get bytes is to let **your browser** follow that 302 ("Try It → Test send"),
 and for cross-origin it also requires the remote site to return CORS headers to be readable. When the remote site sends no CORS, clicking that link
 makes the browser open a new tab itself to fetch it (the address bar is not subject to cross-site restrictions), but what you see then is the remote site's raw response,
-not the platform UI. So "sometimes an image appears, sometimes only a link" depends on the remote site, not on the platform being broken, see §9.0.
+not the platform UI. So "sometimes an image appears, sometimes only a link" depends on the remote site, not on the platform being broken, see §11.0.
 
 **Three limits** (a system admin can change them under "System settings → Storage")
 
@@ -1673,7 +1666,6 @@ mean it can definitely be deleted**: writes that bypass the ORM make this derive
 are read-only**, with no upload or action buttons (the backend rejects too), the same rule as the "Global variables" page.
 
 Cross-project access is always 404, and returns the same sentence as "asset does not exist", with no distinction.
-
 ## 8. Built-in function library (functions)
 
 Every **expression-type** entry in the panel can be test-run directly in the “Function library” drawer. Each
@@ -1769,9 +1761,9 @@ Inspect the active locale with `${faker.locale}`. Open the **"Function library"*
 ```json live-template
 {
   "name": "${faker.name()}",
-  "mobile": "${faker.mobile()}",
-  "idCard": "${faker.id_card_cn()}",
-  "bankCard": "${faker.bank_card_cn()}",
+  "phone": "${faker.phone()}",
+  "city": "${faker.city()}",
+  "address": "${faker.address()}",
   "company": "${faker.company()}",
   "englishEmail": "${faker_en.email()}"
 }
@@ -1851,8 +1843,164 @@ they cannot run, and inserted at the cursor they are only half a JSON block. Exa
 
 
 ---
+## 9. Multi-protocol support (multi-protocol)
 
-## 9. Try It drawer (try-runner)
+Besides HTTP, the workbench also supports GraphQL, SSE, WebSocket and gRPC APIs. APIs, response templates and call logs are still organized per project; this chapter explains the configuration and differences of each protocol.
+
+### 9.1 Protocol types and creation (protocol-types)
+
+An API supports 5 protocols:
+
+| Protocol | Badge | Default method | Allowed methods | Path placeholder |
+|---|---|---|---|---|
+| HTTP | Method name (e.g. `GET`) | `GET` | GET / POST / PUT / DELETE / PATCH / HEAD / OPTIONS | `/api/path` |
+| GraphQL | `GQL` | `POST` | POST / GET | `/graphql` |
+| SSE | `SSE` | `GET` | GET / POST | `/events/stream` |
+| WebSocket | `WS` | `GET` | GET only (locked) | `/ws/chat` |
+| gRPC | `gRPC` | `POST` | POST only (locked) | `pkg.Service/Method` |
+
+- Click new API on the directory tree toolbar and choose the protocol, name and path in the dialog; the protocol dropdown also sits at the top of "API details", and switching prompts for confirmation (it resets the request method and keeps the existing response content).
+- The request method of WebSocket and gRPC is fixed by the protocol; the dropdown shows "The request method is fixed for this protocol".
+- Example-stub match conditions by protocol: HTTP / GraphQL / SSE support Header, Query, Path and Body (GraphQL GET also supports operationName / variables / query conditions sourced from the query string; SSE matches Body only for POST). WebSocket supports Header (including the `Sec-WebSocket-Protocol` subprotocol), Query and Path; the handshake has no request body, so Body is not supported. gRPC supports Header (matched against request Metadata) and Body (JSONPath over ProtoJSON), but not Query or Path conditions.
+- Directory tree search supports `protocol:` filters: `protocol:graphql`, `protocol:sse`, `protocol:ws`, `protocol:grpc` (also `protocol:websocket`, `protocol:gql`, `protocol:http`); they can be combined with `method:` and plain keywords.
+- The call log list adds a protocol filter in the expanded filter area, and the method column uses the unified protocol badge so protocols such as `GQL`, `WS` and `gRPC` show their short names. The request line in the log detail drawer also shows the protocol badge; hover to see "protocol · method path".
+
+### 9.2 GraphQL matching and responses (graphql-mock)
+
+A GraphQL API is handled as an HTTP request, defaults to the path `/graphql`, and supports `POST` (JSON body with `query`, `operationName` and `variables`) and `GET` (the same `query`, `operationName` and `variables` query parameters, with `variables` as a JSON string).
+
+Match conditions can use:
+
+- `operationName`: fill in "operationName" in the match helper, or use `operationName` / `operation_name` / `$.operationName` / `jsonpath:$.operationName` directly as the condition key; besides equality it supports `exists` / `absent` operators.
+- `variables`: add a variable in the match helper to generate a `jsonpath:$.variables.<name>` condition (the `$.variables.<name>` and `variables.<name>` forms are also accepted); values support equality, contains, regex and other operators.
+- Example GraphQL request body:
+
+```json
+{
+  "query": "query GetUser($id: ID!) { user(id: $id) { id name } }",
+  "operationName": "GetUser",
+  "variables": { "id": "u-1" }
+}
+```
+
+- The default blank structure of a response template is `{"data":{},"errors":[]}`; GraphQL business errors still return HTTP 200 and are described in the response body's `errors` array, while HTTP status codes describe transport-level errors.
+- GraphQL response template example:
+
+<!-- live-ctx: {"protocol":"graphql","body":{"variables":{"id":"U-1001"}}} -->
+```json live-template
+{
+  "data": {
+    "user": {
+      "id": "${default(graphql.variables, {}).get('id', default(request.body, {}).get('variables', {}).get('id', 'U-1001'))}",
+      "name": "${faker.name()}",
+      "email": "${faker.email()}"
+    }
+  },
+  "errors": []
+}
+```
+- The response template format is fixed to JSON: the editor shows a read-only `JSON` format badge and does not offer XML / HTML / Text / asset format switching.
+- The "Try It" drawer provides a GraphQL request builder: enter Query, Variables (must be a valid JSON object) and Operation name separately; `POST` sends an `application/json` body, while `GET` writes Query, Operation name and variables into URL query parameters.
+
+### 9.3 SSE event streams (sse-mock)
+
+An SSE API uses `text/event-stream` and can configure a list of event frames (`sse_events`) in the response template:
+
+| Field | Description |
+|---|---|
+| `event` | Event name; defaults to `message` when empty |
+| `id` | Optional event ID |
+| `delay_ms` | Delay in milliseconds before sending the frame, range `0 ~ 30000 ms` |
+| `data` | Frame payload; template variables are supported, and multi-line text is split into multiple `data:` lines |
+
+- A frame's wire format looks like:
+
+```text
+id: 1
+event: message
+data: hello
+
+event: done
+data: [DONE]
+```
+
+- The editor provides "Add frame", "Add blank frame" and "Add done frame", and previews the wire format live below the response body; a `delay_ms` above `30000 ms` shows "Delay exceeds 30000 ms and may trigger a server timeout".
+- The SSE mode of the "Try It" drawer reads event frames incrementally with `Accept: text/event-stream` and displays them one by one; you can stop at any time. At most the latest 500 frames are kept, with a truncation notice beyond that.
+
+### 9.4 WebSocket bidirectional rules (websocket-mock)
+
+A WebSocket API always uses `GET` and handshakes with 101. The response template describes on-connect pushes, message replies and interval pushes through `ws_rules`:
+
+```json
+{
+  "on_connect": [{ "frame_type": "text", "payload": "welcome" }],
+  "on_message": [
+    {
+      "match_operator": "equalTo",
+      "match_value": "ping",
+      "reply_delay_ms": 0,
+      "replies": [{ "frame_type": "text", "payload": "pong" }]
+    }
+  ],
+  "interval_push": { "enabled": false, "interval_ms": 1000, "frame_type": "text", "payload": "tick" }
+}
+```
+
+- Handshake subprotocol: set `Sec-WebSocket-Protocol` in match conditions or handshake response headers (match condition keys are case-insensitive); when it matches, the server writes the selected subprotocol back in the handshake response.
+- The handshake status is fixed to `101 Switching Protocols`: the editor locks the status input to `101`, and template-level delay does not apply to the WebSocket handshake; frame-level delays are controlled only by `reply_delay_ms` and `interval_ms` inside the rules.
+- `on_connect`: frames pushed immediately after connecting; `on_message`: matches inbound messages by match operator and value and replies after `reply_delay_ms` (`0 ~ 30000 ms`); multiple rules and multiple reply frames are supported, and the move up / move down buttons in the rule card header reorder rule matching.
+- `interval_push`: once enabled, pushes periodically at `interval_ms` (`10 ~ 30000 ms`), supporting both text and `base64:` binary frames.
+- Frame types are text and binary; a binary frame's `payload` is validated live in the editor for the `base64:` prefix and valid Base64 content, and invalid content shows an error below the frame.
+- The "Try It" drawer can connect to `ws://` / `wss://` URLs, send text or `base64:` binary frames and show the send/receive log; because native browser WebSocket cannot set custom handshake headers, only the subprotocol input can set `Sec-WebSocket-Protocol`, and the UI shows a notice about this limit.
+
+### 9.5 gRPC configuration and command export (grpc-mock)
+
+- In "API details → gRPC configuration", choose a `.proto` asset of the project (upload the `.proto` file in the asset library first), fill in `service` (e.g. `chat.ChatService`), `method_name` (e.g. `StreamChat`) and `call_type` (`unary` / `server_streaming` / `client_streaming` / `bidi_streaming`). After checking "Allow server reflection" and saving, the project gRPC gateway answers Server Reflection (`grpc.reflection.v1` / `v1alpha`) and exposes the exact Service and Method pairs of gRPC APIs with reflection enabled; disabling an API's toggle and saving removes that method from reflection immediately, and projects with no enabled gRPC APIs return `UNIMPLEMENTED`. Clicking "Sync path" sets the API path to `service/method`.
+- Regardless of whether server reflection is enabled, both "API details → gRPC configuration" and the "Try It" drawer permanently show a "Download `.proto`" entry (restricted to signed-in project members with view access, including read-only viewers). Clicking it opens a two-level "file → individual API" selection dialog (unlinked shared `.proto` files keep whole-file selection and are labeled as shared dependencies); the current API is pre-selected by default, with search, select-all, and single-file quick download. When only a subset of RPCs in a `.proto` file is selected, the file is pruned client-side to keep only the selected RPCs (preserving `syntax`, `package`, `import`, `message`, and other definitions); selecting all RPCs keeps the original bytes untouched. Downloads (including single-file quick download and batch download) automatically parse top-level `import` statements per primary file and transitively resolve project `.proto` dependencies: whenever safe to inline (including "Select all" when shared dependencies are also checked), each service `.proto` file automatically **inlines imported `message`/`enum` definitions** into a standalone file, so both single downloads and individual service files extracted from a batch ZIP can be imported directly into Postman or `grpcurl` without setting `Add import paths`. Single-file downloads use `<project_code>-<api_name>-<time>.proto` (falling back to the original `.proto` filename stem for multi-RPC whole files or unlinked shared dependencies). For batch downloads, any file that cannot be safely inlined (mixed syntax, `extend`, top-level enum value collisions, or missing imports) keeps its original `import` statements and packages non-selected local dependencies under a top-level `<project_id>-<time>-protos/` root directory in `<project_id>-<time>-protos.zip`; after unzipping, add that extracted root directory under Postman's `Add import paths` (or pass `-import-path <extracted-root-dir>` to `grpcurl`). Missing non-`google/protobuf/*` imports trigger a warning. When reflection is disabled on an API, the "Try It" drawer also highlights downloading the `.proto` file for use with gRPC clients or `-proto`.
+- Response templates control gRPC status through response headers: `grpc-status` (`0` means success) and `grpc-message`; the editor provides a "Quick add gRPC response headers" button.
+- The response template format is fixed to ProtoJSON (shown as a read-only `ProtoJSON` badge): the response body is encoded via the Proto3 JSON mapping into native Protobuf binary frames; use Base64 strings for `.proto` `bytes` fields, and JSON arrays for Server / Bidi streaming to send frame by frame.
+- Browsers cannot send native HTTP/2 gRPC frames directly; the "Try It" drawer shows a configuration summary and a copyable `grpcurl` command:
+
+```bash
+grpcurl -plaintext -proto 'chat.proto' -H 'x-simmock-project:demo' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'
+```
+
+- "Copy grpcurl command" generates the command from the current `service` / `method_name` and API address, automatically adding the project routing header `-H 'x-simmock-project:<code>'`, `-d '{}'`, and `-proto '<filename>'` when the selected `.proto` asset can be resolved; when no host can be parsed from the address it falls back to `127.0.0.1:8000`, and when no configuration is filled it falls back to `pkg.Service/Method`. When "Allow server reflection" is enabled for the API, `grpcurl` can omit `-proto` and discover services via reflection (the project routing header `-H 'x-simmock-project:<code>'` or `<project_code>.grpc.<domain>` authority is still required).
+- **SimMock Desktop / gRPC client debugging** (in local development, after `./dev-start.sh`, `:5173` serves both HTTP/1.1 and gRPC h2c; in a single-container Docker deployment connect directly to `:8000`):
+  1. Create a gRPC request, set the address to `localhost:5173` (or backend `localhost:8000`), and turn TLS/SSL off (plaintext h2c);
+  2. At method selection, use `Use server reflection` to auto-discover (first enable "Allow server reflection" on the API and save, add `x-simmock-project` metadata first, and set `call_type` to Server streaming), or use `Import a .proto file` to import the project `.proto` and select `demo.Greeter/StreamHello`;
+  3. Add metadata `x-simmock-project` = `<project code>` (no leading or trailing spaces in key or value);
+  4. Put ProtoJSON in Message (e.g. `{"name":"demo"}`); for server streaming, the response template uses a JSON array sent frame by frame, which the client displays per frame;
+  5. Click Invoke and inspect the multiple frames and the `grpc-status` trailer.
+## 10. Complete example (full-example)
+
+Full example: VIP branching, a random order list, and a trace header.
+
+```json
+{
+  "$set": {
+    "vip": "${request.headers['X-Vip'] == 'true'}",
+    "n":   "${random_int(2, 4)}"
+  },
+  "trace_id": "${request.headers['X-Trace-Id']}",
+  "tier":     "${'vip' if vip else 'normal'}",
+  "orders": [
+    "${repeat(n)}",
+    {
+      "id":     "${uuid_short()}",
+      "amount": "${random_float(10, 999, 2)}",
+      "who":    "${faker.name()}",
+      "at":     "${now_iso()}"
+    }
+  ]
+}
+```
+
+Pair it with the response header `X-Handled-By: simmock`. Open the “Try It” drawer, add `X-Vip: true`, and
+watch `tier` change from `normal` to `vip`.
+
+---
+## 11. Try It drawer (try-runner)
 
 The “Try It” drawer on the right of the API detail page has **two verification paths**; tell them apart first:
 
@@ -1863,7 +2011,7 @@ The “Try It” drawer on the right of the API detail page has **two verificati
 Both paths show status / headers / body; when debugging template routes,
 trust the result of “Send test request” (it is equivalent to a real call). The body is a code box with line numbers and folding, see §7.10.
 
-### 9.0 Image and attachment responses (how they display, and why) (image-responses)
+### 11.0 Image and attachment responses (how they display, and why) (image-responses)
 
 When the response template uses the “Asset” format, “Send test request” **does not go through the text channel** —
 decoding binary as text only yields garbage. There are three behaviors by response type:
@@ -1894,9 +2042,9 @@ A few things to know:
 - **Inline rendering is still allowlisted**: SVG, PDF, and the like are download-only and are never drawn under the platform’s domain.
   SVG matters most: it can carry scripts, and rendering it under the platform’s own domain would be stored XSS.
 - **History keeps only a one-line summary**, not the image bytes. Byte form is recorded as
-  `image/png · 41B · sha256:1c8fba2b`; redirect form as `302 → <masked address>`, see §10.1.
+  `image/png · 41B · sha256:1c8fba2b`; redirect form as `302 → <masked address>`, see §12.1.
 
-### 9.1 Smart prefill (request parameters ready on open) (smart-prefill)
+### 11.1 Smart prefill (request parameters ready on open) (smart-prefill)
 
 When you click “Try It” to open the drawer, the platform **automatically prefills** the request information needed to hit the current template, to save typing:
 
@@ -1921,7 +2069,7 @@ Click “Send test request” to verify.
 > When body is already valid JSON, new keys are merged in by depth. If you changed the template and want to refill from the new conditions, close the drawer and click “Try It” again.
 > Keys you already filled stay.
 
-### 9.2 The four request body formats (same as data bank “API request”) (body-formats)
+### 11.2 The four request body formats (same as data bank “API request”) (body-formats)
 
 The Body tab of “Try It” has four format buttons at the top, with exactly the same semantics as the
 Body of “Data bank → New → API request”:
@@ -1946,7 +2094,7 @@ A few things to know:
 - **The three tabs (Params / Headers / Body) and the Body’s four formats have a fixed height**:
   the card does not jump when switching, and each scrolls internally when content grows.
 
-### 9.3 The two icons on the response meta line (response-meta-icons)
+### 11.3 The two icons on the response meta line (response-meta-icons)
 
 After “Send test request” returns, there are two icon buttons to the right of the status-code line (hover for an explanation):
 
@@ -1955,11 +2103,10 @@ After “Send test request” returns, there are two icon buttons to the right o
 | Paper plane | **Jump to the template matched this time**: jumps to the API and selects the response template that matched (the address bar carries `?exampleId=`) |
 | Trash can | Clears this result |
 
-For multi-protocol debugging (GraphQL / SSE / WebSocket / gRPC), see Chapter 24 (multi-protocol).
+For multi-protocol debugging (GraphQL / SSE / WebSocket / gRPC), see Chapter 9 (multi-protocol).
 
 ---
-
-## 10. Call logs (log-rules)
+## 12. Call logs (log-rules)
 
 The left rail’s “Call logs” opens the project call log list.
 
@@ -2026,7 +2173,7 @@ List fields:
 > plus captured variables (values are recorded masked only). This is the entry point for debugging “why did the step fail, why is the variable empty”;
 > configuration is described in “Pre-steps”, “Post-steps”, and “Per-step timeout” above.
 
-### 10.1 Asset responses (read the summary, click “View image”) (log-asset-responses)
+### 12.1 Asset responses (read the summary, click “View image”) (log-asset-responses)
 
 When the response template uses the “Asset” format, the mock endpoint is **public and unauthenticated**,
 and the log table does not store the image body (otherwise logs would be blown up by images). The log records a one-line summary:
@@ -2064,7 +2211,7 @@ In the “Response” tab of the log detail, above this summary line there is a 
 > `pre_steps_failed` shows “Pre-steps failed”, `post_steps_failed` shows “Post-steps failed”,
 > `render_failed` shows “Template rendering failed”.
 
-### 10.2 Call statistics and /metrics (call-stats-metrics)
+### 12.2 Call statistics and /metrics (call-stats-metrics)
 
 The “Call statistics” item in the sidebar aggregates call logs into actionable metrics, for the last 1 hour / 24 hours / 7 days / 30 days:
 
@@ -2089,7 +2236,7 @@ It includes `simmock_up`, `simmock_db_up`, `simmock_http_requests_total{status="
 `simmock_render_pending{pool}`, `simmock_render_workers{pool}`,
 `simmock_render_processes`, and more.
 
-### 10.3 Cleanup (log-cleanup)
+### 12.3 Cleanup (log-cleanup)
 
 Viewing call logs only requires project membership; cleanup requires the project owner (admins can clean directly). **Visitors of public
 projects can only read APIs/templates, not call logs** — logs contain the caller’s request headers, query string, and body, so they are open only to project members
@@ -2106,8 +2253,7 @@ Click the “Cleanup” dropdown at the top; there are four options:
 - **Clear all logs**: ⚠️ dangerous; with no filter and no selection it clears all call logs of the project, irreversible, with a second confirmation
 
 ---
-
-## 11. Common errors (troubleshooting)
+## 13. Common errors (troubleshooting)
 
 | Symptom | Cause | Fix |
 |------|------|------|
@@ -2124,8 +2270,7 @@ Click the “Cleanup” dropdown at the top; there are four options:
 | A toast says “Invalid parameter: xxx” but you cannot see what is wrong | validation is finer-grained than the message (value domain, format, length, etc.) | Check against the requirements of field xxx; the corresponding feature chapter of the “User manual” documents the fields |
 
 ---
-
-## 12. Selection priority (priority)
+## 14. Selection priority (priority)
 
 **Template selection (response template)** — election rules when one API has several templates:
 
@@ -2146,8 +2291,7 @@ Click the “Cleanup” dropdown at the top; there are four options:
   then more parameters, longer expression, longer path, and finally earlier creation time.
 
 ---
-
-## 13. SSRF and security (safety)
+## 15. SSRF and security (safety)
 
 The platform makes server-side outbound requests on your behalf (template functions, pre/post steps, the data bank, AI services and proxies, upstream fallback, S3 object storage). All of them go through **SSRF protection** governed by a single three-step policy:
 
@@ -2157,7 +2301,7 @@ The platform makes server-side outbound requests on your behalf (template functi
 
 **Rule syntax**: entries accept IP (IPv4/IPv6), CIDR, or domain name with optional `:port` (e.g. `127.0.0.1:3425`, `192.168.1.0/24`, `[::1]:8080`); `/0` wildcards (`0.0.0.0/0`, `::/0`) are rejected. Hostnames resolve all A/AAAA records via `getaddrinfo` and pin the validated IP to prevent DNS rebinding; redirects are not followed and `trust_env=False` prevents implicit proxy bypass.
 
-### 13.1 Unified coverage and configuration (unified-outbound-coverage)
+### 15.1 Unified coverage and configuration (unified-outbound-coverage)
 
 Settings → “Outbound security” controls all five categories (six outbound paths) through the single switch and lists above:
 
@@ -2171,55 +2315,208 @@ UI visibility: while the master switch is off, the “Outbound allowlist” row 
 
 Environment-variable fallback: `SIMMOCK_OUTBOUND_ALLOW_PRIVATE` / `SIMMOCK_OUTBOUND_ALLOWLIST` / `SIMMOCK_OUTBOUND_DENYLIST` (values saved in the database take precedence).
 
-### 13.2 SQLite local file path restriction (sqlite-local-path)
+### 15.2 SQLite local file path restriction (sqlite-local-path)
 
 A SQLite datasource’s `database_name` is a local file path on the server. On the server, **leaving this empty disables file-backed SQLite by default** (only `:memory:` is permitted). To enable file-backed SQLite, set “SQLite data directory” under Settings → “Outbound security” to an existing absolute directory; SQLite files must resolve inside that directory (with symlink-escape rejection) or execution is refused.
 
-### 13.3 Asset-library external links (asset-external-links)
+### 15.3 Asset-library external links (asset-external-links)
 
 The asset library’s **external links do not go through any of the gates above**: the platform server never requests that address (the response is only a 302 redirect; the browser fetches the bytes), so it is neither in the SSRF check nor an SSRF surface — which is exactly why internal addresses are allowed to be stored. The risk boundary is “only project members can create such assets”, see §7.13.
 
-### 13.4 SQL security boundaries and Mock write-step dual gate (sql-safety-and-mock-write-gate)
+### 15.4 SQL security boundaries and Mock write-step dual gate (sql-safety-and-mock-write-gate)
 
 - **SQL security boundaries**: both read-only queries and self-built datasource write operations block system databases/catalogs (`mysql.*`, `information_schema.*`, `performance_schema.*`, `sys.*`, `pg_catalog.*`, `pg_settings`/`pg_roles`/`pg_shadow`, `sqlite_master`/`sqlite_schema`/`pragma_*`), system variables (MySQL `@@...`), dangerous file/config functions (`pg_read_file`, `current_setting`, `readfile`, `load_extension`, `dblink`, etc.), and `COPY` at the lexical gate. MySQL and SQLite reject explicit cross-database access, while PostgreSQL allows same-database business schemas. AI SQL generation inspects schema metadata via a fixed internal read-only channel.
 - **Mock write-step dual gate**: `mock_allow_write_steps` (“Allow mock steps to execute database writes”) defaults to off; when enabled, `/mock/...` write steps still require a `write`-scoped project API Token or project writer JWT via `X-Mock-Token` or `Authorization: Bearer` (with `X-Mock-Token` redacted in call logs).
 
 ---
+## 16. AI assistant (ai-assistant)
 
-## 14. Complete example (full-example)
+The floating button at the bottom right opens the global AI assistant. It is available on every page after signing in (not on the sign-in page), and the conversation follows you across pages.
 
-Full example: VIP branching, a random order list, and a trace header.
+The button can be dragged anywhere on the page and remembers its position across reloads and page changes; it is kept inside the visible area when the window shrinks or when dragged toward an edge, and right-clicking it restores the default bottom-right position. A click still opens the assistant; only a drag moves it.
 
-```json
-{
-  "$set": {
-    "vip": "${request.headers['X-Vip'] == 'true'}",
-    "n":   "${random_int(2, 4)}"
-  },
-  "trace_id": "${request.headers['X-Trace-Id']}",
-  "tier":     "${'vip' if vip else 'normal'}",
-  "orders": [
-    "${repeat(n)}",
-    {
-      "id":     "${uuid_short()}",
-      "amount": "${random_float(10, 999, 2)}",
-      "who":    "${faker.name()}",
-      "at":     "${now_iso()}"
-    }
-  ]
-}
-```
+Quoted example utterances, menu paths and server-supplied group names are explanatory text; other quoted buttons, labels and notices reproduce the UI copy.
 
-Pair it with the response header `X-Handled-By: simmock`. Open the “Try It” drawer, add `X-Vip: true`, and
-watch `tier` change from `normal` to `vip`.
+### 16.1 What it can do (ai-assistant-capability)
+
+- **Manual Q&A**: ask questions like "how do I configure pre-steps" or "how does multi-response matching work" and get clickable manual section chips.
+- **Find projects & APIs**: ask "which projects do I have" or "which APIs are in this project" — scoped strictly to what you have permission to see.
+- **Multi-protocol generation & preview**: describe HTTP, GraphQL, SSE, WebSocket, or gRPC APIs and response templates in natural language; templates pass backend validation before being presented for approval.
+- **Navigation**: say "open audit logs" or "go to settings" to navigate directly to that screen.
+- **Call-log diagnosis**: summarize request counts, 4xx / 5xx errors, unmatched calls, upstream timeouts, and slow endpoints across projects by time window, protocol, or status code (even before configuring an AI model, a basic summary is still returned).
+- **Page context (optional)**: global questions are not narrowed to the current page unless you explicitly refer to "this project" or "this API".
+
+<details>
+<summary>Tips for effective prompts (and log troubleshooting queries)</summary>
+
+- **Include method, path, and sample fields**: instead of "create an order API", try "Create `POST /orders/list` in the current project returning paginated orders filtered by `status` with localized names".
+- **Specify protocol details upfront**: mention frame count and `[DONE]` frame for SSE, welcome/heartbeat behavior for WebSocket, or upload your `.proto` in Asset Library first for gRPC.
+- **Useful log queries**: "Top 5xx APIs in the last 24 hours", "Daily call trend over the last 3 days", "Which API has the most 504 timeouts", or "Show P95 / P99 latency and top client IPs".
+
+</details>
+
+### 16.2 Authorization boundary (ai-assistant-scope)
+
+The assistant can carry out writes: create, update or delete projects, APIs, variables and assets, and generate response templates, pre-steps and Data Bank operations. Queries still return only what you are allowed to see.
+
+Nothing is written until you approve it. Every send goes through the AI planner (read-only discovery, outline confirmation when needed, deterministic template/SQL verification), and the task card executes steps one by one:
+
+- **Live planning progress**: while planning runs, the assistant bubble streams stage updates (inspecting projects and data sources, drafting the outline, verifying mock template syntax, and checking requirement coverage) instead of showing a static spinner.
+- **Two-stage outline confirmation**: complex, cross-domain, batch, or manual-handoff requests first present a "Confirm execution outline" card showing what AI will run automatically, what manual action is needed, and default assumptions. You can add notes and click "Revise outline", or click "Confirm & compile steps" to generate detailed executable steps. Simple single-domain requests go straight to step approval.
+- **Manual handoff checkpoints**: when a multi-step request includes an action without an AI write tool (such as configuring a database data source or uploading a `.proto` contract for a gRPC API), AI runs the preceding steps first and pauses at a manual checkpoint with a direct button to "Project settings → Data Sources" or Asset Library. After finishing, click "Done, continue" so AI binds the resource and compiles remaining steps (or "Skip & continue").
+
+- **One focus at a time**: the task card highlights exactly one current focus step; other steps collapse into a read-only summary, so only one step expands its write actions at a time.
+- **Plan first, then approve**: the task card lists the steps, their status and the impact scope. A step in "Awaiting approval" runs only after you press "Approve step";
+  while its dependencies are unfinished the button is disabled and the card says "This step can be approved only after its dependencies complete."
+  When a task has more than one step, both "Approve step" and "Report a problem" include a dropdown caret to switch between single-step mode (default) and batch mode: "Approve all" sequentially approves and runs non-delete steps and automatically pauses at any irreversible delete step for individual impact review; "Reject all" cancels the entire task card. Single-step tasks do not show the caret.
+- **Try It execution and AI attribution**: the assistant can send in-process "Try It" mock requests (`api.try_send`) after task-card approval across all five protocols: HTTP and GraphQL run real matching, pre/post steps and template rendering; SSE collects event frames in a bounded window (at most 50 frames or 10 seconds); WebSocket performs the handshake and collects `on_connect` / `on_message` frames from `ws_rules` (at most 5 seconds or 20 frames); gRPC validates the `.proto` and `grpc_spec` contract and returns a copyable standard `grpcurl -plaintext` command (the browser does not send HTTP/2 binary frames). The resulting call log carries an "AI" badge and the triggering username (also shown under Source in the log detail drawer). Write operations executed by the AI assistant also display an "AI" badge next to the actor in Audit Logs.
+- **Approval carries the grant**: approving automatically registers the step's authorization, except for `per_action` steps (deletions, for example), which must be approved individually every time.
+- **View or edit before approving**: "View or edit" (read-only steps show "View details") opens a read-only list of the fields this step will write, laid out as field sub-headings with indented body text, and multi-line descriptions render as markdown; press "Edit" inside the panel to change them. On a step awaiting approval, edits are submitted together with "Approve step"; blocked / failed steps use "Save changes" first. Changed fields are marked "AI original description, edited".
+- **Follow up on an API you just created**: in the same conversation and project, ask the assistant to update that API or add a response example. If no API is selected from the page or context tray, the assistant uses a completed creation task only when it identifies exactly one API you can still edit. Otherwise, attach the target API to the context tray and send the request again. The step still requires approval.
+- **Report a problem and re-plan**: "Report a problem" with a note makes the assistant assess the impact and propose a new plan;
+  the panel states that this is a re-plan request and does not delete the step. The proposal marks steps "New / Changed / Kept", and you choose "Confirm replan" or "Keep the original plan".
+- **Clarifications**: a task waiting for input shows "Information needed"; in the clarification area, fill in the answers and press "Submit answers", then review and approve the steps. If the plan itself is wrong, expand "Plan is wrong - report a problem and re-plan" in the same area, choose the target step, add a note, and submit it separately. These are two separate APIs with different feedback.
+- **Paged plan card**: a step status bar sits above the plan (green completed, yellow skipped, red blocked, blue running); click a segment to jump to that step; the current page is marked with a dot above its segment. The plan card shows one step per page - use Previous / Next to move between them (the arrow that would do nothing is hidden on the first/last page) - and write actions expand only on the current focus page. The card header keeps a single status icon (hover or screen readers give the status text) instead of repeating text labels such as "Blocked"; the summary is split under the Plan / What I will do / Note sub-headings. The step body renders as a "What I will do" document block (paragraphs, lists and sub-headings supported), "Key values" are grouped separately and show the exact stored values from the backend form (such as name and status code), and the approval gate sits next to the action row in its own color. A "Targets" section names the API / response template / bank operation / project this step acts on; when a name cannot be resolved it shows "Deleted or unavailable" instead of an internal id.
+- **Task summary**: when one conversation has several tasks, use the task summary bar to locate the current task; the bar hides automatically when there is only one task and no error.
+- **Local files**: upload local binary files to the asset library first; the assistant does not upload them for you and does not register chat images as asset-library material. An http(s) URL only registers the address; the platform does not fetch it. After uploading, return to the composer and send the original request again - the platform does not continue automatically.
+- **Live page sync and draft protection**: after the assistant creates, updates, or deletes projects, directories, APIs, response examples, pre/post steps, Data Bank operations, variables, or assets—or runs Try It—open views and drawers refresh automatically (workbench tree, API detail, example editor, Data Bank, project variables, asset library, project list, project settings, call logs, and log stats) without a manual reload. When you have unsaved edits on the same item, the page keeps your local draft and shows a warning instead of overwriting it; when the assistant deletes the API or project you are currently viewing, the page bypasses the unsaved-changes leave prompt and navigates back to the parent list.
+- **Task-level actions, cancel rollback, and step undo**: while a task is running several approved steps you can "Pause task" and resume later; while it waits for your approval there is nothing to pause, so the button is hidden. "Continue" and "Cancel task" are also available; a failed step offers "Retry step". When a task has completed mutating steps, clicking "Cancel task" opens a confirmation dialog to either "Cancel only" (keep completed changes) or "Cancel & roll back" (undo completed project, directory, API, example, Data Bank operation, variable, and asset writes in reverse order; non-mutating "Try It" call logs are skipped). On the latest completed step (strict last-in-first-out order), you can also click "Undo step" to revert that step back to "Awaiting approval" for editing or re-approval. Deleting a conversation only removes chat history and never rolls back or deletes created projects or APIs.
+- **Every action goes through the API with an audit trail**: all write operations execute via task-card approval; system-level AI config, outbound security, and storage settings live under System Settings.
+
+Two boundaries still hold:
+
+- A zero-step, plain-answer turn does not guess a target. Editing an API requires that API to come from context or an explicit target.
+- A plan that references an API or example outside the current context is blocked. Exception: the page you are on (the API and response template it edits, plus the upstream APIs/examples directly referenced by that API's templates or pre/post steps) counts as context automatically and does not need to be attached first. Otherwise use a step-output reference, or attach that API to the context first.
+
+### 16.3 Personal AI configuration (ai-assistant-config)
+
+- **Entry**: avatar at the bottom left → "Personal center" → "AI settings" tab. The "Open settings" action shown when nothing is configured takes you to the same page (the assistant panel stays open).
+- **Yours alone**: create, edit, delete, test and choose-default affect only your account; even a system administrator cannot see your config or key.
+- **Default rule**: if you have no usable default yet (a personal config or a granted system config), the first enabled config
+  becomes your personal default automatically; later additions must be switched manually.
+  Deleting a config that a conversation references marks that conversation as invalid so you can pick another.
+- **Granted system configurations**: system configurations granted to you are merged into the same list as your personal
+configs and carry a “System” tag. You can view them, enable or disable them for yourself, and set one as default, but cannot
+edit or delete them. Disabling affects only you: your default is cleared if it pointed there, and the picker and resolution
+no longer select it; enabling it again restores it. A system config without a key is marked “Unavailable: no key configured”
+and cannot be set as default.
+- **Address limits**: a non-administrator may use public addresses only and **cannot set a personal outbound proxy** — leave it empty
+  to use the global proxy. Intranet / loopback addresses are rejected.
+- **Resolution and grants**: see §22.2.
+
+### 16.4 FAQ (ai-assistant-faq)
+
+- **"Not configured"**: the panel says "No AI configuration is available yet — add or enable one under Personal center → AI settings". Open "Personal center → AI settings" and check that a configuration is selectable, or ask your administrator to open a system config under "System settings → AI config".
+- **History**: the "History" entry is the clock icon in the panel header; "New chat" starts another conversation, created by its first question.
+- **Stop**: pressing "Stop" only stops the current display; the full answer the backend already computed is still recorded in history.
+- **While analyzing**: planning and the first streamed packet show a blue loading pill with a spinner. When planning finishes, the view stays at the question you asked instead of jumping to the bottom; it scrolls to your latest input only when you send a new question.
+- **Manual citations**: the "Manual" chips under an answer are manual sections. "Open manual" opens the manual on the right and scrolls to the section.
+
+### 16.5 Context (ai-assistant-context)
+
+The "Context" area at the top of the tray lists everything this turn will send. "Add context" attaches the current page or API, and "Remove this context" drops a single item. With nothing attached it reads "No page context attached".
+
+The current page also counts as context: while you are on a response-template editor, the API and template it edits, plus the upstream APIs/examples they directly reference, can be used by the plan without attaching them first. Tray items are additional explicit material that can persist across pages.
+
+Items are grouped under "Current API", "Page" and "Dialog". You can keep several at once: open API A, then API B, and both stay in the tray so the assistant can use them together. Switching projects clears the tray and shows "Project switched — context items cleared (add again if needed)".
+
+Badges on the assistant message say how each item was used: "Target: {name}" is what this turn changes, "Ref: {name}" is material used for comparison, and "Unused: {name}" is an item this turn did not use. When a key item is missing, the panel adds a notice: "Missing from context: {names}. The answer may be incomplete — attach the related API or page and try again for better accuracy." Attach that API or page and ask again.
+
+### 16.6 Selection and outside changes (ai-assistant-selection)
+
+Select part of a response template in the template editor and ask a question; the selection travels with the current page state (`page_state.selection`). Every send reads the selection at that moment, so it is not consumed once.
+
+- **The selection is a hint, not a hard constraint**: the backend appends the selected text to the instruction with a note to change only that area where possible,
+  but it does not replace text server-side. The result may still change content outside the selection.
+- **The AI task flow has no "outside changes" confirmation card**: the task card shows the full change and impact per step; review the step form and diff before approving.
+- **Page-bound result cards still let you review before writing**: "Apply and test run" and "Apply and save" show a side-by-side diff of the current and generated result, and only overwrite after confirmation.
+- The selection only applies to editors that register a page bridge; when the page is closed or navigated away, `page_state` is empty and no selection is sent.
+
+### 16.7 Images and vision models (ai-assistant-images)
+
+There are three ways to attach an image: paste into the composer, drag it onto the composer, or use "Add image" to pick a file. "Remove image" drops a pending attachment, and "Uploading images…" appears while an upload is in progress.
+
+The browser compresses the file first: the long edge is scaled to 2048, WebP at quality 0.82 is preferred, and JPEG is the fallback. The server decodes and validates it again, accepting only static PNG, JPEG and WebP images up to 40 megapixels and 10MB per file. An oversized file produces "Image {name} exceeds 10MB and was skipped"; an unsupported type produces "Only PNG / JPEG / WebP images are supported"; a failed upload produces "Image upload failed".
+
+One message can carry up to 6 images, controlled by `ai_image_per_message_max`. One model request can carry up to 8, controlled by `ai_image_per_request_max`; that budget includes the current message plus images backfilled from history, and the current message wins when the budget runs out.
+
+Under the pending images you will see "Images will be sent to the current model service and kept for {days} days before automatic cleanup", with the day count set by your administrator. After expiry the message shows "Image expired"; while loading it says "Loading image", "View full image" opens an in-app preview; if the original fails to load, the thumbnail stays visible.
+
+Navigation commands do not accept images: "Navigation commands do not support images; attached images were cleared". If the current message has images but the model does not have "Vision input" enabled, the request is rejected with "The current model does not support image input; switch to a vision-capable model or remove the images". Enable "Vision input" for a vision-capable model in "System Settings → AI Config" or "Personal AI settings", or remove the images and send again.
+
+Administrators tune image policy in the "Storage" tab of "System Settings": `ai_image_enabled` is the master switch and the first row of the AI images block; when off, the rest of the block's image settings are hidden (rows with unsaved edits stay visible so they can be saved or reset), the chat composer hides image entry points and the backend rejects uploads, while existing images stay readable — turning it back on restores the settings. Saving applies immediately: if the assistant panel is already open, the image button and any attached pending images are hidden or cleared at once, and come back as soon as the switch is saved on again — there is no need to reopen the assistant. A change made by another administrator elsewhere takes effect the next time the assistant is opened. `ai_image_storage_backend` selects where AI images are stored (`local` server disk, `db` database, `s3` S3-compatible object storage; switching affects new images only). `ai_image_retention_days` sets retention (1–365, default 7); `ai_image_cleanup_interval_h` the cleanup interval (default 24 hours); `ai_image_cleanup_batch` the rows per cleanup pass (default 200); `ai_image_per_message_max` images per message (default 6); `ai_image_per_request_max` images per model request (default 8); `ai_image_session_quota_mb` the per-conversation quota (default 100MB); and `ai_image_user_quota_mb` the per-user quota (default 500MB). The per-user quota is checked at upload time and the per-conversation quota when images are bound to a message; clean up old images when either is exceeded.
+
+Quoted strings in this section are the UI copy; backticked keys and numbers are explanatory text.
+
+### 16.8 Storage backends (ai-assistant-storage)
+
+A shared storage layer holds the bytes for avatars, asset-library files and AI images. The backend dropdowns for avatars, the asset library and AI images all live in the "Storage" tab of "System Settings" (AI images are inside the AI images block). Each has three options:
+
+- "Database (db)"
+- "Server local disk (local)"
+- "S3-compatible object storage (s3, OSS/MinIO)"
+
+The four S3 fields appear only when an s3 backend is selected: `storage_s3_endpoint`, `storage_s3_bucket`, `storage_s3_region` and `storage_s3_path_prefix`. Credentials live under "S3 credentials"; "Access Key" and "Secret Key" must be filled or cleared together, otherwise you get "Access Key and Secret Key must be filled or cleared together". Saved secrets are never displayed again.
+
+Switching backends affects new uploads only: existing assets and images keep reading from their own source. The defaults are `db` for avatars and the asset library, and `local` for AI images; the deployment guide covers the operational requirements and backup differences of all three.
+
+The storage layer enforces a `(source, sha256)` unique constraint to deduplicate identical bytes (with content-addressed keys on `local` and `s3` so concurrent identical uploads never leave duplicate copies). Once an asset is deleted or converted to a link, a project is deleted, an avatar is replaced, or AI/comment images are purged, any storage object no longer referenced by assets, AI images, comment images, or user avatars is automatically reclaimed across `db`, `local`, and `s3` by the scheduled cleanup task after a 24-hour grace period. Quoted strings in this section are the UI copy; backticked keys are explanatory text. "Storage" is the settings group tab supplied by the server.
+
+### 16.9 Unified entry and page context (ai-assistant-entry)
+
+- **There is only one entry**: the floating button at the bottom right opens the same assistant on the workbench, API detail, data bank and settings pages; it is hidden on the sign-in page. The conversation follows you across pages and is only broken by "New chat". You can drag the button and its position is remembered; right-click it to restore the default position.
+- **The page chip is read-only**: when an editor or the data-bank operation dialog is open, the assistant shows a read-only label for the current page (`page_state`); clicking it does nothing. Navigating away or closing the dialog hides the chip, and the next send carries no stale page state.
+- **Every send reads the current state**: `page_state` travels with the request only; it is not written into conversation history or logs. The current template, selection and sample values are read at send time.
+- **Sample hint dialog**: it appears only when this round is classified as "generate template" or "generate SQL". For templates you can switch between "sample request / expected sample"; SQL has a single note box.
+  "Generate directly" is the primary button (focused on open, Enter triggers it), while "Generate with sample" is disabled when the text is empty; closing / ESC / clicking the mask all mean generate directly and do not block the round.
+- **Closing the overlay is not cancelling**: generation continues and the result still enters conversation history; reopen the assistant to see it.
+
+### 16.10 Generated action cards and variable recommendations (ai-assistant-actions)
+
+- **Three ways to land a template result** (shown only when the response-template editor's page bridge is available):
+  `Apply to editor` fills the editor draft without saving; `Apply and test run` first shows a side-by-side diff for confirmation, saves, then opens Try It; `Apply and save` confirms, saves and stays in the editor.
+  Read-only members can only use "Apply to editor"; test run and save are rejected with the reason.
+- **Two ways to land a SQL result** (shown only when the data-bank operation dialog's page bridge is available):
+  `Fill form` writes the generated SQL into the current operation form; `Fill form and test run` fills it and immediately runs a test run. Both change only the draft; you still must click save in the operation dialog to persist it.
+- **Variable recommendations**: the SQL result card lists variable names and value paths below. Select rows and click "Add selected variables", or use "Select all" / "Ignore";
+  rows with an existing name or an invalid name are marked and cannot be selected. Adding writes only the form draft and shows "Selected variables added as draft" (partial success names the skipped rows);
+  it never saves automatically. When no matching operation is open, the button becomes "Open matching operation".
+- **Degradation after the target page closes**: the result card stays in the conversation, but write-back buttons are disabled with a reason — the response template shows "This result came from another editor page; please regenerate",
+  and the data bank shows "The data bank operation dialog is not ready; open the matching operation before filling variables". When there is no page bridge but the server can confirm an action, it falls back to the classic "Confirm".
+- **Historical action cards are not restored**: conversation history restores message text, citations and task cards only; action cards (with their apply buttons and variable recommendations) are not restored.
+  Generate another round on the relevant page when you need to apply again.
+
+### 16.11 Operation permissions (ai-assistant-permissions)
+
+AI write operations are authorized per account. Open "Operation permissions" from the assistant panel. The four switches are "Create data", "Update data", "Delete data" and "Data source query"; **all are off by default**.
+
+- **A second confirmation is still required**: a switch only lets the assistant propose that action. The existing "plan first, then approve" grant and confirmation flow is unchanged, and deletions still need a separate approval every time.
+- **Q&A still works when off**: with any switch off, the assistant can still answer questions, look up projects and APIs, and give manual steps; it just cannot perform write operations for you.
+- **Administrators are not exempt**: a platform administrator must enable the switches on their own account; the administrator role does not bypass them.
+- **Project permissions still apply**: the switches never replace project membership and role checks. A non-member or a user without write permission still cannot write through the assistant.
+- **Datasource queries still need project grants**: after "Data source query" is on, generated SQL can read only datasources already authorized for that project; unsupported types such as Redis are still rejected.
+- **Undo is not restricted**: undoing an applied action (`undo`) does not go through these switches; turning any switch off does not stop you from reverting your own change.
+- **Denial notice**: when a switch is off the assistant first gives manual steps for that operation, then explains "I can't create/update/delete/query it for you directly" and shows "Operation permission required" with an "Enable" action; both the text and the notice are restored from history after a refresh or when you reopen that conversation.
+- **Personal AI settings no longer show price fields**: the fields are name, API address, key, model, protocol, probe mode, vision support, timeout, token budget, notes and proxy (administrators only). Stored prices remain on the backend for cost reporting.
+
+### 16.12 Data bank writes and page echo (ai-assistant-write-echo)
+
+When the assistant generates or updates a data bank operation, the result is echoed directly onto the page you are looking at. There are two paths, depending on whether the operation dialog is open:
+
+- **Key fields are visible on the approval card**: the data bank operation approval card does not depend on the edit form being expanded — it always shows the key information: operation name, a data source dropdown (the AI suggests one first; you can change it), the SQL read-only block (always present for new operations; may be empty for updates where the AI did not change the SQL), plus fields such as timeout and row limit. Long SQL is collapsed; click "Expand" to see the full text, and "Copy SQL" always copies the full text. The data source shows its name, never a bare id.
+- **Approval is blocked without a data source**: when the project has no data source yet, the card shows "This project has no data source. Add one in project settings first." and the step cannot be approved; add a data source in project settings first, then come back.
+- **With the dialog open it is a prefill, not a save**: when the data bank operation dialog is open, approving fills the open form only; the receipt says "Filled the open form; not saved yet" — you still need to click save yourself to persist it. If the dialog is unavailable (for example it was closed), the card shows "Not applied: target form unavailable" with an "Open and fill" button; cancelling the overwrite confirmation shows no red failure and the form keeps its original values.
+- **With no dialog open, the write lands and the list echoes it**: when no dialog is open, approving creates or updates the operation in the background; the data bank list of the same project refreshes automatically and switches to the "Operations" tab; a record hit on the current page is highlighted for about 3 seconds.
+- **A blocked single create opens directly**: when a single new record is hidden behind pagination or filters (not on the current page), and the drawer is visible, the project is writable and there is no unsaved form, the record's edit dialog opens directly for you to confirm.
+- **Boundaries of batches and updates**: batch create/update only refreshes the list and highlights records hit on the current page; it never opens dialogs one by one. An update likewise only refreshes and highlights; nothing opens automatically when the project is read-only or an unsaved form exists; events from other projects never refresh the current project's list.
+- **Task copy is split under sub-headings**: the task summary and step notes are split into blocks under sub-headings, and multi-step numbered lists are rendered as separate paragraphs; single line breaks are shown as line breaks, so long SQL and notes do not squash into one lump.
 
 ---
-
-## 15. Project management (projects)
+## 17. Project management (projects)
 
 The project list page is titled "Projects", with the subtitle "Manage the mock projects you can access".
 
-### 15.1 Create a project (create-project)
+### 17.1 Create a project (create-project)
 
 Click "New Project". Fields:
 
@@ -2230,7 +2527,7 @@ Click "New Project". Fields:
 
 Clicking "Create" makes you the owner of the project. Any signed-in user can create one.
 
-### 15.2 List and actions (project-list)
+### 17.2 List and actions (project-list)
 
 Scope (the “Scope” dropdown in the query bar): All / Created by me / Joined / Public. Keyword does a fuzzy match on code and name. Changes take effect after clicking “Search” (or pressing Enter); “Reset” restores the default filters and reloads, and the action bar shows the total count.
 
@@ -2240,7 +2537,7 @@ Table columns: Code / Name / Visibility (public/private) / Description / Actions
 - "Settings" and "Delete" are visible only to the owner (or an administrator)
 - Delete → second confirmation "Delete this project? This cannot be undone" → ⚠️ dangerous: directories, APIs and response templates under it are deleted by explicit cascade and cannot be recovered
 
-### 15.3 Project settings (project-settings)
+### 17.3 Project settings (project-settings)
 
 Open it from the left rail’s “Project settings”. There are six tabs: Basic info / Advanced / Members / Change history / API tokens / Datasources.
 Passers-by do not see “Project settings” in the sidebar; opening it via a direct link is read-only.
@@ -2269,7 +2566,7 @@ Passers-by do not see “Project settings” in the sidebar; opening it via a di
   **is not written to the call log and does not take part in API matching**; normal responses automatically add `Access-Control-Allow-Origin` and
   `Access-Control-Expose-Headers` (exposing the X-Mock-* debug headers). `*` is not supported: mock endpoints are public and unauthenticated,
   so a wildcard origin would expose responses to any site. CORS affects browser reads only and does not change mock matching or authorization semantics.
-- **Enable / public & delete project**: the danger zone. Changing `is_public` or `is_disabled` is restricted to the project Owner or a platform super administrator; disabled projects are inaccessible and non-member access to private projects consistently returns `404`. Deletion cascades to APIs, templates, tokens and cleans up associated asset/comment storage objects; an encrypted snapshot goes to the audit log, from which an administrator can restore the project (see §18.4).
+- **Enable / public & delete project**: the danger zone. Changing `is_public` or `is_disabled` is restricted to the project Owner or a platform super administrator; disabled projects are inaccessible and non-member access to private projects consistently returns `404`. Deletion cascades to APIs, templates, tokens and cleans up associated asset/comment storage objects; an encrypted snapshot goes to the audit log, from which an administrator can restore the project (see §20.4).
 
 **Datasources**: the list shows two source kinds, **System** and **Project**. A system data source is created by an administrator
 as a system preset and granted to the project; it appears here automatically after the grant. Its connection settings and password
@@ -2283,7 +2580,7 @@ preset; to remove it, ask them to revoke the grant in system settings.
 When someone without project-settings permission opens the page via a direct link (ordinary members, viewers, passers-by), a banner reads "Only the project owner or a project administrator can edit — you have read-only access", and the save button is hidden.
 Only the project owner and project administrators can save and delete; platform administrators go through a bypass.
 
-### 15.4 API tokens (project-tokens)
+### 17.4 API tokens (project-tokens)
 
 “Project settings → API tokens” manages the project tokens used by CI service accounts. Only the project owner, project administrators and platform administrators can see this tab;
 everyone else does not see it.
@@ -2295,11 +2592,10 @@ everyone else does not see it.
   Once the notice is closed it cannot be viewed again; only a SHA-256 digest is stored.
 - **Status**: the list shows name / scope / expiry / status (active, revoked). An expired token stops working automatically.
 - **Revoke**: “Revoke” asks for confirmation and takes effect immediately; a CI job using it fails at once. Revocation is a soft delete, so the record remains.
-- **Scope**: a token belongs to this project only and is deleted with the project. `read` covers export and lint; `write` covers import, see §22.
+- **Scope**: a token belongs to this project only and is deleted with the project. `read` covers export and lint; `write` covers import, see §24.
+## 18. Members and permissions (members)
 
-## 16. Members and permissions (members)
-
-### 16.1 Role model (role-model)
+### 18.1 Role model (role-model)
 
 There are six kinds of roles: owner, project admin, member, viewer, passer-by and platform administrator. The member tier itself covers three kinds — writable members, read-only viewers and project admins who can manage members. The owner is the project creator or the person ownership was transferred to; the platform administrator is a global role:
 
@@ -2315,16 +2611,16 @@ There are six kinds of roles: owner, project admin, member, viewer, passer-by an
 Permissions in short: members and viewers can both read a project, and public projects are readable once signed in. Only the owner, project admins and members can write APIs and templates; viewers cannot write.
 Changing settings and managing members is up to the owner or project admins; deleting the project, transferring ownership and clearing logs are owner-only.
 
-### 16.2 Add members (add-member)
+### 18.2 Add members (add-member)
 
-Project settings → Members tab: the toolbar has two buttons — "Add member" (opens the picker dialog) and "Transfer owner" (see 16.3). Only the owner or a project admin can act; everyone else is read-only.
+Project settings → Members tab: the toolbar has two buttons — "Add member" (opens the picker dialog) and "Transfer owner" (see 18.3). Only the owner or a project admin can act; everyone else is read-only.
 
 "Add member" dialog: search by username or nickname at the top (server-side fuzzy match); the list shows only users who are **not yet in** this project —
 the owner and existing members never appear as candidates. Tick one or more people (select-all applies to the current results); the footer shows "Selected: N",
 and "Add N" submits them in one go. Up to 50 per run, with success or failure reported per user; partial failures stay visible in the dialog.
 New members always get the plain member role; the owner and existing members are never added twice.
 
-### 16.3 Remove and transfer (remove-transfer)
+### 18.3 Remove and transfer (remove-transfer)
 
 Table columns: Username / Nickname / Role (owner/project admin/member/viewer) / Joined at / Actions.
 
@@ -2340,8 +2636,7 @@ Table columns: Username / Nickname / Role (owner/project admin/member/viewer) / 
 - Toolbar "Transfer owner": transfer by naming a username directly; non-members are added first, in one step.
 
 These buttons are available only to the owner or a project admin; transferring ownership remains owner-only. After a transfer the previous owner becomes a plain member, and a project always has exactly one owner.
-
-## 17. Import and export (port)
+## 19. Import and export (port)
 
 Entry point: "More → Export / Import" in the workbench, visible to the owner and members only (viewers have no such entry). The manual is in the global left-hand menu.
 
@@ -2349,7 +2644,7 @@ Both the platform-native JSON format and OpenAPI 3 are supported for import and 
 (switchable in the import preview dialog; rename on import is the default). OpenAPI imports handle conflicts by renaming.
 Only native JSON and OpenAPI 3 are supported for now; convert other external API collections to OpenAPI 3 before importing.
 
-### 17.1 Export (export)
+### 19.1 Export (export)
 
 Click "Export" → the backend builds the package → the browser downloads `simmock-{project-code}-{date-time}.json`, and the button is disabled while exporting.
 
@@ -2358,9 +2653,9 @@ The API array carries the directory path, method, path, match type, priority, na
 The package carries a version marker, and packages exported by older versions still import. Export needs only member permission; on public projects viewers can export.
 
 For a standard OpenAPI document, use `GET /api/projects/{id}/openapi.json` (or the CLI `openapi export`,
-see §22); the export places match conditions, delays and template bodies in `x-mock-*` extensions, so standard tools can open it directly.
+see §24); the export places match conditions, delays and template bodies in `x-mock-*` extensions, so standard tools can open it directly.
 
-### 17.2 Import (import)
+### 19.2 Import (import)
 
 Click "Import" → pick a `.json` file → the frontend validates the version first → the "Import Preview" dialog opens (N new, N conflicts) → confirm to upload.
 A toast reports the result: N directories, N APIs, N renamed/skipped/overwritten and N templates. The directory tree on the left refreshes automatically.
@@ -2385,10 +2680,9 @@ the whole package returns 400 and rolls back — an incomplete reference column 
 Import requires member write permission; viewers on public projects are rejected. The package limit is 10MB (measured as UTF-8 bytes after
 re-serializing the package's JSON, so CJK text and escapes are not undercounted) and at most 2000 APIs per run; exceeding either is rejected
 (the frontend blocks 10MB outright; the backend enforces both). Split the package and import again.
+## 20. Audit log and change history (audit)
 
-## 18. Audit log and change history (audit)
-
-### 18.1 Call log vs audit log (call-vs-audit)
+### 20.1 Call log vs audit log (call-vs-audit)
 
 | Aspect | Call log | Audit log |
 |------|----------|----------|
@@ -2397,7 +2691,7 @@ re-serializing the package's JSON, so CJK text and escapes are not undercounted)
 | Entry point | “Call logs” in the left rail | “Audit log” in the left rail + “Change history” in project settings |
 | Cleanup | Can be cleaned (owner) | Only administrators can clean expired records; project-deletion and member-deletion records are kept forever |
 
-### 18.2 What is recorded (audit-fields)
+### 20.2 What is recorded (audit-fields)
 
 Actions include `create`, `update`, and `delete` (namespaced by resource such as `api.update`, `environment.delete`). A template rollback records `example.rollback`; an audit restore records `{resource}.restore`.
 Resources include `project`, `api`, `example`, `directory`, `environment`, and member. A member transfer records `project.update`.
@@ -2410,12 +2704,12 @@ Environment snapshots store only sanitized non-secret variables and the list of 
 After a project is deleted the audit entry's project link is nulled but the record itself stays. After a user is deleted the actor link is nulled but the username remains.
 Expired records can be cleaned by administrators only; project-deletion and member-deletion records are kept forever.
 
-### 18.3 Who can see it, and how to query (audit-access)
+### 20.3 Who can see it, and how to query (audit-access)
 
 - Per-project audit (project settings → Change history): requires project **Admin+** access (viewers, regular members, and public-project guests are refused). The page filters support resource type (project, API, response template, directory, environment, member, etc.) and action (`create` / `update` / `delete` / `restore` / `rollback`); queries return lightweight metadata summaries by default and lazily fetch full snapshots on row expansion (`?include_snapshots=true` also supported), alongside exact action names (such as `api.update`), time range (`since`/`until`), and metadata keyword filtering.
 - Global audit (left rail → Audit log): platform super administrators see all projects (including leftover records of deleted projects). Expired audit logs are automatically purged in batches according to `audit_log_retention_days` (default 90 days) or manually purged via `DELETE /api/audit-logs/expired`.
 
-### 18.4 Restore (audit-restore)
+### 20.4 Restore (audit-restore)
 
 Updates, deletions, rollbacks, and prior restores of APIs (`api`), response templates (`example`), directories (`directory`), environments (`environment`), and projects (`project`) can all be restored when an intact encrypted pre-change snapshot is present; creates (`*.create`), member entries, and legacy `[REDACTED]` rows without raw snapshots cannot be restored.
 
@@ -2432,10 +2726,9 @@ Configuration fields (name, path, status code, match conditions, request headers
 In the diff view, long before/after text and JSON are also code boxes with line numbers and folding, and the two columns line up by construction. See §7.10.
 
 📌 Note: restoring overwrites the current live configuration — expand the diff and check the version before you act.
+## 21. Accounts, sign-in and user management (accounts)
 
-## 19. Accounts, sign-in and user management (accounts)
-
-### 19.1 Sign-in (sign-in)
+### 21.1 Sign-in (sign-in)
 
 The sign-in page shows the title "Welcome back / Sign in to your SimMock account", account and password fields, and a "Sign in / Signing in" button.
 
@@ -2451,19 +2744,19 @@ The sign-in page shows the title "Welcome back / Sign in to your SimMock account
   Sign-in is rate-limited; repeated failures in a short window are throttled.
 - In development the initial administrator is `admin / SimMockDev!2026`; change the default password in User Management after signing in. Production deployments create the initial `super_admin` with `POST /api/auth/setup` (see the deployment guide) and have no default account.
 
-### 19.2 Profile (profile)
+### 21.2 Profile (profile)
 
 The avatar at the bottom left opens “Personal center”. The page has three tabs:
 
 - **Profile**: avatar (JPG / PNG, up to 2MB, **oversized files are rejected**; a longest edge over 200px is scaled down to 200 proportionally), nickname (up to 100 characters),
   email (up to 255 characters, optional), role; the username is the sign-in account and is read-only.
   “Save changes” submits the nickname and email. “Change password” opens a dialog that requires the old password; on success the current session refreshes with a new token and any other active sessions are immediately invalidated.
-- **AI config**: create, edit, delete, test and choose the default personal AI config, see §23.3.
+- **AI config**: create, edit, delete, test and choose the default personal AI config, see §16.3.
 - **Preferences**: UI theme and interface language. Theme changes take effect immediately; your interface language is saved to your account and persists across devices and sign-ins. Users without a saved preference follow their browser language on first sign-in (non-Chinese/non-English browsers fall back to English).
 
 “Sign out” lives in the same avatar menu.
 
-### 19.3 User management (administrators only) (user-admin)
+### 21.3 User management (administrators only) (user-admin)
 
 "User management" in the left rail is visible to administrators only. The heading reads "User management / N accounts so far".
 
@@ -2481,8 +2774,7 @@ created at, actions (edit, reset password, disable or enable, delete). You canno
   - Disable confirmation "Disable this user? They will not be able to sign in". Note: a disabled user loses sign-in immediately.
   - Delete confirmation "Delete this user? Their projects are kept and transferred to you". Dangerous: deleting a user does not delete their projects — those transfer to the actor,
     their memberships are removed, and audit actors are nulled while the records remain.
-
-## 20. Grants (auth)
+## 22. Grants (auth)
 
 AI configuration has two levels: **system configs** (maintained by administrators, with a system-managed key) and **personal configs**
 (each user's own, with a key that belongs only to them). A datasource preset is a **system-hosted credential template**: the password is stored encrypted on the preset row, every API
@@ -2496,7 +2788,7 @@ Configured or Not configured. An administrator decides who may use it in one of 
 one by one from the "N users" button on the AI config card, which opens that config's personal-grant dialog. **There are no
 project-level AI grants**: a grant follows the person, and a project is only a filter for candidate users.
 
-### 20.1 System configs (administrators only) (system-configs)
+### 22.1 System configs (administrators only) (system-configs)
 
 - **Entry and fields**: System settings → AI config. Address, model, protocol, key, default timeout (`5–600` seconds, default `180` seconds), token budget, context window, and default outbound proxy are maintained here.
   The address is used exactly as entered: include the version segment, e.g. `https://api.example.com/v1`; a bare domain no longer gets a version segment appended.
@@ -2517,7 +2809,7 @@ project-level AI grants**: a grant follows the person, and a project is only a f
 - **Audit**: granting and revoking a personal grant records `ai_user_grant` in the **global audit log** (not attached to a project).
 - **Key source**: uses the key hosted on the system config row.
 
-### 20.2 Personal configs (all users) (personal-configs)
+### 22.2 Personal configs (all users) (personal-configs)
 
 - **Entry**: Personal center → AI config. This belongs only to you: create, edit, delete and default-model changes affect your account only,
   and system administrators cannot see your personal configs or keys.
@@ -2537,7 +2829,7 @@ revoked or deleted, your default falls back to a personal config or another usab
 call an unusable one.
 - **When nothing is configured**: the panel says "No AI configuration is available yet — add or enable one under Personal center → AI settings".
 
-### 20.3 Datasource personal grants (system data sources, administrators only) (datasource-personal-grants)
+### 22.3 Datasource personal grants (system data sources, administrators only) (datasource-personal-grants)
 
 A system data source passes two gates before it runs: **is the project allowed to use this preset**, and **does anyone have the right to change this project's configuration**.
 The two gates govern different things and apply at different points.
@@ -2575,8 +2867,7 @@ The two gates govern different things and apply at different points.
 - **Global variables and operation management require project membership**: viewers of public projects are read-only
   (create/edit/delete buttons are hidden; test runs and masked values still work); the backend write APIs answer 403 as a backstop.
 - **Variable masking**: the variable list accepts `masked=true` to rewrite `value` in place as a mask (first 3 characters plus asterisks) without adding a field.
-
-## 21. Performance tuning (environment variables) (performance-tuning)
+## 23. Performance tuning (environment variables) (performance-tuning)
 
 Every switch below has a safe default — the platform runs fine without changing any of them. You only need to tune them for load tests, large templates, or admission control.
 
@@ -2623,14 +2914,13 @@ In-process caches, per-process rate/inflight limiters (`SIMMOCK_MOCK_RATE_LIMIT`
 2. Tune `SIMMOCK_MOCK_CACHE_TTL_MS` (default 1000ms) for your config propagation tolerance across replicas (writes invalidate only the local instance).
 3. Size MySQL `max_connections` to accommodate `replicas * workers * (pool_size + max_overflow)`.
 4. Configure Prometheus to scrape `/metrics` per replica and aggregate across instances.
-
-## 22. Command line (OpenAPI / CI) (cli-openapi)
+## 24. Command line (OpenAPI / CI) (cli-openapi)
 
 Besides creating the initial administrator, `python -m app.cli` provides OpenAPI export, import, lint and diff,
 for wiring the mock contract into CI. Commands call the platform API with a project token (create one in "Project settings → API tokens";
 a read scope is enough to export and lint, import needs a write scope).
 
-### 22.1 Export (cli-export)
+### 24.1 Export (cli-export)
 
 ```bash
 export SIMMOCK_BASE_URL=http://localhost:8000
@@ -2651,7 +2941,7 @@ goes into `x-mock-*` extensions, so nothing is lost:
   are additionally marked `x-mock-template: true` (`value` is the raw text, not fabricated JSON).
 - When one method+path has several APIs, the highest-priority one is kept and the rest are listed in `x-mock-variants`.
 
-### 22.2 Import (cli-import)
+### 24.2 Import (cli-import)
 
 ```bash
 python -m app.cli openapi import --project-id 1 --file openapi.json --strategy rename
@@ -2659,7 +2949,7 @@ python -m app.cli openapi import --project-id 1 --file openapi.json --strategy r
 
 `--strategy` is `rename` (default) / `skip` / `overwrite`; equivalent to "Import OpenAPI" in the UI.
 
-### 22.3 Lint (lint)
+### 24.3 Lint (lint)
 
 ```bash
 python -m app.cli openapi lint --file openapi.json
@@ -2669,7 +2959,7 @@ Checks: whether `openapi` is 3.x, `info.title`, non-empty `paths`, duplicate ope
 `responses`, invalid status-code keys, and whether path parameters `{id}` are declared in `parameters`.
 Problems print `LINT ...` and return 1; a clean run returns 0.
 
-### 22.4 Contract diff (CI gate) (contract-diff)
+### 24.4 Contract diff (CI gate) (contract-diff)
 
 ```bash
 python -m app.cli openapi diff --old openapi-main.json --new openapi-pr.json
@@ -2686,317 +2976,3 @@ When you want "non-breaking changes only", whitelist-filter the diff result in y
 and then decide whether to let it pass.
 
 ---
-
-## 23. AI assistant (ai-assistant)
-
-The floating button at the bottom right opens the global AI assistant. It is available on every page after signing in (not on the sign-in page), and the conversation follows you across pages.
-
-The button can be dragged anywhere on the page and remembers its position across reloads and page changes; it is kept inside the visible area when the window shrinks or when dragged toward an edge, and right-clicking it restores the default bottom-right position. A click still opens the assistant; only a drag moves it.
-
-Quoted example utterances, menu paths and server-supplied group names are explanatory text; other quoted buttons, labels and notices reproduce the UI copy.
-
-### 23.1 What it can do (ai-assistant-capability)
-
-- **Manual Q&A**: ask questions like "how do I configure pre-steps" or "how does multi-response matching work" and get clickable manual section chips.
-- **Find projects & APIs**: ask "which projects do I have" or "which APIs are in this project" — scoped strictly to what you have permission to see.
-- **Multi-protocol generation & preview**: describe HTTP, GraphQL, SSE, WebSocket, or gRPC APIs and response templates in natural language; templates pass backend validation before being presented for approval.
-- **Navigation**: say "open audit logs" or "go to settings" to navigate directly to that screen.
-- **Call-log diagnosis**: summarize request counts, 4xx / 5xx errors, unmatched calls, upstream timeouts, and slow endpoints across projects by time window, protocol, or status code (even before configuring an AI model, a basic summary is still returned).
-- **Page context (optional)**: global questions are not narrowed to the current page unless you explicitly refer to "this project" or "this API".
-
-<details>
-<summary>Tips for effective prompts (and log troubleshooting queries)</summary>
-
-- **Include method, path, and sample fields**: instead of "create an order API", try "Create `POST /orders/list` in the current project returning paginated orders filtered by `status` with localized names".
-- **Specify protocol details upfront**: mention frame count and `[DONE]` frame for SSE, welcome/heartbeat behavior for WebSocket, or upload your `.proto` in Asset Library first for gRPC.
-- **Useful log queries**: "Top 5xx APIs in the last 24 hours", "Daily call trend over the last 3 days", "Which API has the most 504 timeouts", or "Show P95 / P99 latency and top client IPs".
-
-</details>
-
-### 23.2 Authorization boundary (ai-assistant-scope)
-
-The assistant can carry out writes: create, update or delete projects, APIs, variables and assets, and generate response templates, pre-steps and Data Bank operations. Queries still return only what you are allowed to see.
-
-Nothing is written until you approve it. Every send goes through the AI planner (read-only discovery, outline confirmation when needed, deterministic template/SQL verification), and the task card executes steps one by one:
-
-- **Live planning progress**: while planning runs, the assistant bubble streams stage updates (inspecting projects and data sources, drafting the outline, verifying mock template syntax, and checking requirement coverage) instead of showing a static spinner.
-- **Two-stage outline confirmation**: complex, cross-domain, batch, or manual-handoff requests first present a "Confirm execution outline" card showing what AI will run automatically, what manual action is needed, and default assumptions. You can add notes and click "Revise outline", or click "Confirm & compile steps" to generate detailed executable steps. Simple single-domain requests go straight to step approval.
-- **Manual handoff checkpoints**: when a multi-step request includes an action without an AI write tool (such as configuring a database data source or uploading a `.proto` contract for a gRPC API), AI runs the preceding steps first and pauses at a manual checkpoint with a direct button to "Project settings → Data Sources" or Asset Library. After finishing, click "Done, continue" so AI binds the resource and compiles remaining steps (or "Skip & continue").
-
-- **One focus at a time**: the task card highlights exactly one current focus step; other steps collapse into a read-only summary, so only one step expands its write actions at a time.
-- **Plan first, then approve**: the task card lists the steps, their status and the impact scope. A step in "Awaiting approval" runs only after you press "Approve step";
-  while its dependencies are unfinished the button is disabled and the card says "This step can be approved only after its dependencies complete."
-  When a task has more than one step, both "Approve step" and "Report a problem" include a dropdown caret to switch between single-step mode (default) and batch mode: "Approve all" sequentially approves and runs non-delete steps and automatically pauses at any irreversible delete step for individual impact review; "Reject all" cancels the entire task card. Single-step tasks do not show the caret.
-- **Try It execution and AI attribution**: the assistant can send in-process "Try It" mock requests (`api.try_send`) after task-card approval across all five protocols: HTTP and GraphQL run real matching, pre/post steps and template rendering; SSE collects event frames in a bounded window (at most 50 frames or 10 seconds); WebSocket performs the handshake and collects `on_connect` / `on_message` frames from `ws_rules` (at most 5 seconds or 20 frames); gRPC validates the `.proto` and `grpc_spec` contract and returns a copyable standard `grpcurl -plaintext` command (the browser does not send HTTP/2 binary frames). The resulting call log carries an "AI" badge and the triggering username (also shown under Source in the log detail drawer). Write operations executed by the AI assistant also display an "AI" badge next to the actor in Audit Logs.
-- **Approval carries the grant**: approving automatically registers the step's authorization, except for `per_action` steps (deletions, for example), which must be approved individually every time.
-- **View or edit before approving**: "View or edit" (read-only steps show "View details") opens a read-only list of the fields this step will write, laid out as field sub-headings with indented body text, and multi-line descriptions render as markdown; press "Edit" inside the panel to change them. On a step awaiting approval, edits are submitted together with "Approve step"; blocked / failed steps use "Save changes" first. Changed fields are marked "AI original description, edited".
-- **Follow up on an API you just created**: in the same conversation and project, ask the assistant to update that API or add a response example. If no API is selected from the page or context tray, the assistant uses a completed creation task only when it identifies exactly one API you can still edit. Otherwise, attach the target API to the context tray and send the request again. The step still requires approval.
-- **Report a problem and re-plan**: "Report a problem" with a note makes the assistant assess the impact and propose a new plan;
-  the panel states that this is a re-plan request and does not delete the step. The proposal marks steps "New / Changed / Kept", and you choose "Confirm replan" or "Keep the original plan".
-- **Clarifications**: a task waiting for input shows "Information needed"; in the clarification area, fill in the answers and press "Submit answers", then review and approve the steps. If the plan itself is wrong, expand "Plan is wrong - report a problem and re-plan" in the same area, choose the target step, add a note, and submit it separately. These are two separate APIs with different feedback.
-- **Paged plan card**: a step status bar sits above the plan (green completed, yellow skipped, red blocked, blue running); click a segment to jump to that step; the current page is marked with a dot above its segment. The plan card shows one step per page - use Previous / Next to move between them (the arrow that would do nothing is hidden on the first/last page) - and write actions expand only on the current focus page. The card header keeps a single status icon (hover or screen readers give the status text) instead of repeating text labels such as "Blocked"; the summary is split under the Plan / What I will do / Note sub-headings. The step body renders as a "What I will do" document block (paragraphs, lists and sub-headings supported), "Key values" are grouped separately and show the exact stored values from the backend form (such as name and status code), and the approval gate sits next to the action row in its own color. A "Targets" section names the API / response template / bank operation / project this step acts on; when a name cannot be resolved it shows "Deleted or unavailable" instead of an internal id.
-- **Task summary**: when one conversation has several tasks, use the task summary bar to locate the current task; the bar hides automatically when there is only one task and no error.
-- **Local files**: upload local binary files to the asset library first; the assistant does not upload them for you and does not register chat images as asset-library material. An http(s) URL only registers the address; the platform does not fetch it. After uploading, return to the composer and send the original request again - the platform does not continue automatically.
-- **Live page sync and draft protection**: after the assistant creates, updates, or deletes projects, directories, APIs, response examples, pre/post steps, Data Bank operations, variables, or assets—or runs Try It—open views and drawers refresh automatically (workbench tree, API detail, example editor, Data Bank, project variables, asset library, project list, project settings, call logs, and log stats) without a manual reload. When you have unsaved edits on the same item, the page keeps your local draft and shows a warning instead of overwriting it; when the assistant deletes the API or project you are currently viewing, the page bypasses the unsaved-changes leave prompt and navigates back to the parent list.
-- **Task-level actions, cancel rollback, and step undo**: while a task is running several approved steps you can "Pause task" and resume later; while it waits for your approval there is nothing to pause, so the button is hidden. "Continue" and "Cancel task" are also available; a failed step offers "Retry step". When a task has completed mutating steps, clicking "Cancel task" opens a confirmation dialog to either "Cancel only" (keep completed changes) or "Cancel & roll back" (undo completed project, directory, API, example, Data Bank operation, variable, and asset writes in reverse order; non-mutating "Try It" call logs are skipped). On the latest completed step (strict last-in-first-out order), you can also click "Undo step" to revert that step back to "Awaiting approval" for editing or re-approval. Deleting a conversation only removes chat history and never rolls back or deletes created projects or APIs.
-- **Every action goes through the API with an audit trail**: all write operations execute via task-card approval; system-level AI config, outbound security, and storage settings live under System Settings.
-
-Two boundaries still hold:
-
-- A zero-step, plain-answer turn does not guess a target. Editing an API requires that API to come from context or an explicit target.
-- A plan that references an API or example outside the current context is blocked. Exception: the page you are on (the API and response template it edits, plus the upstream APIs/examples directly referenced by that API's templates or pre/post steps) counts as context automatically and does not need to be attached first. Otherwise use a step-output reference, or attach that API to the context first.
-
-### 23.3 Personal AI configuration (ai-assistant-config)
-
-- **Entry**: avatar at the bottom left → "Personal center" → "AI settings" tab. The "Open settings" action shown when nothing is configured takes you to the same page (the assistant panel stays open).
-- **Yours alone**: create, edit, delete, test and choose-default affect only your account; even a system administrator cannot see your config or key.
-- **Default rule**: if you have no usable default yet (a personal config or a granted system config), the first enabled config
-  becomes your personal default automatically; later additions must be switched manually.
-  Deleting a config that a conversation references marks that conversation as invalid so you can pick another.
-- **Granted system configurations**: system configurations granted to you are merged into the same list as your personal
-configs and carry a “System” tag. You can view them, enable or disable them for yourself, and set one as default, but cannot
-edit or delete them. Disabling affects only you: your default is cleared if it pointed there, and the picker and resolution
-no longer select it; enabling it again restores it. A system config without a key is marked “Unavailable: no key configured”
-and cannot be set as default.
-- **Address limits**: a non-administrator may use public addresses only and **cannot set a personal outbound proxy** — leave it empty
-  to use the global proxy. Intranet / loopback addresses are rejected.
-- **Resolution and grants**: see §20.2.
-
-### 23.4 FAQ (ai-assistant-faq)
-
-- **"Not configured"**: the panel says "No AI configuration is available yet — add or enable one under Personal center → AI settings". Open "Personal center → AI settings" and check that a configuration is selectable, or ask your administrator to open a system config under "System settings → AI config".
-- **History**: the "History" entry is the clock icon in the panel header; "New chat" starts another conversation, created by its first question.
-- **Stop**: pressing "Stop" only stops the current display; the full answer the backend already computed is still recorded in history.
-- **While analyzing**: planning and the first streamed packet show a blue loading pill with a spinner. When planning finishes, the view stays at the question you asked instead of jumping to the bottom; it scrolls to your latest input only when you send a new question.
-- **Manual citations**: the "Manual" chips under an answer are manual sections. "Open manual" opens the manual on the right and scrolls to the section.
-
-### 23.5 Context (ai-assistant-context)
-
-The "Context" area at the top of the tray lists everything this turn will send. "Add context" attaches the current page or API, and "Remove this context" drops a single item. With nothing attached it reads "No page context attached".
-
-The current page also counts as context: while you are on a response-template editor, the API and template it edits, plus the upstream APIs/examples they directly reference, can be used by the plan without attaching them first. Tray items are additional explicit material that can persist across pages.
-
-Items are grouped under "Current API", "Page" and "Dialog". You can keep several at once: open API A, then API B, and both stay in the tray so the assistant can use them together. Switching projects clears the tray and shows "Project switched — context items cleared (add again if needed)".
-
-Badges on the assistant message say how each item was used: "Target: {name}" is what this turn changes, "Ref: {name}" is material used for comparison, and "Unused: {name}" is an item this turn did not use. When a key item is missing, the panel adds a notice: "Missing from context: {names}. The answer may be incomplete — attach the related API or page and try again for better accuracy." Attach that API or page and ask again.
-
-### 23.6 Selection and outside changes (ai-assistant-selection)
-
-Select part of a response template in the template editor and ask a question; the selection travels with the current page state (`page_state.selection`). Every send reads the selection at that moment, so it is not consumed once.
-
-- **The selection is a hint, not a hard constraint**: the backend appends the selected text to the instruction with a note to change only that area where possible,
-  but it does not replace text server-side. The result may still change content outside the selection.
-- **The AI task flow has no "outside changes" confirmation card**: the task card shows the full change and impact per step; review the step form and diff before approving.
-- **Page-bound result cards still let you review before writing**: "Apply and test run" and "Apply and save" show a side-by-side diff of the current and generated result, and only overwrite after confirmation.
-- The selection only applies to editors that register a page bridge; when the page is closed or navigated away, `page_state` is empty and no selection is sent.
-
-### 23.7 Images and vision models (ai-assistant-images)
-
-There are three ways to attach an image: paste into the composer, drag it onto the composer, or use "Add image" to pick a file. "Remove image" drops a pending attachment, and "Uploading images…" appears while an upload is in progress.
-
-The browser compresses the file first: the long edge is scaled to 2048, WebP at quality 0.82 is preferred, and JPEG is the fallback. The server decodes and validates it again, accepting only static PNG, JPEG and WebP images up to 40 megapixels and 10MB per file. An oversized file produces "Image {name} exceeds 10MB and was skipped"; an unsupported type produces "Only PNG / JPEG / WebP images are supported"; a failed upload produces "Image upload failed".
-
-One message can carry up to 6 images, controlled by `ai_image_per_message_max`. One model request can carry up to 8, controlled by `ai_image_per_request_max`; that budget includes the current message plus images backfilled from history, and the current message wins when the budget runs out.
-
-Under the pending images you will see "Images will be sent to the current model service and kept for {days} days before automatic cleanup", with the day count set by your administrator. After expiry the message shows "Image expired"; while loading it says "Loading image", "View full image" opens an in-app preview; if the original fails to load, the thumbnail stays visible.
-
-Navigation commands do not accept images: "Navigation commands do not support images; attached images were cleared". If the current message has images but the model does not have "Vision input" enabled, the request is rejected with "The current model does not support image input; switch to a vision-capable model or remove the images". Enable "Vision input" for a vision-capable model in "System Settings → AI Config" or "Personal AI settings", or remove the images and send again.
-
-Administrators tune image policy in the "Storage" tab of "System Settings": `ai_image_enabled` is the master switch and the first row of the AI images block; when off, the rest of the block's image settings are hidden (rows with unsaved edits stay visible so they can be saved or reset), the chat composer hides image entry points and the backend rejects uploads, while existing images stay readable — turning it back on restores the settings. Saving applies immediately: if the assistant panel is already open, the image button and any attached pending images are hidden or cleared at once, and come back as soon as the switch is saved on again — there is no need to reopen the assistant. A change made by another administrator elsewhere takes effect the next time the assistant is opened. `ai_image_storage_backend` selects where AI images are stored (`local` server disk, `db` database, `s3` S3-compatible object storage; switching affects new images only). `ai_image_retention_days` sets retention (1–365, default 7); `ai_image_cleanup_interval_h` the cleanup interval (default 24 hours); `ai_image_cleanup_batch` the rows per cleanup pass (default 200); `ai_image_per_message_max` images per message (default 6); `ai_image_per_request_max` images per model request (default 8); `ai_image_session_quota_mb` the per-conversation quota (default 100MB); and `ai_image_user_quota_mb` the per-user quota (default 500MB). The per-user quota is checked at upload time and the per-conversation quota when images are bound to a message; clean up old images when either is exceeded.
-
-Quoted strings in this section are the UI copy; backticked keys and numbers are explanatory text.
-
-### 23.8 Storage backends (ai-assistant-storage)
-
-A shared storage layer holds the bytes for avatars, asset-library files and AI images. The backend dropdowns for avatars, the asset library and AI images all live in the "Storage" tab of "System Settings" (AI images are inside the AI images block). Each has three options:
-
-- "Database (db)"
-- "Server local disk (local)"
-- "S3-compatible object storage (s3, OSS/MinIO)"
-
-The four S3 fields appear only when an s3 backend is selected: `storage_s3_endpoint`, `storage_s3_bucket`, `storage_s3_region` and `storage_s3_path_prefix`. Credentials live under "S3 credentials"; "Access Key" and "Secret Key" must be filled or cleared together, otherwise you get "Access Key and Secret Key must be filled or cleared together". Saved secrets are never displayed again.
-
-Switching backends affects new uploads only: existing assets and images keep reading from their own source. The defaults are `db` for avatars and the asset library, and `local` for AI images; the deployment guide covers the operational requirements and backup differences of all three.
-
-The storage layer enforces a `(source, sha256)` unique constraint to deduplicate identical bytes (with content-addressed keys on `local` and `s3` so concurrent identical uploads never leave duplicate copies). Once an asset is deleted or converted to a link, a project is deleted, an avatar is replaced, or AI/comment images are purged, any storage object no longer referenced by assets, AI images, comment images, or user avatars is automatically reclaimed across `db`, `local`, and `s3` by the scheduled cleanup task after a 24-hour grace period. Quoted strings in this section are the UI copy; backticked keys are explanatory text. "Storage" is the settings group tab supplied by the server.
-
-### 23.9 Unified entry and page context (ai-assistant-entry)
-
-- **There is only one entry**: the floating button at the bottom right opens the same assistant on the workbench, API detail, data bank and settings pages; it is hidden on the sign-in page. The conversation follows you across pages and is only broken by "New chat". You can drag the button and its position is remembered; right-click it to restore the default position.
-- **The page chip is read-only**: when an editor or the data-bank operation dialog is open, the assistant shows a read-only label for the current page (`page_state`); clicking it does nothing. Navigating away or closing the dialog hides the chip, and the next send carries no stale page state.
-- **Every send reads the current state**: `page_state` travels with the request only; it is not written into conversation history or logs. The current template, selection and sample values are read at send time.
-- **Sample hint dialog**: it appears only when this round is classified as "generate template" or "generate SQL". For templates you can switch between "sample request / expected sample"; SQL has a single note box.
-  "Generate directly" is the primary button (focused on open, Enter triggers it), while "Generate with sample" is disabled when the text is empty; closing / ESC / clicking the mask all mean generate directly and do not block the round.
-- **Closing the overlay is not cancelling**: generation continues and the result still enters conversation history; reopen the assistant to see it.
-
-### 23.10 Generated action cards and variable recommendations (ai-assistant-actions)
-
-- **Three ways to land a template result** (shown only when the response-template editor's page bridge is available):
-  `Apply to editor` fills the editor draft without saving; `Apply and test run` first shows a side-by-side diff for confirmation, saves, then opens Try It; `Apply and save` confirms, saves and stays in the editor.
-  Read-only members can only use "Apply to editor"; test run and save are rejected with the reason.
-- **Two ways to land a SQL result** (shown only when the data-bank operation dialog's page bridge is available):
-  `Fill form` writes the generated SQL into the current operation form; `Fill form and test run` fills it and immediately runs a test run. Both change only the draft; you still must click save in the operation dialog to persist it.
-- **Variable recommendations**: the SQL result card lists variable names and value paths below. Select rows and click "Add selected variables", or use "Select all" / "Ignore";
-  rows with an existing name or an invalid name are marked and cannot be selected. Adding writes only the form draft and shows "Selected variables added as draft" (partial success names the skipped rows);
-  it never saves automatically. When no matching operation is open, the button becomes "Open matching operation".
-- **Degradation after the target page closes**: the result card stays in the conversation, but write-back buttons are disabled with a reason — the response template shows "This result came from another editor page; please regenerate",
-  and the data bank shows "The data bank operation dialog is not ready; open the matching operation before filling variables". When there is no page bridge but the server can confirm an action, it falls back to the classic "Confirm".
-- **Historical action cards are not restored**: conversation history restores message text, citations and task cards only; action cards (with their apply buttons and variable recommendations) are not restored.
-  Generate another round on the relevant page when you need to apply again.
-
-### 23.11 Operation permissions (ai-assistant-permissions)
-
-AI write operations are authorized per account. Open "Operation permissions" from the assistant panel. The four switches are "Create data", "Update data", "Delete data" and "Data source query"; **all are off by default**.
-
-- **A second confirmation is still required**: a switch only lets the assistant propose that action. The existing "plan first, then approve" grant and confirmation flow is unchanged, and deletions still need a separate approval every time.
-- **Q&A still works when off**: with any switch off, the assistant can still answer questions, look up projects and APIs, and give manual steps; it just cannot perform write operations for you.
-- **Administrators are not exempt**: a platform administrator must enable the switches on their own account; the administrator role does not bypass them.
-- **Project permissions still apply**: the switches never replace project membership and role checks. A non-member or a user without write permission still cannot write through the assistant.
-- **Datasource queries still need project grants**: after "Data source query" is on, generated SQL can read only datasources already authorized for that project; unsupported types such as Redis are still rejected.
-- **Undo is not restricted**: undoing an applied action (`undo`) does not go through these switches; turning any switch off does not stop you from reverting your own change.
-- **Denial notice**: when a switch is off the assistant first gives manual steps for that operation, then explains "I can't create/update/delete/query it for you directly" and shows "Operation permission required" with an "Enable" action; both the text and the notice are restored from history after a refresh or when you reopen that conversation.
-- **Personal AI settings no longer show price fields**: the fields are name, API address, key, model, protocol, probe mode, vision support, timeout, token budget, notes and proxy (administrators only). Stored prices remain on the backend for cost reporting.
-
-### 23.12 Data bank writes and page echo (ai-assistant-write-echo)
-
-When the assistant generates or updates a data bank operation, the result is echoed directly onto the page you are looking at. There are two paths, depending on whether the operation dialog is open:
-
-- **Key fields are visible on the approval card**: the data bank operation approval card does not depend on the edit form being expanded — it always shows the key information: operation name, a data source dropdown (the AI suggests one first; you can change it), the SQL read-only block (always present for new operations; may be empty for updates where the AI did not change the SQL), plus fields such as timeout and row limit. Long SQL is collapsed; click "Expand" to see the full text, and "Copy SQL" always copies the full text. The data source shows its name, never a bare id.
-- **Approval is blocked without a data source**: when the project has no data source yet, the card shows "This project has no data source. Add one in project settings first." and the step cannot be approved; add a data source in project settings first, then come back.
-- **With the dialog open it is a prefill, not a save**: when the data bank operation dialog is open, approving fills the open form only; the receipt says "Filled the open form; not saved yet" — you still need to click save yourself to persist it. If the dialog is unavailable (for example it was closed), the card shows "Not applied: target form unavailable" with an "Open and fill" button; cancelling the overwrite confirmation shows no red failure and the form keeps its original values.
-- **With no dialog open, the write lands and the list echoes it**: when no dialog is open, approving creates or updates the operation in the background; the data bank list of the same project refreshes automatically and switches to the "Operations" tab; a record hit on the current page is highlighted for about 3 seconds.
-- **A blocked single create opens directly**: when a single new record is hidden behind pagination or filters (not on the current page), and the drawer is visible, the project is writable and there is no unsaved form, the record's edit dialog opens directly for you to confirm.
-- **Boundaries of batches and updates**: batch create/update only refreshes the list and highlights records hit on the current page; it never opens dialogs one by one. An update likewise only refreshes and highlights; nothing opens automatically when the project is read-only or an unsaved form exists; events from other projects never refresh the current project's list.
-- **Task copy is split under sub-headings**: the task summary and step notes are split into blocks under sub-headings, and multi-step numbered lists are rendered as separate paragraphs; single line breaks are shown as line breaks, so long SQL and notes do not squash into one lump.
-
----
-
-## 24. Multi-protocol support (multi-protocol)
-
-Besides HTTP, the workbench also supports GraphQL, SSE, WebSocket and gRPC APIs. APIs, response templates and call logs are still organized per project; this chapter explains the configuration and differences of each protocol.
-
-### 24.1 Protocol types and creation (protocol-types)
-
-An API supports 5 protocols:
-
-| Protocol | Badge | Default method | Allowed methods | Path placeholder |
-|---|---|---|---|---|
-| HTTP | Method name (e.g. `GET`) | `GET` | GET / POST / PUT / DELETE / PATCH / HEAD / OPTIONS | `/api/path` |
-| GraphQL | `GQL` | `POST` | POST / GET | `/graphql` |
-| SSE | `SSE` | `GET` | GET / POST | `/events/stream` |
-| WebSocket | `WS` | `GET` | GET only (locked) | `/ws/chat` |
-| gRPC | `gRPC` | `POST` | POST only (locked) | `pkg.Service/Method` |
-
-- Click new API on the directory tree toolbar and choose the protocol, name and path in the dialog; the protocol dropdown also sits at the top of "API details", and switching prompts for confirmation (it resets the request method and keeps the existing response content).
-- The request method of WebSocket and gRPC is fixed by the protocol; the dropdown shows "The request method is fixed for this protocol".
-- Example-stub match conditions by protocol: HTTP / GraphQL / SSE support Header, Query, Path and Body (GraphQL GET also supports operationName / variables / query conditions sourced from the query string; SSE matches Body only for POST). WebSocket supports Header (including the `Sec-WebSocket-Protocol` subprotocol), Query and Path; the handshake has no request body, so Body is not supported. gRPC supports Header (matched against request Metadata) and Body (JSONPath over ProtoJSON), but not Query or Path conditions.
-- Directory tree search supports `protocol:` filters: `protocol:graphql`, `protocol:sse`, `protocol:ws`, `protocol:grpc` (also `protocol:websocket`, `protocol:gql`, `protocol:http`); they can be combined with `method:` and plain keywords.
-- The call log list adds a protocol filter in the expanded filter area, and the method column uses the unified protocol badge so protocols such as `GQL`, `WS` and `gRPC` show their short names. The request line in the log detail drawer also shows the protocol badge; hover to see "protocol · method path".
-
-### 24.2 GraphQL matching and responses (graphql-mock)
-
-A GraphQL API is handled as an HTTP request, defaults to the path `/graphql`, and supports `POST` (JSON body with `query`, `operationName` and `variables`) and `GET` (the same `query`, `operationName` and `variables` query parameters, with `variables` as a JSON string).
-
-Match conditions can use:
-
-- `operationName`: fill in "operationName" in the match helper, or use `operationName` / `operation_name` / `$.operationName` / `jsonpath:$.operationName` directly as the condition key; besides equality it supports `exists` / `absent` operators.
-- `variables`: add a variable in the match helper to generate a `jsonpath:$.variables.<name>` condition (the `$.variables.<name>` and `variables.<name>` forms are also accepted); values support equality, contains, regex and other operators.
-- Example GraphQL request body:
-
-```json
-{
-  "query": "query GetUser($id: ID!) { user(id: $id) { id name } }",
-  "operationName": "GetUser",
-  "variables": { "id": "u-1" }
-}
-```
-
-- The default blank structure of a response template is `{"data":{},"errors":[]}`; GraphQL business errors still return HTTP 200 and are described in the response body's `errors` array, while HTTP status codes describe transport-level errors.
-- GraphQL response template example:
-
-<!-- live-ctx: {"protocol":"graphql","body":{"variables":{"id":"U-1001"}}} -->
-```json live-template
-{
-  "data": {
-    "user": {
-      "id": "${default(graphql.variables, {}).get('id', default(request.body, {}).get('variables', {}).get('id', 'U-1001'))}",
-      "name": "${faker.name()}",
-      "email": "${faker.email()}"
-    }
-  },
-  "errors": []
-}
-```
-- The response template format is fixed to JSON: the editor shows a read-only `JSON` format badge and does not offer XML / HTML / Text / asset format switching.
-- The "Try It" drawer provides a GraphQL request builder: enter Query, Variables (must be a valid JSON object) and Operation name separately; `POST` sends an `application/json` body, while `GET` writes Query, Operation name and variables into URL query parameters.
-
-### 24.3 SSE event streams (sse-mock)
-
-An SSE API uses `text/event-stream` and can configure a list of event frames (`sse_events`) in the response template:
-
-| Field | Description |
-|---|---|
-| `event` | Event name; defaults to `message` when empty |
-| `id` | Optional event ID |
-| `delay_ms` | Delay in milliseconds before sending the frame, range `0 ~ 30000 ms` |
-| `data` | Frame payload; template variables are supported, and multi-line text is split into multiple `data:` lines |
-
-- A frame's wire format looks like:
-
-```text
-id: 1
-event: message
-data: hello
-
-event: done
-data: [DONE]
-```
-
-- The editor provides "Add frame", "Add blank frame" and "Add done frame", and previews the wire format live below the response body; a `delay_ms` above `30000 ms` shows "Delay exceeds 30000 ms and may trigger a server timeout".
-- The SSE mode of the "Try It" drawer reads event frames incrementally with `Accept: text/event-stream` and displays them one by one; you can stop at any time. At most the latest 500 frames are kept, with a truncation notice beyond that.
-
-### 24.4 WebSocket bidirectional rules (websocket-mock)
-
-A WebSocket API always uses `GET` and handshakes with 101. The response template describes on-connect pushes, message replies and interval pushes through `ws_rules`:
-
-```json
-{
-  "on_connect": [{ "frame_type": "text", "payload": "welcome" }],
-  "on_message": [
-    {
-      "match_operator": "equalTo",
-      "match_value": "ping",
-      "reply_delay_ms": 0,
-      "replies": [{ "frame_type": "text", "payload": "pong" }]
-    }
-  ],
-  "interval_push": { "enabled": false, "interval_ms": 1000, "frame_type": "text", "payload": "tick" }
-}
-```
-
-- Handshake subprotocol: set `Sec-WebSocket-Protocol` in match conditions or handshake response headers (match condition keys are case-insensitive); when it matches, the server writes the selected subprotocol back in the handshake response.
-- The handshake status is fixed to `101 Switching Protocols`: the editor locks the status input to `101`, and template-level delay does not apply to the WebSocket handshake; frame-level delays are controlled only by `reply_delay_ms` and `interval_ms` inside the rules.
-- `on_connect`: frames pushed immediately after connecting; `on_message`: matches inbound messages by match operator and value and replies after `reply_delay_ms` (`0 ~ 30000 ms`); multiple rules and multiple reply frames are supported, and the move up / move down buttons in the rule card header reorder rule matching.
-- `interval_push`: once enabled, pushes periodically at `interval_ms` (`10 ~ 30000 ms`), supporting both text and `base64:` binary frames.
-- Frame types are text and binary; a binary frame's `payload` is validated live in the editor for the `base64:` prefix and valid Base64 content, and invalid content shows an error below the frame.
-- The "Try It" drawer can connect to `ws://` / `wss://` URLs, send text or `base64:` binary frames and show the send/receive log; because native browser WebSocket cannot set custom handshake headers, only the subprotocol input can set `Sec-WebSocket-Protocol`, and the UI shows a notice about this limit.
-
-### 24.5 gRPC configuration and command export (grpc-mock)
-
-- In "API details → gRPC configuration", choose a `.proto` asset of the project (upload the `.proto` file in the asset library first), fill in `service` (e.g. `chat.ChatService`), `method_name` (e.g. `StreamChat`) and `call_type` (`unary` / `server_streaming` / `client_streaming` / `bidi_streaming`). After checking "Allow server reflection" and saving, the project gRPC gateway answers Server Reflection (`grpc.reflection.v1` / `v1alpha`) and exposes the exact Service and Method pairs of gRPC APIs with reflection enabled; disabling an API's toggle and saving removes that method from reflection immediately, and projects with no enabled gRPC APIs return `UNIMPLEMENTED`. Clicking "Sync path" sets the API path to `service/method`.
-- Regardless of whether server reflection is enabled, both "API details → gRPC configuration" and the "Try It" drawer permanently show a "Download `.proto`" entry (restricted to signed-in project members with view access, including read-only viewers). Clicking it opens a two-level "file → individual API" selection dialog (unlinked shared `.proto` files keep whole-file selection and are labeled as shared dependencies); the current API is pre-selected by default, with search, select-all, and single-file quick download. When only a subset of RPCs in a `.proto` file is selected, the file is pruned client-side to keep only the selected RPCs (preserving `syntax`, `package`, `import`, `message`, and other definitions); selecting all RPCs keeps the original bytes untouched. Downloads (including single-file quick download and batch download) automatically parse top-level `import` statements per primary file and transitively resolve project `.proto` dependencies: whenever safe to inline (including "Select all" when shared dependencies are also checked), each service `.proto` file automatically **inlines imported `message`/`enum` definitions** into a standalone file, so both single downloads and individual service files extracted from a batch ZIP can be imported directly into Postman or `grpcurl` without setting `Add import paths`. Any file that cannot be safely inlined (mixed syntax, `extend`, top-level enum value collisions, or missing imports) keeps its original `import` statements and packages non-selected local dependencies under a top-level `<project_code>-protos/` root directory in `<project_code>-protos.zip`; after unzipping, add that extracted root directory under Postman's `Add import paths` (or pass `-import-path <extracted-root-dir>` to `grpcurl`). Missing non-`google/protobuf/*` imports trigger a warning. When reflection is disabled on an API, the "Try It" drawer also highlights downloading the `.proto` file for use with gRPC clients or `-proto`.
-- Response templates control gRPC status through response headers: `grpc-status` (`0` means success) and `grpc-message`; the editor provides a "Quick add gRPC response headers" button.
-- The response template format is fixed to ProtoJSON (shown as a read-only `ProtoJSON` badge): the response body is encoded via the Proto3 JSON mapping into native Protobuf binary frames; use Base64 strings for `.proto` `bytes` fields, and JSON arrays for Server / Bidi streaming to send frame by frame.
-- Browsers cannot send native HTTP/2 gRPC frames directly; the "Try It" drawer shows a configuration summary and a copyable `grpcurl` command:
-
-```bash
-grpcurl -plaintext -proto 'chat.proto' -H 'x-simmock-project:demo' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'
-```
-
-- "Copy grpcurl command" generates the command from the current `service` / `method_name` and API address, automatically adding the project routing header `-H 'x-simmock-project:<code>'`, `-d '{}'`, and `-proto '<filename>'` when the selected `.proto` asset can be resolved; when no host can be parsed from the address it falls back to `127.0.0.1:8000`, and when no configuration is filled it falls back to `pkg.Service/Method`. When "Allow server reflection" is enabled for the API, `grpcurl` can omit `-proto` and discover services via reflection (the project routing header `-H 'x-simmock-project:<code>'` or `<project_code>.grpc.<domain>` authority is still required).
-- **SimMock Desktop / gRPC client debugging** (in local development, after `./dev-start.sh`, `:5173` serves both HTTP/1.1 and gRPC h2c; in a single-container Docker deployment connect directly to `:8000`):
-  1. Create a gRPC request, set the address to `localhost:5173` (or backend `localhost:8000`), and turn TLS/SSL off (plaintext h2c);
-  2. At method selection, use `Use server reflection` to auto-discover (first enable "Allow server reflection" on the API and save, add `x-simmock-project` metadata first, and set `call_type` to Server streaming), or use `Import a .proto file` to import the project `.proto` and select `demo.Greeter/StreamHello`;
-  3. Add metadata `x-simmock-project` = `<project code>` (no leading or trailing spaces in key or value);
-  4. Put ProtoJSON in Message (e.g. `{"name":"demo"}`); for server streaming, the response template uses a JSON array sent frame by frame, which the client displays per frame;
-  5. Click Invoke and inspect the multiple frames and the `grpc-status` trailer.
