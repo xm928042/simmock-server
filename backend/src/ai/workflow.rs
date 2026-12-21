@@ -1087,23 +1087,6 @@ pub async fn resolve_step_project_id(
     Ok(None)
 }
 
-/// Checks user permissions and project membership strictly for a workflow step tool.
-pub async fn check_step_permissions(
-    pool: &PgPool,
-    principal: &AuthPrincipal,
-    project_id: Option<Uuid>,
-    tool_name: &str,
-) -> Result<Uuid, ServerError> {
-    let resolved =
-        check_step_permissions_resolved(pool, principal, project_id, tool_name, None).await?;
-    resolved.ok_or_else(|| {
-        ServerError::validation_failed(
-            "工作流执行步骤需要关联项目 (project_id)",
-            "Workflow execution step requires a project_id",
-        )
-    })
-}
-
 /// Resolves the effective project for a step (including explicit `project_id` in input or
 /// `create_project` with no task project) and enforces project RBAC plus user AI permissions.
 pub async fn check_step_permissions_resolved(

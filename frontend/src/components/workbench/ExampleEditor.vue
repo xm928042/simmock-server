@@ -204,7 +204,24 @@
                 @update:model-value="onWsSubprotocolInput"
               />
             </div>
-            <div v-if="currentProtocol === 'grpc'" class="ee-match-empty">{{ t('exampleEditor.grpcMetadataHint') }}</div>
+            <div v-if="currentProtocol === 'grpc'" class="ee-grpc-routing-bar">
+              <div v-if="grpcProjectHeader" class="ee-grpc-routing-head">
+                <span class="ee-grpc-routing-tag">{{ t('exampleEditor.grpcRoutingAutoTag') }}</span>
+                <code class="ee-grpc-routing-code">{{ grpcProjectHeader }}</code>
+                <el-tooltip :content="t('exampleEditor.grpcRoutingCopyTip')" placement="top">
+                  <button
+                    type="button"
+                    class="ee-grpc-routing-copy"
+                    :class="{ 'is-copied': grpcRoutingCopied }"
+                    :aria-label="t('exampleEditor.grpcRoutingCopyTip')"
+                    @click="onCopyGrpcRoutingHeader"
+                  >
+                    <el-icon :size="13"><Check v-if="grpcRoutingCopied" /><CopyDocument v-else /></el-icon>
+                  </button>
+                </el-tooltip>
+              </div>
+              <p class="ee-grpc-routing-hint">{{ t('exampleEditor.grpcMetadataHint') }}</p>
+            </div>
             <div v-if="!matchConditions.headers.length" class="ee-match-empty">{{ t('exampleEditor.emptyHeaders') }}</div>
             <table v-else class="ee-match-tbl">
               <colgroup>
@@ -789,7 +806,7 @@
              fixed 全屏遮罩，视觉与交互不变。 -->
         <!-- 与「实时预览放大」同一口径：88vw × 84vh，点遮罩/✕ 都能关 -->
         <el-dialog
-          v-model="expandVisible" :title="t('exampleEditor.expandDlgTitle')" width="88%" top="8vh"
+          v-model="expandVisible" :title="t('exampleEditor.expandDlgTitle')" width="88%"
           destroy-on-close class="ee-expand-dark" @opened="onExpandOpened"
         >
           <!-- 放大框里的工具条：格式化 / 自动换行。
@@ -1204,6 +1221,7 @@ import { filterMarkersForDisplay, resolveEffectiveIsJson } from '@/utils/preview
 import {
   ctxFromLastCall,
   mergeAutoHeaders,
+  sanitizeClientHeaders,
   strRecord,
   templateNeedsRequestContext,
   undefinedVariableKind,
@@ -1593,6 +1611,10 @@ onBeforeUnmount(() => {
   if (previewTimer) clearTimeout(previewTimer)
   previewAbort?.abort()
   previewAbort = null
+  if (grpcRoutingCopiedTimer) {
+    clearTimeout(grpcRoutingCopiedTimer)
+    grpcRoutingCopiedTimer = null
+  }
 })
 
 const bankVisible = ref(false)
@@ -2389,7 +2411,7 @@ function pathParamSuggestions(query: string, cb: (results: { value: string }[]) 
 }
 
 /**
- * 两层页签本地状态（Postman 风格）：
+ * 两层页签本地状态：
  * - activeTop/activeResp/activeMatch 只控制展示，不写入 form，
  *   不进 savedSnapshot / hasUnsavedChanges 对比，切换页签永不触发未保存提示。
  * - 默认落「响应 / 响应体」（Monaco 首屏可见初始化，避免隐藏容器量高异常）。
@@ -2399,6 +2421,28 @@ const activeResp = ref<'h' | 'b'>('b')
 const activeMatch = ref<'headers' | 'query' | 'path' | 'body'>('headers')
 /** 当前 API 协议（归一化，缺省 http） */
 const currentProtocol = computed<ApiProtocol>(() => normalizeProtocol(props.apiProtocol))
+const grpcProjectCode = computed(() => (props.projectCode || '').trim())
+const grpcProjectHeader = computed(() =>
+  grpcProjectCode.value ? `x-simmock-project: ${grpcProjectCode.value}` : '',
+)
+const grpcRoutingCopied = ref(false)
+let grpcRoutingCopiedTimer: ReturnType<typeof setTimeout> | null = null
+
+async function onCopyGrpcRoutingHeader() {
+  if (!grpcProjectHeader.value) return
+  try {
+    await copyToClipboard(grpcProjectHeader.value)
+    ElMessage.success(t('exampleEditor.grpcRoutingCopied', { header: grpcProjectHeader.value }))
+    grpcRoutingCopied.value = true
+    if (grpcRoutingCopiedTimer) clearTimeout(grpcRoutingCopiedTimer)
+    grpcRoutingCopiedTimer = setTimeout(() => {
+      grpcRoutingCopied.value = false
+      grpcRoutingCopiedTimer = null
+    }, 1500)
+  } catch {
+    ElMessage.error(t('common.copy.failed'))
+  }
+}
 const isStructuredProtocol = computed(() =>
   currentProtocol.value === 'sse' || currentProtocol.value === 'websocket',
 )
@@ -2943,7 +2987,7 @@ function consumeReplaySlot(): boolean {
     requestCtx.value = {
       method: c.method || 'GET',
       path: c.path || '/',
-      headers: strRecord(c.headers),
+      headers: sanitizeClientHeaders(c.headers),
       query: strRecord(c.query),
       path_params: {},
       body: typeof c.body === 'string' ? c.body : '',
@@ -4542,7 +4586,7 @@ useAssistantOverlay(() => expandVisible.value || diffVisible.value || commentsVi
 
 .ee-right { border-left: 1px solid var(--mp-color-border-light); }
 
-/* 两层页签（Postman 风格）：顶层 el-tabs + 页内 segmented 子切换。
+/* 两层页签：顶层 el-tabs + 页内 segmented 子切换。
  * 子切换用 v-show 显隐（非 v-if），Monaco / KvEditor 实例常驻不重建；
  * el-tab-pane 开 lazy，未进过的页签不初始化 Monaco。 */
 .ee-tabs { padding: 0 4px; }
@@ -6105,8 +6149,6 @@ useAssistantOverlay(() => expandVisible.value || diffVisible.value || commentsVi
   height: 84vh;
   display: flex;
   flex-direction: column;
-  margin-bottom: 0;
-  margin-top: 8vh;
 }
 :global(.ee-expand-dark .el-dialog__body) {
   flex: 1;
@@ -6411,6 +6453,72 @@ useAssistantOverlay(() => expandVisible.value || diffVisible.value || commentsVi
 .ee-grpc-quick-hint {
   flex: 0 0 auto;
   font-size: 11px;
+  color: var(--code-text-secondary);
+}
+
+/* gRPC 网关自动项目路由头只读提示条 */
+.ee-grpc-routing-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--code-border);
+  background: var(--code-bg-soft);
+  color: var(--code-text);
+}
+.ee-grpc-routing-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.ee-grpc-routing-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--mp-radius-sm);
+  border: 1px solid var(--code-border);
+  background: var(--code-bg-chip);
+  color: var(--code-text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+.ee-grpc-routing-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--code-text);
+  background: var(--code-bg-chip);
+  padding: 1px 6px;
+  border-radius: var(--mp-radius-sm);
+  word-break: break-all;
+}
+.ee-grpc-routing-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--code-border);
+  border-radius: var(--mp-radius-sm);
+  background: transparent;
+  color: var(--code-text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.ee-grpc-routing-copy:hover {
+  color: var(--code-text);
+  border-color: var(--mp-color-primary);
+}
+.ee-grpc-routing-copy.is-copied {
+  color: var(--mp-color-success);
+}
+.ee-grpc-routing-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
   color: var(--code-text-secondary);
 }
 </style>

@@ -90,8 +90,3 @@ export const ANCHOR_ALIASES: Record<string, string> = {
   '222-导入': 'cli-import',
   '224-契约-diffci-门禁': 'contract-diff',
 }
-
-/** 把请求的锚点解析成真实 heading id（先按原值，再查别名）。 */
-export function resolveAnchor(id: string): string {
-  return ANCHOR_ALIASES[id] ?? id
-}

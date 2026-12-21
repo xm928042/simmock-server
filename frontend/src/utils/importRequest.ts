@@ -2,7 +2,7 @@
  * 粘贴导入：把外部复制来的请求描述解析成试一试可用的字段。
  *
  * 支持格式（自动识别，可继续扩展）：
- * - curl：浏览器 DevTools / Postman 复制的 curl（含 $'...'、续行 \）
+ * - curl：浏览器 DevTools 或 API 调试客户端复制的 curl（含 $'...'、续行 \）
  * - wget：wget --method=POST --header=... --post-data=... URL
  * - powershell：Invoke-RestMethod / Invoke-WebRequest（含 irm / iwr 缩写）
  * - fetch：JS fetch(url, { method, headers, body }) 片段
@@ -17,6 +17,7 @@
  */
 
 import { i18n } from '../locales/index.ts'
+import { sanitizeClientHeaders } from './lastCallContext.ts'
 
 /** 目录取值：调用时取，切语言后立即生效。函数内多处已有 `const t = input.trim()`，故叫 tr。 */
 const tr = (key: string, named?: Record<string, unknown>): string =>
@@ -668,18 +669,32 @@ function parseJson(input: string): ImportResult {
 
 /* ---------- 入口 ---------- */
 
+function withSanitizedHeaders(result: ImportResult): ImportResult {
+  if (!result.parsed.headers) return result
+  const cleaned = sanitizeClientHeaders(result.parsed.headers)
+  return {
+    ...result,
+    parsed: {
+      ...result.parsed,
+      headers: Object.keys(cleaned).length ? cleaned : undefined,
+    },
+  }
+}
+
 export function parseImport(input: string): ImportResult {
   const t = (input || '').trim()
   if (!t) return { format: 'unknown', parsed: {}, warnings: [tr('importRequest.needContent')] }
+  let result: ImportResult
   switch (detectFormat(t)) {
-    case 'curl': return parseCurl(t)
-    case 'wget': return parseWget(t)
-    case 'powershell': return parsePowershell(t)
-    case 'fetch': return parseFetch(t)
-    case 'http': return parseHttp(t)
-    case 'url': return parseUrl(t)
-    case 'json': return parseJson(t)
+    case 'curl': result = parseCurl(t); break
+    case 'wget': result = parseWget(t); break
+    case 'powershell': result = parsePowershell(t); break
+    case 'fetch': result = parseFetch(t); break
+    case 'http': result = parseHttp(t); break
+    case 'url': result = parseUrl(t); break
+    case 'json': result = parseJson(t); break
     default:
-      return { format: 'unknown', parsed: {}, warnings: [tr('importRequest.errUnrecognized')] }
+      result = { format: 'unknown', parsed: {}, warnings: [tr('importRequest.errUnrecognized')] }
   }
+  return withSanitizedHeaders(result)
 }

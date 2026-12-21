@@ -26,7 +26,7 @@ export function monacoThemeId(theme: CodeTheme): string {
 
 /**
  * 注册浅/深两套主题。幂等：同一 ID 重复 defineTheme 是覆盖，不会抛错。
- * 浅色取 GitHub Light，深色沿用原 simmock-dark（Postman 响应视图风格）。
+ * 浅色取 GitHub Light，深色沿用原 simmock-dark（SimMock 响应视图深色风格）。
  */
 export function registerMockapiMonacoThemes(monaco: typeof MonacoType): void {
   monaco.editor.defineTheme(MONACO_THEME_LIGHT, {

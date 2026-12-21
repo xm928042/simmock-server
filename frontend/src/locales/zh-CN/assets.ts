@@ -20,7 +20,6 @@ export default {
   previewUnsupported: '该格式不支持内容预览，请下载后查看',
   downloadAsset: '下载资源',
   downloadFailed: '下载失败',
-  fieldFilename: '文件名',
   colKind: '类型',
   colFormat: '文件格式',
   colSize: '大小',

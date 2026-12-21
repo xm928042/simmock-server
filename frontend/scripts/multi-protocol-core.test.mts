@@ -470,7 +470,7 @@ console.log('\n== 3) buildProtocolCopyCommand ==')
       headers: [['X-Token', ' abc ']],
     }),
     "grpcurl -plaintext -H 'x-simmock-project:demo' -H 'X-Token:abc' -d '{}' 'localhost:8000' 'chat.ChatService/StreamChat'",
-    'grpc 头输出 Key:Value 且裁掉首尾空格（避免 Postman Metadata 值带入前导空格）',
+    'grpc 头输出 Key:Value 且裁掉首尾空格（避免 gRPC 客户端 Metadata 值带入前导空格）',
   )
   const injected = buildProtocolCopyCommand({
     protocol: 'http',
@@ -687,6 +687,10 @@ console.log('\n== 8b) 匹配条件按协议支持矩阵 ==')
   yes(/protocol === 'graphql' \|\| protocol === 'grpc'[\s\S]{0,120}return true/.test(editor),
     'GraphQL GET 与 gRPC 的 Body 匹配条件仍展示（不再被 GET 方法隐藏）')
   yes(editor.includes('grpcMetadataHint'), 'gRPC Header 条件展示 metadata 匹配说明')
+  yes(editor.includes('ee-grpc-routing-bar') && editor.includes('x-simmock-project:') && editor.includes('onCopyGrpcRoutingHeader'),
+    'gRPC Metadata 页签顶部展示只读 x-simmock-project 路由头并支持一键复制')
+  yes(!/matchConditions\.headers\.push\([\s\S]{0,120}x-simmock-project/i.test(editor),
+    '不会将 x-simmock-project 自动写入可编辑的 matchConditions.headers')
   yes(editor.includes("isGrpc ? 'Metadata' : 'Header'"), 'gRPC 的 Header 页签标签改为 Metadata')
   yes(/isGrpc && o\.value === 'query'\) return o\.count > 0/.test(editor)
     && /isGrpc && o\.value === 'path'\) return o\.count > 0/.test(editor),
@@ -709,6 +713,10 @@ console.log('\n== 8b) 匹配条件按协议支持矩阵 ==')
   const enLoc = read('src/locales/en/exampleEditor.ts')
   yes(zhLoc.includes('grpcPathIgnoredWarn') && enLoc.includes('grpcPathIgnoredWarn'),
     'gRPC Path 条件不支持说明中英文齐全')
+  yes(zhLoc.includes('grpcRoutingAutoTag') && enLoc.includes('grpcRoutingAutoTag')
+    && zhLoc.includes('grpcRoutingCopyTip') && enLoc.includes('grpcRoutingCopyTip')
+    && zhLoc.includes('grpcRoutingCopied') && enLoc.includes('grpcRoutingCopied'),
+    '双语 locale 包含 gRPC 自动路由提示条全部文案')
 }
 
 /* ============ 9) 多协议编辑器与 ExampleEditor 接线契约 ============ */

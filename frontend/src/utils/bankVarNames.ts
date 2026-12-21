@@ -124,7 +124,7 @@ export async function loadBankVarNames(
   }
   const epochAtCall = cacheEpoch
   try {
-    const sets = await defaultFetcher(projectId, key)
+    const sets = await (fetcher ?? defaultFetcher)(projectId, key)
     if (epochAtCall === cacheEpoch) {
       if (!cache || cache.projectId !== projectId) {
         cache = { projectId, entries: new Map() }

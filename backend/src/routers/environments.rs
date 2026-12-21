@@ -233,52 +233,6 @@ pub fn parse_variables_json(raw: &Value) -> Vec<EnvVariableSpec> {
                 list
             }
         }
-        Value::Object(map) => {
-            let mut list = Vec::with_capacity(map.len());
-            for (k, v) in map {
-                if let Some(obj) = v.as_object() {
-                    let is_secret = obj
-                        .get("is_secret")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let default_value = if is_secret {
-                        None
-                    } else {
-                        obj.get("default_value")
-                            .or_else(|| obj.get("value"))
-                            .and_then(|val| match val {
-                                Value::Null => None,
-                                Value::String(s) => Some(s.clone()),
-                                other => Some(other.to_string()),
-                            })
-                    };
-                    let description = obj
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    list.push(EnvVariableSpec {
-                        key: k.clone(),
-                        default_value,
-                        is_secret,
-                        description,
-                    });
-                } else {
-                    let default_value = match v {
-                        Value::Null => None,
-                        Value::String(s) => Some(s.clone()),
-                        other => Some(other.to_string()),
-                    };
-                    list.push(EnvVariableSpec {
-                        key: k.clone(),
-                        default_value,
-                        is_secret: false,
-                        description: String::new(),
-                    });
-                }
-            }
-            list
-        }
         _ => Vec::new(),
     };
 

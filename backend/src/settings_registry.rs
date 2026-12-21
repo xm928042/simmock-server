@@ -917,25 +917,24 @@ impl RuntimeSettingsSnapshot {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         };
-        let get_bool = |key: &str, legacy_key: Option<&str>, default: bool| -> bool {
-            let raw = get_str(key).or_else(|| legacy_key.and_then(get_str));
-            raw.and_then(parse_bool_str).unwrap_or(default)
+        let get_bool = |key: &str, default: bool| -> bool {
+            get_str(key).and_then(parse_bool_str).unwrap_or(default)
         };
-        let get_i64 = |key: &str, legacy_key: Option<&str>, default: i64, min: i64, max: i64| -> i64 {
-            let raw = get_str(key).or_else(|| legacy_key.and_then(get_str));
-            raw.and_then(|s| s.parse::<i64>().ok())
+        let get_i64 = |key: &str, default: i64, min: i64, max: i64| -> i64 {
+            get_str(key)
+                .and_then(|s| s.parse::<i64>().ok())
                 .map(|v| v.clamp(min, max))
                 .unwrap_or(default)
         };
 
-        snap.outbound_allow_private = get_bool("outbound_allow_private", None, false);
+        snap.outbound_allow_private = get_bool("outbound_allow_private", false);
         snap.outbound_allowlist_raw = get_str("outbound_allowlist").unwrap_or("").to_string();
         snap.outbound_denylist_raw = get_str("outbound_denylist").unwrap_or("").to_string();
         snap.ai_default_proxy = get_str("ai_default_proxy")
             .filter(|s| Url::parse(s).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some()))
             .map(str::to_string);
         snap.sqlite_data_dir = get_str("sqlite_data_dir").map(str::to_string);
-        snap.mock_allow_write_steps = get_bool("mock_allow_write_steps", None, false);
+        snap.mock_allow_write_steps = get_bool("mock_allow_write_steps", false);
 
         if let Some(raw_limit) = get_str("login_rate_limit") {
             if let Ok((rule, _)) = parse_login_rate_limit(raw_limit) {
@@ -945,16 +944,16 @@ impl RuntimeSettingsSnapshot {
         if config.jwt_ttl_from_env {
             snap.jwt_expires_min = (config.jwt_ttl_secs / 60).max(1);
         } else {
-            let mins = get_i64("jwt_expires_min", None, 720, 5, 43200);
+            let mins = get_i64("jwt_expires_min", 720, 5, 43200);
             snap.jwt_expires_min = u64::try_from(mins).unwrap_or(720);
         }
-        snap.single_session = get_bool("single_session", None, false);
+        snap.single_session = get_bool("single_session", false);
 
-        snap.log_cleanup_enabled = get_bool("log_cleanup_enabled", None, true);
+        snap.log_cleanup_enabled = get_bool("log_cleanup_enabled", true);
         snap.log_cleanup_interval_h =
-            u64::try_from(get_i64("log_cleanup_interval_h", None, 24, 1, 168)).unwrap_or(24);
-        snap.log_cleanup_batch = get_i64("log_cleanup_batch", None, 5000, 100, 50000);
-        snap.audit_log_retention_days = get_i64("audit_log_retention_days", None, 90, 0, 3650);
+            u64::try_from(get_i64("log_cleanup_interval_h", 24, 1, 168)).unwrap_or(24);
+        snap.log_cleanup_batch = get_i64("log_cleanup_batch", 5000, 100, 50000);
+        snap.audit_log_retention_days = get_i64("audit_log_retention_days", 90, 0, 3650);
 
         snap.avatar_storage_backend = get_str("avatar_storage_backend")
             .and_then(StorageBackendKind::parse)
@@ -962,24 +961,21 @@ impl RuntimeSettingsSnapshot {
         snap.asset_storage_backend = get_str("asset_storage_backend")
             .and_then(StorageBackendKind::parse)
             .unwrap_or(StorageBackendKind::Db);
-        snap.ai_image_enabled = get_bool("ai_image_enabled", Some("ai.image_enabled"), true);
+        snap.ai_image_enabled = get_bool("ai_image_enabled", true);
         snap.ai_image_storage_backend = get_str("ai_image_storage_backend")
             .and_then(StorageBackendKind::parse)
             .unwrap_or(StorageBackendKind::Db);
-        snap.ai_image_retention_days =
-            get_i64("ai_image_retention_days", Some("ai.image_retention_days"), 7, 1, 365);
+        snap.ai_image_retention_days = get_i64("ai_image_retention_days", 7, 1, 365);
         snap.ai_image_cleanup_interval_h =
-            u64::try_from(get_i64("ai_image_cleanup_interval_h", None, 24, 1, 720)).unwrap_or(24);
-        snap.ai_image_cleanup_batch = get_i64("ai_image_cleanup_batch", None, 200, 1, 5000);
-        snap.ai_image_per_message_max = usize::try_from(
-            get_i64("ai_image_per_message_max", Some("ai.image_per_message_max"), 4, 1, 10),
-        )
-        .unwrap_or(4);
+            u64::try_from(get_i64("ai_image_cleanup_interval_h", 24, 1, 720)).unwrap_or(24);
+        snap.ai_image_cleanup_batch = get_i64("ai_image_cleanup_batch", 200, 1, 5000);
+        snap.ai_image_per_message_max =
+            usize::try_from(get_i64("ai_image_per_message_max", 4, 1, 10)).unwrap_or(4);
         snap.ai_image_per_request_max =
-            usize::try_from(get_i64("ai_image_per_request_max", None, 8, 1, 32)).unwrap_or(8);
+            usize::try_from(get_i64("ai_image_per_request_max", 8, 1, 32)).unwrap_or(8);
         snap.ai_image_session_quota_mb =
-            get_i64("ai_image_session_quota_mb", None, 100, 1, 10240);
-        snap.ai_image_user_quota_mb = get_i64("ai_image_user_quota_mb", None, 500, 1, 51200);
+            get_i64("ai_image_session_quota_mb", 100, 1, 10240);
+        snap.ai_image_user_quota_mb = get_i64("ai_image_user_quota_mb", 500, 1, 51200);
 
         snap.storage_s3_endpoint = get_str("storage_s3_endpoint")
             .unwrap_or("")
@@ -992,8 +988,8 @@ impl RuntimeSettingsSnapshot {
             .trim_matches('/')
             .to_string();
 
-        snap.asset_quota_mb = get_i64("asset_quota_mb", None, 200, 1, 10240);
-        snap.asset_max_file_mb = get_i64("asset_max_file_mb", None, 10, 1, 32);
+        snap.asset_quota_mb = get_i64("asset_quota_mb", 200, 1, 10240);
+        snap.asset_max_file_mb = get_i64("asset_max_file_mb", 10, 1, 32);
 
         snap
     }

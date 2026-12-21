@@ -20,7 +20,6 @@ export default {
   previewUnsupported: 'Content preview is not available for this format. Download it to view.',
   downloadAsset: 'Download asset',
   downloadFailed: 'Download failed',
-  fieldFilename: 'File name',
   colKind: 'Type',
   colFormat: 'Format',
   colSize: 'Size',

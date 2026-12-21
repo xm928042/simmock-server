@@ -15,6 +15,7 @@
     :model-value="modelValue"
     :title="t('projects.members.addDialogTitle')"
     width="560px"
+    class="add-members-dialog"
     :close-on-click-modal="false"
     :show-close="!submitting"
     :close-on-press-escape="!submitting"
@@ -265,10 +266,15 @@ function close() {
 </script>
 
 <style scoped>
+:global(.add-members-dialog .el-dialog__body) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
 .am-list {
   margin-top: 12px;
-  min-height: 140px;
-  max-height: 360px;
+  flex: 1 1 auto;
+  min-height: 120px;
   overflow-y: auto;
   border: 1px solid var(--mp-color-border-light);
   border-radius: 6px;
@@ -313,11 +319,13 @@ function close() {
   margin-left: auto;
 }
 .am-hint {
+  flex: none;
   margin: 8px 0 0;
   font-size: 12px;
   color: var(--mp-color-text-secondary);
 }
 .am-failures {
+  flex: none;
   margin-top: 12px;
   padding: 8px 12px;
   border-radius: 6px;

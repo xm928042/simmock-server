@@ -162,11 +162,6 @@ pub enum AuthPrincipal {
 
 impl AuthPrincipal {
     #[must_use]
-    pub const fn is_user(&self) -> bool {
-        matches!(self, Self::User(_))
-    }
-
-    #[must_use]
     pub const fn is_super_admin(&self) -> bool {
         match self {
             Self::User(u) => u.is_super_admin,
@@ -210,14 +205,6 @@ impl AuthPrincipal {
             ));
         }
         Ok(user)
-    }
-
-    #[must_use]
-    pub const fn actor_type(&self) -> &'static str {
-        match self {
-            Self::User(_) => "user",
-            Self::ProjectToken(_) => "project_token",
-        }
     }
 
     #[must_use]

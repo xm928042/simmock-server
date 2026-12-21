@@ -501,6 +501,605 @@ service Greeter {
 }
 """
 
+COMMON_PROTO = r"""
+syntax = "proto3";
+package demo.common;
+
+message Money {
+  string currency = 1;
+  int64 units = 2;
+  int32 nanos = 3;
+}
+
+message PageRequest {
+  int32 page = 1;
+  int32 page_size = 2;
+}
+
+message PageResponse {
+  int32 page = 1;
+  int32 page_size = 2;
+  int32 total = 3;
+}
+
+message ErrorDetail {
+  string code = 1;
+  string message = 2;
+}
+"""
+
+USER_SERVICE_PROTO = r"""
+syntax = "proto3";
+package demo.user;
+
+message UserProfile {
+  string id = 1;
+  string name = 2;
+  string email = 3;
+  int32 age = 4;
+}
+
+message GetUserRequest {
+  string id = 1;
+}
+
+message ListUsersRequest {
+  int32 page = 1;
+  int32 page_size = 2;
+}
+
+message ListUsersResponse {
+  repeated UserProfile users = 1;
+  int32 total = 2;
+}
+
+message CreateUserRequest {
+  string name = 1;
+  string email = 2;
+}
+
+message UpdateUserRequest {
+  string id = 1;
+  string name = 2;
+  string email = 3;
+}
+
+message WatchUsersRequest {
+  string role = 1;
+}
+
+message ResetPasswordRequest {
+  string id = 1;
+  string new_password = 2;
+}
+
+message UserOperationResult {
+  bool ok = 1;
+  string message = 2;
+}
+
+service UserService {
+  rpc GetUser (GetUserRequest) returns (UserProfile);
+  rpc ListUsers (ListUsersRequest) returns (ListUsersResponse);
+  rpc CreateUser (CreateUserRequest) returns (UserProfile);
+  rpc UpdateUser (UpdateUserRequest) returns (UserProfile);
+  rpc WatchUsers (WatchUsersRequest) returns (stream UserProfile);
+}
+
+service UserAdminService {
+  rpc ResetPassword (ResetPasswordRequest) returns (UserOperationResult);
+  rpc DisableUser (GetUserRequest) returns (UserOperationResult);
+}
+"""
+
+ORDER_SERVICE_PROTO = r"""
+syntax = "proto3";
+package demo.order;
+
+import "demo/common.proto";
+
+message OrderItem {
+  string sku = 1;
+  int32 quantity = 2;
+  demo.common.Money unit_price = 3;
+}
+
+message Order {
+  string id = 1;
+  string customer_id = 2;
+  repeated OrderItem items = 3;
+  demo.common.Money total = 4;
+  string status = 5;
+}
+
+message CreateOrderRequest {
+  string customer_id = 1;
+  repeated OrderItem items = 2;
+}
+
+message GetOrderRequest {
+  string id = 1;
+}
+
+message ListOrdersRequest {
+  demo.common.PageRequest page = 1;
+  string status = 2;
+}
+
+message ListOrdersResponse {
+  repeated Order orders = 1;
+  demo.common.PageResponse page = 2;
+}
+
+message StreamOrderEventsRequest {
+  string order_id = 1;
+}
+
+message OrderEvent {
+  string order_id = 1;
+  string type = 2;
+  string occurred_at = 3;
+}
+
+service OrderService {
+  rpc CreateOrder (CreateOrderRequest) returns (Order);
+  rpc GetOrder (GetOrderRequest) returns (Order);
+  rpc ListOrders (ListOrdersRequest) returns (ListOrdersResponse);
+  rpc StreamOrderEvents (StreamOrderEventsRequest) returns (stream OrderEvent);
+}
+"""
+
+INVOICE_PROTO = r"""
+syntax = "proto3";
+package billing;
+
+import "demo/common.proto";
+
+message InvoiceLine {
+  string description = 1;
+  int32 quantity = 2;
+  demo.common.Money amount = 3;
+}
+
+message Invoice {
+  string id = 1;
+  string customer_id = 2;
+  repeated InvoiceLine lines = 3;
+  demo.common.Money total = 4;
+  string status = 5;
+}
+
+message GetInvoiceRequest {
+  string id = 1;
+}
+
+message IssueInvoiceRequest {
+  string customer_id = 1;
+  repeated InvoiceLine lines = 2;
+}
+
+message DownloadInvoiceRequest {
+  string id = 1;
+  string format = 2;
+}
+
+message InvoiceChunk {
+  bytes data = 1;
+  string filename = 2;
+}
+
+service InvoiceService {
+  rpc GetInvoice (GetInvoiceRequest) returns (Invoice);
+  rpc IssueInvoice (IssueInvoiceRequest) returns (Invoice);
+  rpc DownloadInvoice (DownloadInvoiceRequest) returns (stream InvoiceChunk);
+}
+"""
+
+LEDGER_PROTO = r"""
+syntax = "proto3";
+package billing;
+
+import "demo/common.proto";
+
+message GetBalanceRequest {
+  string account_id = 1;
+}
+
+message Balance {
+  string account_id = 1;
+  demo.common.Money available = 2;
+  demo.common.Money pending = 3;
+}
+
+service LedgerService {
+  rpc GetBalance (GetBalanceRequest) returns (Balance);
+}
+"""
+
+PING_PROTO = r"""
+syntax = "proto3";
+package demo.legacy;
+
+message PingRequest {
+  string echo = 1;
+}
+
+message PongReply {
+  string message = 1;
+}
+
+service PingService {
+  rpc Ping (PingRequest) returns (PongReply);
+}
+"""
+
+# 新增 .proto 资产：覆盖下载弹窗的多文件、多 service、公共依赖与未绑定接口场景。
+EXTRA_PROTO_ASSETS = [
+    {
+        "asset_key": "common-proto",
+        "kind": "proto",
+        "name": "Common Proto",
+        "relative_path": "demo/common.proto",
+        "filename": "common.proto",
+        "content_text": COMMON_PROTO,
+    },
+    {
+        "asset_key": "user-service-proto",
+        "kind": "proto",
+        "name": "User Service Proto",
+        "relative_path": "demo/user/user_service.proto",
+        "filename": "user_service.proto",
+        "content_text": USER_SERVICE_PROTO,
+    },
+    {
+        "asset_key": "order-service-proto",
+        "kind": "proto",
+        "name": "Order Service Proto",
+        "relative_path": "demo/order/order_service.proto",
+        "filename": "order_service.proto",
+        "content_text": ORDER_SERVICE_PROTO,
+    },
+    {
+        "asset_key": "invoice-proto",
+        "kind": "proto",
+        "name": "Invoice Proto",
+        "relative_path": "billing/invoice.proto",
+        "filename": "invoice.proto",
+        "content_text": INVOICE_PROTO,
+    },
+    {
+        "asset_key": "ledger-proto",
+        "kind": "proto",
+        "name": "Ledger Proto",
+        "relative_path": "billing/ledger.proto",
+        "filename": "ledger.proto",
+        "content_text": LEDGER_PROTO,
+    },
+    {
+        "asset_key": "ping-proto",
+        "kind": "proto",
+        "name": "Legacy Ping Proto",
+        "relative_path": "demo/legacy/ping.proto",
+        "filename": "ping.proto",
+        "content_text": PING_PROTO,
+    },
+]
+
+# 新增 gRPC 接口：覆盖 unary / server_streaming、多 service 裁剪与单 RPC 文件。
+GRPC_DEMO_APIS = [
+    {
+        "sort_order": 71,
+        "name": "User GetUser",
+        "description": "gRPC unary: 查询单个用户",
+        "proto_asset_key": "user-service-proto",
+        "service": "demo.user.UserService",
+        "method": "GetUser",
+        "call_type": "unary",
+        "example_name": "user-profile",
+        "response_body": {
+            "id": "${default(request.body.id, 'u-1001')}",
+            "name": "${faker.name()}",
+            "email": "user-${default(request.body.id, '1001')}@example.com",
+            "age": "${random_int(18, 60)}",
+        },
+    },
+    {
+        "sort_order": 72,
+        "name": "User ListUsers",
+        "description": "gRPC unary: 分页查询用户列表",
+        "proto_asset_key": "user-service-proto",
+        "service": "demo.user.UserService",
+        "method": "ListUsers",
+        "call_type": "unary",
+        "example_name": "user-list",
+        "response_body": {
+            "users": [
+                {
+                    "id": "u-1001",
+                    "name": "${faker.name()}",
+                    "email": "u1001@example.com",
+                    "age": 28,
+                },
+                {
+                    "id": "u-1002",
+                    "name": "${faker.name()}",
+                    "email": "u1002@example.com",
+                    "age": 34,
+                },
+            ],
+            "total": 2,
+        },
+    },
+    {
+        "sort_order": 73,
+        "name": "User CreateUser",
+        "description": "gRPC unary: 创建用户",
+        "proto_asset_key": "user-service-proto",
+        "service": "demo.user.UserService",
+        "method": "CreateUser",
+        "call_type": "unary",
+        "example_name": "user-created",
+        "response_body": {
+            "id": "${uuid()}",
+            "name": "${default(request.body.name, '新用户')}",
+            "email": "${default(request.body.email, 'new@example.com')}",
+            "age": 25,
+        },
+    },
+    {
+        "sort_order": 74,
+        "name": "User UpdateUser",
+        "description": "gRPC unary: 更新用户资料",
+        "proto_asset_key": "user-service-proto",
+        "service": "demo.user.UserService",
+        "method": "UpdateUser",
+        "call_type": "unary",
+        "example_name": "user-updated",
+        "response_body": {
+            "id": "${default(request.body.id, 'u-1001')}",
+            "name": "${default(request.body.name, '测试用户')}",
+            "email": "${default(request.body.email, 'u1001@example.com')}",
+            "age": 29,
+        },
+    },
+    {
+        "sort_order": 75,
+        "name": "User WatchUsers",
+        "description": "gRPC server streaming: 订阅用户变更",
+        "proto_asset_key": "user-service-proto",
+        "service": "demo.user.UserService",
+        "method": "WatchUsers",
+        "call_type": "server_streaming",
+        "example_name": "watch-users",
+        "response_body": [
+            {
+                "id": "u-1001",
+                "name": "${faker.name()}",
+                "email": "u1001@example.com",
+                "age": 28,
+            },
+            {
+                "id": "u-1003",
+                "name": "${faker.name()}",
+                "email": "u1003@example.com",
+                "age": 31,
+            },
+        ],
+    },
+    {
+        "sort_order": 76,
+        "name": "UserAdmin ResetPassword",
+        "description": "gRPC unary: 管理端重置密码（同文件第二个 service）",
+        "proto_asset_key": "user-service-proto",
+        "service": "demo.user.UserAdminService",
+        "method": "ResetPassword",
+        "call_type": "unary",
+        "example_name": "reset-password",
+        "response_body": {
+            "ok": True,
+            "message": "password reset for ${default(request.body.id, 'u-1001')}",
+        },
+    },
+    {
+        "sort_order": 77,
+        "name": "UserAdmin DisableUser",
+        "description": "gRPC unary: 管理端禁用用户（同文件第二个 service）",
+        "proto_asset_key": "user-service-proto",
+        "service": "demo.user.UserAdminService",
+        "method": "DisableUser",
+        "call_type": "unary",
+        "example_name": "disable-user",
+        "response_body": {
+            "ok": True,
+            "message": "user ${default(request.body.id, 'u-1001')} disabled",
+        },
+    },
+    {
+        "sort_order": 81,
+        "name": "Order CreateOrder",
+        "description": "gRPC unary: 创建订单（依赖 demo/common.proto）",
+        "proto_asset_key": "order-service-proto",
+        "service": "demo.order.OrderService",
+        "method": "CreateOrder",
+        "call_type": "unary",
+        "example_name": "order-created",
+        "response_body": {
+            "id": "${uuid()}",
+            "customerId": "${default(request.body.customerId, 'c-1001')}",
+            "items": [
+                {
+                    "sku": "A001",
+                    "quantity": 1,
+                    "unitPrice": {"currency": "CNY", "units": 399, "nanos": 0},
+                }
+            ],
+            "total": {"currency": "CNY", "units": 399, "nanos": 0},
+            "status": "created",
+        },
+    },
+    {
+        "sort_order": 82,
+        "name": "Order GetOrder",
+        "description": "gRPC unary: 查询订单",
+        "proto_asset_key": "order-service-proto",
+        "service": "demo.order.OrderService",
+        "method": "GetOrder",
+        "call_type": "unary",
+        "example_name": "order-detail",
+        "response_body": {
+            "id": "${default(request.body.id, 'o-1001')}",
+            "customerId": "c-1001",
+            "items": [
+                {
+                    "sku": "A001",
+                    "quantity": 2,
+                    "unitPrice": {"currency": "CNY", "units": 399, "nanos": 0},
+                }
+            ],
+            "total": {"currency": "CNY", "units": 798, "nanos": 0},
+            "status": "paid",
+        },
+    },
+    {
+        "sort_order": 83,
+        "name": "Order ListOrders",
+        "description": "gRPC unary: 分页查询订单",
+        "proto_asset_key": "order-service-proto",
+        "service": "demo.order.OrderService",
+        "method": "ListOrders",
+        "call_type": "unary",
+        "example_name": "order-list",
+        "response_body": {
+            "orders": [
+                {
+                    "id": "o-1001",
+                    "customerId": "c-1001",
+                    "items": [
+                        {
+                            "sku": "A001",
+                            "quantity": 1,
+                            "unitPrice": {"currency": "CNY", "units": 399, "nanos": 0},
+                        }
+                    ],
+                    "total": {"currency": "CNY", "units": 399, "nanos": 0},
+                    "status": "paid",
+                },
+                {
+                    "id": "o-1002",
+                    "customerId": "c-1002",
+                    "items": [],
+                    "total": {"currency": "CNY", "units": 0, "nanos": 0},
+                    "status": "created",
+                },
+            ],
+            "page": {"page": 1, "pageSize": 20, "total": 2},
+        },
+    },
+    {
+        "sort_order": 84,
+        "name": "Order StreamOrderEvents",
+        "description": "gRPC server streaming: 订阅订单事件",
+        "proto_asset_key": "order-service-proto",
+        "service": "demo.order.OrderService",
+        "method": "StreamOrderEvents",
+        "call_type": "server_streaming",
+        "example_name": "order-events",
+        "response_body": [
+            {
+                "orderId": "${default(request.body.orderId, 'o-1001')}",
+                "type": "created",
+                "occurredAt": "${now_iso()}",
+            },
+            {
+                "orderId": "${default(request.body.orderId, 'o-1001')}",
+                "type": "paid",
+                "occurredAt": "${now_iso()}",
+            },
+        ],
+    },
+    {
+        "sort_order": 85,
+        "name": "Invoice GetInvoice",
+        "description": "gRPC unary: 查询发票（billing 命名空间）",
+        "proto_asset_key": "invoice-proto",
+        "service": "billing.InvoiceService",
+        "method": "GetInvoice",
+        "call_type": "unary",
+        "example_name": "invoice-detail",
+        "response_body": {
+            "id": "${default(request.body.id, 'inv-1001')}",
+            "customerId": "c-1001",
+            "lines": [
+                {
+                    "description": "无线耳机",
+                    "quantity": 1,
+                    "amount": {"currency": "CNY", "units": 399, "nanos": 0},
+                }
+            ],
+            "total": {"currency": "CNY", "units": 399, "nanos": 0},
+            "status": "issued",
+        },
+    },
+    {
+        "sort_order": 86,
+        "name": "Invoice IssueInvoice",
+        "description": "gRPC unary: 开具发票",
+        "proto_asset_key": "invoice-proto",
+        "service": "billing.InvoiceService",
+        "method": "IssueInvoice",
+        "call_type": "unary",
+        "example_name": "invoice-issued",
+        "response_body": {
+            "id": "${uuid()}",
+            "customerId": "${default(request.body.customerId, 'c-1001')}",
+            "lines": [
+                {
+                    "description": "机械键盘",
+                    "quantity": 1,
+                    "amount": {"currency": "CNY", "units": 699, "nanos": 0},
+                }
+            ],
+            "total": {"currency": "CNY", "units": 699, "nanos": 0},
+            "status": "issued",
+        },
+    },
+    {
+        "sort_order": 87,
+        "name": "Invoice DownloadInvoice",
+        "description": "gRPC server streaming: 分块下载发票",
+        "proto_asset_key": "invoice-proto",
+        "service": "billing.InvoiceService",
+        "method": "DownloadInvoice",
+        "call_type": "server_streaming",
+        "example_name": "invoice-chunks",
+        "response_body": [
+            {
+                "data": "c2FtcGxlLWludm9pY2U=",
+                "filename": "${default(request.body.id, 'inv-1001')}.pdf",
+            },
+            {
+                "data": "c2FtcGxlLWludm9pY2U=",
+                "filename": "${default(request.body.id, 'inv-1001')}.pdf",
+            },
+        ],
+    },
+    {
+        "sort_order": 88,
+        "name": "Ledger GetBalance",
+        "description": "gRPC unary: 查询账户余额（单 RPC 文件）",
+        "proto_asset_key": "ledger-proto",
+        "service": "billing.LedgerService",
+        "method": "GetBalance",
+        "call_type": "unary",
+        "example_name": "account-balance",
+        "response_body": {
+            "accountId": "${default(request.body.accountId, 'acc-1001')}",
+            "available": {"currency": "CNY", "units": 1000, "nanos": 0},
+            "pending": {"currency": "CNY", "units": 50, "nanos": 500000000},
+        },
+    },
+]
+
 CSV_DATASET = """sku,name,price,category
 A001,无线耳机,399,electronics
 A002,机械键盘,699,electronics
@@ -650,6 +1249,8 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
             "content_text": DEMO_PROTO,
         },
     )
+    for asset_payload in EXTRA_PROTO_ASSETS:
+        ensure_asset(api, token, ref, asset_payload)
     ensure_asset(
         api,
         token,
@@ -1266,6 +1867,42 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
             ),
         },
     )
+
+    for grpc_spec in GRPC_DEMO_APIS:
+        grpc_api = ensure_api(
+            api,
+            token,
+            ref,
+            {
+                "protocol": "grpc",
+                "method": "POST",
+                "path": f"/{grpc_spec['service']}/{grpc_spec['method']}",
+                "match_type": "exact",
+                "priority": 10,
+                "sort_order": grpc_spec["sort_order"],
+                "name": grpc_spec["name"],
+                "description": grpc_spec["description"],
+                "grpc_spec": {
+                    "proto_asset_key": grpc_spec["proto_asset_key"],
+                    "service": grpc_spec["service"],
+                    "method_name": grpc_spec["method"],
+                    "call_type": grpc_spec["call_type"],
+                },
+            },
+        )
+        ensure_example(
+            api,
+            token,
+            ref,
+            grpc_api["id"],
+            {
+                "name": grpc_spec["example_name"],
+                "is_default": True,
+                "status_code": 200,
+                "response_format": "json",
+                "response_body": json_tpl(grpc_spec["response_body"]),
+            },
+        )
 
     health_api = ensure_api(
         api,
@@ -2302,6 +2939,22 @@ def stage_verify(api: Api, token: str, args: argparse.Namespace) -> None:
         api, token, f"/api/projects/{ECOMMERCE_CODE}/apis?page_size=200"
     )
     check("apis", len(apis) >= 12, f"count={len(apis)}")
+
+    grpc_apis = [a for a in apis if a.get("protocol") == "grpc"]
+    check("grpc_apis", len(grpc_apis) >= 17, f"count={len(grpc_apis)}")
+
+    assets = _items(
+        api, token, f"/api/projects/{ECOMMERCE_CODE}/assets?page_size=100"
+    )
+    proto_keys = {a.get("asset_key") for a in assets if a.get("kind") == "proto"}
+    expected_proto_keys = {"greeter-proto"} | {
+        item["asset_key"] for item in EXTRA_PROTO_ASSETS
+    }
+    check(
+        "proto_assets",
+        expected_proto_keys <= proto_keys,
+        f"count={len(proto_keys)}",
+    )
 
     total_examples = 0
     for api_rec in apis:

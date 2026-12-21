@@ -27,7 +27,7 @@ use crate::ai::provider::{
     strip_thinking_blocks, AiConfigRow, ProviderJsonOrToolOutput, ProviderStreamChunk,
     AI_CONFIG_SELECT_COLS,
 };
-use crate::ai::stream::{collect_box_body_to_full, spawn_sse_stream};
+use crate::ai::stream::spawn_sse_stream;
 use crate::ai::{
     require_user_principal, sha256_hex, sniff_safe_raster_image_mime, ChatTurn, MAX_AI_IMAGE_BYTES,
 };
@@ -173,19 +173,19 @@ pub struct ImageRuntimeSettings {
     pub user_quota_mb: i64,
 }
 
-/// Reads platform `ai_image_*` runtime limits cleanly from `simmock_system_settings` (with legacy `ai.image_*` fallback).
+/// Reads platform `ai_image_*` runtime limits cleanly from `simmock_system_settings`.
 pub async fn load_image_runtime_settings(
     pool: &sqlx::PgPool,
 ) -> Result<ImageRuntimeSettings, ServerError> {
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT key, value_text FROM simmock_system_settings
          WHERE key IN (
-             'ai_image_enabled', 'ai.image_enabled',
+             'ai_image_enabled',
              'ai_image_storage_backend',
-             'ai_image_retention_days', 'ai.image_retention_days',
+             'ai_image_retention_days',
              'ai_image_cleanup_interval_h',
              'ai_image_cleanup_batch',
-             'ai_image_per_message_max', 'ai.image_per_message_max',
+             'ai_image_per_message_max',
              'ai_image_per_request_max',
              'ai_image_session_quota_mb',
              'ai_image_user_quota_mb'
@@ -201,43 +201,39 @@ pub async fn load_image_runtime_settings(
         }
     }
 
-    let get_val = |primary: &str, fallback: Option<&str>| -> Option<&str> {
-        map.get(primary)
-            .map(String::as_str)
-            .or_else(|| fallback.and_then(|fb| map.get(fb).map(String::as_str)))
-    };
+    let get_val = |key: &str| -> Option<&str> { map.get(key).map(String::as_str) };
 
-    let image_enabled = get_val("ai_image_enabled", Some("ai.image_enabled"))
+    let image_enabled = get_val("ai_image_enabled")
         .and_then(crate::settings_registry::parse_bool_str)
         .unwrap_or(true);
-    let storage_backend = get_val("ai_image_storage_backend", None)
+    let storage_backend = get_val("ai_image_storage_backend")
         .and_then(crate::settings_registry::StorageBackendKind::parse)
         .unwrap_or(crate::settings_registry::StorageBackendKind::Db);
-    let retention_days = get_val("ai_image_retention_days", Some("ai.image_retention_days"))
+    let retention_days = get_val("ai_image_retention_days")
         .and_then(|s| s.parse::<i64>().ok())
         .map(|v| v.clamp(1, 365))
         .unwrap_or(7);
-    let cleanup_interval_h = get_val("ai_image_cleanup_interval_h", None)
+    let cleanup_interval_h = get_val("ai_image_cleanup_interval_h")
         .and_then(|s| s.parse::<u64>().ok())
         .map(|v| v.clamp(1, 720))
         .unwrap_or(24);
-    let cleanup_batch = get_val("ai_image_cleanup_batch", None)
+    let cleanup_batch = get_val("ai_image_cleanup_batch")
         .and_then(|s| s.parse::<i64>().ok())
         .map(|v| v.clamp(1, 5000))
         .unwrap_or(200);
-    let per_message_max = get_val("ai_image_per_message_max", Some("ai.image_per_message_max"))
+    let per_message_max = get_val("ai_image_per_message_max")
         .and_then(|s| s.parse::<usize>().ok())
         .map(|v| v.clamp(1, 10))
         .unwrap_or(4);
-    let per_request_max = get_val("ai_image_per_request_max", None)
+    let per_request_max = get_val("ai_image_per_request_max")
         .and_then(|s| s.parse::<usize>().ok())
         .map(|v| v.clamp(1, 32))
         .unwrap_or(8);
-    let session_quota_mb = get_val("ai_image_session_quota_mb", None)
+    let session_quota_mb = get_val("ai_image_session_quota_mb")
         .and_then(|s| s.parse::<i64>().ok())
         .map(|v| v.clamp(1, 10240))
         .unwrap_or(100);
-    let user_quota_mb = get_val("ai_image_user_quota_mb", None)
+    let user_quota_mb = get_val("ai_image_user_quota_mb")
         .and_then(|s| s.parse::<i64>().ok())
         .map(|v| v.clamp(1, 51200))
         .unwrap_or(500);
@@ -2823,14 +2819,6 @@ fn page_state_id_json(page_state: &Value, key: &str) -> Value {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map_or(Value::Null, |text| json!(text))
-}
-
-/// `POST /api/ai/assistant/stream` — buffered compatibility wrapper for Tower-based callers.
-pub async fn stream_assistant_chat(
-    ctx: &RequestContext,
-) -> Result<Response<Full<Bytes>>, ServerError> {
-    let resp = stream_assistant_chat_box(ctx).await?;
-    Ok(collect_box_body_to_full(resp).await)
 }
 
 async fn send_assistant_stream_error(

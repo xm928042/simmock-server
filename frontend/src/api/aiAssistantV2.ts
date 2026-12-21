@@ -562,14 +562,6 @@ export async function rejectV2Replan(taskId: string): Promise<V2Task> {
   return (await api.post<V2Task>(`${BASE}/${taskId}/replan/reject`)).data
 }
 
-export async function updateV2TaskPlan(
-  taskId: string,
-  plan: Record<string, unknown>,
-  revision: number,
-): Promise<V2Task> {
-  return (await api.put<V2Task>(`${BASE}/${taskId}/plan`, { plan, revision })).data
-}
-
 export async function answerV2Clarifications(
   taskId: string,
   answers: Record<string, unknown>,

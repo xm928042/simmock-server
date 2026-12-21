@@ -17,7 +17,7 @@ use crate::ai::provider::{
 use crate::ai::stream::SseFrameSender;
 use crate::ai::workflow::{
     tool_required_permission_action, tool_requires_datasource_query, ClarificationItem,
-    PlannedStepInput, WorkflowStepRow, WorkflowTaskRow, VALID_WORKFLOW_TOOLS,
+    PlannedStepInput, WorkflowStepRow, WorkflowTaskRow,
 };
 use crate::auth::AuthPrincipal;
 use crate::error::ServerError;
@@ -2892,12 +2892,6 @@ pub async fn replan_task_with_llm(
         feedback,
         target_key,
     ))
-}
-
-/// Exposes the canonical tool list for tests and planner prompt assertions.
-#[must_use]
-pub fn supported_planner_tools() -> &'static [&'static str] {
-    VALID_WORKFLOW_TOOLS
 }
 
 #[cfg(test)]

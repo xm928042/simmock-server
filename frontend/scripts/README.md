@@ -11,7 +11,7 @@ npm test
 ```
 
 本地回归与发版前验收均以这条命令为准（项目已停用 GitHub Actions CI）。
-`npm test` 依次跑 140 个脚本（**数法**：`package.json` 的 `test` 里 `&&` 分段数；另有 `test:canonical-gate` / `test:dom-roundtrip` / `test:audit-adaptive` 等单独入口），任一条红则整条退出码非 0。
+`npm test` 依次跑 70 个高价值纯函数与安全/i18n/手册守卫脚本（**数法**：`package.json` 的 `test` 里 `&&` 分段数；另有 `test:canonical-gate` / `test:dom-roundtrip` / `test:audit-adaptive` 等需在线服务/浏览器的单独入口），任一条红则整条退出码非 0。
 想单跑某一个，就用「逐个跑法」里的命令。
 
 ⚠️ **这个数字已经漂过六次**（21 → 29 → 31 → 39 → 38 → 39 → 72），2026-11-11 Task 10 又用脚本机械重数为 **127**。前五次原因见文末；第六次是 2026-10-29 i18n 收口：并行会话与 i18n 各加了
@@ -33,9 +33,6 @@ npm test
 `npm test` 必须保持纯 node 不联网）—— 跑法与理由见文末那一节。
 **`pick-rule-dom-roundtrip.test.mts` 同样不在 `npm test` 里**（它要起真浏览器，
 理由见文末最后一节）。
-**`verify-databank-pagination.mjs` / `verify-bignum-3ways.mjs` 是 Playwright 真机验证**，
-要起前后端双服务，同样不进 `npm test`（跑法见各自文件头）。
-
 **`audit-adaptive.runtime.mjs` 是审计日志查询栏自适应的主验收**：
 `cd frontend && npm run test:audit-adaptive`。它用 Playwright 量 computed style、
 做 `elementFromPoint` 命中测试、检查内部控件/查询按钮并实际展开第 4 项下拉，

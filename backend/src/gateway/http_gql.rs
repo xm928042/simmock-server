@@ -1081,7 +1081,7 @@ fn select_graphql_stub<'a>(
     hits.into_iter().next().map(|(entry, _, op)| (entry, op))
 }
 
-/// GraphQL 的 `operationName` 可以省略在 JSON 请求体里（例如 Postman 的 GraphQL Body
+/// GraphQL 的 `operationName` 可以省略在 JSON 请求体里（例如部分客户端的 GraphQL Body
 /// 只在 query 文本中写 `query GetUser { ... }`，由服务端从 query 推断）。
 /// 匹配阶段已按推断出的 operationName 命中示例桩；模板上下文补回 `request.body.operationName`，
 /// 避免模板 `${request.body.operationName}` 报 undefined。

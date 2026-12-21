@@ -2069,16 +2069,45 @@ body.mp-col-resizing .el-table__header th { cursor: col-resize; }
  * 百分比会基于某个不可预期的包含块；而 max-width 对内联 width 依然生效
  * （max-width 是最终钳制），且 16px 左右留白刚好贴齐移动端边距。
  */
-.el-dialog {
-  max-width: calc(100vw - 32px);
+/*
+ * 全局 Dialog 居中与内部单滚动条约束：
+ *   1. .el-overlay-dialog 设为 flex 居中且禁止自身滚动，杜绝遮罩外层与弹窗内双滚动条；
+ *   2. .el-dialog 去掉 EP 默认 margin: 15vh auto 50px，限制宽高不超视口（带 vh 兜底）；
+ *   3. head / footer 固定，唯一纵向滚动条默认落在 .el-dialog__body（专用列表/预览弹窗可通过
+ *      更高优先级覆盖 .el-dialog__body { overflow: hidden } 把滚动条交给内部列表/表格）。
+ *   4. .is-fullscreen 全屏弹窗复位宽高上限与圆角。
+ */
+.el-overlay-dialog {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  box-sizing: border-box;
 }
-/* 弹窗主体横向滚：表格列宽是死的（# 72 + 名称 160 + …），窄屏下必须能滚。
-   ⚠️ 只开 x 不开 y —— y 由表格自己的 max-height 控制，重复开会出现双滚动条。
-   ⚠️ 光开 overflow-x 不够：表格是 width:100% 的，会被**压缩**到容器宽而不是
-      撑出去滚（实测 375px 视口下表格只剩 267px，列全挤成一团）。所以给弹窗里
-      的表格一个 min-width，让它宁可撑出滚动条也不变形。 */
+.el-dialog {
+  display: flex;
+  flex-direction: column;
+  margin: 0 !important;
+  max-width: calc(100% - 32px);
+  max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
+}
+.el-dialog__header,
+.el-dialog__footer {
+  flex: none;
+}
 .el-dialog__body {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-x: auto;
+  overflow-y: auto;
+}
+.el-dialog.is-fullscreen {
+  max-width: none;
+  max-height: none;
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
 }
 .el-dialog__body .el-table {
   min-width: 720px;
@@ -2125,15 +2154,7 @@ body.mp-col-resizing .el-table__header th { cursor: col-resize; }
  * 才能让 body 吃剩余高度；只限 body 时外层仍按内容长高。底部 50px 与
  * EP 默认 margin-bottom 对齐，避免遮罩层再冒一条滚动条。
  */
-.mp-form-dialog.el-dialog {
-  max-height: calc(100vh - 15vh - 50px);
-  display: flex;
-  flex-direction: column;
-}
-.mp-form-dialog .el-dialog__body {
-  overflow-y: auto;
-  min-height: 0;
-}
+/* 表单弹窗的布局/限高/居中已由全局 .el-dialog 统一接管，这里仅保留内部栅格样式。 */
 
 /*
  * 数据源表单：两列栅格把 9 行压到 7 行。
@@ -2783,37 +2804,7 @@ a:not([class]):visited,
 }
 
 
-/*
- * 数据银行「新建操作 / 编辑操作」与个人 AI 配置弹窗：一屏兼容。
- * append-to-body 的 Teleport 弹窗 scoped 样式打不到，必须全局写。
- * 一屏的判据是「弹窗含外边距的高度 ≤ 视口」：EP 默认 margin 是
- * `15vh auto 50px`，只覆盖 margin-top 时底部 50px 仍会撑出 .el-overlay
- * 的滚动条（实测 900px 视口下 bottom=867 + 50 = 917）。所以上下边距一起
- * 覆盖，高度上限按同一口径算；外层 flex → body 吃剩余高度内部滚 →
- * footer 常驻底部。
- */
-.db-op-dialog,
-.pa-config-dialog {
-  display: flex;
-  flex-direction: column;
-  max-height: calc(100vh - 48px);
-  max-height: calc(100dvh - 48px);
-  margin: 24px auto !important;
-}
-.db-op-dialog .el-dialog__header,
-.pa-config-dialog .el-dialog__header {
-  flex: none;
-}
-.db-op-dialog .el-dialog__body,
-.pa-config-dialog .el-dialog__body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-}
-.db-op-dialog .el-dialog__footer,
-.pa-config-dialog .el-dialog__footer {
-  flex: none;
-}
+/* 数据银行「新建操作 / 编辑操作」与个人 AI 配置弹窗的居中、flex 限高与内部滚动已由全局 .el-dialog 统一接管。 */
 
 /*
  * =========================================================================
@@ -2845,4 +2836,26 @@ a:not([class]):visited,
 /* 确保 MessageBox 确认弹窗高于任务取消弹窗 (:z-index="3200") */
 .el-overlay.is-message-box {
   z-index: 3250 !important;
+}
+
+/*
+ * =========================================================================
+ * 全局 Tooltip 浮层约束（仅作用于纯 el-tooltip，排除 select / dropdown /
+ * popover / picker 等复用 ElTooltip 内核的组件）：
+ *   1. 限制最大宽度（320px，窄屏不超过视口减 24px）并自动换行，杜绝超长单行黑条；
+ *   2. z-index 4100 高于 AI 助手停靠栏（3000）、弹窗（3200/3250）与手册抽屉（4000），
+ *      避免分栏或窄屏下被侧栏/抽屉遮挡。
+ *   3. 不使用 :where()，保持 Chrome 87 兼容。
+ * =========================================================================
+ */
+.el-popper[role="tooltip"]:not(.is-pure):not(.el-popover):not(.el-select__popper):not(.el-dropdown__popper):not(.el-picker__popper) {
+  box-sizing: border-box;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  z-index: 4100 !important;
+}
+.el-popper[role="tooltip"]:not(.is-pure):not(.el-popover):not(.el-select__popper):not(.el-dropdown__popper):not(.el-picker__popper):not(.ap-url-tip) {
+  max-width: min(320px, calc(100vw - 24px));
 }

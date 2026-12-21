@@ -3,7 +3,6 @@
  * menus, copy and delete prompts.
  */
 export default {
-  apiIdTitle: 'API ID',
   namePlaceholder: 'API name (required)',
   saveTip: 'Saves the basic info and the current template (other templates are unaffected); clicking with no changes shows a hint',
   descPlaceholder: 'Optional: purpose, owner',
@@ -37,7 +36,6 @@ export default {
   defaultTag: 'Default',
   recordedTag: 'Recorded',
   stubRef: ' · template #{id}',
-  stubIdTitle: 'Response template ID',
   newStub: 'New template',
   clone: 'Clone',
   selectStubHint: 'Select a response template on the left to edit',

@@ -44,16 +44,6 @@ impl SseFrameSender {
             .await
             .is_ok()
     }
-
-    /// Sends an SSE comment heartbeat frame (`: keepalive\n\n`).
-    ///
-    /// Returns `false` once the client has disconnected and the channel is closed.
-    pub async fn send_keepalive(&self) -> bool {
-        self.tx
-            .send(Ok(Frame::data(Bytes::from_static(SSE_KEEPALIVE_FRAME))))
-            .await
-            .is_ok()
-    }
 }
 
 struct ReceiverStream<T> {
@@ -144,7 +134,6 @@ mod tests {
         let resp = spawn_sse_stream(|tx| async move {
             assert!(tx.send_event("open", &json!({ "ok": true })).await);
             assert!(tx.send_event("delta", &json!({ "delta": "hi" })).await);
-            assert!(tx.send_keepalive().await);
         });
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
@@ -168,6 +157,5 @@ mod tests {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(text.contains("event: open"));
         assert!(text.contains("event: delta"));
-        assert!(text.contains(": keepalive"));
     }
 }

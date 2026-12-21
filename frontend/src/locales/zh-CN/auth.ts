@@ -7,7 +7,6 @@
 export default {
   login: {
     formAria: 'SimMock 登录',
-    brandAlt: 'SimMock',
     terminalTitle: 'SimMock - zsh',
     welcome: '欢迎回来',
     subtitle: '登录你的 SimMock 账户',

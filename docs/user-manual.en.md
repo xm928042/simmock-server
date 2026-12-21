@@ -1088,8 +1088,7 @@ Without `$raw`, `${var}` would be evaluated as an expression and might error.
 
 ### 7.9 Variables and the data bank (data-bank)
 
-"More → Data bank" is the platform's variable and operation management center. Its usage resembles Postman's variable manager,
-and it can also run database queries and API requests. The drawer has only two tabs, "Operations" and "Variables"; Variables has two
+"More → Data bank" is the platform's variable and operation management center; it manages variables and can run database queries and API requests. The drawer has only two tabs, "Operations" and "Variables"; Variables has two
 sub-tabs, "Global variables" and "Interface variables". Datasources live in "Project settings → Datasources"; AI configuration lives in
 "Personal center → AI config" or "System settings → AI config", not in the data bank.
 
@@ -2348,7 +2347,7 @@ Entry point: "More → Export / Import" in the workbench, visible to the owner a
 
 Both the platform-native JSON format and OpenAPI 3 are supported for import and export. Native JSON imports resolve path conflicts with three strategies — rename, skip and overwrite
 (switchable in the import preview dialog; rename on import is the default). OpenAPI imports handle conflicts by renaming.
-Only native JSON and OpenAPI 3 are supported for now; convert Postman collections to OpenAPI before importing.
+Only native JSON and OpenAPI 3 are supported for now; convert other external API collections to OpenAPI 3 before importing.
 
 ### 17.1 Export (export)
 
@@ -2984,7 +2983,8 @@ A WebSocket API always uses `GET` and handshakes with 101. The response template
 
 ### 24.5 gRPC configuration and command export (grpc-mock)
 
-- In "API details → gRPC configuration", choose a `.proto` asset of the project (upload the `.proto` file in the asset library first), fill in `service` (e.g. `chat.ChatService`), `method_name` (e.g. `StreamChat`) and `call_type` (`unary` / `server_streaming` / `client_streaming` / `bidi_streaming`). After checking "Allow server reflection" and saving, the project gRPC gateway answers Server Reflection (`grpc.reflection.v1` / `v1alpha`) and lists the services of gRPC APIs with reflection enabled; one enabled gRPC API per project is enough, and projects without it return `UNIMPLEMENTED`. Clicking "Sync path" sets the API path to `service/method`.
+- In "API details → gRPC configuration", choose a `.proto` asset of the project (upload the `.proto` file in the asset library first), fill in `service` (e.g. `chat.ChatService`), `method_name` (e.g. `StreamChat`) and `call_type` (`unary` / `server_streaming` / `client_streaming` / `bidi_streaming`). After checking "Allow server reflection" and saving, the project gRPC gateway answers Server Reflection (`grpc.reflection.v1` / `v1alpha`) and exposes the exact Service and Method pairs of gRPC APIs with reflection enabled; disabling an API's toggle and saving removes that method from reflection immediately, and projects with no enabled gRPC APIs return `UNIMPLEMENTED`. Clicking "Sync path" sets the API path to `service/method`.
+- Regardless of whether server reflection is enabled, both "API details → gRPC configuration" and the "Try It" drawer permanently show a "Download `.proto`" entry (restricted to signed-in project members with view access, including read-only viewers). Clicking it opens a two-level "file → individual API" selection dialog (unlinked shared `.proto` files keep whole-file selection and are labeled as shared dependencies); the current API is pre-selected by default, with search, select-all, and single-file quick download. When only a subset of RPCs in a `.proto` file is selected, the file is pruned client-side to keep only the selected RPCs (preserving `syntax`, `package`, `import`, `message`, and other definitions); selecting all RPCs keeps the original bytes untouched. Downloads (including single-file quick download and batch download) automatically parse top-level `import` statements per primary file and transitively resolve project `.proto` dependencies: whenever safe to inline (including "Select all" when shared dependencies are also checked), each service `.proto` file automatically **inlines imported `message`/`enum` definitions** into a standalone file, so both single downloads and individual service files extracted from a batch ZIP can be imported directly into Postman or `grpcurl` without setting `Add import paths`. Any file that cannot be safely inlined (mixed syntax, `extend`, top-level enum value collisions, or missing imports) keeps its original `import` statements and packages non-selected local dependencies under a top-level `<project_code>-protos/` root directory in `<project_code>-protos.zip`; after unzipping, add that extracted root directory under Postman's `Add import paths` (or pass `-import-path <extracted-root-dir>` to `grpcurl`). Missing non-`google/protobuf/*` imports trigger a warning. When reflection is disabled on an API, the "Try It" drawer also highlights downloading the `.proto` file for use with gRPC clients or `-proto`.
 - Response templates control gRPC status through response headers: `grpc-status` (`0` means success) and `grpc-message`; the editor provides a "Quick add gRPC response headers" button.
 - The response template format is fixed to ProtoJSON (shown as a read-only `ProtoJSON` badge): the response body is encoded via the Proto3 JSON mapping into native Protobuf binary frames; use Base64 strings for `.proto` `bytes` fields, and JSON arrays for Server / Bidi streaming to send frame by frame.
 - Browsers cannot send native HTTP/2 gRPC frames directly; the "Try It" drawer shows a configuration summary and a copyable `grpcurl` command:
@@ -2994,9 +2994,9 @@ grpcurl -plaintext -proto 'chat.proto' -H 'x-simmock-project:demo' -d '{}' 'loca
 ```
 
 - "Copy grpcurl command" generates the command from the current `service` / `method_name` and API address, automatically adding the project routing header `-H 'x-simmock-project:<code>'`, `-d '{}'`, and `-proto '<filename>'` when the selected `.proto` asset can be resolved; when no host can be parsed from the address it falls back to `127.0.0.1:8000`, and when no configuration is filled it falls back to `pkg.Service/Method`. When "Allow server reflection" is enabled for the API, `grpcurl` can omit `-proto` and discover services via reflection (the project routing header `-H 'x-simmock-project:<code>'` or `<project_code>.grpc.<domain>` authority is still required).
-- **Postman debugging** (in local development, after `./dev-start.sh`, `:5173` serves both HTTP/1.1 and gRPC h2c; in a single-container Docker deployment connect directly to `:8000`):
+- **SimMock Desktop / gRPC client debugging** (in local development, after `./dev-start.sh`, `:5173` serves both HTTP/1.1 and gRPC h2c; in a single-container Docker deployment connect directly to `:8000`):
   1. Create a gRPC request, set the address to `localhost:5173` (or backend `localhost:8000`), and turn TLS/SSL off (plaintext h2c);
   2. At method selection, use `Use server reflection` to auto-discover (first enable "Allow server reflection" on the API and save, add `x-simmock-project` metadata first, and set `call_type` to Server streaming), or use `Import a .proto file` to import the project `.proto` and select `demo.Greeter/StreamHello`;
   3. Add metadata `x-simmock-project` = `<project code>` (no leading or trailing spaces in key or value);
-  4. Put ProtoJSON in Message (e.g. `{"name":"demo"}`); for server streaming, the response template uses a JSON array sent frame by frame, which Postman displays per frame;
+  4. Put ProtoJSON in Message (e.g. `{"name":"demo"}`); for server streaming, the response template uses a JSON array sent frame by frame, which the client displays per frame;
   5. Click Invoke and inspect the multiple frames and the `grpc-status` trailer.

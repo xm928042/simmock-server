@@ -21,7 +21,7 @@ export type RawType = 'json' | 'text' | 'xml'
 export interface BodyFormRow {
   key: string
   value: string
-  /** 停用的行不进请求，但留在表里（Postman 的勾选同一语义） */
+  /** 停用的行不进请求，但留在表里（行级启用勾选语义） */
   enabled: boolean
   type?: 'text' | 'file'
   assetId?: string | null
@@ -72,7 +72,7 @@ export function rowToWire(r: BodyFormRow): BodyFormRowWire {
  *
  * 为什么不能数行数：Headers 是手写 JSON，美化之后**一个**头也占 4 行
  * （`{` / `"K": "V"` / `}`）。实测徽标显示 3 而用户只配了 1 个头 —— 徽标要么
- * 让人以为漏配了，要么以为多配了，两种都不如不给。Postman 的 `Headers (8)`
+ * 让人以为漏配了，要么以为多配了，两种都不如不给。`Headers (8)` 徽标
  * 数的也是条目，不是行。
  *
  * 解析不了（半截 JSON、用户正在输入）返回 null：调用方据此**不显示徽标**，

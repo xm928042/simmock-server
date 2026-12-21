@@ -61,7 +61,7 @@ export interface MatchCond {
   value: string
   caseInsensitive?: boolean
   /**
-   * 是否生效（Postman 风格的勾选框）。缺省 true。
+   * 是否生效（行级启用勾选框）。缺省 true。
    * false = **保留但不参与匹配**：后端存 `enabled:false` 并在匹配时跳过
    * （见 `mock_router._example_match_score`），不是丢弃。
    */

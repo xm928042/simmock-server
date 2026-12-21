@@ -52,10 +52,7 @@ export default {
     fallback: 'User',
     admin: 'Admin',
     member: 'Member',
-    changePassword: 'Change Password',
     center: 'Personal center',
-    users: 'User Management',
-    system: 'System Settings',
     logout: 'Sign Out',
   },
   password: {

@@ -25,7 +25,6 @@
     :model-value="modelValue"
     :title="title"
     width="88%"
-    top="8vh"
     append-to-body
     :close-on-click-modal="true"
     @update:model-value="$emit('update:modelValue', $event)"
@@ -279,7 +278,6 @@ async function onFormat() {
   height: 84vh;
   display: flex;
   flex-direction: column;
-  margin-bottom: 0;
 }
 :global(.el-dialog:has(.cex-card) .el-dialog__body) {
   flex: 1;

@@ -579,8 +579,8 @@ defineExpose({ focus: () => { if (editor) editor.focus(); else inputRef.value?.f
 /* plain 悬浮卡：固定定位（表格单元格的 overflow 裁不到它），不接收鼠标事件。 */
 .var-hover-card {
   position: fixed;
-  z-index: 3000;
-  max-width: 340px;
+  z-index: 4100;
+  max-width: min(340px, calc(100vw - 24px));
   padding: 6px 10px;
   border-radius: 8px;
   background: var(--el-bg-color-overlay);

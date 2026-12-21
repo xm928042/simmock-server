@@ -194,7 +194,7 @@ wait_http "http://127.0.0.1:$FRONTEND_PORT/" frontend 30 "$PROXY_PID" || exit 1
 echo ""
 echo "=== All services ready ==="
 echo "Backend:  http://127.0.0.1:$BACKEND_PORT   (health: /api/health/ready)"
-echo "Frontend: http://127.0.0.1:$FRONTEND_PORT   (gRPC h2c 同端口，Postman 关 TLS 直连)"
+echo "Frontend: http://127.0.0.1:$FRONTEND_PORT   (gRPC h2c 同端口，SimMock / gRPC 客户端关 TLS 直连)"
 echo "Login:    $DEV_ADMIN_USER / ${DEV_ADMIN_PASSWORD}（首次初始化账号）"
 echo "DB:       $(printf '%s' "$DATABASE_URL" | sed -E 's#(://[^:/@]+:)[^@]*@#\1***@#')"
 echo "Press Ctrl+C to stop."

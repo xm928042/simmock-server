@@ -91,7 +91,7 @@ const hostRef = ref<HTMLDivElement | null>(null)
 let editor: MonacoType.editor.IStandaloneCodeEditor | null = null
 let activeModelKey = ''
 let activeModelPooled = false
-// Postman 式变量药丸：${...} 整段 inline decoration id（按编辑器实例持有）
+// SimMock 变量药丸：${...} 整段 inline decoration id（按编辑器实例持有）
 let varDecoIds: string[] = []
 let varDecoTimer: ReturnType<typeof setTimeout> | null = null
 const monacoOk = ref(true)
@@ -224,7 +224,7 @@ if (!monaco.languages.getLanguages().some((l) => l.id === LANG_ID)) {
 // 3) 生命周期
 // ---------------------------------------------------------------------------
 /**
- * Postman 式变量药丸：把每个 ${...} 整段标上浅橙圆角底。
+ * SimMock 变量药丸：把每个 ${...} 整段标上浅橙圆角底。
  * - 括号配对扫描（支持嵌套 ${}，跳过引号内 }），未闭合的标红虚线底
  * - 只画背景 + 圆角，内部函数名/变量的 token 颜色保留
  * - 内容变化后 debounce 250ms 重刷，避免每键一次全量扫描
@@ -409,7 +409,7 @@ onMounted(async () => {
       tabSize: 2,
       renderLineHighlight: 'gutter',
       readOnly: props.readonly === true,
-      // 折叠（对标 Postman gutter 箭头）：缩进策略 + 箭头常显 + 高亮折叠区
+      // 折叠（gutter 折叠箭头）：缩进策略 + 箭头常显 + 高亮折叠区
       folding: true,
       foldingStrategy: 'indentation',
       showFoldingControls: 'always',
@@ -740,7 +740,7 @@ defineExpose({
   overflow: hidden;
   background: var(--code-bg);
 }
-/* Postman 式变量药丸：${...} 浅橙底 + 圆角；未闭合标红虚线底 */
+/* SimMock 变量药丸：${...} 浅橙底 + 圆角；未闭合标红虚线底 */
 :deep(.mpt-var-pill) {
   background: rgba(249, 115, 22, 0.16);
   border-radius: 4px;

@@ -60,9 +60,8 @@ const assetId = computed(() => props.asset?.id ?? null)
   display: flex;
   flex-direction: column;
   height: 92vh;
-  max-height: 92vh;
-  margin-top: 4vh !important;
-  margin-bottom: 4vh !important;
+  max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
 }
 :global(.ap-preview-dialog .el-dialog__body) {
   flex: 1 1 auto;

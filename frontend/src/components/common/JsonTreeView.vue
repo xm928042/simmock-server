@@ -1,9 +1,9 @@
 <!--
-  JsonTreeView：Postman 响应视图风格的可折叠结构树（深色底）。
-  日志详情请求/响应 Body 与接口编辑器实时预览共用，配色对标 Postman：
+  JsonTreeView：SimMock 响应视图风格的可折叠结构树（深色底）。
+  日志详情请求/响应 Body 与接口编辑器实时预览共用，深色语法配色：
   key 浅蓝 / 字符串橘 / 数字浅绿 / 布尔蓝；XML 标签蓝 / 属性浅蓝 / 属性值橘 / 注释绿。
 
-  版式（Postman 同款平铺行）：
+  版式（平铺行）：
   - 左列行号独占（CSS counter，折叠自动重排）+ 独立折叠箭头列（∨ / ›）
   - 代码区按深度缩进，每层级一条贯穿参考线（祖先链恒未闭合，逐行渲染即连续）
   - 收起行内联 `{...}` / `[...]` / `<tag>...</tag>`，JSON 逗号保留
@@ -377,7 +377,7 @@ function jpathFor(segs: JsonPathSeg[]): string | null {
 }
 
 /**
- * key 前缀拆分着色：`"k"` 走 key 色，冒号走标点灰（Postman 同款）。
+ * key 前缀拆分着色：`"k"` 走 key 色，冒号走标点灰。
  *
  * `jpath` 非 null 时**键名本身也可点**，产出的是**它那个值**的路径
  * （JSONPath 寻址的是值，所以点键名与点它的值给同一条路径 —— 这是正确的，
@@ -671,7 +671,7 @@ const note = computed<string | null>(() => {
   color: var(--code-text-secondary);
   font-size: 11.5px;
 }
-/* 箭头独占一列（Postman 同款 ∨ / ›） */
+/* 箭头独占一列（∨ / ›） */
 .jt-fold {
   flex: none;
   width: 20px;
@@ -732,7 +732,7 @@ const note = computed<string | null>(() => {
 }
 .jt-code :deep(.jt-summary:hover) { color: var(--code-text); }
 .jt-code :deep(.jt-punc) { color: var(--code-text); }
-/* Postman 配色：key 浅蓝 / 字符串橘 / 数字浅绿 / 布尔蓝（:deep 穿透 <component :is> 函数式 vnode） */
+/* 深色语法配色：key 浅蓝 / 字符串橘 / 数字浅绿 / 布尔蓝（:deep 穿透 <component :is> 函数式 vnode） */
 .jt-code :deep(.jk-key) { color: var(--code-tok-key); }
 .jt-code :deep(.jk-str) { color: var(--code-tok-str); }
 .jt-code :deep(.jk-num) { color: #b5cea8; }

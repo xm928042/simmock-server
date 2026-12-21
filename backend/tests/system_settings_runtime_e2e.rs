@@ -773,16 +773,15 @@ async fn system_settings_registry_runtime_controls_and_storage_e2e() {
     .await
     .unwrap();
 
-    let (st, _, cleanup_res) = send_json(
-        &state,
-        Method::POST,
-        "/api/projects/settings-proj/logs/cleanup",
-        Some(&super_jwt),
-        None,
+    let deleted_count = simmock_server::routers::logs::cleanup_expired_logs_for_project(
+        &db.pool,
+        project_id,
+        30,
+        state.settings_snapshot().log_cleanup_batch,
     )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(cleanup_res["deleted_count"], 1);
+    .await
+    .unwrap();
+    assert_eq!(deleted_count, 1);
     let old_remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM simmock_request_logs WHERE project_id = $1 AND request_path = '/old'",
     )

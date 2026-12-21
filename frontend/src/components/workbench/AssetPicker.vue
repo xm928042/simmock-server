@@ -40,7 +40,8 @@
          再筛 `?asset_id=1`，下标 0 的那行被复用成新数据，但 DOM 节点没重建，
          结果停在上一帧 —— 界面上是「筛了没反应」，请求其实每次都发出去了。
          资源库页一直有 row-key="id"，只有这个弹窗漏了。 -->
-    <el-table :data="items" v-loading="loading" border height="380"
+    <div class="ap-table-wrap">
+    <el-table :data="items" v-loading="loading" border height="100%"
               row-key="id" @row-click="onPick" highlight-current-row>
       <el-table-column label="" width="56">
         <template #default="{ row }">
@@ -98,6 +99,7 @@
         <template #default="{ row }">{{ row.ref_count ?? 0 }}</template>
       </el-table-column>
     </el-table>
+    </div>
     <div class="ap-foot">
       <span class="ap-total">{{ t('assetPicker.total', { n: total }) }}</span>
       <el-pagination small layout="prev, pager, next" :total="total" :page-size="PAGE_SIZE"
@@ -352,7 +354,7 @@ onBeforeUnmount(() => {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   /* content-box 默认会让 padding 把实际宽度撑破 max-width（实测 460>440） */
   box-sizing: border-box;
-  max-width: 460px;
+  max-width: min(460px, calc(100vw - 24px));
   /* 极长 URL 不至于高过视口；滚动仍可读、可选中 */
   max-height: 40vh;
   overflow: auto;
@@ -367,8 +369,25 @@ onBeforeUnmount(() => {
   user-select: text;
   cursor: text;
 }
-.ap-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; }
+:global(.ap-dialog) {
+  height: min(620px, calc(100vh - 48px));
+  height: min(620px, calc(100dvh - 48px));
+}
+:global(.ap-dialog .el-dialog__body) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.ap-table-wrap {
+  flex: 1 1 auto;
+  min-height: 180px;
+  overflow: hidden;
+}
+.ap-table-wrap :deep(.el-table) {
+  min-width: 0;
+}
+.ap-foot { flex: none; display: flex; align-items: center; justify-content: space-between; margin-top: 8px; }
 .ap-total { font-size: 12px; color: var(--mp-color-text-secondary); }
-.ap-hint { font-size: 12px; color: var(--mp-color-text-secondary); margin: 8px 0 0; }
+.ap-hint { flex: none; font-size: 12px; color: var(--mp-color-text-secondary); margin: 8px 0 0; }
 .ap-hint code { background: var(--mp-color-bg-soft); padding: 0 4px; border-radius: 3px; }
 </style>

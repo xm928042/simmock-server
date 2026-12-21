@@ -56,6 +56,34 @@ export function strRecord(v: unknown): Record<string, string> {
   return out
 }
 
+export const SIMMOCK_USER_AGENT = 'SimMock'
+
+const POSTMAN_TOKEN_RE = /postman/i
+
+/**
+ * 清洗请求头中的 Postman 残留字段：
+ * - 丢弃 key 含 postman（大小写不敏感）的头，如 `postman-token` / `x-postman-*`；
+ * - 若 `user-agent` 值含 postman（如 `PostmanRuntime/7.53.0`），归一化为 `SimMock`；
+ * - 其余字段沿用 `strRecord` 字符串化口径。
+ */
+export function sanitizeClientHeaders(
+  headers: Record<string, unknown> | null | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!headers || typeof headers !== 'object') return out
+  for (const [k, val] of Object.entries(headers)) {
+    if (!k) continue
+    if (POSTMAN_TOKEN_RE.test(k)) continue
+    const strVal = val == null ? '' : String(val)
+    if (k.toLowerCase() === 'user-agent' && POSTMAN_TOKEN_RE.test(strVal)) {
+      out[k] = SIMMOCK_USER_AGENT
+    } else {
+      out[k] = strVal
+    }
+  }
+  return out
+}
+
 /**
  * 最近一次调用 → 预览模拟请求。
  *
@@ -73,7 +101,7 @@ export function ctxFromLastCall(
   return {
     method: (ctx.request_method || fallback.method || 'GET').toUpperCase(),
     path: sub === '/' ? (fallback.path || '/') : sub,
-    headers: strRecord(ctx.request_headers),
+    headers: sanitizeClientHeaders(ctx.request_headers),
     query: strRecord(ctx.request_query),
     path_params: {},
     body: typeof ctx.request_body === 'string' ? ctx.request_body : '',
@@ -112,8 +140,8 @@ export function mergeAutoHeaders(
     out[key] = value == null ? '' : String(value)
     keyByLower.set(lower, key)
   }
-  for (const [k, v] of Object.entries(logged || {})) put(k, v)
-  for (const [k, v] of Object.entries(user || {})) put(k, v)
+  for (const [k, v] of Object.entries(sanitizeClientHeaders(logged))) put(k, v)
+  for (const [k, v] of Object.entries(sanitizeClientHeaders(user))) put(k, v)
   return out
 }
 

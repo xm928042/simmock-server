@@ -9,11 +9,12 @@
 //! `x-simmock-project` metadata, `<project_code>.grpc.<domain>` authority, or the
 //! `/mock/{project_code}/grpc.reflection...` path.
 //!
-//! Reflection is opt-in per project: at least one gRPC API in the project must have
-//! `grpc_spec.use_reflection = true`. Only services referenced by those APIs are
-//! listed by `list_services` / discoverable via `file_containing_symbol`.
+//! Reflection is opt-in per gRPC API: only `(service, method_name)` pairs referenced
+//! by gRPC APIs with `grpc_spec.use_reflection = true` are exposed via `list_services`,
+//! `file_containing_symbol`, and `file_by_filename`. Non-enabled methods in the same
+//! service are stripped from returned `FileDescriptorProto` definitions.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -201,11 +202,74 @@ pub fn detect_reflection_route(
     None
 }
 
-/// Services exposed through reflection for a project: services referenced by gRPC APIs with
-/// `use_reflection = true`.
+/// Method-level reflection allowlist collected from project gRPC APIs with `use_reflection = true`.
+///
+/// Maps fully-qualified protobuf service name (e.g. `demo.Greeter`) to:
+/// - `Some(methods)`: only the explicitly listed RPC method names are exposed
+/// - `None`: all methods of that service are exposed (fallback when a legacy/service-only API
+///   enables reflection with a non-empty service but no resolvable method name)
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReflectionScope {
+    services: BTreeMap<String, Option<BTreeSet<String>>>,
+}
+
+impl ReflectionScope {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.services.is_empty()
+    }
+
+    pub(crate) fn methods_for_service(&self, service_full_name: &str) -> Option<Option<&BTreeSet<String>>> {
+        self.services.get(service_full_name).map(Option::as_ref)
+    }
+
+    pub(crate) fn allows_method(&self, service_full_name: &str, method_name: &str) -> bool {
+        match self.services.get(service_full_name) {
+            None => false,
+            Some(None) => true,
+            Some(Some(methods)) => methods.contains(method_name),
+        }
+    }
+
+    pub(crate) fn service_has_enabled_method(
+        &self,
+        service: &prost_reflect::ServiceDescriptor,
+    ) -> bool {
+        match self.services.get(service.full_name()) {
+            None => false,
+            Some(None) => true,
+            Some(Some(methods)) => service.methods().any(|method| methods.contains(method.name())),
+        }
+    }
+
+    pub(crate) fn insert_service_method(&mut self, service: String, method: Option<String>) {
+        match self.services.entry(service) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let value = method.map(|m| {
+                    let mut set = BTreeSet::new();
+                    set.insert(m);
+                    set
+                });
+                entry.insert(value);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => match method {
+                None => {
+                    entry.insert(None);
+                }
+                Some(m) => {
+                    if let Some(methods) = entry.get_mut() {
+                        methods.insert(m);
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Method-level reflection scope exposed for a project: `(service, method_name)` pairs from gRPC
+/// APIs with `use_reflection = true`.
 #[must_use]
-pub(crate) fn reflection_enabled_services(data: &GatewayProjectData) -> BTreeSet<String> {
-    let mut services = BTreeSet::new();
+pub(crate) fn reflection_enabled_scope(data: &GatewayProjectData) -> ReflectionScope {
+    let mut scope = ReflectionScope::default();
     for &idx in &data.grpc_apis {
         let Some(entry) = data.apis.get(idx) else {
             continue;
@@ -216,12 +280,36 @@ pub(crate) fn reflection_enabled_services(data: &GatewayProjectData) -> BTreeSet
         if !spec.use_reflection {
             continue;
         }
-        let service = spec.service.trim().trim_start_matches('.');
-        if !service.is_empty() {
-            services.insert(service.to_owned());
+        let mut service = spec
+            .service
+            .trim()
+            .trim_start_matches('/')
+            .trim_start_matches('.')
+            .to_owned();
+        let mut method = spec.method_name.trim().trim_start_matches('/').to_owned();
+        if service.is_empty() || method.is_empty() {
+            let trimmed_path = entry.spec.path.trim().trim_start_matches('/');
+            if let Some((path_service, path_method)) = trimmed_path.split_once('/') {
+                let path_service = path_service.trim().trim_start_matches('.');
+                let path_method = path_method.trim();
+                if service.is_empty() && !path_service.is_empty() {
+                    service = path_service.to_owned();
+                }
+                if method.is_empty() && !path_method.is_empty() && !path_method.contains('/') {
+                    method = path_method.to_owned();
+                }
+            }
+        }
+        if service.is_empty() {
+            continue;
+        }
+        if method.is_empty() {
+            scope.insert_service_method(service, None);
+        } else {
+            scope.insert_service_method(service, Some(method));
         }
     }
-    services
+    scope
 }
 
 // ---- Request handling ----
@@ -274,8 +362,8 @@ pub async fn handle_reflection_request(
         }
     }
 
-    let enabled_services = reflection_enabled_services(&entry.data);
-    if enabled_services.is_empty() {
+    let scope = reflection_enabled_scope(&entry.data);
+    if scope.is_empty() {
         return grpc::grpc_error_response(
             12,
             "gRPC server reflection is disabled for this project (enable 'Allow server reflection' on a gRPC API)",
@@ -309,7 +397,7 @@ pub async fn handle_reflection_request(
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
     let body = req.into_body();
     tokio::spawn(async move {
-        process_reflection_stream(body, tx, registry, enabled_services, permit).await;
+        process_reflection_stream(body, tx, registry, scope, permit).await;
     });
 
     let response_stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -329,11 +417,11 @@ async fn process_reflection_stream(
     mut body: Incoming,
     tx: mpsc::Sender<Result<Frame<Bytes>, Infallible>>,
     registry: Arc<DynamicProtoRegistry>,
-    enabled_services: BTreeSet<String>,
+    scope: ReflectionScope,
     _permit: OwnedSemaphorePermit,
 ) {
     let pool = registry.pool();
-    let allowed_files = collect_allowed_files(pool, &enabled_services);
+    let allowed_files = collect_allowed_files(pool, &scope);
     let mut buffer = BytesMut::new();
     let mut status: u32 = 0;
     let mut message = String::new();
@@ -402,7 +490,7 @@ async fn process_reflection_stream(
                     let payload = &frame_bytes[5..];
                     match build_reflection_response(
                         pool,
-                        &enabled_services,
+                        &scope,
                         &allowed_files,
                         payload,
                     ) {
@@ -436,14 +524,11 @@ async fn process_reflection_stream(
     let _ = tx.send(Ok(Frame::trailers(trailers))).await;
 }
 
-fn collect_allowed_files(
-    pool: &DescriptorPool,
-    enabled_services: &BTreeSet<String>,
-) -> HashSet<String> {
+fn collect_allowed_files(pool: &DescriptorPool, scope: &ReflectionScope) -> HashSet<String> {
     let mut allowed = HashSet::new();
     let mut queue = VecDeque::new();
     for service in pool.services() {
-        if enabled_services.contains(service.full_name()) {
+        if scope.service_has_enabled_method(&service) {
             queue.push_back(service.parent_file());
         }
     }
@@ -464,7 +549,7 @@ fn collect_allowed_files(
 /// `ServerReflectionResponse` payload.
 fn build_reflection_response(
     pool: &DescriptorPool,
-    enabled_services: &BTreeSet<String>,
+    scope: &ReflectionScope,
     allowed_files: &HashSet<String>,
     payload: &[u8],
 ) -> Result<Vec<u8>, String> {
@@ -476,7 +561,7 @@ fn build_reflection_response(
         Some(server_reflection_request::MessageRequest::ListServices(_)) => {
             let service = pool
                 .services()
-                .filter(|service| enabled_services.contains(service.full_name()))
+                .filter(|service| scope.service_has_enabled_method(service))
                 .map(|service| ServiceResponse {
                     name: service.full_name().to_owned(),
                 })
@@ -492,9 +577,9 @@ fn build_reflection_response(
             }
         }
         Some(server_reflection_request::MessageRequest::FileContainingSymbol(symbol)) => {
-            match resolve_symbol_file(pool, enabled_services, allowed_files, &symbol) {
+            match resolve_symbol_file(pool, scope, allowed_files, &symbol) {
                 Some(file) => file_descriptor_response(
-                    enabled_services,
+                    scope,
                     allowed_files,
                     valid_host,
                     original,
@@ -515,7 +600,7 @@ fn build_reflection_response(
                 .filter(|file| allowed_files.contains(file.name()))
             {
                 Some(file) => file_descriptor_response(
-                    enabled_services,
+                    scope,
                     allowed_files,
                     valid_host,
                     original,
@@ -575,7 +660,7 @@ fn error_response(
 
 fn resolve_symbol_file(
     pool: &DescriptorPool,
-    enabled_services: &BTreeSet<String>,
+    scope: &ReflectionScope,
     allowed_files: &HashSet<String>,
     symbol: &str,
 ) -> Option<FileDescriptor> {
@@ -584,7 +669,7 @@ fn resolve_symbol_file(
         return None;
     }
     let file = if let Some(service) = pool.get_service_by_name(symbol) {
-        if !enabled_services.contains(service.full_name()) {
+        if !scope.service_has_enabled_method(&service) {
             return None;
         }
         Some(service.parent_file())
@@ -593,7 +678,7 @@ fn resolve_symbol_file(
             if !service.methods().any(|method| method.name() == method_name) {
                 return None;
             }
-            if !enabled_services.contains(service.full_name()) {
+            if !scope.allows_method(service.full_name(), method_name) {
                 return None;
             }
             Some(service.parent_file())
@@ -613,14 +698,13 @@ fn resolve_symbol_file(
 }
 
 fn file_descriptor_response(
-    enabled_services: &BTreeSet<String>,
+    scope: &ReflectionScope,
     allowed_files: &HashSet<String>,
     valid_host: String,
     original: ServerReflectionRequest,
     file: FileDescriptor,
 ) -> Result<ServerReflectionResponse, String> {
-    let file_descriptor_proto =
-        collect_file_descriptor_protos(enabled_services, allowed_files, &file)?;
+    let file_descriptor_proto = collect_file_descriptor_protos(scope, allowed_files, &file)?;
     Ok(ServerReflectionResponse {
         valid_host,
         original_request: Some(original),
@@ -635,9 +719,9 @@ fn file_descriptor_response(
 }
 
 /// Collects the requested file plus all transitive dependencies (depth-first, deduplicated),
-/// restricting output to `allowed_files` and stripping non-enabled services from each file proto.
+/// restricting output to `allowed_files` and stripping non-enabled services/methods from each file proto.
 fn collect_file_descriptor_protos(
-    enabled_services: &BTreeSet<String>,
+    scope: &ReflectionScope,
     allowed_files: &HashSet<String>,
     root: &FileDescriptor,
 ) -> Result<Vec<Vec<u8>>, String> {
@@ -657,14 +741,25 @@ fn collect_file_descriptor_protos(
         }
         let mut proto: FileDescriptorProto = file.file_descriptor_proto().clone();
         let pkg = proto.package.as_deref().unwrap_or("");
-        proto.service.retain(|svc| {
+        proto.service.retain_mut(|svc| {
             let svc_name = svc.name.as_deref().unwrap_or("");
             let full = if pkg.is_empty() {
                 svc_name.to_owned()
             } else {
                 format!("{pkg}.{svc_name}")
             };
-            enabled_services.contains(&full)
+            match scope.methods_for_service(&full) {
+                None => false,
+                Some(None) => true,
+                Some(Some(allowed_methods)) => {
+                    svc.method.retain(|m| {
+                        m.name
+                            .as_deref()
+                            .is_some_and(|name| allowed_methods.contains(name))
+                    });
+                    !svc.method.is_empty()
+                }
+            }
         });
         let encoded = proto.encode_to_vec();
         out.push(encoded);
@@ -702,8 +797,22 @@ service Greeter {
             .expect("compile test protos")
     }
 
-    fn services(list: &[&str]) -> BTreeSet<String> {
-        list.iter().map(|s| (*s).to_owned()).collect()
+    fn scope_services(list: &[&str]) -> ReflectionScope {
+        let mut scope = ReflectionScope::default();
+        for svc in list {
+            scope.insert_service_method((*svc).to_owned(), None);
+        }
+        scope
+    }
+
+    fn scope_methods(entries: &[(&str, &[&str])]) -> ReflectionScope {
+        let mut scope = ReflectionScope::default();
+        for (svc, methods) in entries {
+            for method in *methods {
+                scope.insert_service_method((*svc).to_owned(), Some((*method).to_owned()));
+            }
+        }
+        scope
     }
 
     fn decode_response(bytes: &[u8]) -> ServerReflectionResponse {
@@ -723,7 +832,7 @@ service Greeter {
                 server_reflection_request::MessageRequest::ListServices(String::new()),
             ),
         };
-        let enabled = services(&["demo.Greeter"]);
+        let enabled = scope_services(&["demo.Greeter"]);
         let allowed = collect_allowed_files(registry.pool(), &enabled);
         let out = build_reflection_response(
             registry.pool(),
@@ -752,7 +861,7 @@ service Greeter {
                 server_reflection_request::MessageRequest::ListServices(String::new()),
             ),
         };
-        let enabled = services(&["other.Service"]);
+        let enabled = scope_services(&["other.Service"]);
         let allowed = collect_allowed_files(registry.pool(), &enabled);
         let out = build_reflection_response(
             registry.pool(),
@@ -781,7 +890,7 @@ service Greeter {
                 ),
             ),
         };
-        let enabled = services(&["demo.Greeter"]);
+        let enabled = scope_services(&["demo.Greeter"]);
         let allowed = collect_allowed_files(registry.pool(), &enabled);
         let out = build_reflection_response(
             registry.pool(),
@@ -818,7 +927,7 @@ service Greeter {
                 ),
             ),
         };
-        let enabled = services(&["demo.Greeter"]);
+        let enabled = scope_services(&["demo.Greeter"]);
         let allowed = collect_allowed_files(registry.pool(), &enabled);
         let out = build_reflection_response(
             registry.pool(),
@@ -861,7 +970,7 @@ service Greeter {
     #[test]
     fn malformed_request_payload_is_rejected() {
         let registry = registry();
-        let enabled = services(&["demo.Greeter"]);
+        let enabled = scope_services(&["demo.Greeter"]);
         let allowed = collect_allowed_files(registry.pool(), &enabled);
         let err = build_reflection_response(
             registry.pool(),
@@ -900,7 +1009,7 @@ service HiddenSvc { rpc Dump (Ping) returns (Ping); }
             &sources,
         )
         .expect("compile multi-file protos");
-        let enabled = services(&["pubdemo.PublicSvc"]);
+        let enabled = scope_services(&["pubdemo.PublicSvc"]);
         let allowed = collect_allowed_files(reg.pool(), &enabled);
 
         assert!(!allowed.contains("secret.proto"));
@@ -969,6 +1078,257 @@ service HiddenSvc { rpc Dump (Ping) returns (Ping); }
             }
             other => panic!("unexpected response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn method_level_filtering_hides_disabled_methods_in_same_service() {
+        let registry = registry();
+        let enabled = scope_methods(&[("demo.Greeter", &["SayHello"])]);
+        let allowed = collect_allowed_files(registry.pool(), &enabled);
+
+        let extract_greeter_methods = |resp: ServerReflectionResponse| -> Vec<String> {
+            match resp.message_response.expect("message_response") {
+                server_reflection_response::MessageResponse::FileDescriptorResponse(files) => {
+                    let greeter_bytes = files
+                        .file_descriptor_proto
+                        .iter()
+                        .find_map(|raw| {
+                            let proto = FileDescriptorProto::decode(&raw[..]).ok()?;
+                            (proto.name.as_deref() == Some("greeter.proto")).then_some(proto)
+                        })
+                        .expect("greeter.proto descriptor");
+                    let svc = greeter_bytes
+                        .service
+                        .iter()
+                        .find(|s| s.name.as_deref() == Some("Greeter"))
+                        .expect("Greeter service");
+                    svc.method
+                        .iter()
+                        .filter_map(|m| m.name.clone())
+                        .collect()
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+        };
+
+        // ListServices still returns demo.Greeter because SayHello is enabled.
+        let req = ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                server_reflection_request::MessageRequest::ListServices(String::new()),
+            ),
+        };
+        let resp = decode_response(
+            &build_reflection_response(registry.pool(), &enabled, &allowed, &request_bytes(req))
+                .expect("list services"),
+        );
+        match resp.message_response.expect("message_response") {
+            server_reflection_response::MessageResponse::ListServicesResponse(list) => {
+                let names: Vec<String> = list.service.into_iter().map(|s| s.name).collect();
+                assert_eq!(names, vec!["demo.Greeter".to_owned()]);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // FileContainingSymbol("demo.Greeter") only exposes SayHello.
+        let req = ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                server_reflection_request::MessageRequest::FileContainingSymbol(
+                    "demo.Greeter".to_owned(),
+                ),
+            ),
+        };
+        let resp = decode_response(
+            &build_reflection_response(registry.pool(), &enabled, &allowed, &request_bytes(req))
+                .expect("service symbol"),
+        );
+        assert_eq!(extract_greeter_methods(resp), vec!["SayHello".to_owned()]);
+
+        // FileByFilename("greeter.proto") only exposes SayHello.
+        let req = ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                server_reflection_request::MessageRequest::FileByFilename(
+                    "greeter.proto".to_owned(),
+                ),
+            ),
+        };
+        let resp = decode_response(
+            &build_reflection_response(registry.pool(), &enabled, &allowed, &request_bytes(req))
+                .expect("file by filename"),
+        );
+        assert_eq!(extract_greeter_methods(resp), vec!["SayHello".to_owned()]);
+
+        // FileContainingSymbol("demo.Greeter.SayHello") succeeds with only SayHello.
+        let req = ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                server_reflection_request::MessageRequest::FileContainingSymbol(
+                    "demo.Greeter.SayHello".to_owned(),
+                ),
+            ),
+        };
+        let resp = decode_response(
+            &build_reflection_response(registry.pool(), &enabled, &allowed, &request_bytes(req))
+                .expect("enabled method symbol"),
+        );
+        assert_eq!(extract_greeter_methods(resp), vec!["SayHello".to_owned()]);
+
+        // FileContainingSymbol("demo.Greeter.StreamHello") is rejected with NotFound (5).
+        let req = ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                server_reflection_request::MessageRequest::FileContainingSymbol(
+                    "demo.Greeter.StreamHello".to_owned(),
+                ),
+            ),
+        };
+        let resp = decode_response(
+            &build_reflection_response(registry.pool(), &enabled, &allowed, &request_bytes(req))
+                .expect("disabled method symbol"),
+        );
+        assert!(matches!(
+            resp.message_response,
+            Some(server_reflection_response::MessageResponse::ErrorResponse(e)) if e.error_code == 5
+        ));
+    }
+
+    #[test]
+    fn service_with_no_matching_enabled_methods_is_not_listed() {
+        let registry = registry();
+        let enabled = scope_methods(&[("demo.Greeter", &["NonExistent"])]);
+        let allowed = collect_allowed_files(registry.pool(), &enabled);
+        assert!(allowed.is_empty());
+
+        let req = ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                server_reflection_request::MessageRequest::ListServices(String::new()),
+            ),
+        };
+        let resp = decode_response(
+            &build_reflection_response(registry.pool(), &enabled, &allowed, &request_bytes(req))
+                .expect("list services"),
+        );
+        match resp.message_response.expect("message_response") {
+            server_reflection_response::MessageResponse::ListServicesResponse(list) => {
+                assert!(list.service.is_empty());
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let req = ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                server_reflection_request::MessageRequest::FileContainingSymbol(
+                    "demo.Greeter".to_owned(),
+                ),
+            ),
+        };
+        let resp = decode_response(
+            &build_reflection_response(registry.pool(), &enabled, &allowed, &request_bytes(req))
+                .expect("service lookup"),
+        );
+        assert!(matches!(
+            resp.message_response,
+            Some(server_reflection_response::MessageResponse::ErrorResponse(e)) if e.error_code == 5
+        ));
+    }
+
+    #[test]
+    fn reflection_enabled_scope_collects_only_enabled_methods_and_falls_back_to_path() {
+        use std::collections::HashMap;
+        use chrono::Utc;
+        use serde_json::json;
+        use simmock_matcher::MatchType;
+        use simmock_protocol::{ApiSpec, GrpcCallType, GrpcMethodSpec, ProtocolKind};
+        use uuid::Uuid;
+
+        use super::super::{CompiledProtocolTable, GatewayApiEntry};
+
+        let mk_grpc_api = |path: &str, service: &str, method_name: &str, use_reflection: bool| {
+            GatewayApiEntry {
+                id: Uuid::new_v4(),
+                spec: ApiSpec {
+                    protocol: ProtocolKind::Grpc,
+                    directory_path: String::new(),
+                    method: "POST".to_owned(),
+                    path: path.to_owned(),
+                    match_type: MatchType::Exact,
+                    priority: 0,
+                    name: format!("{service}/{method_name}"),
+                    description: String::new(),
+                    sort_order: 0,
+                    pre_steps: Vec::new(),
+                    post_steps: Vec::new(),
+                    grpc: Some(GrpcMethodSpec {
+                        proto_asset_key: "greeter-proto".to_owned(),
+                        service: service.to_owned(),
+                        method_name: method_name.to_owned(),
+                        call_type: GrpcCallType::Unary,
+                        use_reflection,
+                    }),
+                    assertions: Vec::new(),
+                    examples: Vec::new(),
+                },
+                examples: Vec::new(),
+            }
+        };
+
+        let now = Utc::now();
+        let apis = vec![
+            mk_grpc_api("/demo.Greeter/SayHello", "demo.Greeter", "SayHello", true),
+            mk_grpc_api(
+                "/demo.Greeter/StreamHello",
+                "demo.Greeter",
+                "StreamHello",
+                false,
+            ),
+            mk_grpc_api("/demo.Other/Ping", "demo.Other", "", true),
+        ];
+        let data = GatewayProjectData {
+            project: crate::auth::ProjectRecord {
+                id: Uuid::new_v4(),
+                code: "demo".to_owned(),
+                name: "Demo".to_owned(),
+                description: String::new(),
+                faker_locale: "zh_CN".to_owned(),
+                base_path: String::new(),
+                default_port: 80,
+                global_headers: json!({}),
+                cors_origins: None,
+                upstream_proxy: None,
+                default_datasource_id: None,
+                owner_id: Uuid::new_v4(),
+                is_public: false,
+                is_disabled: false,
+                record_misses: false,
+                log_retention_days: None,
+                created_at: now,
+                updated_at: now,
+            },
+            apis,
+            http_table: CompiledProtocolTable::from_apis(&[], ProtocolKind::Http),
+            graphql_table: CompiledProtocolTable::from_apis(&[], ProtocolKind::Graphql),
+            sse_table: CompiledProtocolTable::from_apis(&[], ProtocolKind::Sse),
+            ws_table: CompiledProtocolTable::from_apis(&[], ProtocolKind::Websocket),
+            grpc_apis: vec![0, 1, 2],
+            normalized_base_path: String::new(),
+            global_headers: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            global_vars: BTreeMap::new(),
+            api_vars: HashMap::new(),
+            secret_values: Vec::new(),
+            proto_sources: BTreeMap::new(),
+            environments: Vec::new(),
+        };
+
+        let scope = reflection_enabled_scope(&data);
+        assert!(scope.allows_method("demo.Greeter", "SayHello"));
+        assert!(!scope.allows_method("demo.Greeter", "StreamHello"));
+        assert!(scope.allows_method("demo.Other", "Ping"));
+        assert!(!scope.allows_method("demo.Other", "OtherMethod"));
     }
 
     #[test]

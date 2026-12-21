@@ -1112,8 +1112,7 @@ username=alice&password=123
 
 ### 7.9 变量与数据银行（data-bank）
 
-「更多 → 数据银行」是平台的变量与操作管理中心。用法类似 Postman 变量管理器，
-另能执行数据库查询和接口请求。抽屉只有两个 Tab：「操作」与「变量」；变量下再分
+「更多 → 数据银行」是平台的变量与操作管理中心，支持集中管理变量并执行数据库查询和接口请求。抽屉只有两个 Tab：「操作」与「变量」；变量下再分
 「全局变量」「接口变量」两个子页签。数据源在「项目设置 → 数据源」；AI 配置在
 个人中心「AI 配置」或系统设置「AI 配置」，都不在数据银行里。
 
@@ -2376,7 +2375,7 @@ SQLite 数据源的 `database_name` 是服务器上的本地文件路径，匿�
 
 支持平台原生 JSON 与 OpenAPI 3 导入/导出。原生 JSON 导入 path 冲突有改名、跳过、覆盖三策略
 （导入预览框内切换，默认改名导入）；OpenAPI 导入冲突按改名处理。
-暂只支持原生 JSON 与 OpenAPI 3；Postman 请先转 OpenAPI 再导入。
+暂只支持原生 JSON 与 OpenAPI 3；其他外部接口集合请先转换为 OpenAPI 3 再导入。
 
 ### 17.1 导出（export）
 
@@ -3020,7 +3019,8 @@ WebSocket 接口固定使用 `GET`，握手返回 101。响应模板通过 `ws_r
 
 ### 24.5 gRPC 配置与命令导出（grpc-mock）
 
-- 在「接口详情 → gRPC 配置」中选择项目的 `.proto` 资产（先在资源库上传 `.proto` 文件），填写 `service`（如 `chat.ChatService`）、`method_name`（如 `StreamChat`）与 `call_type`（`unary` / `server_streaming` / `client_streaming` / `bidi_streaming`）。勾选「允许服务端反射」并保存后，本项目 gRPC 网关会响应 Server Reflection（`grpc.reflection.v1` / `v1alpha`），列出勾选了反射的 gRPC API 所属 service；同项目只要有一个 gRPC 接口开启即可，未开启的项目返回 `UNIMPLEMENTED`。点击「同步路径」会把接口路径写成 `service/method`。
+- 在「接口详情 → gRPC 配置」中选择项目的 `.proto` 资产（先在资源库上传 `.proto` 文件），填写 `service`（如 `chat.ChatService`）、`method_name`（如 `StreamChat`）与 `call_type`（`unary` / `server_streaming` / `client_streaming` / `bidi_streaming`）。勾选「允许服务端反射」并保存后，本项目 gRPC 网关会响应 Server Reflection（`grpc.reflection.v1` / `v1alpha`），并按接口方法粒度暴露勾选了反射的 gRPC API 对应的 Service 与 Method；关闭单个接口的开关并保存后，该方法会立即从反射列表中移除；当项目下所有 gRPC 接口均未开启反射时返回 `UNIMPLEMENTED`。点击「同步路径」会把接口路径写成 `service/method`。
+- 无论是否开启服务端反射，「接口详情 → gRPC 配置」与「试一试」抽屉都固定常驻「下载 `.proto`」入口（仅限已登录且具备项目查看权限的成员使用，只读访客同样可用）。点击后会打开「文件 → 单个接口」两级勾选弹窗（未直接绑定接口的公共 `.proto` 保留整文件勾选并标注为公共依赖）；默认预选当前正在查看的接口，支持关键词搜索、全选与单行快捷下载。同一个 `.proto` 下仅勾选部分接口时，会自动动态裁剪 `.proto` 源文件仅保留所选 RPC（并完整保留 `syntax`/`package`/`import`/`message` 等定义）；勾选全部接口则保留原文件。下载（含单行快捷下载与批量下载）会自动解析每个主选文件的顶层 `import` 并递归收集项目内依赖：可安全内联时（含「全选」同时勾选公共依赖的场景），每个服务 `.proto` 文件都会自动将依赖的 `message`/`enum` **内联为自包含文件**，无论单文件还是从批量 ZIP 解压出的任一服务文件，均可直接导入 Postman 或 `grpcurl`，无需配置 `Add import paths`；若某个文件存在语法不一致/`extend`/顶层枚举值冲突/缺失依赖，该文件会保留原始 `import` 并将其非主选依赖以 `<project_code>-protos/` 作为顶层根目录打包入 `<project_code>-protos.zip`，解压后将该根目录填入 Postman 的 `Add import paths`（`grpcurl` 传 `-import-path <解压后的根目录>`）。未找到的非内置 `google/protobuf/*` 依赖会给出提示。当接口未开启反射时，「试一试」抽屉还会提示优先下载 `.proto` 文件配合客户端或 `-proto` 参数调用。
 - 响应模板使用响应头控制 gRPC 状态：`grpc-status`（`0` 表示成功）与 `grpc-message`；编辑器提供「快速添加 gRPC 响应头」按钮。
 - 响应模板格式固定为 ProtoJSON（编辑器只读显示 `ProtoJSON` 徽标）：响应体按 Proto3 JSON 映射编码为原生 Protobuf 二进制帧；`.proto` 中的 `bytes` 字段请填 Base64 字符串；Server streaming / Bidi streaming 支持写 JSON 数组逐帧发送。
 - 浏览器无法直接发起 HTTP/2 gRPC 原生帧请求，「试一试」抽屉展示配置摘要并提供可复制的 `grpcurl` 命令：
@@ -3030,9 +3030,9 @@ grpcurl -plaintext -proto 'chat.proto' -H 'x-simmock-project:demo' -d '{}' 'loca
 ```
 
 - 「复制 grpcurl 命令」会按当前 `service` / `method_name` 与接口地址生成命令，自动附加当前项目路由头 `-H 'x-simmock-project:<code>'`、`-d '{}'`，并在能解析到所选 `.proto` 资产时附加 `-proto '<filename>'`；地址解析不到 host 时回退 `127.0.0.1:8000`，未填写配置时回退 `pkg.Service/Method`。接口开启「允许服务端反射」后，`grpcurl` 也可省略 `-proto` 通过反射发现服务（仍需 `-H 'x-simmock-project:<code>'` 项目路由头或 `<project_code>.grpc.<domain>` authority）。
-- **Postman 调试**（本地运行 `./dev-start.sh` 后 `:5173` 同时承接 HTTP/1.1 与 gRPC h2c，Docker 单容器部署直接连 `:8000`）：
+- **SimMock 桌面端 / gRPC 客户端调试**（本地运行 `./dev-start.sh` 后 `:5173` 同时承接 HTTP/1.1 与 gRPC h2c，Docker 单容器部署直接连 `:8000`）：
   1. 新建 gRPC 请求，地址填 `localhost:5173`（或后端 `localhost:8000`），关闭 TLS/SSL（明文 h2c）；
   2. 方法选择处可用 `Use server reflection` 自动发现（需先在接口 gRPC 配置勾选「允许服务端反射」并保存，Metadata 先加好 `x-simmock-project`，且 `call_type` 设为 Server streaming），或 `Import a .proto file` 导入项目 `.proto`，选择 `demo.Greeter/StreamHello`；
   3. Metadata 添加 `x-simmock-project` = `<项目编码>`（键和值都不要带前导/尾随空格）；
-  4. Message 填写 ProtoJSON（如 `{"name":"demo"}`）；Server streaming 的响应模板用 JSON 数组逐帧返回，Postman 会逐帧展示；
+  4. Message 填写 ProtoJSON（如 `{"name":"demo"}`）；Server streaming 的响应模板用 JSON 数组逐帧返回，客户端会逐帧展示；
   5. 点击 Invoke 查看多帧响应与 trailers 中的 `grpc-status`。

@@ -107,16 +107,16 @@ eq(updateNoName?.name, null, 'update 未给 name → null（不声明改名意�
 console.log('\n== parsePreSteps：C5 载荷解析 ==')
 // 卡片 after 是模型产物；解析失败必须整体失败。部分采纳会让
 // 「确认的清单」≠「执行的清单」（少的步骤没人知道）。
-eq(parsePreSteps('[{"op_id":5},{"op_id":7,"required":false}]'),
-  [{ op_id: 5 }, { op_id: 7, required: false }], '合法数组原样返回')
+eq(parsePreSteps('[{"op_id":"5"},{"op_id":"7","required":false}]'),
+  [{ op_id: '5' }, { op_id: '7', required: false }], '合法数组原样返回')
 eq(parsePreSteps('[]'), null, '空数组 → null（空清单不是「清空前置步骤」）')
 eq(parsePreSteps(''), null, '空字符串 → null')
 eq(parsePreSteps(null), null, 'null → null')
 eq(parsePreSteps('not json'), null, '非 JSON → null')
-eq(parsePreSteps('{"op_id":5}'), null, '对象不是数组 → null')
-eq(parsePreSteps('[{"op_id":"5"}]'), null, '字符串 op_id → null（不替模型猜数字）')
-eq(parsePreSteps('[{"op_id":0}]'), null, 'op_id=0 → null')
-eq(parsePreSteps('[{"op_id":5},{"x":1}]'), null,
+eq(parsePreSteps('{"op_id":"5"}'), null, '对象不是数组 → null')
+eq(parsePreSteps('[{"op_id":5}]'), null, '数字 op_id → null（现行契约为非空字符串 UUID）')
+eq(parsePreSteps('[{"op_id":"   "}]'), null, '空白 op_id → null')
+eq(parsePreSteps('[{"op_id":"5"},{"x":1}]'), null,
   '任一项缺 op_id → 整体 null（不部分采纳）')
 
 console.log(`\n${pass + fails} 条断言：${pass} 通过 / ${fails} 失败`)

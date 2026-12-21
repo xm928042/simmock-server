@@ -3,7 +3,7 @@
  * SimMock 本地开发入口代理（默认监听 :5173）。
  *
  * 背景：Vite 开发服务器只支持 HTTP/1.1，无法承载 gRPC（HTTP/2 h2c）。
- * 为了让 Postman / grpcurl 直接通过用户入口 `localhost:5173` 调试 gRPC Mock，
+ * 为了让 SimMock / grpcurl 直接通过用户入口 `localhost:5173` 调试 gRPC Mock，
  * 本进程监听 FRONTEND_PORT，并按每条连接的首字节分流：
  *   - HTTP/2（h2c / gRPC，前缀 `PRI * HTTP/2.0...`）→ 内部 HTTP/2 服务转发到后端 Mock 网关（默认 127.0.0.1:8000）；
  *   - 其余（HTTP/1.1 页面、/api、/mock、SSE、Vite HMR WebSocket 等）→ 原始 TCP 透传到内部 Vite 端口。
@@ -258,7 +258,7 @@ h2Server.listen(0, '127.0.0.1', async () => {
     console.error(`[dev-proxy] listen ${PROXY_HOST}:${PROXY_PORT} failed: ${primary.err.message}`)
     process.exit(1)
   }
-  // Postman / Electron 的 `localhost` 可能优先解析到 ::1，因此顺带监听 IPv6 回环
+  // 部分桌面客户端 / Electron 的 `localhost` 可能优先解析到 ::1，因此顺带监听 IPv6 回环
   let extra = ''
   if (PROXY_HOST === '127.0.0.1') {
     const v6 = await listenEntry('::1')

@@ -18,12 +18,6 @@ export interface Directory {
   updated_at?: string
 }
 
-/** 列出项目下全部目录。 */
-export async function listDirectories(projectId: string): Promise<AxiosResponse<Directory[]>> {
-  const res = await api.get<{ items: Directory[] }>(`/api/projects/${projectId}/directories`)
-  return { ...res, data: res.data?.items ?? [] }
-}
-
 /** 新建目录。parent_id 为 null 或省略表示挂到根。 */
 export async function createDirectory(
   projectId: string,

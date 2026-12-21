@@ -13,6 +13,7 @@ export interface Asset {
   id: string
   project_id: string
   asset_key?: string
+  relative_path?: string
   /** upload = 存字节；url = 只存地址，运行时 302 */
   kind: AssetKind
   name: string
@@ -73,6 +74,7 @@ function normalizeAsset(raw: BackendAsset): Asset {
     id: raw.id,
     project_id: raw.project_id,
     asset_key: raw.asset_key,
+    relative_path: raw.relative_path || '',
     kind: raw.kind === 'url' ? 'url' : 'upload',
     name: raw.name,
     mime: raw.mime_type || 'application/octet-stream',
@@ -280,10 +282,6 @@ export async function batchDeleteAssets(
     }),
   )
   return { data: { deleted, failed } }
-}
-
-export function rawUrl(projectId: string, id: string): string {
-  return `/api/projects/${projectId}/assets/${id}?download=true`
 }
 
 export function fetchAssetBlob(projectId: string, id: string, silent = true) {

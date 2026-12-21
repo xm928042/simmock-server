@@ -37,17 +37,7 @@ PATH_BRAND_TOKEN = re.compile(r"(?i)Ww-MockPlat(?:from|form)(?![A-Za-z0-9])")
 
 # 品牌命中的精确豁免：(路径, 行号, 完整行文本)。插入/改写任一字符都不再命中；
 # 只用于负向断言、规则自述与「完整真实路径里恰好包含旧词形」的历史说明。
-BRAND_LINE_EXEMPTIONS: tuple[tuple[str, int, str], ...] = (
-    ('backend/tests/test_ai_assistant_brand_and_scope.py', 3, '截图缺陷：助手把平台写成 Mock' 'Platfrom，并在拒绝无关请求后继续罗列'),
-    ('backend/tests/test_ai_assistant_brand_and_scope.py', 53, '    assert "Mock' 'Platfrom" not in system'),
-    ('backend/tests/test_ai_assistant_brand_and_scope.py', 54, '    assert "Mock' 'Platform" not in system'),
-    ('backend/tests/test_ai_assistant_brand_and_scope.py', 122, '    "Mock' 'Platfrom", "Mock' 'Platform", "Mock API 平台", "Mock 平台",'),
-    ('backend/tests/test_simmock_naming_guards.py', 59, '        "# 品牌自称 Mock' 'Platfrom，部署路径 /path/to/Ww-Mock' 'Platfrom/docs\\n",'),
-    ('backend/tests/test_simmock_naming_guards.py', 91, '        ("Mock' 'Platfrom", True),'),
-    ('backend/tests/test_simmock_naming_guards.py', 92, '        ("Mock' 'Platform", True),'),
-    ('backend/tests/test_simmock_naming_guards.py', 93, '        ("mock' 'platfrom", True),'),
-    ('backend/tests/test_simmock_naming_guards.py', 94, '        ("mock' 'platform", True),'),
-)
+BRAND_LINE_EXEMPTIONS: tuple[tuple[str, int, str], ...] = ()
 
 # 豁免目录：历史过程文档已归档到 tag archive/docs-2026-11 并移出主分支，
 # 现行分支不再豁免任何目录（全仓受管文件均须通过命名审计）。
@@ -56,11 +46,8 @@ ALLOWLIST_DIRS: tuple[str, ...] = ()
 # 行级豁免：(文件路径, 行首 1-based, 行尾 1-based) 区间内的旧名命中不判 FAIL。
 # 只用于「语义上必须保留旧名」的位置，每条带理由；区间外一律照常 FAIL。
 ALLOWED_TOKEN_RANGES: tuple[tuple[str, int, int, str], ...] = (
-    # conftest 清库保护集刻意保留旧库名（防旧 .env 泄漏，2026-10-15 事故防线）
-    ("backend/tests/conftest.py", 60, 72, "保护集新旧并存 + .env 双键读取"),
     # 本脚本 docstring 描述规则本身必须引用旧名
     ("scripts/simmock-naming-audit.py", 1, 60, "规则自述与精确路径豁免清单"),
-    ("backend/tests/test_simmock_naming_guards.py", 1, 200, "守卫自述与自证样本"),
 )
 
 # 不入库但必须被审计的文件（换名后 dev server 靠它起得来）。

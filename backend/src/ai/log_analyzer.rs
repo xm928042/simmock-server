@@ -151,23 +151,6 @@ pub struct LogDiagnosticReport {
     pub comparison: Option<WindowComparison>,
 }
 
-/// Exact nearest-rank percentile over latency samples.
-///
-/// Uses rank `ceil(p * N)` (1-based) which maps to zero-based index `ceil(p * N) - 1`.
-/// Returns `None` when no samples exist or the percentile is out of range.
-#[must_use]
-pub fn nearest_rank_percentile(samples: &[i32], percentile: u8) -> Option<i32> {
-    if samples.is_empty() || percentile == 0 || percentile > 100 {
-        return None;
-    }
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    let n = sorted.len();
-    let rank = (usize::from(percentile) * n).div_ceil(100);
-    let index = rank.saturating_sub(1);
-    sorted.get(index).copied()
-}
-
 fn nearest_rank_index(sample_count: i64, percentile: u8) -> i64 {
     if sample_count <= 0 {
         return 0;
@@ -2218,21 +2201,5 @@ mod tests {
         let this_api = parse_log_query_spec("这个接口最近24小时调用日志", Some(&context));
         assert_eq!(this_api.project_scope.api_id, Some(api_id));
         assert_eq!(this_api.project_scope.project_id, None);
-    }
-
-    #[test]
-    fn nearest_rank_percentile_matches_ceil_formula_and_handles_empty() {
-        assert_eq!(nearest_rank_percentile(&[], 95), None);
-        assert_eq!(nearest_rank_percentile(&[], 99), None);
-        let samples: Vec<i32> = (1..=20).collect();
-        assert_eq!(nearest_rank_percentile(&samples, 95), Some(19));
-        assert_eq!(nearest_rank_percentile(&samples, 99), Some(20));
-        let mixed = vec![
-            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180,
-            1500, 2000,
-        ];
-        assert_eq!(nearest_rank_percentile(&mixed, 95), Some(1500));
-        assert_eq!(nearest_rank_percentile(&mixed, 99), Some(2000));
-        assert_eq!(nearest_rank_percentile(&[7, 1, 5, 3], 50), Some(3));
     }
 }

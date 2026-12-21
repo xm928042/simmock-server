@@ -120,9 +120,22 @@ fn ensure_header(headers: &mut BTreeMap<String, String>, name: &str, value: &str
     headers.insert(name.to_ascii_lowercase(), value.to_string());
 }
 
+const SIMMOCK_USER_AGENT: &str = "SimMock";
+
 fn ensure_default_header(headers: &mut BTreeMap<String, String>, name: &str, value: &str) {
     if !headers.keys().any(|key| key.eq_ignore_ascii_case(name)) {
         headers.insert(name.to_ascii_lowercase(), value.to_string());
+    }
+}
+
+/// Removes Postman-specific headers (e.g. `postman-token`) and normalizes PostmanRuntime UA to `SimMock`.
+fn sanitize_try_headers(headers: &mut BTreeMap<String, String>) {
+    headers.retain(|key, _| !key.to_ascii_lowercase().contains("postman"));
+    for (key, value) in headers.iter_mut() {
+        if key.eq_ignore_ascii_case("user-agent") && value.to_ascii_lowercase().contains("postman")
+        {
+            *value = SIMMOCK_USER_AGENT.to_string();
+        }
     }
 }
 
@@ -308,7 +321,8 @@ pub async fn execute_try_send_step(
         step_id,
         actor: principal.actor_label(),
     };
-    let headers = parse_string_map(input, "headers")?;
+    let mut headers = parse_string_map(input, "headers")?;
+    sanitize_try_headers(&mut headers);
     let query = parse_string_map(input, "query")?;
 
     match api_entry.spec.protocol {
@@ -383,6 +397,7 @@ async fn execute_http_like(
     if is_graphql {
         ensure_default_header(&mut headers, "content-type", "application/json");
     }
+    ensure_default_header(&mut headers, "user-agent", SIMMOCK_USER_AGENT);
     let api_path = normalized_api_path(&api_entry.spec.path, input);
     let uri = build_mock_uri(
         &project.code,
@@ -439,6 +454,7 @@ async fn execute_sse(
 ) -> Result<Value, ServerError> {
     let method = default_method(api_entry, "GET");
     ensure_header(&mut headers, "accept", "text/event-stream");
+    ensure_default_header(&mut headers, "user-agent", SIMMOCK_USER_AGENT);
     let api_path = normalized_api_path(&api_entry.spec.path, input);
     let uri = build_mock_uri(
         &project.code,
@@ -1096,4 +1112,42 @@ async fn execute_grpc(
         "response_preview": response_preview,
         "api_id": api_id,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_try_headers_removes_postman_keys_and_normalizes_ua() {
+        let mut headers = BTreeMap::from([
+            ("postman-token".to_string(), "[REDACTED]".to_string()),
+            ("Postman-Token".to_string(), "abc".to_string()),
+            ("x-postman-interceptor-id".to_string(), "1".to_string()),
+            ("user-agent".to_string(), "PostmanRuntime/7.53.0".to_string()),
+            ("x-trace".to_string(), "trace-1".to_string()),
+        ]);
+
+        sanitize_try_headers(&mut headers);
+
+        assert!(!headers.contains_key("postman-token"));
+        assert!(!headers.contains_key("Postman-Token"));
+        assert!(!headers.contains_key("x-postman-interceptor-id"));
+        assert_eq!(headers.get("user-agent").map(String::as_str), Some("SimMock"));
+        assert_eq!(headers.get("x-trace").map(String::as_str), Some("trace-1"));
+    }
+
+    #[test]
+    fn sanitize_try_headers_preserves_custom_user_agent_and_sets_default() {
+        let mut headers = BTreeMap::from([("User-Agent".to_string(), "MyApp/1.0".to_string())]);
+        sanitize_try_headers(&mut headers);
+        ensure_default_header(&mut headers, "user-agent", SIMMOCK_USER_AGENT);
+        assert_eq!(headers.get("User-Agent").map(String::as_str), Some("MyApp/1.0"));
+        assert!(!headers.contains_key("user-agent"));
+
+        let mut empty = BTreeMap::new();
+        sanitize_try_headers(&mut empty);
+        ensure_default_header(&mut empty, "user-agent", SIMMOCK_USER_AGENT);
+        assert_eq!(empty.get("user-agent").map(String::as_str), Some("SimMock"));
+    }
 }

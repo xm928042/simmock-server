@@ -77,9 +77,8 @@ function onDownload(): void {
   display: flex;
   flex-direction: column;
   height: 92vh;
-  max-height: 92vh;
-  margin-top: 4vh !important;
-  margin-bottom: 4vh !important;
+  max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
 }
 :global(.mp-text-preview-dialog.is-fullscreen) {
   height: 100%;

@@ -32,9 +32,6 @@ export default {
     save: 'Save changes',
     saved: 'Profile saved',
   },
-  ai: {
-    hint: 'Personal AI settings are visible only to you; projects fall back to the default configuration.',
-  },
   theme: {
     label: 'Interface theme',
     hint: 'Affects page backgrounds, cards, buttons, code editors and every other visible area.',

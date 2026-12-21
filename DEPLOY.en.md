@@ -113,7 +113,7 @@ When placing Nginx or a cloud load balancer in front of `simmock-server`:
 3. For HTTP/2 gRPC mock traffic (`x-simmock-project` metadata or `<project_code>.grpc.<domain>` authority), enable downstream HTTP/2 pass-through;
 4. Content-addressed asset blob uploads allow up to 32 MiB (10 MiB for AI raster images), so configure `client_max_body_size 40m;` accordingly.
 
-**gRPC mock reverse-proxy example:** The default Docker Compose setup maps the single container's `:8000` straight to the host (`SIMMOCK_PORT`), so Postman / grpcurl can connect to `host:8000` with TLS off and use plaintext h2c directly. When Nginx terminates HTTPS in front, `grpc_pass` cannot share a location with regular `proxy_pass`; expose gRPC on a dedicated HTTP/2 server (e.g. `8443`):
+**gRPC mock reverse-proxy example:** The default Docker Compose setup maps the single container's `:8000` straight to the host (`SIMMOCK_PORT`), so SimMock / grpcurl can connect to `host:8000` with TLS off and use plaintext h2c directly. When Nginx terminates HTTPS in front, `grpc_pass` cannot share a location with regular `proxy_pass`; expose gRPC on a dedicated HTTP/2 server (e.g. `8443`):
 
 ```nginx
 server {

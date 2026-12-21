@@ -442,55 +442,6 @@ pub async fn cleanup_all_expired_logs(
     Ok(total)
 }
 
-/// `POST /api/projects/{project_ref}/logs/cleanup` — manually deletes expired request logs per `log_retention_days` (`Admin+`).
-pub async fn cleanup_project_logs(
-    ctx: &RequestContext,
-    project_ref: &str,
-) -> Result<Response<Full<Bytes>>, ServerError> {
-    let principal = ctx.authenticate().await?;
-    let project = resolve_project(&ctx.state.pool, project_ref).await?;
-    let _access =
-        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Admin).await?;
-
-    let Some(retention_days) = project.log_retention_days.filter(|d| *d > 0) else {
-        return Err(ServerError::validation_failed(
-            "该项目未配置正整数日志保留天数（log_retention_days）",
-            "Project does not have a positive `log_retention_days` configured",
-        ));
-    };
-
-    let batch_size = ctx.state.settings_snapshot().log_cleanup_batch;
-    let deleted_count = cleanup_expired_logs_for_project(
-        &ctx.state.pool,
-        project.id,
-        retention_days,
-        batch_size,
-    )
-    .await?;
-
-    record_audit_log(
-        &ctx.state.pool,
-        AuditLogEntry::from_principal(&principal, "request_logs.cleanup", "request_log")
-            .with_project_id(Some(project.id))
-            .with_target_id(project.id.to_string())
-            .with_detail(json!({
-                "retention_days": retention_days,
-                "deleted_count": deleted_count
-            }))
-            .with_request_id(Some(ctx.request_id.clone()))
-            .with_client_ip(ctx.client_ip.clone()),
-    )
-    .await?;
-
-    Ok(json_response(
-        StatusCode::OK,
-        &json!({
-            "deleted_count": deleted_count,
-            "retention_days": retention_days
-        }),
-    ))
-}
-
 /// `GET /api/projects/{project_ref}/logs/stats` — aggregates request metrics (`Viewer+`).
 pub async fn get_log_stats(
     ctx: &RequestContext,

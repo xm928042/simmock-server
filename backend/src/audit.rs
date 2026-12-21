@@ -88,46 +88,6 @@ impl AuditLogEntry {
         }
     }
 
-    /// Builds a system-initiated audit entry.
-    #[must_use]
-    pub fn system(action: impl Into<String>, target_type: impl Into<String>) -> Self {
-        Self {
-            project_id: None,
-            actor_type: AuditActorType::System,
-            actor_id: None,
-            actor_label: "system".to_string(),
-            action: action.into(),
-            target_type: target_type.into(),
-            target_id: None,
-            detail: Value::Object(serde_json::Map::new()),
-            request_id: None,
-            client_ip: None,
-            snapshot_before: None,
-            snapshot_after: None,
-            snapshot_master_key: None,
-        }
-    }
-
-    /// Builds an unauthenticated / anonymous audit entry (e.g. setup or failed login).
-    #[must_use]
-    pub fn anonymous(action: impl Into<String>, target_type: impl Into<String>) -> Self {
-        Self {
-            project_id: None,
-            actor_type: AuditActorType::Anonymous,
-            actor_id: None,
-            actor_label: "anonymous".to_string(),
-            action: action.into(),
-            target_type: target_type.into(),
-            target_id: None,
-            detail: Value::Object(serde_json::Map::new()),
-            request_id: None,
-            client_ip: None,
-            snapshot_before: None,
-            snapshot_after: None,
-            snapshot_master_key: None,
-        }
-    }
-
     #[must_use]
     pub fn with_project_id(mut self, project_id: Option<Uuid>) -> Self {
         self.project_id = project_id;

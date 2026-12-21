@@ -85,8 +85,6 @@ export default {
   deletedResource: 'This resource has been deleted',
   createdResource: 'Created this resource',
   noFieldDiff: 'No field-level changes',
-  before: 'Before',
-  after: 'After',
   noSnapshot: 'No snapshot data',
   kindAdded: 'Added',
   kindRemoved: 'Removed',

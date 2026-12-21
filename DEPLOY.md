@@ -113,7 +113,7 @@ docker run -d \
 3. 若通过同端口对外暴露 HTTP/2 gRPC Mock（`<project_code>.grpc.<domain>` 或 `x-simmock-project` Metadata），请启用下游 HTTP/2（`grpc_pass` 或 L4/ALPN h2 透传）；
 4. 资产库单文件 Blob 上传与 AI 图片上传上限分别为 32 MiB 与 10 MiB，建议同步放宽反代 `client_max_body_size 40m;`。
 
-**gRPC Mock 反代示例**：Docker Compose 默认把单容器的 `:8000` 直接映射到宿主机（`SIMMOCK_PORT`），Postman / grpcurl 直连 `host:8000` 并关闭 TLS 即可走明文 h2c，无需反代。若前置 Nginx 提供 HTTPS，`grpc_pass` 不能与普通 `proxy_pass` 混用在同一 location，请为 gRPC 单独开一个 HTTP/2 server（例如 `8443`）：
+**gRPC Mock 反代示例**：Docker Compose 默认把单容器的 `:8000` 直接映射到宿主机（`SIMMOCK_PORT`），SimMock / grpcurl 直连 `host:8000` 并关闭 TLS 即可走明文 h2c，无需反代。若前置 Nginx 提供 HTTPS，`grpc_pass` 不能与普通 `proxy_pass` 混用在同一 location，请为 gRPC 单独开一个 HTTP/2 server（例如 `8443`）：
 
 ```nginx
 server {

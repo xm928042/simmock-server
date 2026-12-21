@@ -197,17 +197,6 @@ struct GatewayProtoAssetRow {
     content_bytes: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone)]
-pub enum GatewayTarget {
-    MockPath {
-        project_code: String,
-        sub_path: String,
-    },
-    GrpcDirect {
-        project_code: Option<String>,
-    },
-}
-
 /// Returns `true` if the incoming request targets `/mock/...` or is an HTTP/2 gRPC call `/{pkg}.{Service}/{Method}`.
 #[must_use]
 pub fn is_gateway_request(method: &Method, raw_path: &str, headers: &HeaderMap) -> bool {
@@ -854,44 +843,25 @@ pub async fn load_gateway_project_data(
 }
 
 pub fn extract_non_secret_env_vars(raw: &Value, out: &mut BTreeMap<String, Value>) {
-    match raw {
-        Value::Array(items) => {
-            for item in items {
-                let is_secret = item
-                    .get("is_secret")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if is_secret {
-                    continue;
-                }
-                if let Some(key) = item.get("key").and_then(Value::as_str).map(str::trim) {
-                    if !key.is_empty() {
-                        if let Some(val) = item.get("default_value").or_else(|| item.get("value")) {
-                            if !val.is_null() {
-                                out.insert(key.to_string(), val.clone());
-                            }
-                        }
-                    }
-                }
+    if let Value::Array(items) = raw {
+        for item in items {
+            let is_secret = item
+                .get("is_secret")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if is_secret {
+                continue;
             }
-        }
-        Value::Object(map) => {
-            for (k, v) in map {
-                if let Some(obj) = v.as_object() {
-                    if obj.get("is_secret").and_then(Value::as_bool).unwrap_or(false) {
-                        continue;
-                    }
-                    if let Some(val) = obj.get("default_value").or_else(|| obj.get("value")) {
+            if let Some(key) = item.get("key").and_then(Value::as_str).map(str::trim) {
+                if !key.is_empty() {
+                    if let Some(val) = item.get("default_value").or_else(|| item.get("value")) {
                         if !val.is_null() {
-                            out.insert(k.clone(), val.clone());
+                            out.insert(key.to_string(), val.clone());
                         }
                     }
-                } else if !v.is_null() {
-                    out.insert(k.clone(), v.clone());
                 }
             }
         }
-        _ => {}
     }
 }
 

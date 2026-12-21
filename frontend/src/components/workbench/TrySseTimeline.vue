@@ -164,6 +164,7 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { ArrowDown, ArrowUpBold, Delete, MagicStick, VideoPause, VideoPlay } from '@/components/icons'
 import { createSseStreamParser, type ParsedSseFrame } from '@/utils/sseParser'
+import { sanitizeClientHeaders } from '@/utils/lastCallContext'
 
 const props = defineProps<{
   visible: boolean
@@ -227,9 +228,10 @@ const statusText = computed(() => {
 })
 
 function formatHeaders(headers?: Record<string, string>): string {
-  if (!headers || Object.keys(headers).length === 0) return '{}'
+  const cleaned = sanitizeClientHeaders(headers)
+  if (Object.keys(cleaned).length === 0) return '{}'
   try {
-    return JSON.stringify(headers, null, 2)
+    return JSON.stringify(cleaned, null, 2)
   } catch {
     return '{}'
   }
@@ -329,8 +331,9 @@ function parseHeadersInput(): Headers | null {
   try {
     const parsed = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not object')
-    for (const [k, v] of Object.entries(parsed)) {
-      if (k) headers.set(k, v == null ? '' : String(v))
+    const cleaned = sanitizeClientHeaders(parsed)
+    for (const [k, v] of Object.entries(cleaned)) {
+      if (k) headers.set(k, v)
     }
     return headers
   } catch {

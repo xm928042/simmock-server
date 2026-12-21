@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate};
 use http::StatusCode;
 use simmock_runner::{BankConnectorConfig, BankConnectorManager, DynamicProtoRegistry};
 use simmock_template::{OutboundCaller, OutboundPolicy};
@@ -349,35 +349,5 @@ impl AppState {
     pub async fn ensure_request_log_partition(&self, target_date: NaiveDate) -> Result<(), ServerError> {
         self.ensure_monthly_partition("simmock_request_logs", target_date)
             .await
-    }
-
-    /// Ensures the current UTC month's partition exists for `simmock_request_logs`.
-    pub async fn ensure_current_request_log_partition(&self) -> Result<(), ServerError> {
-        self.ensure_request_log_partition(Utc::now().date_naive())
-            .await
-    }
-
-    /// Returns a reference to the PostgreSQL connection pool.
-    #[must_use]
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
-    /// Returns a reference to the validated server configuration.
-    #[must_use]
-    pub fn config(&self) -> &ServerConfig {
-        &self.config
-    }
-
-    /// Returns a reference to the active outbound network policy.
-    #[must_use]
-    pub fn outbound_policy(&self) -> &Arc<dyn OutboundPolicy> {
-        &self.outbound_policy
-    }
-
-    /// Returns a reference to the shared Data Bank connector manager.
-    #[must_use]
-    pub fn bank_manager(&self) -> &Arc<BankConnectorManager> {
-        &self.bank_manager
     }
 }

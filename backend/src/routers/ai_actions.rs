@@ -1,10 +1,8 @@
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use http::{Response, StatusCode};
 use http_body_util::Full;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use sqlx::FromRow;
+use serde::Deserialize;
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::ai::actions::{
@@ -30,77 +28,6 @@ struct GrantActionCapabilityRequest {
 #[derive(Debug, Deserialize)]
 struct UndoActionRequest {
     conversation_id: Uuid,
-}
-
-#[derive(Debug, FromRow, Serialize)]
-struct AiActionListItem {
-    id: Uuid,
-    conversation_id: Option<Uuid>,
-    project_id: Option<Uuid>,
-    capability: String,
-    action_type: String,
-    status: String,
-    target_type: String,
-    target_id: Option<Uuid>,
-    payload_digest: String,
-    applied_at: Option<DateTime<Utc>>,
-    undone_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-}
-
-/// `GET /api/ai/assistant/actions/grant`
-pub async fn list_action_grants(
-    ctx: &RequestContext,
-) -> Result<Response<Full<Bytes>>, ServerError> {
-    let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    let conv_id = match ctx.query_param("conversation_id") {
-        Some(ref raw) if !raw.trim().is_empty() => {
-            Some(parse_uuid_param(raw, "会话 ID", "conversation_id")?)
-        }
-        _ => None,
-    };
-
-    type GrantRowTuple = (Uuid, Uuid, Option<Uuid>, String, String, String, DateTime<Utc>);
-    let rows: Vec<GrantRowTuple> = if let Some(cid) = conv_id {
-        sqlx::query_as(
-            "SELECT id, conversation_id, project_id, capability, action, scope_key, created_at
-             FROM simmock_ai_capability_grants
-             WHERE user_id = $1 AND conversation_id = $2
-             ORDER BY created_at DESC",
-        )
-        .bind(user.user_id)
-        .bind(cid)
-        .fetch_all(&ctx.state.pool)
-        .await?
-    } else {
-        sqlx::query_as(
-            "SELECT id, conversation_id, project_id, capability, action, scope_key, created_at
-             FROM simmock_ai_capability_grants
-             WHERE user_id = $1
-             ORDER BY created_at DESC
-             LIMIT 100",
-        )
-        .bind(user.user_id)
-        .fetch_all(&ctx.state.pool)
-        .await?
-    };
-
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|r| {
-            json!({
-                "id": r.0,
-                "conversation_id": r.1,
-                "project_id": r.2,
-                "capability": r.3,
-                "action": r.4,
-                "scope_key": r.5,
-                "created_at": r.6
-            })
-        })
-        .collect();
-    Ok(json_response(StatusCode::OK, &json!(items)))
 }
 
 /// `POST /api/ai/assistant/actions/grant` — grants session-level `create`/`update` capability (never `delete`).
@@ -291,47 +218,4 @@ pub async fn undo_action(
     }
 
     Ok(json_response(StatusCode::OK, &json!({ "undone": true })))
-}
-
-/// `GET /api/ai/assistant/actions`
-pub async fn list_actions(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
-    let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    let conv_id = match ctx.query_param("conversation_id") {
-        Some(ref raw) if !raw.trim().is_empty() => {
-            Some(parse_uuid_param(raw, "会话 ID", "conversation_id")?)
-        }
-        _ => None,
-    };
-
-    let items: Vec<AiActionListItem> = if let Some(cid) = conv_id {
-        sqlx::query_as(
-            "SELECT id, conversation_id, project_id, capability, action_type, status,
-                    target_type, target_id, TRIM(payload_digest) AS payload_digest,
-                    applied_at, undone_at, created_at
-             FROM simmock_ai_actions
-             WHERE user_id = $1 AND conversation_id = $2
-             ORDER BY created_at DESC
-             LIMIT 100",
-        )
-        .bind(user.user_id)
-        .bind(cid)
-        .fetch_all(&ctx.state.pool)
-        .await?
-    } else {
-        sqlx::query_as(
-            "SELECT id, conversation_id, project_id, capability, action_type, status,
-                    target_type, target_id, TRIM(payload_digest) AS payload_digest,
-                    applied_at, undone_at, created_at
-             FROM simmock_ai_actions
-             WHERE user_id = $1
-             ORDER BY created_at DESC
-             LIMIT 100",
-        )
-        .bind(user.user_id)
-        .fetch_all(&ctx.state.pool)
-        .await?
-    };
-
-    Ok(json_response(StatusCode::OK, &json!(items)))
 }

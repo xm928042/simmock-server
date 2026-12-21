@@ -114,15 +114,15 @@ const DEPS = { loadFunctions: async () => [] }
   eq(hover.length, 1, 'hover provider 同样只有一个')
 
   // 数据只认当前项目：先给 93 喂一份，切到 81 后不得再报 93 的名字
-  setBankVarFetcher(async (pid: number) => ({
+  setBankVarFetcher(async (pid: string) => ({
     global: [{ name: `var_of_${pid}`, description: null, source: '手动' }],
     interface: [],
   }))
-  setCompletionProject(93)
+  setCompletionProject('93')
   await settle()
   eq(labels(await ask(completion[0].provider, '${vars.global.')), ['var_of_93'], '项目 93：列出 93 的变量')
 
-  setCompletionProject(81)
+  setCompletionProject('81')
   // 同步读：81 的请求还没 resolve，但 93 的名字必须已经不见了（Important 2 的前半）
   eq(labels(await ask(completion[0].provider, '${vars.global.')), [], '切到 81 后、新请求 resolve 前：不报 93 的变量名')
   await settle()
@@ -140,9 +140,9 @@ const DEPS = { loadFunctions: async () => [] }
   registerTplCompletion(monaco, DEPS)
 
   // 两个项目的响应都由我们手动放行，用来造「晚发先至」
-  const release: Record<number, (v: BankVarNameSet) => void> = {}
+  const release: Record<string, (v: BankVarNameSet) => void> = {}
   setBankVarFetcher(
-    (pid: number) =>
+    (pid: string) =>
       new Promise((resolve) => {
         release[pid] = resolve as (v: BankVarNameSet) => void
       }),
@@ -150,27 +150,27 @@ const DEPS = { loadFunctions: async () => [] }
   const p = completion[0].provider
 
   // --- 情形 A：连切三地，只有最后一次切换的响应能落地 ---
-  setCompletionProject(93) // 请求在飞（seq=1）
-  setCompletionProject(81) // 请求在飞（seq=2）
-  setCompletionProject(77) // 请求在飞（seq=3）
-  release[81]({ global: [{ name: 'v81', description: null, source: '手动' }], interface: [] })
+  setCompletionProject('93') // 请求在飞（seq=1）
+  setCompletionProject('81') // 请求在飞（seq=2）
+  setCompletionProject('77') // 请求在飞（seq=3）
+  release['81']({ global: [{ name: 'v81', description: null, source: '手动' }], interface: [] })
   await settle()
   eq(labels(await ask(p, '${vars.global.')), [], '中间那次切换（81）的响应迟到 → 丢弃，列表仍空')
-  release[93]({ global: [{ name: 'v93', description: null, source: '手动' }], interface: [] })
+  release['93']({ global: [{ name: 'v93', description: null, source: '手动' }], interface: [] })
   await settle()
   eq(labels(await ask(p, '${vars.global.')), [], '最早那次切换（93）的响应更迟到 → 同样丢弃')
-  release[77]({ global: [{ name: 'v77', description: null, source: '手动' }], interface: [] })
+  release['77']({ global: [{ name: 'v77', description: null, source: '手动' }], interface: [] })
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['v77'], '最后一次切换（77）的响应 → 落地')
 
   // --- 情形 B：新响应已落地后，旧响应才到 ---
-  release[93] = release[81] = undefined as any
-  setCompletionProject(93) // seq=4，在飞
-  setCompletionProject(81) // seq=5，在飞
-  release[81]({ global: [{ name: 'v81b', description: null, source: '手动' }], interface: [] })
+  release['93'] = release['81'] = undefined as any
+  setCompletionProject('93') // seq=4，在飞
+  setCompletionProject('81') // seq=5，在飞
+  release['81']({ global: [{ name: 'v81b', description: null, source: '手动' }], interface: [] })
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['v81b'], '较新的一次（81）先落地 → 生效')
-  release[93]({ global: [{ name: 'v93b', description: null, source: '手动' }], interface: [] }) // 迟到的 93
+  release['93']({ global: [{ name: 'v93b', description: null, source: '手动' }], interface: [] }) // 迟到的 93
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['v81b'], '迟到的 93 被序号丢弃：不会把槽改回 93')
 
@@ -194,7 +194,7 @@ const DEPS = { loadFunctions: async () => [] }
 
   // a) 先有一次成功加载，缓存里是 CRUD 前的旧名单
   setBankVarFetcher(async () => ({ global: [{ name: 'old_var', description: null, source: '手动' }], interface: [] }))
-  setCompletionProject(93)
+  setCompletionProject('93')
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['old_var'], 'a) 初次加载：旧名单')
 
@@ -211,7 +211,7 @@ const DEPS = { loadFunctions: async () => [] }
   eq(labels(await ask(p, '${vars.global.')), ['old_var'], 'b) force 在飞：仍是旧值（正常）')
 
   // c) 此时用户打开放大抽屉：同项目、非 force 刷新
-  setCompletionProject(93)
+  setCompletionProject('93')
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['old_var'], 'c) 抽屉打开（非 force）：没有被旧缓存覆盖')
 
@@ -240,7 +240,7 @@ const DEPS = { loadFunctions: async () => [] }
 
   // 1) 编辑器挂载（项目 93）
   setBankVarFetcher(async () => ({ global: [{ name: 'old_var', description: null, source: '手动' }], interface: [] }))
-  setCompletionProject(93)
+  setCompletionProject('93')
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['old_var'], '1) 编辑器挂载：旧名单')
 
@@ -249,8 +249,8 @@ const DEPS = { loadFunctions: async () => [] }
   setBankVarFetcher(async () => ({ global: [{ name: 'new_var', description: null, source: '手动' }], interface: [] }))
   invalidateBankVars()
 
-  // 3) 回到工作台，ExampleEditor 重新挂载：setCompletionProject(93)，同项目
-  setCompletionProject(93)
+  // 3) 回到工作台，ExampleEditor 重新挂载：setCompletionProject('93')，同项目
+  setCompletionProject('93')
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['new_var'], '2) 同项目重新挂载：拿到新名单')
 
@@ -260,8 +260,8 @@ const DEPS = { loadFunctions: async () => [] }
     calls++
     return { global: [{ name: 'new_var', description: null, source: '手动' }], interface: [] }
   })
-  setCompletionProject(93)
-  setCompletionProject(93)
+  setCompletionProject('93')
+  setCompletionProject('93')
   await settle()
   eq(calls, 0, '3b) 缓存有效时重复挂载不发请求（不为无谓刷新顶掉在飞的 force）')
 
@@ -287,7 +287,7 @@ const DEPS = { loadFunctions: async () => [] }
 
   // 名册还在飞：此刻 members 级拿不到任何种子
   setBankVarFetcher(() => new Promise<BankVarNameSet>(() => {}))
-  setCompletionProject(93)
+  setCompletionProject('93')
   await settle()
   const inflight = await ask(p, '${vars.global.')
   eq(inflight.suggestions, [], 'F3a) 名册在飞：无建议')
@@ -295,7 +295,7 @@ const DEPS = { loadFunctions: async () => [] }
 
   // 前缀无匹配同样是空种子，口径必须一致
   setBankVarFetcher(async () => ({ global: [{ name: 't5_alpha_token', description: null, source: '手动' }], interface: [] }))
-  setCompletionProject(81)
+  setCompletionProject('81')
   await settle()
   const noMatch = await ask(p, '${vars.global.zzz')
   eq(noMatch.suggestions, [], 'F3c) 前缀无匹配：无建议')
@@ -322,7 +322,7 @@ const DEPS = { loadFunctions: async () => [] }
     ],
     interface: [],
   }))
-  setCompletionProject(93)
+  setCompletionProject('93')
   await settle()
 
   // namespace 级：两个层级都提示，interface 在前（2026-10-13 起；旧实现只给 global。
@@ -443,10 +443,10 @@ const DEPS = { loadFunctions: async () => [] }
     called = true
     return { global: [{ name: 'should_not_appear', description: null, source: '手动' }], interface: [] }
   })
-  setCompletionProject(93)
+  setCompletionProject('93')
   await settle()
   eq(called, true, '有项目 id 时会发请求')
-  setCompletionProject(0)
+  setCompletionProject('')
   await settle()
   eq(labels(await ask(completion[0].provider, '${vars.global.')), [], 'projectId=0 → 不联想任何变量名')
   setBankVarFetcher(null)
@@ -465,7 +465,7 @@ const DEPS = { loadFunctions: async () => [] }
   invalidateBankVars()
   const { monaco, completion } = makeMonaco()
   registerTplCompletion(monaco, DEPS)
-  setCompletionProject(0)
+  setCompletionProject('')
 
   // `${faker.` —— 光标在第 9 列，表达式 `faker.` 长 6 → 起点第 3 列
   const r1 = await ask(completion[0].provider, '${faker.')

@@ -83,8 +83,6 @@ export default {
   deletedResource: '该资源已被删除',
   createdResource: '新建了该资源',
   noFieldDiff: '无字段级变更',
-  before: '变更前',
-  after: '变更后',
   noSnapshot: '无快照数据',
   kindAdded: '新增',
   kindRemoved: '删除',

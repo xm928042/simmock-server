@@ -153,6 +153,8 @@
         v-if="currentProtocol === 'grpc'"
         :model-value="form.grpc_spec"
         :project-id="form.project_id || projectId"
+        :project-code="workbenchProjectCode"
+        :current-api-id="apiId"
         :readonly="!canEdit"
         @update:model-value="form.grpc_spec = $event"
         @sync-path="onSyncGrpcPath"

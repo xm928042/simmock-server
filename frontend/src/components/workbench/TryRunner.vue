@@ -104,7 +104,9 @@
       :api-path="props.apiPath"
       :grpc-spec="props.apiGrpcSpec"
       :proto-filename="props.protoFilename || ''"
+      :project-id="props.projectId || ''"
       :project-code="props.projectCode || ''"
+      :current-api-id="props.apiId || ''"
     />
     <!-- 变量解析失败时发送/预判都在这里被拦下：字段级红框与页签 ! 由请求卡内
          各输入框展示，具体原因由请求卡底部的唯一错误回显位给（与 Headers JSON
@@ -516,6 +518,7 @@ import { shortId } from '@/utils/shortId'
 import { importFormatLabel, parseImport } from '@/utils/importRequest'
 import { pathForParamExtraction } from '@/utils/tryRequestCard'
 import { ctxEquals } from '@/utils/requestCtxSync'
+import { sanitizeClientHeaders } from '@/utils/lastCallContext'
 import { queryPairsFromUrl, serializeUrlencoded } from '@/utils/httpBodyFormat'
 import { cloneRequestCtx, splitResolveBatches, validateOutboundHeaderValues } from '@/utils/tryResolve'
 import { scanVarSpans } from '@/utils/varTokens'
@@ -889,7 +892,13 @@ function toggleHistory() {
 function loadHistory() {
   try {
     const raw = localStorage.getItem(histKey.value)
-    history.value = raw ? JSON.parse(raw) : []
+    const parsed = raw ? JSON.parse(raw) : []
+    history.value = Array.isArray(parsed)
+      ? parsed.map((item: TryHistoryItem) => ({
+          ...item,
+          headers: sanitizeClientHeaders(item?.headers),
+        }))
+      : []
   } catch {
     history.value = []
   }
@@ -906,7 +915,7 @@ function refillFromHistory(item: TryHistoryItem) {
   localCtx.value = {
     method: item.method,
     path: item.path,
-    headers: { ...item.headers },
+    headers: sanitizeClientHeaders(item.headers),
     query: { ...item.query },
     path_params: {},
     body: item.body,
@@ -963,7 +972,7 @@ function applyImport(mode: 'merge' | 'overwrite') {
     localCtx.value = {
       method: p.method || cur.method,
       path: p.path || cur.path,
-      headers: p.headers ? { ...p.headers } : { ...(cur.headers || {}) },
+      headers: sanitizeClientHeaders(p.headers ? { ...p.headers } : { ...(cur.headers || {}) }),
       query: p.query ? { ...p.query } : { ...(cur.query || {}) },
       path_params: { ...(cur.path_params || {}) },
       body: p.body ?? cur.body,
@@ -978,7 +987,7 @@ function applyImport(mode: 'merge' | 'overwrite') {
     localCtx.value = {
       method: p.method && !cur.method ? p.method : cur.method,
       path: p.path && (!cur.path || cur.path === '/') ? p.path : cur.path,
-      headers: { ...(cur.headers || {}), ...(p.headers || {}) },
+      headers: sanitizeClientHeaders({ ...(cur.headers || {}), ...(p.headers || {}) }),
       query: { ...(cur.query || {}), ...(p.query || {}) },
       path_params: { ...(cur.path_params || {}) },
       body: p.body !== undefined && !cur.body ? p.body : cur.body,
@@ -1368,8 +1377,9 @@ async function onSend() {
     const start = performance.now()
     try {
       // Headers 构造可能抛 TypeError（非法头名/值）；放在 try 外会表现为「点击无反应」。
+      const cleanHeaders = sanitizeClientHeaders(ctx.headers)
       const headers = new Headers()
-      for (const [k, v] of Object.entries(ctx.headers || {})) {
+      for (const [k, v] of Object.entries(cleanHeaders)) {
         if (k) headers.set(k, v ?? '')
       }
       const init: RequestInit = { method, headers }
@@ -1433,7 +1443,7 @@ async function onSend() {
         pushHistory({
           t: Date.now(), method, path: ctx.path || '/',
           query: { ...(ctx.query || {}) },
-          headers: { ...(ctx.headers || {}) },
+          headers: cleanHeaders,
           body: ctx.body || '',
           status: resp.status, durationMs: elapsed,
           // 历史里只存一行摘要，不存 base64（11MB 会撑爆 localStorage）
@@ -1451,7 +1461,7 @@ async function onSend() {
         method,
         path: ctx.path || '/',
         query: { ...(ctx.query || {}) },
-        headers: { ...(ctx.headers || {}) },
+        headers: cleanHeaders,
         body: ctx.body || '',
         status: resp.status,
         durationMs: elapsed,
@@ -1600,7 +1610,7 @@ async function onDryRun() {
     const sendsBody = !['GET', 'HEAD'].includes(method)
     const { data } = await matchTestExample(props.projectId, props.apiId, eid, {
       method: ctx.method || 'GET',
-      headers: { ...(ctx.headers || {}) },
+      headers: sanitizeClientHeaders(ctx.headers),
       query: { ...(ctx.query || {}) },
       body: sendsBody ? ctx.body || null : null,
       path: ctx.path || '/',

@@ -48,11 +48,6 @@ export function sourceLabel(raw: string | null | undefined): string {
   return key ? tr(key) : (raw ?? tr('varSource.manual'))
 }
 
-/** 是否「自动写入」。用于排序哨兵与任何需要区分来源的逻辑判定。 */
-export function isAutoSource(raw: string | null | undefined): boolean {
-  return !!raw && raw !== SOURCE_MANUAL
-}
-
 /** 筛选项：恒定两项，顺序与后端 `VARIABLE_SOURCES` 相同（空库也两项）。 */
 export function sourceOptions(): { value: string; label: string }[] {
   return ALL_SOURCES.map((v) => ({ value: v, label: tr(SOURCE_KEYS[v]) }))

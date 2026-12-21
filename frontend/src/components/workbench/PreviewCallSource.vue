@@ -119,4 +119,9 @@ const { t } = useI18n()
   outline-offset: 2px;
   border-radius: 2px;
 }
+:global(.el-popper.preview-source-popper) {
+  box-sizing: border-box;
+  max-width: calc(100vw - 24px);
+  z-index: 4100 !important;
+}
 </style>

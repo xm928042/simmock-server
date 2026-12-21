@@ -19,6 +19,18 @@
             :disabled="readonly"
           >{{ t('protocol.grpcUseReflection') }}</el-checkbox>
         </el-tooltip>
+        <el-tooltip :content="downloadTip" placement="top">
+          <el-button
+            class="gsb-download-btn"
+            size="small"
+            plain
+            :icon="Download"
+            :disabled="!canOpenDownload"
+            @click="downloadDialogVisible = true"
+          >
+            {{ t('protocol.grpcDownloadProto') }}
+          </el-button>
+        </el-tooltip>
         <el-button
           class="gsb-sync-btn"
           size="small"
@@ -112,6 +124,14 @@
         </el-select>
       </div>
     </div>
+
+    <proto-download-dialog
+      v-model:visible="downloadDialogVisible"
+      :project-id="props.projectId"
+      :project-code="props.projectCode"
+      :current-proto-asset-key="protoAssetKey"
+      :current-api-id="props.currentApiId"
+    />
   </section>
 </template>
 
@@ -120,13 +140,17 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { Refresh, Upload } from '@/components/icons'
+import { Download, Refresh, Upload } from '@/components/icons'
 import type { GrpcCallType, GrpcMethodSpec } from '@/api/apis'
 import { listAssets, type Asset } from '@/api/assets'
+import ProtoDownloadDialog from '@/components/workbench/ProtoDownloadDialog.vue'
+import { isDownloadableProtoAsset } from '@/utils/protoDownload'
 
 const props = defineProps<{
   modelValue: GrpcMethodSpec | null | undefined
   projectId?: string
+  projectCode?: string
+  currentApiId?: string
   readonly?: boolean
 }>()
 const emit = defineEmits<{
@@ -226,6 +250,7 @@ const callTypeOptions = computed<{ value: GrpcCallType; label: string }[]>(() =>
 
 const protoAssets = ref<Asset[]>([])
 const loadingAssets = ref(false)
+const downloadDialogVisible = ref(false)
 let assetLoadSeq = 0
 
 async function loadProtoAssets(): Promise<void> {
@@ -240,17 +265,24 @@ async function loadProtoAssets(): Promise<void> {
   try {
     const { data } = await listAssets(pid, { page: 1, pageSize: 200 })
     if (seq !== assetLoadSeq) return
-    protoAssets.value = (data?.items || []).filter((asset) => {
-      const filename = (asset.filename || '').toLowerCase()
-      const mime = (asset.mime_type || '').toLowerCase()
-      return filename.endsWith('.proto') || mime.includes('proto')
-    })
+    protoAssets.value = (data?.items || []).filter(isDownloadableProtoAsset)
   } catch {
     if (seq === assetLoadSeq) protoAssets.value = []
   } finally {
     if (seq === assetLoadSeq) loadingAssets.value = false
   }
 }
+
+const canOpenDownload = computed(() => (
+  Boolean(props.projectId)
+  && (loadingAssets.value || protoAssets.value.length > 0)
+))
+
+const downloadTip = computed(() => (
+  !loadingAssets.value && protoAssets.value.length === 0
+    ? t('protocol.grpcDownloadProtoEmptyTip')
+    : t('protocol.grpcDownloadProtoTip')
+))
 
 watch(
   () => props.projectId,
@@ -307,7 +339,8 @@ function goAssets(): void {
   gap: 8px;
   flex-wrap: wrap;
 }
-.gsb-sync-btn {
+.gsb-sync-btn,
+.gsb-download-btn {
   flex: 0 0 auto;
 }
 .gsb-empty {

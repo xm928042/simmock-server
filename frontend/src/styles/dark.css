@@ -304,6 +304,15 @@
 :root[data-theme="dark"] .el-select-dropdown__item.is-selected { color: var(--mp-color-primary); }
 :root[data-theme="dark"] .el-tooltip__popper { color: var(--mp-color-text-primary); }
 :root[data-theme="dark"] .el-tooltip__popper.is-dark { background: var(--mp-color-bg-soft); border-color: var(--mp-color-border-strong); }
+:root[data-theme="dark"] .el-popper[role="tooltip"].is-dark:not(.is-pure):not(.el-popover):not(.el-select__popper):not(.el-dropdown__popper):not(.el-picker__popper) {
+  background: var(--mp-color-bg-soft);
+  border: 1px solid var(--mp-color-border-strong) !important;
+  color: var(--mp-color-text-primary);
+}
+:root[data-theme="dark"] .el-popper[role="tooltip"].is-dark:not(.is-pure):not(.el-popover):not(.el-select__popper):not(.el-dropdown__popper):not(.el-picker__popper) .el-popper__arrow::before {
+  background: var(--mp-color-bg-soft) !important;
+  border-color: var(--mp-color-border-strong) !important;
+}
 
 /* ---------- 表格 ---------- */
 :root[data-theme="dark"] .el-table {

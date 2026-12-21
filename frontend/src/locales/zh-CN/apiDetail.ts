@@ -2,7 +2,6 @@
  * 接口详情页：基本信息、匹配方式、响应模板列表与右键菜单、复制与删除提示。
  */
 export default {
-  apiIdTitle: '接口 ID',
   namePlaceholder: '接口名称（必填）',
   saveTip: '保存接口基本信息 + 当前模板（其他模板不受影响）；无修改时点击会提示',
   descPlaceholder: '选填：用途、负责人',
@@ -32,7 +31,6 @@ export default {
   deleteSelected: '删除选中 ({n})',
   defaultTag: '默认',
   recordedTag: '录制',
-  stubIdTitle: '响应模板 ID',
   stubRef: ' · 模板 #{id}',
   newStub: '新建模板',
   clone: '克隆',

@@ -38,7 +38,7 @@ export function formatPreview(out: string | null | undefined): string {
 }
 
 /**
- * JSON 语法着色（深色底，对标 Postman）：key 浅蓝 / 字符串橘 /
+ * JSON 语法着色（SimMock 深色主题）：key 浅蓝 / 字符串橘 /
  * 数字浅绿 / 布尔 null 蓝。非 JSON 原样转义返回，不做着色。
  */
 export function highlightJson(out: string | null | undefined): string {
@@ -103,7 +103,7 @@ export function formatXml(out: string): string {
 }
 
 /**
- * XML 着色（对标 Postman）：标签蓝 / 属性浅蓝 / 属性值橘 / 注释绿。
+ * XML 着色（SimMock 深色主题）：标签蓝 / 属性浅蓝 / 属性值橘 / 注释绿。
  * 单次 replace：一遍扫描同时处理注释 / 标签名 / 属性，避免多遍接力时
  * 后面的规则命中前面已注入的 <span class="xk-...">。
  */

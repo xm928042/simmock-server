@@ -684,10 +684,6 @@ export async function listBankVarNames(projectId: string, apiId?: string | null)
   }
 }
 
-export function listVariableSources(_projectId: string) {
-  return Promise.resolve({ data: { items: ['manual', 'auto_capture'] } })
-}
-
 export async function createVariable(
   projectId: string,
   payload: Partial<BankVariable>,
@@ -763,50 +759,5 @@ export async function batchDeleteVariables(
 }
 
 // ---- AI 配置 类型导出（兼容调用方） ----
-export interface AIThinkingMeta {
-  supported?: boolean
-  format?: string
-  preferred?: string
-}
-
 export type AIProbeMode = 'auto' | 'models' | 'chat'
 export type AIProtocol = 'openai_chat' | 'anthropic' | 'openai_responses'
-
-export interface AIConfig {
-  id: string
-  scope: 'public' | 'project' | 'system'
-  project_id?: string | null
-  origin?: 'system' | 'project'
-  name: string
-  base_url: string
-  model: string
-  probe_mode: AIProbeMode
-  api_format: AIProtocol
-  proxy_url?: string | null
-  timeout_s: number
-  max_tokens?: number
-  remark?: string | null
-  is_active: boolean
-  has_key: boolean
-  has_hosted_key?: boolean
-  priority?: number | null
-  is_enabled?: boolean
-  thinking_meta?: AIThinkingMeta | null
-  input_price_per_1m?: number | null
-  output_price_per_1m?: number | null
-}
-
-export interface AIConfigPayload {
-  name: string
-  scope: 'public' | 'project'
-  project_id?: string | null
-  base_url: string
-  api_key?: string
-  model: string
-  probe_mode?: AIProbeMode
-  api_format?: AIProtocol
-  proxy_url?: string | null
-  timeout_s?: number
-  remark?: string | null
-  activate?: boolean
-}

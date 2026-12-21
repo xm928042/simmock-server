@@ -50,10 +50,7 @@ export default {
     fallback: '用户',
     admin: '管理员',
     member: '成员',
-    changePassword: '修改密码',
     center: '个人中心',
-    users: '用户管理',
-    system: '系统设置',
     logout: '退出登录',
   },
   password: {

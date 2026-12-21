@@ -1046,22 +1046,6 @@ async fn confirm_tokens_actions_and_workflow_state_machine_e2e() {
         .await;
         assert_eq!(st, StatusCode::CONFLICT);
 
-        // `PUT /plan` while task has `completed` steps (`s1`, `s2`) MUST fail 409
-        let (st, _, _) = send_req(
-            &state,
-            Method::PUT,
-            &format!("/api/ai/workflows/tasks/{task_id}/plan"),
-            Some(&dev_jwt),
-            &[],
-            Some(json!({
-                "revision": rec_res["revision"],
-                "steps": [
-                    { "step_key": "r1", "tool_name": "create_directory", "input": { "path": "/r1" }, "depends_on": [] }
-                ]
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CONFLICT);
         let gen_cnt: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM simmock_ai_workflow_effect_generations WHERE task_id = $1 AND step_key = 's3'",
         )
@@ -5024,7 +5008,7 @@ async fn ai_workflow_cross_project_idor_blocked_e2e() {
             "plan targeting victim project must be blocked (403/404), got {st}"
         );
 
-        // 2. Create a valid task in own_pid, then try replace_task_plan and patch_step_input targeting victim_pid
+        // 2. Create a valid task in own_pid, then try patch_step_input targeting victim_pid
         let (st, _, own_plan) = send_req(
             &state,
             Method::POST,
@@ -5054,34 +5038,6 @@ async fn ai_workflow_cross_project_idor_blocked_e2e() {
         assert_eq!(st, StatusCode::CREATED, "own plan: {own_plan}");
         let task_id = own_plan["task"]["id"].as_str().unwrap().to_string();
         let revision = own_plan["task"]["revision"].as_i64().unwrap();
-
-        let (st, _, _) = send_req(
-            &state,
-            Method::PUT,
-            &format!("/api/ai/workflows/tasks/{task_id}/plan"),
-            Some(&attacker_token),
-            &[],
-            Some(json!({
-                "revision": revision,
-                "steps": [{
-                    "step_key": "s1",
-                    "tool_name": "create_api",
-                    "input": {
-                        "project_id": victim_pid,
-                        "name": "evil",
-                        "protocol": "http",
-                        "method": "GET",
-                        "path": "/evil"
-                    },
-                    "depends_on": []
-                }]
-            })),
-        )
-        .await;
-        assert!(
-            matches!(st, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
-            "replace_task_plan targeting victim project must be blocked (403/404), got {st}"
-        );
 
         let (st, _, _) = send_req(
             &state,

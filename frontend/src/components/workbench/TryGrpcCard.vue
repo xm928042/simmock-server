@@ -30,6 +30,19 @@
       </div>
     </dl>
 
+    <div class="grpc-actions">
+      <el-button
+        v-if="props.projectId"
+        size="small"
+        plain
+        class="grpc-download-btn"
+        :icon="Download"
+        @click="downloadDialogVisible = true"
+      >
+        {{ t('protocol.grpcDownloadProto') }}
+      </el-button>
+    </div>
+
     <div class="grpc-cmd-box">
       <span class="grpc-cmd-prompt" aria-hidden="true">$</span>
       <pre class="grpc-command">{{ command }}</pre>
@@ -47,8 +60,16 @@
       </el-tooltip>
     </div>
     <p class="grpc-proto-hint">
-      {{ props.protoFilename ? t('protocol.tryGrpcProtoHint') : t('protocol.tryGrpcProtoHintNoFile') }}
+      {{ protoHintText }}
     </p>
+
+    <proto-download-dialog
+      v-model:visible="downloadDialogVisible"
+      :project-id="props.projectId"
+      :project-code="props.projectCode"
+      :current-proto-asset-key="protoAssetKey"
+      :current-api-id="props.currentApiId"
+    />
   </section>
 </template>
 
@@ -56,8 +77,9 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { Check, CopyDocument } from '@/components/icons'
+import { Check, CopyDocument, Download } from '@/components/icons'
 import type { GrpcMethodSpec } from '@/api/apis'
+import ProtoDownloadDialog from '@/components/workbench/ProtoDownloadDialog.vue'
 import { buildProtocolCopyCommand } from '@/utils/protocolMeta'
 import { copyToClipboard } from '@/utils/clipboard'
 
@@ -65,16 +87,24 @@ const props = defineProps<{
   mockUrl?: string
   apiPath?: string
   grpcSpec?: GrpcMethodSpec | null
+  projectId?: string
   projectCode?: string
+  currentApiId?: string
   protoFilename?: string
 }>()
 
 const { t } = useI18n()
 
+const downloadDialogVisible = ref(false)
 const spec = computed(() => props.grpcSpec ?? null)
 const service = computed(() => spec.value?.service || '—')
 const methodName = computed(() => spec.value?.method_name || '—')
 const protoAssetKey = computed(() => spec.value?.proto_asset_key || '')
+const protoHintText = computed(() => {
+  if (!props.protoFilename) return t('protocol.tryGrpcProtoHintNoFile')
+  if (spec.value?.use_reflection === true) return t('protocol.tryGrpcProtoHint')
+  return t('protocol.tryGrpcProtoHintReflectionOff')
+})
 
 const CALL_TYPE_KEYS: Record<string, string> = {
   unary: 'protocol.grpcCallUnary',
@@ -204,6 +234,15 @@ onBeforeUnmount(clearCopiedTimer)
   color: var(--mp-color-text-primary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   word-break: break-all;
+}
+.grpc-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.grpc-download-btn {
+  flex: 0 0 auto;
 }
 .grpc-cmd-box {
   border: 1px solid var(--code-border);

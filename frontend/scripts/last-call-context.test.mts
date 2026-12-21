@@ -8,6 +8,8 @@
 import {
   subPathOf,
   strRecord,
+  sanitizeClientHeaders,
+  SIMMOCK_USER_AGENT,
   ctxFromLastCall,
   mergeAutoHeaders,
   templateNeedsRequestContext,
@@ -238,6 +240,85 @@ eq(templateNeedsRequestContext('{"requested_at": "${now()}"}'), false, '单词 b
 eq(templateNeedsRequestContext('{"path": "/api/orders", "request": "ok"}'), false, '普通 JSON 键名 path/request 不误命中')
 eq(templateNeedsRequestContext('{"raw": "${request}"}'), true, '${request} 整体引用仍命中')
 eq(templateNeedsRequestContext('{"$if": "request[\'query\'][\'a\']", "$then": 1}'), true, '下标访问 request[...] 仍命中')
+
+// ---- sanitizeClientHeaders：移除 Postman 残留头并归一化 User-Agent ----
+eq(
+  sanitizeClientHeaders({
+    'postman-token': '[REDACTED]',
+    'Postman-Token': 'abc',
+    'x-postman-interceptor-id': '123',
+    'user-agent': 'PostmanRuntime/7.53.0',
+    host: '127.0.0.1:8000',
+    accept: '*/*',
+    'x-trace': 't-1',
+    '': 'drop',
+  }),
+  {
+    'user-agent': SIMMOCK_USER_AGENT,
+    host: '127.0.0.1:8000',
+    accept: '*/*',
+    'x-trace': 't-1',
+  },
+  '移除所有 postman* 请求头，并将 PostmanRuntime UA 统一为 SimMock',
+)
+eq(
+  sanitizeClientHeaders({ 'User-Agent': 'CustomClient/1.0', 'x-env': 'dev' }),
+  { 'User-Agent': 'CustomClient/1.0', 'x-env': 'dev' },
+  '非 Postman 的自定义 User-Agent 原样保留',
+)
+eq(
+  ctxFromLastCall({
+    ...base,
+    request_headers: {
+      'postman-token': '[REDACTED]',
+      'user-agent': 'PostmanRuntime/7.53.0',
+      host: '127.0.0.1:8000',
+    },
+  }).headers,
+  { 'user-agent': 'SimMock', host: '127.0.0.1:8000' },
+  'ctxFromLastCall 自动清洗日志里的 Postman 头',
+)
+eq(
+  mergeAutoHeaders(
+    {
+      'postman-token': '[REDACTED]',
+      'user-agent': 'PostmanRuntime/7.53.0',
+      host: '127.0.0.1:8000',
+    },
+    {
+      'Postman-Token': 'stale',
+      'User-Agent': 'PostmanRuntime/7.53.0',
+      'x-demo': '1',
+    },
+  ),
+  { host: '127.0.0.1:8000', 'User-Agent': 'SimMock', 'x-demo': '1' },
+  'mergeAutoHeaders 同时清洗日志底座与用户行里的 Postman 头',
+)
+
+// ---- 接线守卫：确认各试一试与导入入口均接入 sanitizeClientHeaders ----
+const readRel = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+const sseSrc = stripComments(readRel('../src/components/workbench/TrySseTimeline.vue'))
+const tryRunnerSrc = stripComments(readRel('../src/components/workbench/TryRunner.vue'))
+const importSrc = stripComments(readRel('../src/utils/importRequest.ts'))
+yes(
+  sseSrc.includes('sanitizeClientHeaders(headers)') && sseSrc.includes('sanitizeClientHeaders(parsed)'),
+  'TrySseTimeline.vue 在回显与发送前均清洗请求头',
+)
+yes(
+  tryRunnerSrc.includes('const cleanHeaders = sanitizeClientHeaders(ctx.headers)')
+    && tryRunnerSrc.includes('headers: sanitizeClientHeaders(item?.headers)')
+    && tryRunnerSrc.includes('headers: sanitizeClientHeaders(item.headers)')
+    && tryRunnerSrc.includes('headers: sanitizeClientHeaders(ctx.headers)'),
+  'TryRunner.vue 在历史加载/回填/发送/预判路径均清洗请求头',
+)
+yes(
+  stripComments(exSrc).includes('headers: sanitizeClientHeaders(c.headers)'),
+  'ExampleEditor.vue 回放槽消费路径清洗请求头',
+)
+yes(
+  importSrc.includes('sanitizeClientHeaders(result.parsed.headers)'),
+  'importRequest.ts 粘贴导入路径清洗请求头',
+)
 
 console.log(`\nlast-call-context：${checks} 条断言，${fails} 失败`)
 if (fails > 0) process.exit(1)

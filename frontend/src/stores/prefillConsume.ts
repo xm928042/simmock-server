@@ -34,9 +34,3 @@ export function isPrefillConsumed(taskId: string, stepKey: string): boolean {
 export function resetPrefillConsumed(taskId: string, stepKey: string): void {
   consumed.delete(keyOf(taskId, stepKey))
 }
-
-/** 只给守卫构造「历史会话恢复时消费标记为空」的场景；不进生产调用链。 */
-export function __setPrefillConsumedForTest(taskId: string, stepKey: string, value: boolean): void {
-  if (value) markPrefillConsumed(taskId, stepKey)
-  else resetPrefillConsumed(taskId, stepKey)
-}

@@ -12,7 +12,7 @@ use crate::ai::compiler::CompiledStepMeta;
 use crate::ai::forms;
 use crate::ai::planner::{self, ChatFallback, PlanOutcome, PlanRequest};
 use crate::ai::probe;
-use crate::ai::stream::{collect_box_body_to_full, spawn_sse_stream, SseFrameSender};
+use crate::ai::stream::{spawn_sse_stream, SseFrameSender};
 use crate::ai::try_send;
 use crate::ai::workflow::{
     check_step_permissions_resolved, compute_allowed_actions, compute_step_four_digests,
@@ -67,16 +67,6 @@ struct OutlineActionRequest {
     selected_config_id: Option<Uuid>,
     #[serde(default)]
     locale: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ReplacePlanRequest {
-    revision: i32,
-    steps: Vec<PlannedStepInput>,
-    #[serde(default)]
-    goal: Option<String>,
-    #[serde(default)]
-    summary: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1516,13 +1506,6 @@ pub async fn plan_workflow_stream_box(
     }))
 }
 
-/// `POST /api/ai/workflows/plan/stream`
-pub async fn plan_workflow_stream(
-    ctx: &RequestContext,
-) -> Result<Response<Full<Bytes>>, ServerError> {
-    let resp = plan_workflow_stream_box(ctx).await?;
-    Ok(collect_box_body_to_full(resp).await)
-}
 /// `GET /api/ai/workflows/tasks`
 pub async fn list_workflow_tasks(
     ctx: &RequestContext,
@@ -1968,14 +1951,6 @@ pub async fn confirm_outline_stream_box(
     }))
 }
 
-/// `POST /api/ai/workflows/tasks/{task_id}/outline/confirm/stream`
-pub async fn confirm_outline_stream(
-    ctx: &RequestContext,
-    task_id_raw: &str,
-) -> Result<Response<Full<Bytes>>, ServerError> {
-    let resp = confirm_outline_stream_box(ctx, task_id_raw).await?;
-    Ok(collect_box_body_to_full(resp).await)
-}
 async fn execute_revise_outline(
     ctx: &RequestContext,
     task_id: Uuid,
@@ -2203,179 +2178,6 @@ pub async fn revise_outline_stream_box(
             }
         }
     }))
-}
-
-/// `POST /api/ai/workflows/tasks/{task_id}/outline/revise/stream`
-pub async fn revise_outline_stream(
-    ctx: &RequestContext,
-    task_id_raw: &str,
-) -> Result<Response<Full<Bytes>>, ServerError> {
-    let resp = revise_outline_stream_box(ctx, task_id_raw).await?;
-    Ok(collect_box_body_to_full(resp).await)
-}
-
-/// `PUT /api/ai/workflows/tasks/{task_id}/plan` — full plan replacement with optimistic `revision`.
-pub async fn replace_task_plan(
-    ctx: &RequestContext,
-    task_id_raw: &str,
-) -> Result<Response<Full<Bytes>>, ServerError> {
-    let principal = ctx.authenticate().await?;
-    let _user = require_user_principal(&principal)?;
-    let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
-    let owned_task = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
-    let body: ReplacePlanRequest = ctx.parse_json()?;
-    if let Some(ref g) = body.goal {
-        validate_max_chars(g.trim(), 1000, "计划目标 (goal)", "Plan goal")?;
-    }
-    if let Some(ref s) = body.summary {
-        validate_max_chars(s.trim(), 2000, "计划摘要 (summary)", "Plan summary")?;
-    }
-    validate_step_dag(&body.steps)?;
-    authorize_steps_project_access(
-        &ctx.state.pool,
-        &principal,
-        owned_task.project_id,
-        &body.steps,
-        ProjectRole::Member,
-    )
-    .await?;
-
-    let mut tx = ctx.state.pool.begin().await?;
-    let task = sqlx::query_as::<_, WorkflowTaskRow>(
-        "SELECT id, user_id, conversation_id, project_id, request_text, context_json,
-                goal, summary, plan_json, plan_version, status, cancel_requested,
-                pause_requested, revision, proposed_plan_json, proposed_revision,
-                replan_feedback, replan_error_json, replan_target_key, completed_at,
-                created_at, updated_at
-         FROM simmock_ai_workflow_tasks WHERE id = $1 FOR UPDATE",
-    )
-    .bind(task_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    if task.revision != body.revision {
-        return Err(ServerError::conflict(
-            "计划版本号已过期 (revision mismatch)，拒绝覆写",
-            "Plan revision mismatch; optimistic concurrency rejected",
-        ));
-    }
-
-    if !matches!(
-        task.status.as_str(),
-        "awaiting_outline"
-            | "needs_clarification"
-            | "awaiting_approval"
-            | "queued"
-            | "paused"
-            | "failed"
-    ) {
-        return Err(ServerError::conflict(
-            "当前任务状态不允许全量替换计划（运行中、已完成、已取消、待核对或重规划中请改用对应流程）",
-            "Task status does not allow full plan replacement",
-        ));
-    }
-
-    let protected_steps: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM simmock_ai_workflow_steps
-         WHERE task_id = $1 AND status IN ('completed', 'ambiguous', 'running')",
-    )
-    .bind(task_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if protected_steps > 0 {
-        return Err(ServerError::conflict(
-            "当前计划中存在已成功、运行中或待核对步骤，拒绝直接替换计划；请先核对/撤回或使用 Replan",
-            "Cannot replace plan while completed, running, or ambiguous steps exist; use replan or reconcile/undo first",
-        ));
-    }
-
-    let mut new_plan = task.plan_json.clone();
-    if let Some(obj) = new_plan.as_object_mut() {
-        if let Some(ref g) = body.goal {
-            obj.insert("goal".into(), Value::String(g.trim().to_string()));
-        }
-        if let Some(ref s) = body.summary {
-            obj.insert("summary".into(), Value::String(s.trim().to_string()));
-        }
-        obj.insert("steps".into(), json!(body.steps));
-    }
-
-    let next_version = task.plan_version + 1;
-    let next_rev = task.revision + 1;
-
-    sqlx::query("DELETE FROM simmock_ai_workflow_steps WHERE task_id = $1")
-        .bind(task_id)
-        .execute(&mut *tx)
-        .await?;
-
-    for step in &body.steps {
-        let idem = format!("wf:{}:v{}:{}", task_id, next_version, step.step_key);
-        let body_text = step
-            .input
-            .get("response_body")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let status = if step.tool_name == "workflow.manual_checkpoint" {
-            "pending"
-        } else {
-            "awaiting_approval"
-        };
-        sqlx::query(
-            r#"
-            INSERT INTO simmock_ai_workflow_steps (
-                task_id, step_key, tool_name, input_json, dependency_keys,
-                status, idempotency_key, body_text
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            "#,
-        )
-        .bind(task_id)
-        .bind(&step.step_key)
-        .bind(&step.tool_name)
-        .bind(&step.input)
-        .bind(json!(step.depends_on))
-        .bind(status)
-        .bind(&idem)
-        .bind(body_text)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    sqlx::query(
-        "INSERT INTO simmock_ai_workflow_plan_history (task_id, plan_version, revision, plan_json, reason)
-         VALUES ($1, $2, $3, $4, 'manual_plan_replace')",
-    )
-    .bind(task_id)
-    .bind(next_version)
-    .bind(next_rev)
-    .bind(&new_plan)
-    .execute(&mut *tx)
-    .await?;
-
-    let updated = sqlx::query_as::<_, WorkflowTaskRow>(
-        "UPDATE simmock_ai_workflow_tasks
-         SET goal = COALESCE($2, goal), summary = COALESCE($3, summary),
-             plan_json = $4, plan_version = $5, revision = $6,
-             status = 'awaiting_approval', updated_at = NOW()
-         WHERE id = $1
-         RETURNING id, user_id, conversation_id, project_id, request_text, context_json,
-                   goal, summary, plan_json, plan_version, status, cancel_requested,
-                   pause_requested, revision, proposed_plan_json, proposed_revision,
-                   replan_feedback, replan_error_json, replan_target_key, completed_at,
-                   created_at, updated_at",
-    )
-    .bind(task_id)
-    .bind(body.goal.as_deref().map(str::trim))
-    .bind(body.summary.as_deref().map(str::trim))
-    .bind(&new_plan)
-    .bind(next_version)
-    .bind(next_rev)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    let full = assemble_task_payload(&ctx.state.pool, &principal, &updated).await?;
-    Ok(json_response(StatusCode::OK, &full))
 }
 
 /// `POST /api/ai/workflows/tasks/{task_id}/clarifications`

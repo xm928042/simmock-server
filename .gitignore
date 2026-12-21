@@ -74,3 +74,5 @@ backend/target/
 backend/.sqlx/
 .simmock-storage/
 backend/.simmock-storage/
+
+graphify-out

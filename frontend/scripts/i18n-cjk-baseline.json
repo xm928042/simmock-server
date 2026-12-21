@@ -1,11 +1,9 @@
 {
   "src/api/client.ts": 3,
-  "src/components/common/ImagePreviewCard.vue": 8,
   "src/components/workbench/FallbackKvList.vue": 4,
   "src/components/workbench/KvEditor.vue": 10,
   "src/components/workbench/SnippetMenu.vue": 4,
   "src/components/workbench/TemplateEditor.vue": 3,
-  "src/harness.ts": 1,
   "src/utils/stubTemplates.ts": 1,
   "src/views/LoginView.vue": 0
 }
