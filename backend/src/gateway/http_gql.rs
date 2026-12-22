@@ -19,12 +19,14 @@ use crate::state::AppState;
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::proxy::{extract_upstream_proxy_config, handle_upstream_proxy};
 use super::{
-    AiGatewayAttribution, bilingual_error_json, build_full_response, build_template_context, compute_delay_ms_capped,
-    elapsed_ms_i32, execute_pre_steps, extract_string_operator_and_value, gateway_error_status,
+    build_full_response, build_route_miss_diagnostics_json, build_stub_miss_diagnostics_json,
+    build_template_context, compute_delay_ms_capped, diagnose_project_route_miss, elapsed_ms_i32,
+    execute_pre_steps, extract_string_operator_and_value, gateway_error_status,
     json_content_type_headers, looks_like_graphql_payload, match_protocol_table,
-    merge_api_scoped_vars, merge_headers, non_empty_owned, render_response_headers_async,
-    render_stub_body_async, scrub_bilingual_error, scrub_headers_map, select_stub_example, BoxBody,
-    GatewayApiEntry, GatewayExampleEntry, GatewayProjectData, TemplateRequestContext,
+    merge_api_scoped_vars, merge_headers, non_empty_owned, parse_gateway_request_body,
+    render_response_headers_async, render_stub_body_async, scrub_bilingual_error,
+    scrub_headers_map, select_stub_example_detailed, AiGatewayAttribution, bilingual_error_json,
+    BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData, TemplateRequestContext,
 };
 
 #[derive(Debug, FromRow)]
@@ -51,8 +53,9 @@ pub async fn handle_http_or_graphql_request(
     started_at: Instant,
     ai_attribution: Option<&AiGatewayAttribution>,
 ) -> http::Response<BoxBody> {
-    let request_text = String::from_utf8_lossy(&body_bytes).into_owned();
-    let body_json: Option<Value> = serde_json::from_slice(&body_bytes).ok();
+    let parsed_body = parse_gateway_request_body(&headers, &body_bytes);
+    let request_text = parsed_body.raw_text.clone();
+    let body_json = parsed_body.json_body_for_template();
 
     let gql_match = match_protocol_table(&data.graphql_table, &method, stripped_path.as_deref());
     let http_match = match_protocol_table(&data.http_table, &method, stripped_path.as_deref());
@@ -85,6 +88,8 @@ pub async fn handle_http_or_graphql_request(
         }
     }
 
+    let mut stub_miss_ctx: Option<(&GatewayApiEntry, Value)> = None;
+
     if let Some((effective_path, route_match)) = http_match {
         let api_entry = &data.apis[route_match.api_index];
         let mut vars = merge_api_scoped_vars(&data, api_entry.id);
@@ -94,12 +99,13 @@ pub async fn handle_http_or_graphql_request(
             headers: headers.clone(),
             query: query.clone(),
             path_params: route_match.path_params.clone(),
-            body: body_json.clone(),
             vars: vars.clone(),
             ..MatchRequest::default()
-        };
+        }
+        .with_parsed_body(&parsed_body);
 
-        if let Some(ex_entry) = select_stub_example(api_entry, &match_req) {
+        let (selected_opt, detailed) = select_stub_example_detailed(api_entry, &match_req);
+        if let Some(ex_entry) = selected_opt {
             return execute_http_stub(
                 state,
                 &data,
@@ -113,6 +119,7 @@ pub async fn handle_http_or_graphql_request(
                 route_match.path_params,
                 request_text,
                 body_json,
+                parsed_body.form,
                 &mut vars,
                 client_ip,
                 started_at,
@@ -120,6 +127,12 @@ pub async fn handle_http_or_graphql_request(
             )
             .await;
         }
+        let diag_json = build_stub_miss_diagnostics_json(
+            !api_entry.examples.is_empty(),
+            &detailed,
+            &parsed_body,
+        );
+        stub_miss_ctx = Some((api_entry, diag_json));
     }
 
     // Check upstream passthrough proxy on miss.
@@ -145,7 +158,53 @@ pub async fn handle_http_or_graphql_request(
         }
     }
 
-    // 404 Miss
+    // 406 Stub Miss (route matched, no example matched) vs 404 Route Miss.
+    if let Some((api_entry, diag_json)) = stub_miss_ctx {
+        let miss_err = BilingualError::new(
+            "mock.stub_not_matched",
+            format!("接口已命中但未匹配到任何示例桩：`{method} {sub_path}`"),
+            format!("Route matched but no stub example matched `{method} {sub_path}`"),
+        );
+        let miss_body = bilingual_error_json(&miss_err);
+        let miss_headers = json_content_type_headers();
+
+        persist_gateway_log(
+            &state,
+            GatewayLogEntry {
+                ai_step_id: None,
+                ai_actor: None,
+                project_id: Some(data.project.id),
+                api_id: Some(api_entry.id),
+                example_id: None,
+                protocol: "http".to_string(),
+                api_name: Some(api_entry.spec.name.clone()),
+                example_name: None,
+                request_method: Some(method),
+                request_path: Some(sub_path),
+                request_headers: headers,
+                request_query: query,
+                request_body: Some(request_text),
+                response_status: Some(406),
+                response_headers: miss_headers.clone(),
+                response_body: Some(miss_body.clone()),
+                response_body_raw: None,
+                match_diagnostics: Some(diag_json),
+                latency_ms: Some(elapsed_ms_i32(started_at)),
+                delay_ms: Some(0),
+                total_ms: Some(elapsed_ms_i32(started_at)),
+                client_ip,
+                matched_rule: Some("stub_miss".to_string()),
+                steps_detail: None,
+            }
+            .with_ai_attribution(ai_attribution),
+            &data.secret_values,
+        )
+        .await;
+
+        return build_full_response(406, &miss_headers, Bytes::from(miss_body));
+    }
+
+    let route_diag = diagnose_project_route_miss(&data, &method, stripped_path.as_deref());
     let miss_err = BilingualError::new(
         "mock.not_found",
         format!("未匹配到对应的 Mock 路由或示例桩：`{method} {sub_path}`"),
@@ -174,7 +233,7 @@ pub async fn handle_http_or_graphql_request(
             response_headers: miss_headers.clone(),
             response_body: Some(miss_body.clone()),
             response_body_raw: None,
-            match_diagnostics: Some(diagnostics_json("miss", None)),
+            match_diagnostics: Some(build_route_miss_diagnostics_json(&route_diag)),
             latency_ms: Some(elapsed_ms_i32(started_at)),
             delay_ms: Some(0),
             total_ms: Some(elapsed_ms_i32(started_at)),
@@ -182,7 +241,7 @@ pub async fn handle_http_or_graphql_request(
             matched_rule: Some("miss".to_string()),
             steps_detail: None,
         }
-            .with_ai_attribution(ai_attribution),
+        .with_ai_attribution(ai_attribution),
         &data.secret_values,
     )
     .await;
@@ -204,6 +263,7 @@ async fn execute_http_stub(
     path_params: BTreeMap<String, String>,
     request_text: String,
     body_json: Option<Value>,
+    form: BTreeMap<String, String>,
     vars: &mut BTreeMap<String, Value>,
     client_ip: Option<String>,
     started_at: Instant,
@@ -221,9 +281,9 @@ async fn execute_http_stub(
         metadata: headers.clone(),
         body_json: body_json.clone(),
         raw_body: Some(request_text.clone()),
+        form: form.clone(),
         client_ip: client_ip.clone(),
         vars: vars.clone(),
-        ..TemplateRequestContext::default()
     });
 
     let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
@@ -310,9 +370,9 @@ async fn execute_http_stub(
         metadata: headers.clone(),
         body_json,
         raw_body: Some(request_text.clone()),
+        form,
         client_ip: client_ip.clone(),
         vars: vars.clone(),
-        ..TemplateRequestContext::default()
     });
 
     let mut resp_headers = render_response_headers_async(

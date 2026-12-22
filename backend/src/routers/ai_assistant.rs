@@ -2929,19 +2929,49 @@ pub async fn stream_assistant_chat_box(
         ));
     }
 
-    let call_log_query = matches!(fast_intent, probe::FastPathIntent::CallLogHint)
+    let target_log_id = log_analyzer::extract_log_id_from_query(&user_text, body.context.as_ref());
+    let call_log_query = target_log_id.is_some()
+        || matches!(fast_intent, probe::FastPathIntent::CallLogHint)
         || (matches!(fast_intent, probe::FastPathIntent::None)
             && looks_like_call_log_query(&user_text));
     let mut log_report_markdown: Option<String> = None;
     if call_log_query {
-        let report = log_analyzer::analyze_call_logs(
-            &ctx.state.pool,
-            &principal,
-            &user_text,
-            body.context.as_ref(),
-        )
-        .await?;
-        let markdown = log_analyzer::render_log_report_markdown(&report, locale == "en");
+        let mut sections_md: Vec<String> = Vec::new();
+        if let Some(lid) = target_log_id {
+            if let Some(single) = log_analyzer::inspect_single_request_log(
+                &ctx.state.pool,
+                &principal,
+                lid,
+                conversation_project_id,
+            )
+            .await?
+            {
+                sections_md.push(log_analyzer::render_single_log_diagnosis_markdown(
+                    &single,
+                    locale == "en",
+                ));
+            } else {
+                sections_md.push(if locale == "en" {
+                    format!("Single request log `{lid}` was not found or is not accessible.")
+                } else {
+                    format!("未找到日志 `{lid}` 或当前账号无权查看该日志。")
+                });
+            }
+        }
+        if target_log_id.is_none() {
+            let report = log_analyzer::analyze_call_logs(
+                &ctx.state.pool,
+                &principal,
+                &user_text,
+                body.context.as_ref(),
+            )
+            .await?;
+            sections_md.push(log_analyzer::render_log_report_markdown(
+                &report,
+                locale == "en",
+            ));
+        }
+        let markdown = sections_md.join("\n\n---\n\n");
         let resolved_for_log = resolve_ai_config_for_request(
             &ctx.state.pool,
             user.user_id,

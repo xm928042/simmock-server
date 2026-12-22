@@ -307,7 +307,12 @@
 
   <!-- ⚠️ 抽屉与弹窗放在 .mp-page **外面**：.mp-page 有 overflow:hidden（圆角裁切用），
        留在里面会被它裁掉一角。 -->
-  <log-detail-drawer v-model:visible="detailOpen" :detail="detail" :project-id="projectId" />
+  <log-detail-drawer
+    v-model:visible="detailOpen"
+    :detail="detail"
+    :project-id="projectId"
+    :project-code="workbenchProject?.code || ''"
+  />
 
     <!-- 已选清单：点“已选 N 条”查看，可逐个取消勾选 -->
     <el-dialog v-model="selectedVisible" :title="t('logs.selectedTitle')" width="920px">
@@ -355,7 +360,7 @@
 // 透传的 @api-basic-saved，避免 fragment 根节点下的 extraneous non-emits listener 告警。
 // 本页不会 emit 该事件。
 defineEmits<{ (e: 'api-basic-saved'): void }>()
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Ref } from 'vue'
 import { useTableColumnResize } from '@/utils/useContainerNarrow'
 import { useScrollHint } from '@/composables/useScrollHint'
 import { useRoute, useRouter } from 'vue-router'
@@ -406,6 +411,7 @@ const router = useRouter()
 // 之前直接 ``Number(route.params.id)`` 一次取值，路由变化时 projectId 不变，
 // 会出现进了 B 项目还在拉 A 项目日志的诡异问题。
 const projectId = computed(() => String(route.params.id || ''))
+const workbenchProject = inject<Ref<{ code?: string } | null>>('workbenchProject', ref(null))
 
 const filter = reactive<LogFilter>({
   method: undefined,

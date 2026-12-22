@@ -53,6 +53,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -148,6 +163,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "brotli"
+version = "9.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+ "brotli-decompressor",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
 ]
 
 [[package]]
@@ -1888,7 +1924,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 [[package]]
 name = "simmock-faker"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=393f2c85098c14d3b4b435ae29e6b6e747e9ada0#393f2c85098c14d3b4b435ae29e6b6e747e9ada0"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=44ef946061e1fee3ce340bce62ae4749e25f190c#44ef946061e1fee3ce340bce62ae4749e25f190c"
 dependencies = [
  "rand 0.8.8",
  "schemars",
@@ -1899,7 +1935,7 @@ dependencies = [
 [[package]]
 name = "simmock-matcher"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=393f2c85098c14d3b4b435ae29e6b6e747e9ada0#393f2c85098c14d3b4b435ae29e6b6e747e9ada0"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=44ef946061e1fee3ce340bce62ae4749e25f190c#44ef946061e1fee3ce340bce62ae4749e25f190c"
 dependencies = [
  "regex",
  "schemars",
@@ -1912,7 +1948,7 @@ dependencies = [
 [[package]]
 name = "simmock-protocol"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=393f2c85098c14d3b4b435ae29e6b6e747e9ada0#393f2c85098c14d3b4b435ae29e6b6e747e9ada0"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=44ef946061e1fee3ce340bce62ae4749e25f190c#44ef946061e1fee3ce340bce62ae4749e25f190c"
 dependencies = [
  "base64",
  "chrono",
@@ -1931,13 +1967,15 @@ dependencies = [
 [[package]]
 name = "simmock-runner"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=393f2c85098c14d3b4b435ae29e6b6e747e9ada0#393f2c85098c14d3b4b435ae29e6b6e747e9ada0"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=44ef946061e1fee3ce340bce62ae4749e25f190c#44ef946061e1fee3ce340bce62ae4749e25f190c"
 dependencies = [
  "async-trait",
  "base64",
+ "brotli",
  "bytes",
  "chrono",
  "csv",
+ "flate2",
  "futures-util",
  "hdrhistogram",
  "http",
@@ -2016,7 +2054,7 @@ dependencies = [
 [[package]]
 name = "simmock-template"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=393f2c85098c14d3b4b435ae29e6b6e747e9ada0#393f2c85098c14d3b4b435ae29e6b6e747e9ada0"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=44ef946061e1fee3ce340bce62ae4749e25f190c#44ef946061e1fee3ce340bce62ae4749e25f190c"
 dependencies = [
  "async-trait",
  "base64",

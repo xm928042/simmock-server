@@ -867,6 +867,21 @@ pub fn probe_tool_schemas() -> Vec<Value> {
                 "parameters": { "type": "object", "properties": {}, "required": [] }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_request_log_detail",
+                "description": "按日志 UUID 读取单条脱敏调用日志摘要、识别请求体格式/键名、match_diagnostics 与关联接口规则复演（只读，RBAC 校验，绝不返回敏感头值或期望值）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "log_id": { "type": "string", "description": "Request log UUID." },
+                        "project_id": { "type": "string", "description": "Optional project UUID to scope lookup." }
+                    },
+                    "required": ["log_id"]
+                }
+            }
+        }),
     ]
 }
 
@@ -932,6 +947,22 @@ pub async fn execute_probe_tool(
             get_session_created_resources(pool, principal, conv_id)
                 .await
                 .map_err(probe_error)
+        }
+        "get_request_log_detail" => {
+            let log_id = parse_uuid_arg(args, "log_id")?;
+            let scoped_pid = args
+                .get("project_id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s.trim()).ok());
+            match crate::ai::log_analyzer::inspect_single_request_log(
+                pool, principal, log_id, scoped_pid,
+            )
+            .await
+            .map_err(probe_error)?
+            {
+                Some(diag) => serde_json::to_value(diag).map_err(|e| e.to_string()),
+                None => Ok(json!({ "found": false })),
+            }
         }
         other => Err(format!(
             "未知的只读探查工具 `{other}` / Unknown read-only probe tool `{other}`"
@@ -1026,6 +1057,7 @@ mod tests {
             "list_project_assets",
             "list_bank_operations",
             "get_session_created_resources",
+            "get_request_log_detail",
         ] {
             assert!(
                 names.iter().any(|name| name == expected),

@@ -55,7 +55,7 @@ console.log('\n[1] matched_rule 映射表')
 eq('四种匹配方式都在映射表里', ['exact', 'template', 'contains', 'regex'].filter(
   (k) => !(k in MATCH_RULE_KEYS)), [])
 eq('失败原因码都在映射表里', [
-  'not_matched', 'not_found_api', 'render_failed', 'pre_steps_failed',
+  'not_matched', 'stub_miss', 'not_found_api', 'render_failed', 'pre_steps_failed',
   'post_steps_failed', 'project_disabled', 'fallback_error', 'fallback_upstream',
   'invalid_asset_body', 'route_reject',
 ].filter((k) => !(k in MATCH_RULE_KEYS)), [])
@@ -69,6 +69,7 @@ eq('映射表与后端契约全等（防键位错配）', MATCH_RULE_KEYS, {
   contains: 'logs.ruleContains',
   regex: 'logs.ruleRegex',
   not_matched: 'logs.ruleNotMatched',
+  stub_miss: 'logs.ruleStubMiss',
   not_found_api: 'logs.ruleNoApi',
   render_failed: 'logs.ruleRenderFailed',
   pre_steps_failed: 'logs.rulePreFailed',

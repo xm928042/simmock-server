@@ -9,7 +9,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use http_body_util::Full;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use simmock_matcher::{match_stub, MatchMode, MatchRequest, StubCandidate};
+use simmock_matcher::{match_stub_detailed, MatchMode, MatchRequest, StubCandidate};
 use sqlx::{Executor, FromRow, Postgres};
 use uuid::Uuid;
 
@@ -1645,21 +1645,29 @@ pub async fn match_test(
         ctx.parse_json()?
     };
 
-    let parsed_body = match body.body {
+    let headers_map = json_to_string_map(body.headers.as_ref());
+    let match_req = match body.body {
         Some(Value::String(ref s)) => {
-            serde_json::from_str::<Value>(s).ok().or_else(|| Some(Value::String(s.clone())))
+            let parsed = simmock_template::parse_request_body(&headers_map, s.as_bytes());
+            MatchRequest {
+                method: body.method.unwrap_or_else(|| "GET".to_string()),
+                path: body.path.unwrap_or_else(|| "/".to_string()),
+                headers: headers_map,
+                query: json_to_string_map(body.query.as_ref()),
+                path_params: json_to_string_map(body.path_params.as_ref()),
+                ..MatchRequest::default()
+            }
+            .with_parsed_body(&parsed)
         }
-        other => other,
-    };
-
-    let match_req = MatchRequest {
-        method: body.method.unwrap_or_else(|| "GET".to_string()),
-        path: body.path.unwrap_or_else(|| "/".to_string()),
-        headers: json_to_string_map(body.headers.as_ref()),
-        query: json_to_string_map(body.query.as_ref()),
-        path_params: json_to_string_map(body.path_params.as_ref()),
-        body: parsed_body,
-        ..MatchRequest::default()
+        other => MatchRequest {
+            method: body.method.unwrap_or_else(|| "GET".to_string()),
+            path: body.path.unwrap_or_else(|| "/".to_string()),
+            headers: headers_map,
+            query: json_to_string_map(body.query.as_ref()),
+            path_params: json_to_string_map(body.path_params.as_ref()),
+            body: other,
+            ..MatchRequest::default()
+        },
     };
 
     let build_candidate = |ex: &ExampleRecord| {
@@ -1673,7 +1681,7 @@ pub async fn match_test(
         let mpp = json_object_to_btreemap(&ex.match_path_params);
         let mb = json_object_to_btreemap(&ex.match_body);
         StubCandidate::from_maps(
-            ex.id.to_string(),
+            ex.name.clone(),
             mode,
             ex.is_default,
             ex.sort_order,
@@ -1682,13 +1690,14 @@ pub async fn match_test(
             (!mpp.is_empty()).then_some(&mpp),
             (!mb.is_empty()).then_some(&mb),
         )
+        .with_example_id(ex.id.to_string())
     };
 
-    let single_res = match_stub(&[build_candidate(target)], &match_req);
+    let single_res = match_stub_detailed(&[build_candidate(target)], &match_req);
     let all_candidates: Vec<StubCandidate> = examples.iter().map(build_candidate).collect();
-    let winner_res = match_stub(&all_candidates, &match_req);
+    let winner_res = match_stub_detailed(&all_candidates, &match_req);
     let winner_id = winner_res
-        .stub_name
+        .stub_example_id
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok());
     let winner_name = winner_id
@@ -1699,7 +1708,7 @@ pub async fn match_test(
     let candidates_json: Vec<Value> = examples
         .iter()
         .map(|ex| {
-            let single = match_stub(&[build_candidate(ex)], &match_req);
+            let single = match_stub_detailed(&[build_candidate(ex)], &match_req);
             json!({
                 "example_id": ex.id,
                 "example_name": ex.name,
@@ -1728,6 +1737,18 @@ pub async fn match_test(
             .unwrap_or_else(|| "Conditions did not match".to_string())
     };
 
+    let diag_payload = if single_res.matched {
+        Value::Null
+    } else {
+        json!({
+            "source": "stub_miss",
+            "reason": if single_res.failed_examples.is_empty() { "no_response_templates" } else { "conditions_failed" },
+            "body_format": match_req.body_format,
+            "examples": single_res.failed_examples,
+            "truncated": single_res.truncated
+        })
+    };
+
     Ok(json_response(
         StatusCode::OK,
         &json!({
@@ -1740,7 +1761,8 @@ pub async fn match_test(
             "reasons": single_res.diagnostics.reasons,
             "candidates": candidates_json,
             "candidates_truncated": false,
-            "conditions": []
+            "conditions": [],
+            "match_diagnostics": diag_payload
         }),
     ))
 }

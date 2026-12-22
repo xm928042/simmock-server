@@ -63,10 +63,30 @@ function example(overrides: Record<string, unknown> = {}) {
 // ============================================================================
 // 1. 纯函数
 // ============================================================================
-check('1.1 脏形态一律降级为 null', () => {
-  for (const raw of [null, undefined, 'x', 42, [], true]) {
+check('1.1 脏形态与遗留 source-only 记录一律降级为 null', () => {
+  for (const raw of [
+    null, undefined, 'x', 42, [], true,
+    { source: 'stub' },
+    { source: 'miss' },
+    { source: 'pre_step_error', detail: 'boom' },
+  ]) {
     assert.equal(normalizeMatchDiagnostics(raw), null)
   }
+})
+
+check('1.1b UUID example_id 与白名单 body_format/content_type 保留', () => {
+  const uuid = 'd1fa8ade-0576-4e67-9d4f-f2f6aff77620'
+  const view = normalizeMatchDiagnostics({
+    source: 'stub_miss',
+    reason: 'conditions_failed',
+    body_format: 'form_urlencoded',
+    content_type: 'application/x-www-form-urlencoded; charset=utf-8',
+    examples: [example({ example_id: uuid })],
+  })
+  assert.ok(view)
+  assert.equal(view.examples[0].exampleId, uuid)
+  assert.equal(view.bodyFormat, 'form_urlencoded')
+  assert.equal(view.contentType, 'application/x-www-form-urlencoded')
 })
 
 check('1.2 合法结构映射为 camelCase 视图', () => {
@@ -351,7 +371,8 @@ check('3.1 关键键中英成对存在', () => {
     'matchPathNotMatched', 'matchPathMatchFailed', 'matchPathNotEvaluated',
     'matchMoreConditions',
     'ruleProjectDisabled', 'ruleFallbackError', 'ruleFallbackUpstream',
-    'ruleInvalidAssetBody', 'ruleRouteReject',
+    'ruleInvalidAssetBody', 'ruleRouteReject', 'ruleStubMiss',
+    'matchBodyFormatHint', 'matchBodyFormatHintWithCt',
   ]) {
     assert.match(zh, new RegExp(`^\\s*${key}:`, 'm'), `zh 缺 ${key}`)
     assert.match(en, new RegExp(`^\\s*${key}:`, 'm'), `en 缺 ${key}`)

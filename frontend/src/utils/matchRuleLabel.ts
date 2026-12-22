@@ -29,6 +29,7 @@ export const MATCH_RULE_KEYS: Record<string, string> = {
   regex: 'logs.ruleRegex',
   // 失败原因（调用日志 matched_rule）
   not_matched: 'logs.ruleNotMatched',
+  stub_miss: 'logs.ruleStubMiss',
   not_found_api: 'logs.ruleNoApi',
   render_failed: 'logs.ruleRenderFailed',
   pre_steps_failed: 'logs.rulePreFailed',

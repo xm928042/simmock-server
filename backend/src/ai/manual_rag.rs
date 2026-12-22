@@ -94,6 +94,26 @@ const TERM_GROUPS: &[&[&str]] = &[
         "调用日志",
         "排查",
     ],
+    &[
+        "form-data",
+        "form_data",
+        "multipart",
+        "multipart/form-data",
+        "x-www-form-urlencoded",
+        "urlencoded",
+        "form",
+        "表单",
+    ],
+    &[
+        "match_body",
+        "匹配条件",
+        "匹配诊断",
+        "match_diagnostics",
+        "stub_miss",
+        "406",
+        "$raw",
+        "xml",
+    ],
 ];
 
 const STOPWORDS: &[&str] = &[

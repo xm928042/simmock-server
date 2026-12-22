@@ -35,8 +35,16 @@ export interface MatchConditionView {
   missingVars: string[]
 }
 
+export type MatchBodyFormat =
+  | 'json'
+  | 'form_urlencoded'
+  | 'multipart_form_data'
+  | 'xml'
+  | 'text'
+  | 'empty'
+
 export interface MatchExampleView {
-  exampleId: number | null
+  exampleId: string | number | null
   name: string | null
   isDefault: boolean
   mode: 'all' | 'any'
@@ -50,6 +58,8 @@ export interface MatchDiagnosticsView {
   examples: MatchExampleView[]
   truncated: boolean
   allowedMethods: string[]
+  bodyFormat?: MatchBodyFormat | null
+  contentType?: string | null
 }
 
 /** 与后端 `_GROUP_ALIASES` 同口径：历史/手写数据里的单数写法也认。 */
@@ -73,6 +83,9 @@ const API_REASONS: ReadonlySet<string> = new Set([
   'project_not_found', 'method_not_matched',
   'path_not_matched', 'path_match_failed', 'path_not_evaluated',
 ])
+const BODY_FORMATS: ReadonlySet<string> = new Set([
+  'json', 'form_urlencoded', 'multipart_form_data', 'xml', 'text', 'empty',
+])
 /** 与后端 MATCH_DIAG_MAX_EXAMPLES / MATCH_DIAG_MAX_CONDITIONS 同口径。 */
 export const MATCH_DIAG_MAX_EXAMPLES = 5
 export const MATCH_DIAG_MAX_CONDITIONS = 6
@@ -90,11 +103,29 @@ function cleanText(value: unknown, limit = 120): string | null {
   return text ? text.slice(0, limit) : null
 }
 
-function cleanId(value: unknown): number | null {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
-    return null
+function cleanId(value: unknown): string | number | null {
+  if (typeof value === 'number' && Number.isInteger(value) && value > 0) {
+    return value
   }
-  return value
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed && trimmed.length <= 64) return trimmed
+  }
+  return null
+}
+
+function cleanBodyFormat(value: unknown): MatchBodyFormat | null {
+  if (typeof value !== 'string') return null
+  const lower = value.trim().toLowerCase()
+  return BODY_FORMATS.has(lower) ? (lower as MatchBodyFormat) : null
+}
+
+function cleanContentType(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const media = value.split(';')[0]?.trim().toLowerCase() ?? ''
+  if (!media || media.length > 128) return null
+  if (!/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(media)) return null
+  return media
 }
 
 function cleanMethods(value: unknown): string[] {
@@ -160,7 +191,12 @@ export function normalizeMatchDiagnostics(
 ): MatchDiagnosticsView | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const rec = raw as Record<string, unknown>
-  const rawHasExamples = Array.isArray(rec.examples) && rec.examples.length > 0
+  const hasReason = typeof rec.reason === 'string' && rec.reason.trim().length > 0
+  const hasExamples = Array.isArray(rec.examples)
+  // 遗留或命中日志（例如 `{"source":"stub"}` / `{"source":"miss"}`）不含 reason 与 examples，
+  // 若强行归一会误判成「该接口还没有配置响应模板」；直接返回 null 隐藏诊断块。
+  if (!hasReason && !hasExamples) return null
+  const rawHasExamples = hasExamples && (rec.examples as unknown[]).length > 0
   const examples: MatchExampleView[] = []
   if (Array.isArray(rec.examples)) {
     for (const item of rec.examples) {
@@ -182,10 +218,15 @@ export function normalizeMatchDiagnostics(
       ? 'conditions_failed'
       : 'no_response_templates'
   }
-  return {
+  const out: MatchDiagnosticsView = {
     reason,
     examples,
     truncated: rec.truncated === true,
     allowedMethods: cleanMethods(rec.allowed_methods),
   }
+  const bodyFormat = cleanBodyFormat(rec.body_format)
+  if (bodyFormat) out.bodyFormat = bodyFormat
+  const contentType = cleanContentType(rec.content_type)
+  if (contentType) out.contentType = contentType
+  return out
 }

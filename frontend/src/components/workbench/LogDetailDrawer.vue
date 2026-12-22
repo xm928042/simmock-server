@@ -314,6 +314,8 @@ const props = defineProps<{
   detail: LogDetail | null
   /** 所属项目 id（回放跳转用） */
   projectId?: string | null
+  /** 所属项目编码（用于拼接完整 /mock/{code} 请求地址） */
+  projectCode?: string | null
 }>()
 const emit = defineEmits<{ (e: 'update:visible', v: boolean): void }>()
 
@@ -350,7 +352,9 @@ function onReplay() {
         projectId: props.projectId,
         ctx: {
           method: d.request_method || 'GET',
-          path: subPathOf(d.request_path),
+          path: d.request_path && d.request_path.startsWith('/mock/')
+            ? subPathOf(d.request_path)
+            : (d.request_path && d.request_path.startsWith('/') ? d.request_path : subPathOf(d.request_path)),
           headers: d.request_headers || {},
           query: d.request_query || {},
           body: d.request_body || '',
@@ -476,12 +480,19 @@ const metaKv = computed(() => {
   return base
 })
 
-/** 拼接用户实际发送的完整请求地址：origin + request_path + query */
+/** 拼接用户实际发送的完整请求地址：origin + (/mock/{projectCode}) + request_path + query */
 const fullUrl = computed(() => {
-  if (!props.detail?.request_path) return ''
+  const d = props.detail
+  if (!d?.request_path) return ''
   const origin = typeof window !== 'undefined' ? window.location.origin : ''
-  let url = `${origin}${props.detail.request_path}`
-  const query = props.detail.request_query
+  let path = d.request_path
+  const code = (props.projectCode || '').trim()
+  if (code && d.protocol !== 'grpc' && !path.startsWith('/mock/')) {
+    const normalizedSub = path.startsWith('/') ? path : `/${path}`
+    path = `/mock/${encodeURIComponent(code)}${normalizedSub}`
+  }
+  let url = `${origin}${path}`
+  const query = d.request_query
   if (query && Object.keys(query).length > 0) {
     const qs = new URLSearchParams(query as Record<string, string>).toString()
     if (qs) url += `?${qs}`
@@ -648,6 +659,17 @@ const matchDiagLines = computed<string[]>(() => {
     lines.push(t('logs.matchMoreConditions'))
   }
   if (diag.truncated) lines.push(t('logs.matchMoreTemplates'))
+  const hasBodyFailure = diag.examples.some((ex) => ex.failed.some((c) => c.group === 'body'))
+  if (hasBodyFailure && diag.bodyFormat) {
+    lines.push(
+      diag.contentType
+        ? t('logs.matchBodyFormatHintWithCt', {
+            contentType: diag.contentType,
+            format: diag.bodyFormat,
+          })
+        : t('logs.matchBodyFormatHint', { format: diag.bodyFormat }),
+    )
+  }
   return lines
 })
 

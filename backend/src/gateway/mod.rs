@@ -25,8 +25,9 @@ use hyper::upgrade::OnUpgrade;
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Value};
 use simmock_matcher::{
-    lookup_case_insensitive, match_stub, CompiledRoutes, MatchMode, MatchOperator, MatchRequest,
-    MatchType, PredicateRule, RouteCandidate, RouteRequest, StubCandidate,
+    lookup_case_insensitive, match_stub_detailed, CompiledRoutes, DetailedStubMatchResult,
+    MatchMode, MatchOperator, MatchRequest, MatchType, PredicateRule, RouteCandidate,
+    RouteMissDiagnosis, RouteRequest, StubCandidate,
 };
 use simmock_protocol::{
     ApiSpec, BankOperationType, DataSourceSpec, ExampleStub, GrpcMethodSpec,
@@ -35,10 +36,13 @@ use simmock_protocol::{
 use simmock_runner::{
     DynamicProtoRegistry, RunnerHttpClient, RunnerHttpTransport,
 };
-use simmock_template::{BilingualError, GuardedHttpClient, OutboundCaller, OutboundPolicy, TemplateEngine};
+use simmock_template::{
+    parse_request_body, BilingualError, GuardedHttpClient, OutboundCaller, OutboundPolicy,
+    ParsedRequestBody, TemplateEngine,
+};
 pub use simmock_template::{
-    build_template_context, is_form_urlencoded_headers, parse_urlencoded_form,
-    TemplateRequestContext,
+    build_template_context, is_form_urlencoded_headers, is_multipart_form_headers,
+    parse_multipart_form, parse_urlencoded_form, TemplateRequestContext,
 };
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -1663,12 +1667,12 @@ pub fn match_protocol_table(
 }
 
 #[must_use]
-pub fn select_stub_example<'a>(
+pub fn select_stub_example_detailed<'a>(
     api: &'a GatewayApiEntry,
     match_req: &MatchRequest,
-) -> Option<&'a GatewayExampleEntry> {
+) -> (Option<&'a GatewayExampleEntry>, DetailedStubMatchResult) {
     if api.examples.is_empty() {
-        return None;
+        return (None, DetailedStubMatchResult::default());
     }
     let candidate_keys: Vec<String> = api
         .examples
@@ -1692,13 +1696,151 @@ pub fn select_stub_example<'a>(
                 (!ex.match_path_params.is_empty()).then_some(&ex.match_path_params),
                 (!ex.match_body.is_empty()).then_some(&ex.match_body),
             )
+            .with_example_id(entry.id.to_string())
         })
         .collect();
-    let res = match_stub(&candidates, match_req);
-    let winning_key = res.stub_name?;
-    let (_, idx_str) = winning_key.rsplit_once('\0')?;
-    let idx = idx_str.parse::<usize>().ok()?;
-    api.examples.get(idx)
+    let res = match_stub_detailed(&candidates, match_req);
+    let selected = res
+        .stub_name
+        .as_deref()
+        .and_then(|winning_key| winning_key.rsplit_once('\0'))
+        .and_then(|(_, idx_str)| idx_str.parse::<usize>().ok())
+        .and_then(|idx| api.examples.get(idx));
+    (selected, res)
+}
+
+#[must_use]
+pub fn select_stub_example<'a>(
+    api: &'a GatewayApiEntry,
+    match_req: &MatchRequest,
+) -> Option<&'a GatewayExampleEntry> {
+    select_stub_example_detailed(api, match_req).0
+}
+
+/// Builds a zero-value-leak `match_diagnostics` JSON payload for HTTP 406 stub misses.
+#[must_use]
+pub fn build_stub_miss_diagnostics_json(
+    api_has_examples: bool,
+    detailed: &DetailedStubMatchResult,
+    parsed_body: &ParsedRequestBody,
+) -> Value {
+    let reason = if !api_has_examples || detailed.failed_examples.is_empty() {
+        "no_response_templates"
+    } else {
+        "conditions_failed"
+    };
+    let examples: Vec<Value> = detailed
+        .failed_examples
+        .iter()
+        .map(|ex| {
+            let clean_name = ex
+                .name
+                .split('\0')
+                .next()
+                .unwrap_or(&ex.name)
+                .to_owned();
+            json!({
+                "example_id": ex.example_id,
+                "name": clean_name,
+                "is_default": ex.is_default,
+                "mode": ex.mode,
+                "reason": ex.reason,
+                "failed": ex.failed,
+                "failed_truncated": ex.failed_truncated,
+            })
+        })
+        .collect();
+    let mut payload = json!({
+        "source": "stub_miss",
+        "reason": reason,
+        "body_format": parsed_body.format.as_str(),
+        "examples": examples,
+        "truncated": detailed.truncated,
+    });
+    if let Some(ref ct) = parsed_body.content_type {
+        payload["content_type"] = Value::String(ct.clone());
+    }
+    if let Some(ref note) = parsed_body.parse_note {
+        payload["parse_note"] = Value::String(note.clone());
+    }
+    payload
+}
+
+/// Builds a zero-value-leak `match_diagnostics` JSON payload for HTTP 404 route misses.
+#[must_use]
+pub fn build_route_miss_diagnostics_json(diag: &RouteMissDiagnosis) -> Value {
+    json!({
+        "source": "miss",
+        "reason": diag.reason,
+        "allowed_methods": diag.allowed_methods,
+    })
+}
+
+/// Diagnoses a route miss across HTTP, GraphQL, SSE, and WebSocket compiled route tables.
+#[must_use]
+pub fn diagnose_project_route_miss(
+    data: &GatewayProjectData,
+    method: &str,
+    effective_path: Option<&str>,
+) -> RouteMissDiagnosis {
+    let Some(path) = effective_path else {
+        return RouteMissDiagnosis {
+            reason: "path_not_matched".to_owned(),
+            allowed_methods: Vec::new(),
+        };
+    };
+    let req = RouteRequest {
+        method: method.to_owned(),
+        path: path.to_owned(),
+    };
+    let mut allowed: Vec<String> = Vec::new();
+    let mut saw_method_miss = false;
+    let mut saw_compile_error = false;
+    for table in [
+        &data.http_table,
+        &data.graphql_table,
+        &data.sse_table,
+        &data.ws_table,
+    ] {
+        let d = table.routes.diagnose_miss(&req);
+        if d.reason == "method_not_matched" {
+            saw_method_miss = true;
+            for m in d.allowed_methods {
+                if !allowed.contains(&m) {
+                    allowed.push(m);
+                }
+            }
+        } else if d.reason == "path_match_failed" {
+            saw_compile_error = true;
+        }
+    }
+    if saw_method_miss {
+        allowed.sort();
+        allowed.truncate(simmock_matcher::MATCH_DIAG_MAX_METHODS);
+        return RouteMissDiagnosis {
+            reason: "method_not_matched".to_owned(),
+            allowed_methods: allowed,
+        };
+    }
+    if saw_compile_error {
+        return RouteMissDiagnosis {
+            reason: "path_match_failed".to_owned(),
+            allowed_methods: Vec::new(),
+        };
+    }
+    RouteMissDiagnosis {
+        reason: "path_not_matched".to_owned(),
+        allowed_methods: Vec::new(),
+    }
+}
+
+/// Re-export `parse_request_body` for gateway handlers.
+#[must_use]
+pub fn parse_gateway_request_body(
+    headers: &BTreeMap<String, String>,
+    body_bytes: &[u8],
+) -> ParsedRequestBody {
+    parse_request_body(headers, body_bytes)
 }
 
 #[must_use]

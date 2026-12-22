@@ -462,17 +462,19 @@ The Header / Query / Path / Body groups all use the same set of operators:
 
 #### Body formats supported
 
-The request body is recognized automatically in the order **JSON → XML → form**:
+The request body is dispatched by `Content-Type` first; when `Content-Type` is absent or unknown, it is sniffed automatically in the order **JSON → XML → form**:
 
 - **JSON**: dotted paths (`user.address.city`), array indexes (`items[0]`), JSONPath (`$.data.id`, the `$.` prefix may be omitted).
-  Numbers and booleans are converted to strings for comparison; `true` matches `true`, note the lowercase.
-- **Form** (`user=alice&pass=123`): write the key directly (e.g. `user`); duplicate keys take the last one,
-  consistent with Query.
+  Numbers and booleans stay strictly typed in JSON (`"99.5"` does not equal `99.5`).
+- **Form (`application/x-www-form-urlencoded`)**: write the key directly (e.g. `user`, `requisitionNo`); duplicate keys take the last value, with optional case-insensitive matching and loose scalar comparison (string `"5"` matches numeric `5`).
+- **Multipart form (`multipart/form-data`)**: write text field keys directly (also exposed via `${request.form.<key>}`); file parts expose only metadata `{ filename, content_type, size }` (e.g. `file.filename`, `file.content_type`) and never load binary content into text logs or matching trees.
 - **XML**: write the tag path, keeping one level for the root (e.g. `<order><id>1</id></order>` is read as `order.id`);
   repeated tags collapse into arrays (`order.items.sku[0]`); attributes use the `@` prefix (e.g. `user.@role`),
-  and the text of a pure-text leaf is available as `#text`.
+  and mixed/attributed element text is available as `#text`. `<!DOCTYPE>` / `<!ENTITY>` declarations are safely ignored.
 - **Plain text**: field paths cannot read a value; use **`$raw`** to do a contains/regex match on the whole raw text
  (e.g. `$raw` contains `ERROR`).
+
+> When a route matches but no response template satisfies its conditions (or all conditions are disabled), the gateway returns **HTTP `406`**, retains API attribution, and records zero-value-leak `match_diagnostics` (group, key, operator, failure kind, and detected body format only). Route misses return **HTTP `404`**.
 
 > `GET / HEAD / DELETE / OPTIONS` APIs normally carry no body, so the Body matching group is not shown in the UI;
 > if a template still has Body conditions, a yellow hint bar appears, and you must switch to the Body tab and remove them one by one with the row-end delete key
@@ -807,7 +809,7 @@ A template can access all request information directly:
 | `request.query.foo` | The `foo` in the query parameter `?foo=1` |
 | `request.body` | Request body (parsed JSON object; raw text for non-JSON; `null` when empty) |
 | `request.raw_body` | The request body **raw string** (always raw text whether JSON or not; `""` when empty) |
-| `request.form.foo` | Form field (`application/x-www-form-urlencoded`) |
+| `request.form.foo` | Form field (`application/x-www-form-urlencoded` and `multipart/form-data`; file parts expose filename) |
 | `request.path_params.id` | Path parameter (when the API path is `/orders/{id}`, equivalent to `path_params.id`) |
 | `request.client_ip` | Caller IP (`""` if unknown) |
 

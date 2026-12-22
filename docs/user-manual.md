@@ -464,17 +464,19 @@ Header / Query / Path / Body 四组条件使用同一套算子：
 
 #### Body 支持的格式
 
-请求体会按 **JSON → XML → 表单** 的顺序自动识别：
+请求体会按 `Content-Type` 优先分派；缺少或未知 `Content-Type` 时按 **JSON → XML → 表单** 的顺序自动识别：
 
 - **JSON**：点号路径（`user.address.city`）、数组下标（`items[0]`）、JSONPath（`$.data.id`，`$.` 前缀可省略）。
-  数字、布尔自动转字符串比较，`true` 对 `true`，注意是小写。
-- **表单**（`user=alice&pass=123`）：直接写 key 名（如 `user`）；重复 key 取最后一个，
-  与 Query 保持一致。
+  数字、布尔在 JSON 下保持严格类型比较（`"99.5"` 不等于 `99.5`）。
+- **表单（`application/x-www-form-urlencoded`）**：直接写 key 名（如 `user`、`requisitionNo`）；重复 key 取最后一个，支持忽略大小写与无类型标量（字符串 `"5"` 可匹配期望值 `5`）。
+- **Multipart 表单（`multipart/form-data`）**：文本字段直接写 key 名（也可在模板中用 `${request.form.字段名}` 读取）；文件字段仅提取元信息对象 `{ filename, content_type, size }`（如 `file.filename`、`file.content_type`），绝不将二进制文件内容作为文本读入日志或匹配树。
 - **XML**：写标签路径，根节点保留一层（如 `<order><id>1</id></order>` 取 `order.id`）；
   重复标签收成数组（`order.items.sku[0]`）；属性用 `@` 前缀（如 `user.@role`），
-  纯文本叶子的文本可用 `#text` 取。
+  纯文本叶子的文本可用 `#text` 取；安全起见忽略 `<!DOCTYPE>`/`<!ENTITY>` 外部实体声明。
 - **纯文本**：字段路径取不到值，请用 **`$raw`** 对整个原文做包含/正则匹配
  （如 `$raw` 包含 `ERROR`）。
+
+> 路由已命中但所有响应模板条件都不满足（或模板条件全部被勾选停用）时，网关返回 **HTTP `406`** 并保留接口归属与结构化零值泄露 `match_diagnostics`（仅含分组、键名、算子、失败类别与识别格式，不含任何值）；路由本身未命中时返回 **HTTP `404`**。
 
 > `GET / HEAD / DELETE / OPTIONS` 接口一般不带 body，界面上不展示 Body 匹配组；
 > 若模板里残留 Body 条件会有黄色提示条，需切到 Body 页签逐条用行尾删除键清理
@@ -818,7 +820,7 @@ username=alice&password=123
 | `request.query.foo` | 查询参数 `?foo=1` 里的 `foo` |
 | `request.body` | 请求体（JSON 自动解析为对象，非 JSON 为原始文本，空为 `null`） |
 | `request.raw_body` | 请求体**原始字符串**（无论是否 JSON 始终保留原文，空为 `""`） |
-| `request.form.foo` | 表单字段（`application/x-www-form-urlencoded`） |
+| `request.form.foo` | 表单字段（支持 `application/x-www-form-urlencoded` 与 `multipart/form-data`；文件字段值为文件名） |
 | `request.path_params.id` | 路径参数（接口 path 为 `/orders/{id}` 时，等价于 `path_params.id`） |
 | `request.client_ip` | 调用方 IP（未知时为空串 `""`） |
 

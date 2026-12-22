@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use simmock_faker::locales::{resolve_locale, DEFAULT_LOCALE_CODE, EMBEDDED_LOCALES};
 use simmock_template::{
-    build_template_context, builtin_function_catalog, parse_urlencoded_form, TemplateRequestContext,
+    build_template_context, builtin_function_catalog, parse_request_body, parse_urlencoded_form,
+    TemplateRequestContext,
 };
 use uuid::Uuid;
 
@@ -268,6 +269,13 @@ fn build_ctx_value_with_protocol(
         if form.is_empty() && body_format == "urlencoded" {
             if let Some(s) = body_str_opt.as_deref() {
                 form = parse_urlencoded_form(s);
+            }
+        } else if form.is_empty() && body_format == "form_data" {
+            if let Some(s) = body_str_opt.as_deref() {
+                let parsed = parse_request_body(&headers, s.as_bytes());
+                if !parsed.form.is_empty() {
+                    form = parsed.form;
+                }
             }
         }
         let raw_str = if let Some(s) = body_str_opt {

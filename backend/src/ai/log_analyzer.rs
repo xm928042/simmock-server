@@ -437,6 +437,7 @@ fn upstream_connect_failed_pred(prefix: &str, timeout_pred: &str) -> String {
 struct AnomalyPredicates {
     success: String,
     unmatched: String,
+    stub_miss: String,
     execution_failed: String,
     upstream_timeout: String,
     upstream_connect_failed: String,
@@ -448,6 +449,9 @@ struct AnomalyPredicates {
 impl AnomalyPredicates {
     fn new(prefix: &str) -> Self {
         let unmatched = format!("({prefix}api_id IS NULL)");
+        let stub_miss = format!(
+            "({prefix}api_id IS NOT NULL AND {prefix}example_id IS NULL AND ({prefix}matched_rule = 'stub_miss' OR {prefix}response_status = 406))"
+        );
         let execution_failed = execution_failed_pred(prefix);
         let upstream_timeout = upstream_timeout_pred(prefix);
         let upstream_connect_failed = upstream_connect_failed_pred(prefix, &upstream_timeout);
@@ -455,7 +459,7 @@ impl AnomalyPredicates {
             "({prefix}example_id IS NOT NULL AND {prefix}response_status IS NOT NULL AND {prefix}response_status >= 400 AND NOT ({execution_failed}) AND NOT ({upstream_timeout}) AND NOT ({upstream_connect_failed}) AND NOT ({unmatched}))"
         );
         let unrecorded_rule_status = format!(
-            "({prefix}response_status IS NOT NULL AND {prefix}response_status >= 400 AND {prefix}example_id IS NULL AND NOT ({execution_failed}) AND NOT ({upstream_timeout}) AND NOT ({upstream_connect_failed}) AND NOT ({unmatched}))"
+            "({prefix}response_status IS NOT NULL AND {prefix}response_status >= 400 AND {prefix}example_id IS NULL AND NOT ({execution_failed}) AND NOT ({upstream_timeout}) AND NOT ({upstream_connect_failed}) AND NOT ({unmatched}) AND NOT ({stub_miss}))"
         );
         let slow_request = format!(
             "(COALESCE({prefix}total_ms, {prefix}latency_ms) IS NOT NULL AND COALESCE({prefix}total_ms, {prefix}latency_ms) >= {SLOW_REQUEST_THRESHOLD_MS})"
@@ -466,6 +470,7 @@ impl AnomalyPredicates {
         Self {
             success,
             unmatched,
+            stub_miss,
             execution_failed,
             upstream_timeout,
             upstream_connect_failed,
@@ -884,6 +889,9 @@ struct AnomalyAggRow {
     unmatched_count: i64,
     unmatched_first: Option<DateTime<Utc>>,
     unmatched_last: Option<DateTime<Utc>>,
+    stub_miss_count: i64,
+    stub_miss_first: Option<DateTime<Utc>>,
+    stub_miss_last: Option<DateTime<Utc>>,
     execution_failed_count: i64,
     execution_failed_first: Option<DateTime<Utc>>,
     execution_failed_last: Option<DateTime<Utc>>,
@@ -913,6 +921,7 @@ async fn fetch_anomaly_agg(
     let mut qb = QueryBuilder::new(format!(
         "SELECT \
          COUNT(*) FILTER (WHERE {u})::bigint AS unmatched_count, MIN(l.created_at) FILTER (WHERE {u}) AS unmatched_first, MAX(l.created_at) FILTER (WHERE {u}) AS unmatched_last, \
+         COUNT(*) FILTER (WHERE {sm})::bigint AS stub_miss_count, MIN(l.created_at) FILTER (WHERE {sm}) AS stub_miss_first, MAX(l.created_at) FILTER (WHERE {sm}) AS stub_miss_last, \
          COUNT(*) FILTER (WHERE {e})::bigint AS execution_failed_count, MIN(l.created_at) FILTER (WHERE {e}) AS execution_failed_first, MAX(l.created_at) FILTER (WHERE {e}) AS execution_failed_last, \
          COUNT(*) FILTER (WHERE {t})::bigint AS upstream_timeout_count, MIN(l.created_at) FILTER (WHERE {t}) AS upstream_timeout_first, MAX(l.created_at) FILTER (WHERE {t}) AS upstream_timeout_last, \
          COUNT(*) FILTER (WHERE {c})::bigint AS upstream_connect_failed_count, MIN(l.created_at) FILTER (WHERE {c}) AS upstream_connect_failed_first, MAX(l.created_at) FILTER (WHERE {c}) AS upstream_connect_failed_last, \
@@ -921,6 +930,7 @@ async fn fetch_anomaly_agg(
          COUNT(*) FILTER (WHERE {s})::bigint AS slow_request_count, MIN(l.created_at) FILTER (WHERE {s}) AS slow_request_first, MAX(l.created_at) FILTER (WHERE {s}) AS slow_request_last \
          FROM simmock_request_logs l WHERE 1=1",
         u = preds.unmatched.as_str(),
+        sm = preds.stub_miss.as_str(),
         e = preds.execution_failed.as_str(),
         t = preds.upstream_timeout.as_str(),
         c = preds.upstream_connect_failed.as_str(),
@@ -1136,13 +1146,20 @@ pub async fn analyze_call_logs(
 
     let agg = fetch_anomaly_agg(pool, &filter, current_window, &preds).await?;
     type CategoryRow<'a> = (&'a str, i64, Option<DateTime<Utc>>, Option<DateTime<Utc>>, &'a str);
-    let category_rows: [CategoryRow<'_>; 7] = [
+    let category_rows: [CategoryRow<'_>; 8] = [
         (
             "unmatched",
             agg.unmatched_count,
             agg.unmatched_first,
             agg.unmatched_last,
             preds.unmatched.as_str(),
+        ),
+        (
+            "stub_miss",
+            agg.stub_miss_count,
+            agg.stub_miss_first,
+            agg.stub_miss_last,
+            preds.stub_miss.as_str(),
         ),
         (
             "execution_failed",
@@ -1238,6 +1255,7 @@ pub async fn analyze_call_logs(
         let previous_agg = fetch_anomaly_agg(pool, &filter, previous_window, &preds).await?;
         let previous_categories: BTreeSet<&'static str> = [
             ("unmatched", previous_agg.unmatched_count),
+            ("stub_miss", previous_agg.stub_miss_count),
             ("execution_failed", previous_agg.execution_failed_count),
             ("upstream_timeout", previous_agg.upstream_timeout_count),
             ("upstream_connect_failed", previous_agg.upstream_connect_failed_count),
@@ -1360,6 +1378,14 @@ fn category_label(category: &str, is_en: bool) -> (&'static str, &'static str) {
         ("unmatched", true) => (
             "Unmatched request",
             "The request did not match any API (api_id is null).",
+        ),
+        ("stub_miss", false) => (
+            "接口已命中但未匹配示例（HTTP 406）",
+            "路由已命中目标接口（api_id 非空），但无示例桩满足全部/任一匹配条件或接口尚无启用模板。",
+        ),
+        ("stub_miss", true) => (
+            "API matched, no stub matched (HTTP 406)",
+            "The route matched an API (api_id present), but no stub example satisfied the match conditions or no templates exist.",
         ),
         ("execution_failed", false) => (
             "执行失败",
@@ -2120,6 +2146,809 @@ pub fn render_log_report_markdown(report: &LogDiagnosticReport, is_en: bool) -> 
     render_with_limits(report, is_en, &RenderLimits::minimal())
 }
 
+// ============================================================================
+// Single Request Log Diagnosis (RBAC-checked, secret-free, offline replay)
+// ============================================================================
+
+/// Returns `true` when a header name may carry credentials or secrets.
+#[must_use]
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-auth-token"
+            | "x-mock-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+}
+
+fn log_id_uuid_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:日志\s*(?:id|编号|#)|log\s*(?:id|#|no\.?))\s*[:：]?\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+        )
+        .expect("log id regex must compile")
+    })
+}
+
+/// Extracts a target request log UUID from `context.log_id` first, then from explicit log-ID hints in `query`.
+#[must_use]
+pub fn extract_log_id_from_query(query: &str, context: Option<&Value>) -> Option<Uuid> {
+    if let Some(raw) = context
+        .and_then(|c| c.get("log_id"))
+        .and_then(Value::as_str)
+    {
+        if let Ok(id) = Uuid::parse_str(raw.trim()) {
+            return Some(id);
+        }
+    }
+    if let Some(caps) = log_id_uuid_regex().captures(query) {
+        if let Some(m) = caps.get(1) {
+            if let Ok(id) = Uuid::parse_str(m.as_str()) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// Zero-value-leak summary of one match rule configured on an example stub.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleKeySummary {
+    pub group: String,
+    pub key: String,
+    pub operator: String,
+    pub case_insensitive: bool,
+    pub enabled: bool,
+}
+
+/// Summary of one example stub attached to the target/candidate API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExampleRuleSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub is_default: bool,
+    pub match_mode: String,
+    pub rules: Vec<RuleKeySummary>,
+}
+
+/// Full secret-free diagnostic snapshot for a single `simmock_request_logs` row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SingleLogDiagnosis {
+    pub log_id: Uuid,
+    pub project_id: Uuid,
+    pub project_code: String,
+    pub api_id: Option<Uuid>,
+    pub api_name: Option<String>,
+    pub api_method: Option<String>,
+    pub api_path: Option<String>,
+    pub api_match_type: Option<String>,
+    pub example_id: Option<Uuid>,
+    pub example_name: Option<String>,
+    pub protocol: String,
+    pub request_method: Option<String>,
+    pub request_path: Option<String>,
+    pub response_status: Option<i32>,
+    pub matched_rule: Option<String>,
+    pub content_type: Option<String>,
+    pub header_names: Vec<String>,
+    pub redacted_headers: Vec<String>,
+    pub query_keys: Vec<String>,
+    pub detected_body_format: String,
+    pub body_parse_note: Option<String>,
+    pub body_field_keys: Vec<String>,
+    pub stored_match_diagnostics: Option<Value>,
+    pub route_resolved_by_path_fallback: bool,
+    pub candidate_methods: Vec<String>,
+    pub example_summaries: Vec<ExampleRuleSummary>,
+    pub examples_truncated: bool,
+    pub replay_result: Option<simmock_matcher::DetailedStubMatchResult>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(FromRow)]
+struct SingleLogRow {
+    id: Uuid,
+    project_id: Option<Uuid>,
+    api_id: Option<Uuid>,
+    example_id: Option<Uuid>,
+    protocol: String,
+    api_name: Option<String>,
+    example_name: Option<String>,
+    request_method: Option<String>,
+    request_path: Option<String>,
+    request_headers: Option<Value>,
+    request_query: Option<Value>,
+    request_body: Option<String>,
+    response_status: Option<i32>,
+    match_diagnostics: Option<Value>,
+    matched_rule: Option<String>,
+    created_at: DateTime<Utc>,
+}
+
+fn json_value_to_string_map(val: Option<&Value>) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(Value::Object(map)) = val {
+        for (k, v) in map {
+            let s = match v {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            out.insert(k.clone(), s);
+        }
+    }
+    out
+}
+
+fn json_obj_to_val_btreemap(val: &Value) -> std::collections::BTreeMap<String, Value> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Value::Object(map) = val {
+        for (k, v) in map {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+fn collect_rule_key_summaries(group: &str, raw: &Value, out: &mut Vec<RuleKeySummary>) {
+    let Some(map) = raw.as_object() else {
+        return;
+    };
+    for (k, v) in map {
+        let (operator, case_insensitive, enabled) = match v {
+            Value::Object(obj) => {
+                let op = obj
+                    .get("operator")
+                    .and_then(Value::as_str)
+                    .unwrap_or("equalTo")
+                    .to_owned();
+                let ci = obj
+                    .get("caseInsensitive")
+                    .or_else(|| obj.get("case_insensitive"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let en = obj.get("enabled").and_then(Value::as_bool) != Some(false)
+                    && obj.get("disabled").and_then(Value::as_bool) != Some(true);
+                (op, ci, en)
+            }
+            _ => ("equalTo".to_owned(), false, true),
+        };
+        out.push(RuleKeySummary {
+            group: group.to_owned(),
+            key: k.clone(),
+            operator,
+            case_insensitive,
+            enabled,
+        });
+    }
+}
+
+fn parse_match_type(raw: &str) -> simmock_matcher::MatchType {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "template" => simmock_matcher::MatchType::Template,
+        "contains" => simmock_matcher::MatchType::Contains,
+        "regex" => simmock_matcher::MatchType::Regex,
+        _ => simmock_matcher::MatchType::Exact,
+    }
+}
+
+fn strip_project_base_path(base_path: &str, sub_path: &str) -> Option<String> {
+    let bp = base_path.trim().trim_end_matches('/');
+    if bp.is_empty() || bp == "/" {
+        return Some(sub_path.to_owned());
+    }
+    let normalized_bp = if bp.starts_with('/') {
+        bp.to_owned()
+    } else {
+        format!("/{bp}")
+    };
+    if sub_path == normalized_bp {
+        Some("/".to_owned())
+    } else {
+        sub_path
+            .strip_prefix(&normalized_bp)
+            .filter(|rest| rest.starts_with('/'))
+            .map(str::to_owned)
+    }
+}
+
+/// Inspects a single request log row under strict `ProjectRole::Viewer` RBAC without leaking secrets.
+///
+/// Returns `Ok(None)` when the log does not exist or the caller lacks access (prevents IDOR probing).
+pub async fn inspect_single_request_log(
+    pool: &PgPool,
+    principal: &AuthPrincipal,
+    log_id: Uuid,
+    scoped_project_id: Option<Uuid>,
+) -> Result<Option<SingleLogDiagnosis>, ServerError> {
+    let row = sqlx::query_as::<_, SingleLogRow>(
+        r#"
+        SELECT id, project_id, api_id, example_id, protocol, api_name, example_name,
+               request_method, request_path, request_headers, request_query, request_body,
+               response_status, match_diagnostics, matched_rule, created_at
+        FROM simmock_request_logs
+        WHERE id = $1
+        LIMIT 1
+        "#,
+    )
+    .bind(log_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(log) = row else {
+        return Ok(None);
+    };
+    let Some(project_id) = log.project_id else {
+        return Ok(None);
+    };
+    if let Some(expected_pid) = scoped_project_id {
+        if expected_pid != project_id {
+            return Ok(None);
+        }
+    }
+
+    let project = match resolve_project(pool, &project_id.to_string()).await {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    if authorize_project_access(pool, principal, &project, ProjectRole::Viewer)
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
+
+    let headers_map = json_value_to_string_map(log.request_headers.as_ref());
+    let query_map = json_value_to_string_map(log.request_query.as_ref());
+    let mut header_names = Vec::new();
+    let mut redacted_headers = Vec::new();
+    for k in headers_map.keys() {
+        header_names.push(k.clone());
+        if is_sensitive_header_name(k) {
+            redacted_headers.push(k.clone());
+        }
+    }
+    let query_keys: Vec<String> = query_map.keys().cloned().collect();
+
+    let raw_body_bytes = log.request_body.as_deref().unwrap_or_default().as_bytes();
+    let parsed_body = simmock_template::parse_request_body(&headers_map, raw_body_bytes);
+    let body_field_keys: Vec<String> = match &parsed_body.structured {
+        Some(Value::Object(map)) => map.keys().take(40).cloned().collect(),
+        _ => Vec::new(),
+    };
+
+    // Resolve target API: direct `log.api_id`, or fallback path match against project APIs.
+    let mut resolved_api: Option<crate::routers::apis::ApiRecord> = None;
+    let mut route_resolved_by_path_fallback = false;
+    let mut path_params = std::collections::BTreeMap::new();
+    let mut candidate_methods = Vec::new();
+
+    if let Some(aid) = log.api_id {
+        resolved_api = sqlx::query_as::<_, crate::routers::apis::ApiRecord>(
+            r#"
+            SELECT id, project_id, directory_id, protocol, method, path, match_type,
+                   priority, sort_order, name, description, pre_steps, post_steps,
+                   grpc_spec, assertions, canonical_hash, created_at, updated_at
+            FROM simmock_apis
+            WHERE id = $1 AND project_id = $2
+            "#,
+        )
+        .bind(aid)
+        .bind(project.id)
+        .fetch_optional(pool)
+        .await?;
+        if let (Some(api), Some(req_path)) = (resolved_api.as_ref(), log.request_path.as_deref()) {
+            let effective_path = strip_project_base_path(&project.base_path, req_path)
+                .unwrap_or_else(|| req_path.to_owned());
+            let method = (!api.method.trim().is_empty()).then(|| api.method.trim().to_owned());
+            let candidate = simmock_matcher::RouteCandidate {
+                api_key: api.id.to_string(),
+                match_type: parse_match_type(&api.match_type),
+                priority: api.priority,
+                sort_order: api.sort_order,
+                method,
+                pattern: Some(api.path.trim().to_owned()),
+            };
+            let compiled = simmock_matcher::CompiledRoutes::new(&[candidate]);
+            let req_method = log.request_method.as_deref().unwrap_or("GET");
+            let route_res = compiled.match_route(&simmock_matcher::RouteRequest {
+                method: req_method.to_owned(),
+                path: effective_path,
+            });
+            if route_res.api_key.is_some() {
+                path_params = route_res.path_params;
+            }
+        }
+    } else if let Some(req_path) = log.request_path.as_deref() {
+        let effective_path = strip_project_base_path(&project.base_path, req_path)
+            .unwrap_or_else(|| req_path.to_owned());
+        let project_apis = sqlx::query_as::<_, crate::routers::apis::ApiRecord>(
+            r#"
+            SELECT id, project_id, directory_id, protocol, method, path, match_type,
+                   priority, sort_order, name, description, pre_steps, post_steps,
+                   grpc_spec, assertions, canonical_hash, created_at, updated_at
+            FROM simmock_apis
+            WHERE project_id = $1 AND protocol = $2
+            ORDER BY sort_order ASC, priority DESC, created_at ASC
+            LIMIT 200
+            "#,
+        )
+        .bind(project.id)
+        .bind(&log.protocol)
+        .fetch_all(pool)
+        .await?;
+
+        let candidates: Vec<simmock_matcher::RouteCandidate> = project_apis
+            .iter()
+            .map(|api| {
+                let method = (!api.method.trim().is_empty()).then(|| api.method.trim().to_owned());
+                simmock_matcher::RouteCandidate {
+                    api_key: api.id.to_string(),
+                    match_type: parse_match_type(&api.match_type),
+                    priority: api.priority,
+                    sort_order: api.sort_order,
+                    method,
+                    pattern: Some(api.path.trim().to_owned()),
+                }
+            })
+            .collect();
+        let compiled = simmock_matcher::CompiledRoutes::new(&candidates);
+        let req_method = log.request_method.as_deref().unwrap_or("GET");
+        let route_req = simmock_matcher::RouteRequest {
+            method: req_method.to_owned(),
+            path: effective_path.clone(),
+        };
+        let route_res = compiled.match_route(&route_req);
+        if let Some(matched_id) = route_res
+            .api_key
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok())
+        {
+            resolved_api = project_apis.into_iter().find(|a| a.id == matched_id);
+            route_resolved_by_path_fallback = resolved_api.is_some();
+            path_params = route_res.path_params;
+        } else {
+            let miss_diag = compiled.diagnose_miss(&route_req);
+            if miss_diag.reason == "method_not_matched" {
+                candidate_methods = miss_diag.allowed_methods;
+            }
+        }
+    }
+
+    let mut example_summaries = Vec::new();
+    let mut examples_truncated = false;
+    let mut replay_result = None;
+
+    if let Some(ref api) = resolved_api {
+        let examples = sqlx::query_as::<_, crate::routers::examples::ExampleRecord>(
+            r#"
+            SELECT id, api_id, name, match_headers, match_query, match_body, match_mode,
+                   match_path_params, pre_steps, status_code, response_headers, response_body,
+                   response_format, asset_refs, response_delay, delay_strategy, delay_min,
+                   delay_max, asset_delivery, is_recorded, is_default, sort_order,
+                   sse_events, ws_rules, latest_version_no, created_at, updated_at
+            FROM simmock_api_examples
+            WHERE api_id = $1
+            ORDER BY sort_order ASC, created_at ASC
+            LIMIT 21
+            "#,
+        )
+        .bind(api.id)
+        .fetch_all(pool)
+        .await?;
+        examples_truncated = examples.len() > 20;
+        let bounded: Vec<_> = examples.into_iter().take(20).collect();
+
+        let mut stub_candidates = Vec::with_capacity(bounded.len());
+        for ex in &bounded {
+            let mut rules = Vec::new();
+            collect_rule_key_summaries("headers", &ex.match_headers, &mut rules);
+            collect_rule_key_summaries("query", &ex.match_query, &mut rules);
+            collect_rule_key_summaries("path", &ex.match_path_params, &mut rules);
+            collect_rule_key_summaries("body", &ex.match_body, &mut rules);
+            example_summaries.push(ExampleRuleSummary {
+                id: ex.id,
+                name: ex.name.clone(),
+                is_default: ex.is_default,
+                match_mode: ex.match_mode.clone(),
+                rules,
+            });
+
+            let mode = if ex.match_mode.eq_ignore_ascii_case("any") {
+                simmock_matcher::MatchMode::Any
+            } else {
+                simmock_matcher::MatchMode::All
+            };
+            let mh = json_obj_to_val_btreemap(&ex.match_headers);
+            let mq = json_obj_to_val_btreemap(&ex.match_query);
+            let mpp = json_obj_to_val_btreemap(&ex.match_path_params);
+            let mb = json_obj_to_val_btreemap(&ex.match_body);
+            stub_candidates.push(
+                simmock_matcher::StubCandidate::from_maps(
+                    ex.name.clone(),
+                    mode,
+                    ex.is_default,
+                    ex.sort_order,
+                    (!mh.is_empty()).then_some(&mh),
+                    (!mq.is_empty()).then_some(&mq),
+                    (!mpp.is_empty()).then_some(&mpp),
+                    (!mb.is_empty()).then_some(&mb),
+                )
+                .with_example_id(ex.id.to_string()),
+            );
+        }
+
+        let match_req = simmock_matcher::MatchRequest {
+            method: log.request_method.clone().unwrap_or_default(),
+            path: log.request_path.clone().unwrap_or_default(),
+            headers: headers_map,
+            query: query_map,
+            path_params,
+            ..simmock_matcher::MatchRequest::default()
+        }
+        .with_parsed_body(&parsed_body);
+        replay_result = Some(simmock_matcher::match_stub_detailed(
+            &stub_candidates,
+            &match_req,
+        ));
+    }
+
+    Ok(Some(SingleLogDiagnosis {
+        log_id: log.id,
+        project_id: project.id,
+        project_code: project.code,
+        api_id: resolved_api.as_ref().map(|a| a.id).or(log.api_id),
+        api_name: resolved_api
+            .as_ref()
+            .map(|a| a.name.clone())
+            .or(log.api_name),
+        api_method: resolved_api.as_ref().map(|a| a.method.clone()),
+        api_path: resolved_api.as_ref().map(|a| a.path.clone()),
+        api_match_type: resolved_api.as_ref().map(|a| a.match_type.clone()),
+        example_id: log.example_id,
+        example_name: log.example_name,
+        protocol: log.protocol,
+        request_method: log.request_method,
+        request_path: log.request_path,
+        response_status: log.response_status,
+        matched_rule: log.matched_rule,
+        content_type: parsed_body.content_type,
+        header_names,
+        redacted_headers,
+        query_keys,
+        detected_body_format: parsed_body.format.as_str().to_owned(),
+        body_parse_note: parsed_body.parse_note,
+        body_field_keys,
+        stored_match_diagnostics: sanitize_stored_match_diagnostics(log.match_diagnostics),
+        route_resolved_by_path_fallback,
+        candidate_methods,
+        example_summaries,
+        examples_truncated,
+        replay_result,
+        created_at: log.created_at,
+    }))
+}
+
+fn sanitize_stored_match_diagnostics(raw: Option<Value>) -> Option<Value> {
+    let Value::Object(obj) = raw? else {
+        return None;
+    };
+    let mut out = serde_json::Map::new();
+    for key in [
+        "source",
+        "reason",
+        "body_format",
+        "content_type",
+        "parse_note",
+        "allowed_methods",
+        "truncated",
+    ] {
+        if let Some(val) = obj.get(key) {
+            out.insert(key.to_owned(), val.clone());
+        }
+    }
+    if let Some(Value::Array(examples)) = obj.get("examples") {
+        let mut clean_examples = Vec::with_capacity(examples.len());
+        for ex in examples {
+            let Value::Object(ex_obj) = ex else {
+                continue;
+            };
+            let mut clean_ex = serde_json::Map::new();
+            for key in [
+                "example_id",
+                "name",
+                "is_default",
+                "mode",
+                "reason",
+                "failed_truncated",
+            ] {
+                if let Some(val) = ex_obj.get(key) {
+                    clean_ex.insert(key.to_owned(), val.clone());
+                }
+            }
+            if let Some(Value::Array(failed)) = ex_obj.get("failed") {
+                let mut clean_failed = Vec::with_capacity(failed.len());
+                for item in failed {
+                    let Value::Object(f_obj) = item else {
+                        continue;
+                    };
+                    let mut clean_f = serde_json::Map::new();
+                    for key in ["group", "key", "operator", "kind", "missing_vars"] {
+                        if let Some(val) = f_obj.get(key) {
+                            clean_f.insert(key.to_owned(), val.clone());
+                        }
+                    }
+                    clean_failed.push(Value::Object(clean_f));
+                }
+                clean_ex.insert("failed".to_owned(), Value::Array(clean_failed));
+            }
+            clean_examples.push(Value::Object(clean_ex));
+        }
+        out.insert("examples".to_owned(), Value::Array(clean_examples));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// Renders a single-log diagnosis snapshot as concise, secret-free Markdown.
+#[must_use]
+pub fn render_single_log_diagnosis_markdown(diag: &SingleLogDiagnosis, is_en: bool) -> String {
+    let mut out = String::new();
+    let method = diag.request_method.as_deref().unwrap_or("—");
+    let path = diag.request_path.as_deref().unwrap_or("—");
+    let status = diag
+        .response_status
+        .map_or_else(|| "—".to_owned(), |s| s.to_string());
+    let rule = diag.matched_rule.as_deref().unwrap_or("—");
+    let ct = diag.content_type.as_deref().unwrap_or("—");
+
+    if is_en {
+        out.push_str(&format!("# Single Request Log Diagnosis (`{}`)\n\n", diag.log_id));
+        out.push_str(&format!(
+            "- Project: `{}` | Protocol: `{}` | Request: `{} {}` | Status: `{}` | Matched rule: `{}`\n",
+            diag.project_code, diag.protocol, method, path, status, rule
+        ));
+        out.push_str(&format!(
+            "- Content-Type: `{}` | Detected body format: `{}`{}\n",
+            ct,
+            diag.detected_body_format,
+            diag.body_parse_note
+                .as_deref()
+                .map_or_else(String::new, |n| format!(" (parse_note: `{n}`)"))
+        ));
+        out.push_str(&format!(
+            "- Body field keys: {}\n- Query keys: {}\n- Header names (values redacted for secrets): {}\n",
+            if diag.body_field_keys.is_empty() {
+                "none".to_owned()
+            } else {
+                diag.body_field_keys.join(", ")
+            },
+            if diag.query_keys.is_empty() {
+                "none".to_owned()
+            } else {
+                diag.query_keys.join(", ")
+            },
+            if diag.header_names.is_empty() {
+                "none".to_owned()
+            } else {
+                diag.header_names.join(", ")
+            }
+        ));
+        if let Some(ref aid) = diag.api_id {
+            out.push_str(&format!(
+                "- Target API: `{}` (`{} {}`, id `{}`){}\n",
+                diag.api_name.as_deref().unwrap_or("—"),
+                diag.api_method.as_deref().unwrap_or("—"),
+                diag.api_path.as_deref().unwrap_or("—"),
+                aid,
+                if diag.route_resolved_by_path_fallback {
+                    " [resolved by path fallback from historical 404 log]"
+                } else {
+                    ""
+                }
+            ));
+        } else if !diag.candidate_methods.is_empty() {
+            out.push_str(&format!(
+                "- Route lookup: path exists but method does not match (allowed: {})\n",
+                diag.candidate_methods.join(", ")
+            ));
+        } else {
+            out.push_str("- Route lookup: no matching API found in project.\n");
+        }
+        if let Some(ref stored) = diag.stored_match_diagnostics {
+            out.push_str(&format!("\n## Stored `match_diagnostics`\n```json\n{}\n```\n", stored));
+        }
+        out.push_str(&format!(
+            "\n## Current API Examples ({}{})\n",
+            diag.example_summaries.len(),
+            if diag.examples_truncated { "+" } else { "" }
+        ));
+        if diag.example_summaries.is_empty() {
+            out.push_str("- No response templates configured.\n");
+        } else {
+            for ex in &diag.example_summaries {
+                let rules_desc = if ex.rules.is_empty() {
+                    "none".to_owned()
+                } else {
+                    ex.rules
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{}:{} ({}{}{})",
+                                r.group,
+                                r.key,
+                                r.operator,
+                                if r.case_insensitive { ", ci" } else { "" },
+                                if r.enabled { "" } else { ", disabled" }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
+                out.push_str(&format!(
+                    "- `{}`{} (mode=`{}`): {}\n",
+                    ex.name,
+                    if ex.is_default { " [default]" } else { "" },
+                    ex.match_mode,
+                    rules_desc
+                ));
+            }
+        }
+        if let Some(ref replay) = diag.replay_result {
+            out.push_str("\n## Offline Replay Against Current Rules\n");
+            if replay.matched {
+                out.push_str(&format!(
+                    "- Result: MATCHED example `{}` (is_default={})\n",
+                    replay.stub_name.as_deref().unwrap_or("—"),
+                    replay.is_default
+                ));
+            } else {
+                out.push_str("- Result: NOT MATCHED\n");
+                for ex in &replay.failed_examples {
+                    out.push_str(&format!(
+                        "  - Example `{}` (reason=`{}`): {}\n",
+                        ex.name,
+                        ex.reason,
+                        ex.failed
+                            .iter()
+                            .map(|f| format!("{}:{} {} {:?}", f.group, f.key, f.operator, f.kind))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ));
+                }
+            }
+        }
+    } else {
+        out.push_str(&format!("# 单条调用日志诊断报告（`{}`）\n\n", diag.log_id));
+        out.push_str(&format!(
+            "- 项目：`{}` | 协议：`{}` | 请求：`{} {}` | 状态码：`{}` | 命中规则：`{}`\n",
+            diag.project_code, diag.protocol, method, path, status, rule
+        ));
+        out.push_str(&format!(
+            "- Content-Type：`{}` | 识别请求体格式：`{}`{}\n",
+            ct,
+            diag.detected_body_format,
+            diag.body_parse_note
+                .as_deref()
+                .map_or_else(String::new, |n| format!("（parse_note：`{n}`）"))
+        ));
+        out.push_str(&format!(
+            "- 请求体字段键名：{}\n- Query 键名：{}\n- 请求头键名（敏感头值已脱敏）：{}\n",
+            if diag.body_field_keys.is_empty() {
+                "无".to_owned()
+            } else {
+                diag.body_field_keys.join("、")
+            },
+            if diag.query_keys.is_empty() {
+                "无".to_owned()
+            } else {
+                diag.query_keys.join("、")
+            },
+            if diag.header_names.is_empty() {
+                "无".to_owned()
+            } else {
+                diag.header_names.join("、")
+            }
+        ));
+        if let Some(ref aid) = diag.api_id {
+            out.push_str(&format!(
+                "- 关联接口：`{}`（`{} {}`，id `{}`）{}\n",
+                diag.api_name.as_deref().unwrap_or("—"),
+                diag.api_method.as_deref().unwrap_or("—"),
+                diag.api_path.as_deref().unwrap_or("—"),
+                aid,
+                if diag.route_resolved_by_path_fallback {
+                    "（历史 404 日志，已按路径反查关联）"
+                } else {
+                    ""
+                }
+            ));
+        } else if !diag.candidate_methods.is_empty() {
+            out.push_str(&format!(
+                "- 路由反查：路径存在但请求方法不匹配（已配置方法：{}）\n",
+                diag.candidate_methods.join("、")
+            ));
+        } else {
+            out.push_str("- 路由反查：当前项目中未找到匹配该路径的接口。\n");
+        }
+        if let Some(ref stored) = diag.stored_match_diagnostics {
+            out.push_str(&format!("\n## 日志原始 `match_diagnostics`\n```json\n{}\n```\n", stored));
+        }
+        out.push_str(&format!(
+            "\n## 当前接口响应模板规则（{} 条{}）\n",
+            diag.example_summaries.len(),
+            if diag.examples_truncated { "，已截断" } else { "" }
+        ));
+        if diag.example_summaries.is_empty() {
+            out.push_str("- 该接口尚未配置任何响应模板。\n");
+        } else {
+            for ex in &diag.example_summaries {
+                let rules_desc = if ex.rules.is_empty() {
+                    "无条件".to_owned()
+                } else {
+                    ex.rules
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{}:{}（{}{}{}）",
+                                r.group,
+                                r.key,
+                                r.operator,
+                                if r.case_insensitive { "，忽略大小写" } else { "" },
+                                if r.enabled { "" } else { "，已停用" }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("；")
+                };
+                out.push_str(&format!(
+                    "- `{}`{}（mode=`{}`）：{}\n",
+                    ex.name,
+                    if ex.is_default { " [默认]" } else { "" },
+                    ex.match_mode,
+                    rules_desc
+                ));
+            }
+        }
+        if let Some(ref replay) = diag.replay_result {
+            out.push_str("\n## 基于当前规则的离线复演结论\n");
+            if replay.matched {
+                out.push_str(&format!(
+                    "- 复演结果：命中模板 `{}`（is_default={}）\n",
+                    replay.stub_name.as_deref().unwrap_or("—"),
+                    replay.is_default
+                ));
+            } else {
+                out.push_str("- 复演结果：未命中\n");
+                for ex in &replay.failed_examples {
+                    out.push_str(&format!(
+                        "  - 模板 `{}`（reason=`{}`）：{}\n",
+                        ex.name,
+                        ex.reason,
+                        ex.failed
+                            .iter()
+                            .map(|f| format!("{}:{} {} {:?}", f.group, f.key, f.operator, f.kind))
+                            .collect::<Vec<_>>()
+                            .join("；")
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2201,5 +3030,85 @@ mod tests {
         let this_api = parse_log_query_spec("这个接口最近24小时调用日志", Some(&context));
         assert_eq!(this_api.project_scope.api_id, Some(api_id));
         assert_eq!(this_api.project_scope.project_id, None);
+    }
+
+    #[test]
+    fn extracts_log_id_from_context_or_message_and_flags_sensitive_headers() {
+        let id = Uuid::new_v4();
+        let ctx = json!({ "log_id": id.to_string() });
+        assert_eq!(extract_log_id_from_query("请分析", Some(&ctx)), Some(id));
+        assert_eq!(
+            extract_log_id_from_query(&format!("日志 ID：{id}。"), None),
+            Some(id)
+        );
+        assert_eq!(
+            extract_log_id_from_query(&format!("Log ID: {id}."), None),
+            Some(id)
+        );
+        assert_eq!(extract_log_id_from_query("没有日志 UUID", None), None);
+
+        assert!(is_sensitive_header_name("Authorization"));
+        assert!(is_sensitive_header_name("X-Mock-Token"));
+        assert!(is_sensitive_header_name("Cookie"));
+        assert!(!is_sensitive_header_name("Content-Type"));
+        assert!(!is_sensitive_header_name("User-Agent"));
+    }
+
+    #[test]
+    fn sanitize_stored_match_diagnostics_strips_non_allowlisted_fields() {
+        let dirty = json!({
+            "source": "stub_miss",
+            "reason": "conditions_failed",
+            "body_format": "form_urlencoded",
+            "content_type": "application/x-www-form-urlencoded",
+            "parse_note": "ok",
+            "allowed_methods": ["POST"],
+            "truncated": false,
+            "authorization": "Bearer secret-top",
+            "expected": "secret-expected",
+            "actual": "secret-actual",
+            "examples": [
+                {
+                    "example_id": "11111111-1111-1111-1111-111111111111",
+                    "name": "matched-form",
+                    "is_default": false,
+                    "mode": "all",
+                    "reason": "conditions_failed",
+                    "failed_truncated": false,
+                    "request_body": "token=secret",
+                    "failed": [
+                        {
+                            "group": "body",
+                            "key": "requisitionNo",
+                            "operator": "equalTo",
+                            "kind": "mismatch",
+                            "missing_vars": ["API_KEY"],
+                            "expected": "RK123",
+                            "actual": "RK999"
+                        }
+                    ]
+                }
+            ]
+        });
+        let clean = sanitize_stored_match_diagnostics(Some(dirty)).expect("clean diagnostics");
+        let serialized = clean.to_string();
+        assert!(!serialized.contains("secret-top"));
+        assert!(!serialized.contains("secret-expected"));
+        assert!(!serialized.contains("secret-actual"));
+        assert!(!serialized.contains("token=secret"));
+        assert!(!serialized.contains("RK123"));
+        assert!(!serialized.contains("RK999"));
+        assert_eq!(clean["source"], "stub_miss");
+        assert_eq!(clean["reason"], "conditions_failed");
+        assert_eq!(clean["body_format"], "form_urlencoded");
+        assert_eq!(clean["examples"][0]["name"], "matched-form");
+        assert_eq!(clean["examples"][0]["failed"][0]["key"], "requisitionNo");
+        assert_eq!(
+            clean["examples"][0]["failed"][0]["missing_vars"],
+            json!(["API_KEY"])
+        );
+        assert!(sanitize_stored_match_diagnostics(Some(json!(["bad"]))).is_none());
+        assert!(sanitize_stored_match_diagnostics(Some(json!({ "expected": "x" }))).is_none());
+        assert!(sanitize_stored_match_diagnostics(None).is_none());
     }
 }
