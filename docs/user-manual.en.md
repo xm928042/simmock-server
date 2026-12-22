@@ -1927,6 +1927,7 @@ data: [DONE]
 ```
 
 - The editor provides "Add frame", "Add blank frame" and "Add done frame", and previews the wire format live below the response body; a `delay_ms` above `30000 ms` shows "Delay exceeds 30000 ms and may trigger a server timeout".
+- **Automatic resume (`Last-Event-ID`)**: When a `GET` / `POST` request sends a `Last-Event-ID` header (case-insensitive), the gateway locates the last matching frame `id` and streams from the next frame. Skipped frames do not await `delay_ms` or render templates; matching the final frame returns a `200 OK` empty stream; unmatched or malformed IDs gracefully fall back to full replay from frame 1. Call logs record the scrubbed resume cursor in the summary and `match_diagnostics.sse_resume`.
 - The SSE mode of the "Try It" drawer reads event frames incrementally with `Accept: text/event-stream` and displays them one by one; you can stop at any time. At most the latest 500 frames are kept, with a truncation notice beyond that.
 
 ### 9.4 WebSocket bidirectional rules (websocket-mock)
@@ -2256,6 +2257,8 @@ Click the “Cleanup” dropdown at the top; there are four options:
 
 ---
 ## 13. Common errors (troubleshooting)
+
+> **Mock gateway error envelope & locale**: All `/mock/...` JSON error responses use the minimal envelope `{ "error": { "code": <HTTP status>, "message": "<single-language message>" } }` and carry the semantic error code in the `X-SimMock-Error-Code` response header (for example `template.invalid_argument`, `outbound.self_loop`, `server.proxy_blocked`). Message language is resolved in order: request timezone header (`X-Timezone` > `Time-Zone` > `X-Time-Zone` > `Timezone`) -> deployment host system timezone -> English fallback.
 
 | Symptom | Cause | Fix |
 |------|------|------|

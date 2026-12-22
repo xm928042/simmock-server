@@ -74,6 +74,9 @@
           >{{ t('protocol.trySseBodyTab') }}</button>
         </div>
         <div class="sse-req-actions">
+          <el-button size="small" link :disabled="active" @click="fillLastEventId">
+            {{ t('protocol.trySseFillLastEventId') }}
+          </el-button>
           <el-button size="small" link :icon="MagicStick" :disabled="active" @click="formatActiveJson">
             {{ t('common.action.format') }}
           </el-button>
@@ -250,6 +253,34 @@ const headersKeyCount = computed(() => {
   }
 })
 
+function fillLastEventId(): void {
+  const raw = headersText.value.trim()
+  let parsed: Record<string, unknown> = {}
+  if (raw) {
+    try {
+      const val = JSON.parse(raw)
+      if (!val || typeof val !== 'object' || Array.isArray(val)) {
+        throw new Error('not object')
+      }
+      parsed = { ...(val as Record<string, unknown>) }
+    } catch {
+      ElMessage.warning(t('protocol.trySseInvalidHeaders'))
+      return
+    }
+  }
+  for (const key of Object.keys(parsed)) {
+    if (key.toLowerCase() === 'last-event-id') {
+      delete parsed[key]
+    }
+  }
+  const latestId =
+    frames.value.find((f) => typeof f.id === 'string' && f.id.trim().length > 0)?.id?.trim() ?? ''
+  parsed['Last-Event-ID'] = latestId
+  headersText.value = JSON.stringify(parsed, null, 2)
+  activeReqTab.value = 'headers'
+  reqCollapsed.value = false
+}
+
 function formatActiveJson(): void {
   const isHeaders = activeReqTab.value === 'headers'
   const raw = (isHeaders ? headersText.value : bodyText.value).trim()
@@ -377,7 +408,7 @@ function prettyData(data: string): string {
 
 function pushFrame(raw: ParsedSseFrame, startMs: number) {
   const index = nextIndex++
-  frames.value.push({
+  frames.value.unshift({
     index,
     elapsedMs: Math.max(0, Math.round(performance.now() - startMs)),
     event: raw.event || 'message',
@@ -385,7 +416,7 @@ function pushFrame(raw: ParsedSseFrame, startMs: number) {
     data: prettyData(raw.data),
   })
   if (frames.value.length > MAX_FRAMES) {
-    frames.value = frames.value.slice(frames.value.length - MAX_FRAMES)
+    frames.value = frames.value.slice(0, MAX_FRAMES)
     truncated.value = true
   }
 }

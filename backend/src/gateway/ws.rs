@@ -16,7 +16,7 @@ use simmock_matcher::{
     WsMessageRule, WsRulesConfig,
 };
 use simmock_protocol::{WsFrameSpec, WsFrameType, WsRulesSpec};
-use simmock_template::{BilingualError, OutboundPolicy};
+use simmock_template::{resolve_error_locale_from_headers, BilingualError, ErrorLocale, OutboundPolicy};
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -27,9 +27,9 @@ use crate::state::AppState;
 
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
-    AiGatewayAttribution, bilingual_error_json, build_full_response, build_template_context, elapsed_ms_i32,
-    execute_pre_steps, extract_string_operator_and_value, gateway_error_status,
-    json_content_type_headers, match_protocol_table, merge_api_scoped_vars, merge_headers,
+    AiGatewayAttribution, build_full_response, build_template_context, elapsed_ms_i32,
+    execute_pre_steps, extract_string_operator_and_value, gateway_error_headers,
+    gateway_error_json, gateway_error_status, match_protocol_table, merge_api_scoped_vars, merge_headers,
     non_empty_owned, render_response_headers_async, render_text_async, scrub_bilingual_error,
     scrub_headers_map, BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData,
     MAX_GATEWAY_DELAY_MS, TemplateRequestContext,
@@ -56,15 +56,17 @@ pub async fn handle_ws_request(
     started_at: Instant,
     ai_attribution: Option<&AiGatewayAttribution>,
 ) -> Response<BoxBody> {
+    let err_locale = resolve_error_locale_from_headers(&headers);
     let Some((effective_path, route_match)) =
         match_protocol_table(&data.ws_table, &method, stripped_path.as_deref())
     else {
-        let resp_body = bilingual_error_json(&BilingualError::new(
+        let err = BilingualError::new(
             "mock.ws_not_found",
             format!("未匹配到 WebSocket 路由 `{sub_path}`"),
             format!("No matching WebSocket route for `{sub_path}`"),
-        ));
-        let resp_headers = json_content_type_headers();
+        );
+        let resp_body = gateway_error_json(404, &err, err_locale);
+        let resp_headers = gateway_error_headers(&err.code);
         persist_gateway_log(
             &state,
             GatewayLogEntry {
@@ -119,12 +121,13 @@ pub async fn handle_ws_request(
 
     let Some(ex_entry) = selected_entry else {
         let status = reject_status.unwrap_or(404);
-        let resp_body = bilingual_error_json(&BilingualError::new(
+        let err = BilingualError::new(
             "mock.ws_handshake_rejected",
             "WebSocket 握手校验未通过",
             "WebSocket handshake did not match any configured stub",
-        ));
-        let resp_headers = json_content_type_headers();
+        );
+        let resp_body = gateway_error_json(status, &err, err_locale);
+        let resp_headers = gateway_error_headers(&err.code);
         persist_gateway_log(
             &state,
             GatewayLogEntry {
@@ -165,22 +168,24 @@ pub async fn handle_ws_request(
         .map(str::trim)
         .filter(|k| !k.is_empty())
     else {
-        let resp_body = bilingual_error_json(&BilingualError::new(
+        let err = BilingualError::new(
             "mock.ws_missing_key",
             "WebSocket 握手缺少 Sec-WebSocket-Key 请求头",
             "Missing Sec-WebSocket-Key header for WebSocket upgrade",
-        ));
-        let resp_headers = json_content_type_headers();
+        );
+        let resp_body = gateway_error_json(400, &err, err_locale);
+        let resp_headers = gateway_error_headers(&err.code);
         return build_full_response(400, &resp_headers, Bytes::from(resp_body));
     };
 
     let Some(on_upgrade) = on_upgrade else {
-        let resp_body = bilingual_error_json(&BilingualError::new(
+        let err = BilingualError::new(
             "server.upgrade_required",
             "当前请求通道不支持 WebSocket 协议升级",
             "WebSocket upgrade is not supported on this buffered transport",
-        ));
-        let resp_headers = json_content_type_headers();
+        );
+        let resp_body = gateway_error_json(426, &err, err_locale);
+        let resp_headers = gateway_error_headers(&err.code);
         return build_full_response(426, &resp_headers, Bytes::from(resp_body));
     };
 
@@ -214,10 +219,10 @@ pub async fn handle_ws_request(
                 let safe_err = scrub_bilingual_error(err, &data.secret_values);
                 let err_status = gateway_error_status(&safe_err);
                 let err_body = scrub_text_with_secret_values(
-                    &bilingual_error_json(&safe_err),
+                    &gateway_error_json(err_status, &safe_err, err_locale),
                     &data.secret_values,
                 );
-                let err_headers = json_content_type_headers();
+                let err_headers = gateway_error_headers(&safe_err.code);
                 persist_gateway_log(
                     &state,
                     GatewayLogEntry {
@@ -261,12 +266,13 @@ pub async fn handle_ws_request(
     };
 
     let Ok(conn_permit) = Arc::clone(&WS_CONN_SEMAPHORE).try_acquire_owned() else {
-        let resp_body = bilingual_error_json(&BilingualError::new(
+        let err = BilingualError::new(
             "mock.ws_too_many_connections",
             "WebSocket 并发连接数已达上限，请稍后重试",
             "Too many concurrent WebSocket connections",
-        ));
-        let resp_headers = json_content_type_headers();
+        );
+        let resp_body = gateway_error_json(503, &err, err_locale);
+        let resp_headers = gateway_error_headers(&err.code);
         return build_full_response(503, &resp_headers, Bytes::from(resp_body));
     };
 
@@ -341,6 +347,7 @@ pub async fn handle_ws_request(
                 &outbound_policy,
                 &render_semaphore,
                 &secret_values,
+                err_locale,
             )
             .await;
             if ws.send(msg).await.is_err() {
@@ -388,6 +395,7 @@ pub async fn handle_ws_request(
                             &outbound_policy,
                             &render_semaphore,
                             &secret_values,
+                            err_locale,
                         )
                         .await;
                         if ws.send(msg).await.is_err() {
@@ -412,6 +420,7 @@ pub async fn handle_ws_request(
                                 &outbound_policy,
                                 &render_semaphore,
                                 &secret_values,
+                                err_locale,
                             )
                             .await
                             {
@@ -432,6 +441,7 @@ pub async fn handle_ws_request(
                                 &outbound_policy,
                                 &render_semaphore,
                                 &secret_values,
+                                err_locale,
                             )
                             .await
                             {
@@ -501,6 +511,7 @@ async fn dispatch_ws_inbound_replies<S>(
     outbound_policy: &Arc<dyn OutboundPolicy>,
     render_semaphore: &Arc<tokio::sync::Semaphore>,
     secret_values: &[String],
+    err_locale: ErrorLocale,
 ) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -562,6 +573,7 @@ where
                 outbound_policy,
                 render_semaphore,
                 secret_values,
+                err_locale,
             )
             .await;
             if ws.send(msg).await.is_err() {
@@ -580,6 +592,7 @@ async fn render_ws_frame(
     outbound_policy: &Arc<dyn OutboundPolicy>,
     render_semaphore: &Arc<tokio::sync::Semaphore>,
     secret_values: &[String],
+    err_locale: ErrorLocale,
 ) -> Message {
     let rendered = match render_text_async(
         spec.payload.clone(),
@@ -594,7 +607,7 @@ async fn render_ws_frame(
         Err(err) => {
             tracing::warn!(error_code = %err.code, "WebSocket frame template render failed");
             let safe_err = scrub_bilingual_error(err, secret_values);
-            bilingual_error_json(&safe_err)
+            gateway_error_json(500, &safe_err, err_locale)
         }
     };
 

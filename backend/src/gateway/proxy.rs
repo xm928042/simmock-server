@@ -18,8 +18,9 @@ use crate::state::AppState;
 
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
-    AiGatewayAttribution, bilingual_error_json, build_full_response, elapsed_ms_i32, extract_non_secret_env_vars,
-    is_hop_by_hop_header, json_content_type_headers, scrub_bilingual_error, BoxBody,
+    AiGatewayAttribution, build_full_response, elapsed_ms_i32, extract_non_secret_env_vars,
+    gateway_error_headers, gateway_error_json,
+    is_hop_by_hop_header, scrub_bilingual_error, BoxBody,
     GatewayProjectData,
 };
 
@@ -576,12 +577,13 @@ async fn finish_proxy_error(
     started_at: Instant,
     ai_attribution: Option<&AiGatewayAttribution>,
 ) -> Response<BoxBody> {
+    let err_locale = simmock_template::resolve_error_locale_from_headers(&headers);
     let safe_err = scrub_bilingual_error(err.clone(), &data.secret_values);
     let resp_body = scrub_text_with_secret_values(
-        &bilingual_error_json(&safe_err),
+        &gateway_error_json(502, &safe_err, err_locale),
         &data.secret_values,
     );
-    let resp_headers = json_content_type_headers();
+    let resp_headers = gateway_error_headers(&safe_err.code);
     let total_ms = elapsed_ms_i32(started_at);
 
     persist_gateway_log(

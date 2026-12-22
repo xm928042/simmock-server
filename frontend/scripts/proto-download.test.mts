@@ -7,6 +7,8 @@ import {
   buildProtoDownloadPlan,
   buildProtoZipFilename,
   buildProtoZipRootDir,
+  buildProtoZipRootDirTemplate,
+  buildSingleProtoFilename,
   buildStoredZipBytes,
   bundleSingleProtoWithDependencies,
   crc32,
@@ -14,6 +16,7 @@ import {
   defaultSelectedProtoIds,
   defaultSelectionState,
   extractProtoImports,
+  formatProtoDownloadTimestamp,
   isDownloadableProtoAsset,
   isWellKnownProtoImport,
   matchesProtoAssetKey,
@@ -327,10 +330,73 @@ console.log('\n== 4) sanitizeZipEntryPath / dedupeZipEntryPaths / buildProtoZipF
     ['greeter.proto', 'Greeter-2.proto', 'greeter-3.proto', 'sub/a.proto', 'sub/a-2.proto'],
     '大小写不敏感重名去重且保留目录',
   )
-  eq(buildProtoZipRootDir('Ecommerce_Demo'), 'ecommerce_demo-protos', '项目 code 生成安全 ZIP 根目录名')
-  eq(buildProtoZipRootDir('  ../!! '), 'project-protos', '非法项目 code 回退默认 ZIP 根目录名')
-  eq(buildProtoZipFilename('Ecommerce_Demo'), 'ecommerce_demo-protos.zip', '项目 code 生成安全 ZIP 名')
-  eq(buildProtoZipFilename('  ../!! '), 'project-protos.zip', '非法项目 code 回退默认 ZIP 名')
+  const fixedNow = new Date(2026, 11, 21, 15, 8, 9)
+  eq(formatProtoDownloadTimestamp(fixedNow), '20261221150809', '格式化本地 14 位时间戳 YYYYMMDDHHmmss')
+  eq(
+    buildSingleProtoFilename({
+      projectCode: 'Ecommerce_Demo',
+      apiName: 'Order ListOrders',
+      fallbackFilename: 'order_service.proto',
+      now: fixedNow,
+    }),
+    'ecommerce_demo-Order-ListOrders-20261221150809.proto',
+    '单文件命名：project_code-api_name-time.proto',
+  )
+  eq(
+    buildSingleProtoFilename({
+      projectCode: 'Ecommerce_Demo',
+      apiName: '查询订单列表',
+      fallbackFilename: 'order_service.proto',
+      now: fixedNow,
+    }),
+    'ecommerce_demo-查询订单列表-20261221150809.proto',
+    '单文件命名保留中文接口名',
+  )
+  eq(
+    buildSingleProtoFilename({
+      projectCode: 'Ecommerce_Demo',
+      apiName: '',
+      fallbackFilename: 'demo/order/order_service.proto',
+      now: fixedNow,
+    }),
+    'ecommerce_demo-order_service-20261221150809.proto',
+    '无单接口名时回退 .proto 文件名主干',
+  )
+  eq(
+    buildSingleProtoFilename({
+      projectCode: '  ../!! ',
+      apiName: '../../bad:name',
+      fallbackFilename: 'a.proto',
+      now: fixedNow,
+    }),
+    'project-bad-name-20261221150809.proto',
+    '非法 projectCode 与 apiName 均清洗为安全文件名',
+  )
+  eq(
+    buildProtoZipRootDir('proj-123', fixedNow),
+    'proj-123-20261221150809-protos',
+    'ZIP 根目录名：project_id-time-protos',
+  )
+  eq(
+    buildProtoZipRootDir('  ../!! ', fixedNow),
+    'project-20261221150809-protos',
+    '非法 project_id 回退默认 ZIP 根目录名',
+  )
+  eq(
+    buildProtoZipRootDirTemplate('proj-123'),
+    'proj-123-time-protos',
+    'ZIP 根目录提示模板不含跳变时间戳',
+  )
+  eq(
+    buildProtoZipFilename('proj-123', fixedNow),
+    'proj-123-20261221150809-protos.zip',
+    'ZIP 文件名：project_id-time-protos.zip',
+  )
+  eq(
+    buildProtoZipFilename('  ../!! ', fixedNow),
+    'project-20261221150809-protos.zip',
+    '非法 project_id 回退默认 ZIP 名',
+  )
 }
 
 console.log('\n== 5) crc32 / buildStoredZipBytes 往返验证 ==')
@@ -867,8 +933,8 @@ console.log('\n== 9) 组件静态契约 ==')
     'ProtoDownloadDialog 支持两级接口勾选与统一批量裁剪/内联')
   yes(dialogSrc.includes('pdd-dep-notice') && dialogSrc.includes('pdd-missing-notice'),
     'ProtoDownloadDialog 展示依赖与缺失提示')
-  yes(dialogSrc.includes('buildProtoZipRootDir'),
-    'ProtoDownloadDialog ZIP 统一包裹顶层根目录')
+  yes(dialogSrc.includes('buildSingleProtoFilename') && dialogSrc.includes('buildProtoZipRootDir(props.projectId'),
+    'ProtoDownloadDialog 使用统一的单文件与 ZIP 命名规则')
   yes(!/\/api\/projects\/.*download=true/.test(dialogSrc), 'ProtoDownloadDialog 不拼接直链下载 URL')
   yes(!/#[0-9a-fA-F]{3,6}\b/.test(dialogSrc), 'ProtoDownloadDialog 不写死颜色字面量')
   yes(specBarSrc.includes('proto-download-dialog') && specBarSrc.includes('protocol.grpcDownloadProto'),

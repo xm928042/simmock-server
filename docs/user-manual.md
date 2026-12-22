@@ -1957,6 +1957,7 @@ data: [DONE]
 ```
 
 - 编辑器提供「添加帧」「添加空白帧」「添加完成帧」，并在响应体下方实时预览 wire-format；`delay_ms` 超过 `30000 ms` 会提示「延迟超过 30000 ms，可能触发服务端超时」。
+- **断线自动续推（`Last-Event-ID`）**：当 `GET` / `POST` 请求携带 `Last-Event-ID` 头时（大小写不敏感），网关会从最后一个匹配的事件 `id` 的下一帧继续推送；被跳过的帧不等待 `delay_ms` 也不渲染模板；命中尾帧返回 `200 OK` 空流，未命中或含非法控制字符时优雅降级为从第 1 帧全量推送。日志预览与 `match_diagnostics.sse_resume` 会记录脱敏后的续推位置。
 - 「试一试」抽屉的 SSE 模式使用 `Accept: text/event-stream` 增量读取事件帧并逐帧展示，可随时停止；最多保留最近 500 帧，超出时提示已截断。
 
 ### 9.4 WebSocket 双向规则（websocket-mock）
@@ -2281,6 +2282,8 @@ curl -H "Authorization: Bearer $SIMMOCK_METRICS_TOKEN" http://localhost:8000/met
 
 ---
 ## 13. 常见错误（troubleshooting）
+
+> **Mock 网关错误响应信封与语言选择**：所有 `/mock/...` 错误响应体统一收敛为极简格式 `{ "error": { "code": <HTTP状态码>, "message": "<单语文案>" } }`，同时在响应头 `X-SimMock-Error-Code` 中返回语义错误码（如 `template.invalid_argument`、`outbound.self_loop`、`server.proxy_blocked`）。错误文案语言按优先级自动判定：请求时区头（`X-Timezone` > `Time-Zone` > `X-Time-Zone` > `Timezone`）→ 部署宿主机系统时区 → 默认英文。
 
 | 症状 | 原因 | 处理 |
 |------|------|------|

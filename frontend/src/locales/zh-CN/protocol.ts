@@ -187,6 +187,7 @@ export default {
   trySseInvalidHeaders: 'Headers 必须是合法 JSON 对象',
   trySseFrameLimit: '已达到 500 帧上限，已停止接收',
   trySseHeadersTab: 'Headers',
+  trySseFillLastEventId: '填入 Last-Event-ID',
   trySseBodyTab: 'Body',
   tryWsIdle: '未连接',
   tryWsConnect: '连接',

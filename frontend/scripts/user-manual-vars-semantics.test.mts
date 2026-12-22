@@ -210,8 +210,8 @@ yes(enHeadings.length === EN_HEADINGS.length && enHeadings.every((h, i) => h ===
 // 锚点 H3 段正文指纹：引用块与标题已各自固定，剩下所有非引用文本（普通段落/列表/
 // 表格/代码块）用 sha256 冻结。BD 2026-11-13 实测 I/P/U/V/W 五个位置均能塞换词承诺。
 // 有意改这段正文时必须同步更新指纹（失败信息只说指纹不符，diff 需人工看）。
-const ZH_BODY_SHA256 = '9d15736f951d19c51eccf7e2bd852dfaf7b8a907bee0c948cc9138ccfeb2f340'
-const EN_BODY_SHA256 = 'bcfa1da94d2ab401d2becdb7acc2c884794d6a656e3aa1b6b74308ddfa3db5c5'
+const ZH_BODY_SHA256 = '1555c08f13f85346796de507882f7188c712dda74d3a6cf31f8806feb84a7eb0'
+const EN_BODY_SHA256 = '449eb07e69091ead3c967bb35dc687f6e5f7e5cef2ac6877387383b36c0caaf1'
 yes(bodyFingerprint(zhSection) === ZH_BODY_SHA256,
   '中文：锚点段正文指纹固定（插段落/改表格/改文案都须更新守卫指纹）')
 yes(bodyFingerprint(enSection) === EN_BODY_SHA256,
@@ -316,6 +316,7 @@ const ZH_FIXED_BLOCKS: Array<[string, string[]]> = [
   ['字段缺失时（含 `notEqual` / `notContains` 在内的值比较类算子）一律判为不满足；只有 `absent` 在缺失时命中。', [
     '空字符串是“存在但为空”（如 `?q=`），不等同于缺失。',
   ]],
+  ['路由已命中但所有响应模板条件都不满足（或模板条件全部被勾选停用）时，网关返回 **HTTP `406`** 并保留接口归属与结构化零值泄露 `match_diagnostics`（仅含分组、键名、算子、失败类别与识别格式，不含任何值）；路由本身未命中时返回 **HTTP `404`**。', []],
   ['`GET / HEAD / DELETE / OPTIONS` 接口一般不带 body，界面上不展示 Body 匹配组；若模板里残留 Body 条件会有黄色提示条，需切到 Body 页签逐条用行尾删除键清理（不自动删，避免误伤；删除后需保存才生效）。', []],
   ['点输入框右侧的 **Aa** 按钮切换忽略大小写，高亮即开启。', [
     '开启后 `X-Tag: VIP`、`Vip` 均命中。',
@@ -335,6 +336,7 @@ const EN_FIXED_BLOCKS: Array<[string, string[]]> = [
     'An empty string is "present but empty" (e.g.',
     '`?q=`), which is not the same as missing.',
   ]],
+  ['When a route matches but no response template satisfies its conditions (or all conditions are disabled), the gateway returns **HTTP `406`**, retains API attribution, and records zero-value-leak `match_diagnostics` (group, key, operator, failure kind, and detected body format only).', ['Route misses return **HTTP `404`**.']],
   ['`GET / HEAD / DELETE / OPTIONS` APIs normally carry no body, so the Body matching group is not shown in the UI; if a template still has Body conditions, a yellow hint bar appears, and you must switch to the Body tab and remove them one by one with the row-end delete key (they are not deleted automatically, to avoid collateral damage; a deletion takes effect only after saving).', []],
   ['Click the **Aa** button at the right of the input to toggle case-insensitive matching; highlighted means on.', [
     'Once on, both `X-Tag: VIP` and `Vip` match.',

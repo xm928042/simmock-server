@@ -9,7 +9,7 @@ use simmock_matcher::{
     MatchRequest, StubCandidate,
 };
 use simmock_protocol::ProtocolKind;
-use simmock_template::BilingualError;
+use simmock_template::{resolve_error_locale_from_headers, BilingualError};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -21,11 +21,11 @@ use super::proxy::{extract_upstream_proxy_config, handle_upstream_proxy};
 use super::{
     build_full_response, build_route_miss_diagnostics_json, build_stub_miss_diagnostics_json,
     build_template_context, compute_delay_ms_capped, diagnose_project_route_miss, elapsed_ms_i32,
-    execute_pre_steps, extract_string_operator_and_value, gateway_error_status,
-    json_content_type_headers, looks_like_graphql_payload, match_protocol_table,
+    execute_pre_steps, extract_string_operator_and_value, gateway_error_headers,
+    gateway_error_json, gateway_error_status, looks_like_graphql_payload, match_protocol_table,
     merge_api_scoped_vars, merge_headers, non_empty_owned, parse_gateway_request_body,
     render_response_headers_async, render_stub_body_async, scrub_bilingual_error,
-    scrub_headers_map, select_stub_example_detailed, AiGatewayAttribution, bilingual_error_json,
+    scrub_headers_map, select_stub_example_detailed, AiGatewayAttribution,
     BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData, TemplateRequestContext,
 };
 
@@ -53,6 +53,7 @@ pub async fn handle_http_or_graphql_request(
     started_at: Instant,
     ai_attribution: Option<&AiGatewayAttribution>,
 ) -> http::Response<BoxBody> {
+    let err_locale = resolve_error_locale_from_headers(&headers);
     let parsed_body = parse_gateway_request_body(&headers, &body_bytes);
     let request_text = parsed_body.raw_text.clone();
     let body_json = parsed_body.json_body_for_template();
@@ -165,8 +166,8 @@ pub async fn handle_http_or_graphql_request(
             format!("接口已命中但未匹配到任何示例桩：`{method} {sub_path}`"),
             format!("Route matched but no stub example matched `{method} {sub_path}`"),
         );
-        let miss_body = bilingual_error_json(&miss_err);
-        let miss_headers = json_content_type_headers();
+        let miss_body = gateway_error_json(406, &miss_err, err_locale);
+        let miss_headers = gateway_error_headers(&miss_err.code);
 
         persist_gateway_log(
             &state,
@@ -210,8 +211,8 @@ pub async fn handle_http_or_graphql_request(
         format!("未匹配到对应的 Mock 路由或示例桩：`{method} {sub_path}`"),
         format!("No matching mock route or stub example found for `{method} {sub_path}`"),
     );
-    let miss_body = bilingual_error_json(&miss_err);
-    let miss_headers = json_content_type_headers();
+    let miss_body = gateway_error_json(404, &miss_err, err_locale);
+    let miss_headers = gateway_error_headers(&miss_err.code);
 
     persist_gateway_log(
         &state,
@@ -270,6 +271,7 @@ async fn execute_http_stub(
     ai_attribution: Option<&AiGatewayAttribution>,
 ) -> http::Response<BoxBody> {
     let stub = &ex_entry.stub;
+    let err_locale = resolve_error_locale_from_headers(&headers);
     let faker_locale = non_empty_owned(&data.project.faker_locale);
 
     let pre_ctx = build_template_context(&TemplateRequestContext {
@@ -304,10 +306,10 @@ async fn execute_http_stub(
                 let safe_err = scrub_bilingual_error(err, &data.secret_values);
                 let status_code = gateway_error_status(&safe_err);
                 let err_body = scrub_text_with_secret_values(
-                    &bilingual_error_json(&safe_err),
+                    &gateway_error_json(status_code, &safe_err, err_locale),
                     &data.secret_values,
                 );
-                let err_headers = json_content_type_headers();
+                let err_headers = gateway_error_headers(&safe_err.code);
                 persist_gateway_log(
                     &state,
                     GatewayLogEntry {
@@ -474,8 +476,12 @@ async fn execute_http_stub(
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    let err_body = bilingual_error_json(&err);
-                    let err_headers = json_content_type_headers();
+                    let safe_err = scrub_bilingual_error(err, &data.secret_values);
+                    let err_body = scrub_text_with_secret_values(
+                        &gateway_error_json(500, &safe_err, err_locale),
+                        &data.secret_values,
+                    );
+                    let err_headers = gateway_error_headers(&safe_err.code);
                     return build_full_response(500, &err_headers, Bytes::from(err_body));
                 }
             }
@@ -497,10 +503,10 @@ async fn execute_http_stub(
             let safe_err = scrub_bilingual_error(err, &data.secret_values);
             let err_status = gateway_error_status(&safe_err);
             let err_body = scrub_text_with_secret_values(
-                &bilingual_error_json(&safe_err),
+                &gateway_error_json(err_status, &safe_err, err_locale),
                 &data.secret_values,
             );
-            let err_headers = json_content_type_headers();
+            let err_headers = gateway_error_headers(&safe_err.code);
             persist_gateway_log(
                 &state,
                 GatewayLogEntry {
@@ -645,6 +651,7 @@ async fn handle_graphql(
     ai_attribution: Option<&AiGatewayAttribution>,
 ) -> http::Response<BoxBody> {
     let api_entry = &data.apis[api_index];
+    let err_locale = resolve_error_locale_from_headers(&headers);
     let mut vars = merge_api_scoped_vars(&data, api_entry.id);
 
     let gql_req = GraphQlRequest::from_http_parts(
@@ -663,8 +670,8 @@ async fn handle_graphql(
             "未匹配到对应的 GraphQL 示例桩",
             "No matching GraphQL stub example found",
         );
-        let resp_body = bilingual_error_json(&miss_err);
-        let resp_headers = json_content_type_headers();
+        let resp_body = gateway_error_json(404, &miss_err, err_locale);
+        let resp_headers = gateway_error_headers(&miss_err.code);
         persist_gateway_log(
             &state,
             GatewayLogEntry {
@@ -751,10 +758,10 @@ async fn handle_graphql(
                 let safe_err = scrub_bilingual_error(err, &data.secret_values);
                 let err_status = gateway_error_status(&safe_err);
                 let err_body = scrub_text_with_secret_values(
-                    &bilingual_error_json(&safe_err),
+                    &gateway_error_json(err_status, &safe_err, err_locale),
                     &data.secret_values,
                 );
-                let err_headers = json_content_type_headers();
+                let err_headers = gateway_error_headers(&safe_err.code);
                 persist_gateway_log(
                     &state,
                     GatewayLogEntry {
@@ -842,10 +849,10 @@ async fn handle_graphql(
             let safe_err = scrub_bilingual_error(err, &data.secret_values);
             let err_status = gateway_error_status(&safe_err);
             let resp_body = scrub_text_with_secret_values(
-                &bilingual_error_json(&safe_err),
+                &gateway_error_json(err_status, &safe_err, err_locale),
                 &data.secret_values,
             );
-            let resp_headers = json_content_type_headers();
+            let resp_headers = gateway_error_headers(&safe_err.code);
             persist_gateway_log(
                 &state,
                 GatewayLogEntry {

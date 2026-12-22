@@ -593,6 +593,7 @@ async fn render_template_text(
     ctx: &Value,
     locale: Option<&str>,
     secret_values: &[String],
+    err_locale: simmock_template::ErrorLocale,
 ) -> String {
     if !template.contains("${") {
         return scrub_text_with_secret_values(template, secret_values);
@@ -629,7 +630,7 @@ async fn render_template_text(
         Ok(Ok(text)) => scrub_text_with_secret_values(&text, secret_values),
         Ok(Err(err)) => {
             let safe = gateway::scrub_bilingual_error(err, secret_values);
-            gateway::bilingual_error_json(&safe)
+            gateway::gateway_error_json(gateway::gateway_error_status(&safe), &safe, err_locale)
         }
         Err(_) => {
             let err = BilingualError::new(
@@ -637,7 +638,7 @@ async fn render_template_text(
                 "模板渲染超时",
                 "Template rendering timed out",
             );
-            gateway::bilingual_error_json(&err)
+            gateway::gateway_error_json(504, &err, err_locale)
         }
     }
 }
@@ -711,12 +712,14 @@ async fn execute_websocket(
             truncated = true;
             break;
         }
+        let err_locale = simmock_template::resolve_error_locale_from_headers(&headers);
         let rendered = render_template_text(
             state,
             &frame.payload,
             &template_ctx,
             faker_locale.as_deref(),
             &data.secret_values,
+            err_locale,
         )
         .await;
         frames.push(json!({
@@ -792,12 +795,14 @@ async fn execute_websocket(
                     stop_messages = true;
                     break;
                 }
+                let err_locale = simmock_template::resolve_error_locale_from_headers(&headers);
                 let rendered = render_template_text(
                     state,
                     &reply.payload,
                     &message_ctx,
                     faker_locale.as_deref(),
                     &data.secret_values,
+                    err_locale,
                 )
                 .await;
                 frames.push(json!({

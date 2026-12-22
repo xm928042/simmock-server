@@ -72,6 +72,7 @@ export interface InlineProtoBundleResult {
 
 export interface ResolvedProtoDownloadFile {
   asset: Asset
+  selectedApis: ProtoLinkedApi[]
   pruned: boolean
   keptCount: number
   inlined: boolean
@@ -1699,6 +1700,7 @@ export async function prepareProtoDownloadBundle(
     )
     files.push({
       asset: item.asset,
+      selectedApis: [...item.selectedApis],
       pruned,
       keptCount,
       inlined,
@@ -1772,20 +1774,83 @@ export function dedupeZipEntryPaths(paths: readonly string[]): string[] {
   return out
 }
 
-/** 生成安全的 ZIP 顶层根目录名（与 ZIP 文件名保持一致，不含 `.zip`）。 */
-export function buildProtoZipRootDir(projectCode?: string | null): string {
-  const safeCode = (projectCode || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
+function sanitizeProtoNameSegment(
+  raw: string | null | undefined,
+  fallback: string,
+  opts?: { lowercase?: boolean; asciiIdOnly?: boolean },
+): string {
+  let cleaned = (raw || '').trim()
+  if (opts?.lowercase) {
+    cleaned = cleaned.toLowerCase()
+  }
+  cleaned = opts?.asciiIdOnly
+    ? cleaned.replace(/[^a-z0-9._-]+/g, '-')
+    : cleaned.replace(/[\u0000-\u001f\u007f/\\:*?"<>|\s]+/g, '-')
+  cleaned = cleaned
     .replace(/\.{2,}/g, '-')
+    .replace(/-+/g, '-')
     .replace(/^[._-]+|[._-]+$/g, '')
-  return `${safeCode || 'project'}-protos`
+  return cleaned || fallback
 }
 
-/** 生成安全的 ZIP 下载文件名。 */
-export function buildProtoZipFilename(projectCode?: string | null): string {
-  return `${buildProtoZipRootDir(projectCode)}.zip`
+/** 格式化本地下载时间戳为紧凑 14 位 `YYYYMMDDHHmmss`（跨平台文件名安全）。 */
+export function formatProtoDownloadTimestamp(now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return (
+    `${now.getFullYear()}`
+    + `${pad(now.getMonth() + 1)}`
+    + `${pad(now.getDate())}`
+    + `${pad(now.getHours())}`
+    + `${pad(now.getMinutes())}`
+    + `${pad(now.getSeconds())}`
+  )
+}
+
+/**
+ * 生成单文件 `.proto` 下载文件名：`<project_code>-<api_name>-<time>.proto`。
+ * 整文件多 RPC 或无绑定接口时，`api_name` 回退为原 `.proto` 文件名主干。
+ */
+export function buildSingleProtoFilename(opts: {
+  projectCode?: string | null
+  apiName?: string | null
+  fallbackFilename?: string | null
+  now?: Date
+}): string {
+  const code = sanitizeProtoNameSegment(opts.projectCode, 'project', {
+    lowercase: true,
+    asciiIdOnly: true,
+  })
+  const baseName = (opts.fallbackFilename || '').split(/[\\/]/).pop() ?? ''
+  const stem = baseName.replace(/\.proto$/i, '')
+  const apiSeg =
+    sanitizeProtoNameSegment(opts.apiName, '')
+    || sanitizeProtoNameSegment(stem, 'schema')
+  const ts = formatProtoDownloadTimestamp(opts.now)
+  return `${code}-${apiSeg}-${ts}.proto`
+}
+
+/** 生成批量 ZIP 顶层根目录预览模板：`<project_id>-time-protos`（避免提示文案里时间戳跳变）。 */
+export function buildProtoZipRootDirTemplate(projectId?: string | null): string {
+  const pid = sanitizeProtoNameSegment(projectId, 'project', {
+    lowercase: true,
+    asciiIdOnly: true,
+  })
+  return `${pid}-time-protos`
+}
+
+/** 生成安全的 ZIP 顶层根目录名：`<project_id>-<time>-protos`。 */
+export function buildProtoZipRootDir(projectId?: string | null, now?: Date): string {
+  const pid = sanitizeProtoNameSegment(projectId, 'project', {
+    lowercase: true,
+    asciiIdOnly: true,
+  })
+  const ts = formatProtoDownloadTimestamp(now)
+  return `${pid}-${ts}-protos`
+}
+
+/** 生成安全的 ZIP 下载文件名：`<project_id>-<time>-protos.zip`。 */
+export function buildProtoZipFilename(projectId?: string | null, now?: Date): string {
+  return `${buildProtoZipRootDir(projectId, now)}.zip`
 }
 
 const CRC32_TABLE = (() => {

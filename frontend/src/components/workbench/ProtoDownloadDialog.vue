@@ -150,7 +150,7 @@
       {{
         t('protocol.protoDownloadDepNotice', {
           files: fallbackDepPathSummary,
-          rootDir: buildProtoZipRootDir(props.projectCode),
+          rootDir: buildProtoZipRootDirTemplate(props.projectId),
         })
       }}
     </div>
@@ -193,6 +193,8 @@ import {
   buildProtoDownloadPlan,
   buildProtoZipFilename,
   buildProtoZipRootDir,
+  buildProtoZipRootDirTemplate,
+  buildSingleProtoFilename,
   buildStoredZipBytes,
   defaultSelectionState,
   prepareProtoDownloadBundle,
@@ -536,6 +538,7 @@ async function executePlanDownload(
   primaryPlan: readonly ProtoDownloadPlanItem[],
   closeOnSuccess: boolean,
 ): Promise<void> {
+  const now = new Date()
   await prewarmAssetBytes(pid, primaryPlan.map((p) => p.asset.id))
   const bundle = await prepareProtoDownloadBundle(
     primaryPlan,
@@ -554,7 +557,16 @@ async function executePlanDownload(
         ? 'text/plain;charset=utf-8'
         : (only.asset.mime_type || 'text/plain;charset=utf-8'),
     })
-    triggerBlobDownload(blob, downloadFilenameOf(only.asset))
+    const singleApiName = only.selectedApis.length === 1
+      ? (only.selectedApis[0].name || only.selectedApis[0].methodName || only.selectedApis[0].label)
+      : ''
+    const singleFilename = buildSingleProtoFilename({
+      projectCode: props.projectCode || props.projectId,
+      apiName: singleApiName,
+      fallbackFilename: downloadFilenameOf(only.asset),
+      now,
+    })
+    triggerBlobDownload(blob, singleFilename)
     if (only.pruned && only.inlined) {
       ElMessage.success(
         t('protocol.protoDownloadPrunedInlinedSuccess', {
@@ -579,7 +591,7 @@ async function executePlanDownload(
     return
   }
 
-  const rootDir = buildProtoZipRootDir(props.projectCode)
+  const rootDir = buildProtoZipRootDir(props.projectId, now)
   const zipEntries: ZipEntryInput[] = []
   for (const file of bundle.files) {
     const data = file.contentText !== null
@@ -604,7 +616,7 @@ async function executePlanDownload(
 
   const zipBytes = buildStoredZipBytes(zipEntries)
   const blob = new Blob([bytesToArrayBuffer(zipBytes)], { type: 'application/zip' })
-  triggerBlobDownload(blob, buildProtoZipFilename(props.projectCode))
+  triggerBlobDownload(blob, buildProtoZipFilename(props.projectId, now))
   if (bundle.fallbackDeps.length > 0) {
     ElMessage.success(
       t('protocol.protoDownloadZipWithDepsSuccess', {
@@ -636,7 +648,11 @@ async function onQuickDownloadFile(item: ProtoAssetEntry): Promise<void> {
   const planItem: ProtoDownloadPlanItem =
     selectedInFile.length > 0 && selectedInFile.length < original.apis.length
       ? { asset: original.asset, selectedApis: selectedInFile, prune: true }
-      : { asset: original.asset, selectedApis: [], prune: false }
+      : selectedInFile.length === 1
+        ? { asset: original.asset, selectedApis: selectedInFile, prune: false }
+        : selectedInFile.length === 0 && original.apis.length === 1
+          ? { asset: original.asset, selectedApis: original.apis, prune: false }
+          : { asset: original.asset, selectedApis: [], prune: false }
 
   singleDownloadingId.value = original.asset.id
   try {

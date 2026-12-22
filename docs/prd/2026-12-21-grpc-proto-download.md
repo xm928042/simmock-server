@@ -33,7 +33,7 @@
   - **动态裁剪 `.proto` 源文件**：同一个 `.proto` 仅勾选部分接口时，通过词法级裁剪器 `pruneProtoSource` 仅保留所选 `(service, method)` 的 `rpc` 定义（并完整保留 `syntax`/`package`/`import`/`message`/`enum` 等定义，清空的 `service` 块自动移除）；勾选全部接口或公共依赖整文件时保留原始字节；
   - **自动解析并附带 `import` 传递依赖**：在弹窗预览及下载执行阶段（含单行快捷下载）自动解析顶层 `import` 语句（支持 `public`/`weak`/`option`、单/双引号与相对路径归一化），通过 BFS 防环收集项目内传递依赖 `.proto`；内置 `google/protobuf/*` well-known 类型忽略缺失告警，其余未匹配依赖给出警告提示；
   - **单文件与批量下载均自动内联，免 `Add import paths`**：对每个主选 `.proto` 独立解析其传递依赖并优先通过词法级内联器 `prepareProtoDownloadBundle` + `bundleSingleProtoWithDependencies` 将依赖的 `message`/`enum` 合并为自包含 `.proto` 文件（即使「全选」同时勾选了被依赖的公共 `.proto`，每个服务文件仍会完成内联，保留各自 `package`/`service`，自动改写跨包类型引用并处理顶层重名冲突、提升 well-known `import`）；仅当某个文件语法版本不一致、`edition`、`extend`、顶层枚举值冲突或存在缺失依赖时保留原始 `import` 并将其非主选本地依赖放入 ZIP 的 `fallbackDeps`；
-  - **多文件 ZIP 根目录包裹**：涉及 ≥2 个输出文件时，在浏览器端以 `<project_code>-protos/` 作为顶层根目录打包为无压缩标准 `.zip` 下载，解压后任一已内联 `.proto` 可直接导入 Postman，存在回退依赖时提示将 `<project_code>-protos` 根目录填入 Postman `Add import paths` 或 `grpcurl -import-path`；
+  - **多文件 ZIP 根目录包裹**：涉及 ≥2 个输出文件时，在浏览器端以 `<project_id>-<time>-protos/` 作为顶层根目录打包为 `<project_id>-<time>-protos.zip`（无压缩标准 `.zip`），单文件则统一命名为 `<project_code>-<api_name>-<time>.proto`（多 RPC 整文件或公共依赖回退为原文件名主干）；解压后任一已内联 `.proto` 可直接导入 Postman，存在回退依赖时提示将 `<project_id>-<time>-protos` 根目录填入 Postman `Add import paths` 或 `grpcurl -import-path`；
 - 复用现有需要 Bearer 鉴权与 `ProjectRole::Viewer` 校验的资产 API，仅限已登录成员下载；
 - 在未开启服务端反射时，强化 `TryGrpcCard.vue` 中的引导文案，提示用户点击下载 `.proto` 使用。
 
@@ -78,7 +78,7 @@ flowchart TD
 | `FR-02` | 选择弹窗与聚合展示 | `ProtoDownloadDialog.vue` 打开时并行调用 `listAssets(projectId, { page: 1, pageSize: 500 }, { silent: true })` 与 `listApis(projectId, 200)`；排除 `kind === 'url'` 资产，仅保留 `.proto`（扩展名 `.proto` 或 MIME 含 `proto`）。按 `.proto` 聚合关联的 gRPC 接口（优先展示 `service/method_name`，回退 `path` / `name`）；无关联接口的 `.proto` 标注为「公共依赖 / 未直接绑定接口」。`listApis` 失败时优雅降级为仅展示 `.proto` 文件列表，不阻断下载。 |
 | `FR-03` | 两级勾选与默认预选 | 每个 `.proto` 文件下逐行展示关联的 gRPC 接口复选框（文件头支持全选/半选）；打开弹窗时传入 `currentApiId` 默认精准预选当前正在查看的单个接口（标记「当前接口」徽标）；若无 `currentApiId` 则回退当前文件全部接口或唯一可选项。顶部计数同时显示已选接口数与涉及文件数。 |
 | `FR-04` | 搜索与全选 | 弹窗顶部提供全选复选框（含 `indeterminate` 半选态，作用域为当前筛选可见的所有接口与公共依赖文件）、已选计数及搜索框（文件命中保留全部接口，否则仅展示匹配接口行）。 |
-| `FR-05` | 动态裁剪、单/批量依赖内联与 ZIP | 行内快捷下载或批量勾选下载时，均会通过 `prepareProtoDownloadBundle` 按每个主选文件独立执行裁剪与传递 `import` 依赖解析（即使「全选」同时包含 `common.proto` 等被依赖文件，每个主文件仍独立内联其依赖）。单文件与批量输出中可安全内联的 `.proto` 均自动合并为自包含文件（免配置 Postman `Add import paths`）；仅当某文件无法安全内联（如 `proto2`/`proto3` 混用、`edition`、`extend`、顶层枚举值冲突或存在缺失依赖）时，保留原始 `import` 并将其非主选本地依赖纳入 `fallbackDeps`。最终仅 1 个输出文件时直接下载单个 `.proto`；涉及 ≥2 个输出文件时通过标准 PKZIP（STORE + CRC32 + UTF-8 `0x0800`）以 `<project_code || 'project'>-protos/` 顶层根目录打包下载 `<project_code || 'project'>-protos.zip`。 |
+| `FR-05` | 动态裁剪、单/批量依赖内联与 ZIP | 行内快捷下载或批量勾选下载时，均会通过 `prepareProtoDownloadBundle` 按每个主选文件独立执行裁剪与传递 `import` 依赖解析（即使「全选」同时包含 `common.proto` 等被依赖文件，每个主文件仍独立内联其依赖）。单文件与批量输出中可安全内联的 `.proto` 均自动合并为自包含文件（免配置 Postman `Add import paths`）；仅当某文件无法安全内联（如 `proto2`/`proto3` 混用、`edition`、`extend`、顶层枚举值冲突或存在缺失依赖）时，保留原始 `import` 并将其非主选本地依赖纳入 `fallbackDeps`。最终仅 1 个输出文件时直接下载 `<project_code>-<api_name>-<time>.proto`（整文件多 RPC 或无绑定接口回退原文件名主干）；涉及 ≥2 个输出文件时通过标准 PKZIP（STORE + CRC32 + UTF-8 `0x0800`）以 `<project_id>-<time>-protos/` 顶层根目录打包下载 `<project_id>-<time>-protos.zip`（时间戳格式均为本地 14 位 `YYYYMMDDHHmmss`）。 |
 | `FR-06` | 未开启反射强化引导 | `TryGrpcCard.vue` 根据 `grpcSpec?.use_reflection === true` 动态切换说明文案：开启反射时说明可免 `-proto` 自动发现也可随时下载；关闭反射时明确提示当前未开启反射，建议点击「下载 `.proto`」供调试工具或 `grpcurl -proto` 使用。 |
 
 ### 4.1 桌面端交互规格（`simmock-desktop`）

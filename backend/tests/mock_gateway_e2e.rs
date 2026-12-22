@@ -706,6 +706,112 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     assert!(sse_text.contains("event: tick\nid: 1\ndata: hello orders\n\n"));
     assert!(sse_text.contains("event: done\nid: 2\ndata: finished\n\n"));
 
+    // Last-Event-ID resume (match frame 1 -> emit only frame 2)
+    let (st, _, resume_bytes) = http1_call(
+        strict_addr,
+        Method::GET,
+        "/mock/gw-demo/v1/events?topic=orders",
+        &[("accept", "text/event-stream"), ("Last-Event-ID", "1")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resume_text = String::from_utf8_lossy(&resume_bytes);
+    assert!(!resume_text.contains("event: tick"));
+    assert!(resume_text.contains("event: done\nid: 2\ndata: finished\n\n"));
+
+    // Last-Event-ID matching final frame returns 200 empty stream
+    let (st, tail_hdrs, tail_bytes) = http1_call(
+        strict_addr,
+        Method::GET,
+        "/mock/gw-demo/v1/events?topic=orders",
+        &[("accept", "text/event-stream"), ("last-event-id", "2")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        tail_hdrs
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/event-stream"))
+    );
+    assert!(tail_bytes.is_empty(), "tail Last-Event-ID must return empty stream");
+
+    // Unknown Last-Event-ID gracefully falls back to full stream
+    let (st, _, fallback_bytes) = http1_call(
+        strict_addr,
+        Method::GET,
+        "/mock/gw-demo/v1/events?topic=orders",
+        &[("accept", "text/event-stream"), ("Last-Event-ID", "999")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let fallback_text = String::from_utf8_lossy(&fallback_bytes);
+    assert!(fallback_text.contains("event: tick\nid: 1\ndata: hello orders\n\n"));
+    assert!(fallback_text.contains("event: done\nid: 2\ndata: finished\n\n"));
+
+    // POST SSE endpoint also supports Last-Event-ID resume
+    let (st, sse_post_api_res) = api_call(
+        &strict_state,
+        Method::POST,
+        &format!("/api/projects/{project_code}/apis"),
+        Some(&jwt),
+        Some(json!({
+            "protocol": "sse",
+            "method": "POST",
+            "path": "/events/post",
+            "match_type": "exact",
+            "name": "SSE Post Events"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sse_post_api_id = sse_post_api_res["api"]["id"]
+        .as_str()
+        .expect("sse post api id");
+
+    let (st, _) = api_call(
+        &strict_state,
+        Method::POST,
+        &format!("/api/projects/{project_code}/apis/{sse_post_api_id}/examples"),
+        Some(&jwt),
+        Some(json!({
+            "name": "post-stream",
+            "is_default": true,
+            "status_code": 200,
+            "sse_events": [
+                { "event": "chunk", "id": "p1", "delay_ms": 5000, "data": "first" },
+                { "event": "done", "id": "p2", "delay_ms": 0, "data": "second" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let t_post = std::time::Instant::now();
+    let (st, _, post_resume_bytes) = http1_call(
+        strict_addr,
+        Method::POST,
+        "/mock/gw-demo/v1/events/post",
+        &[
+            ("accept", "text/event-stream"),
+            ("content-type", "application/json"),
+            ("Last-Event-ID", "p1"),
+        ],
+        Some(br#"{"prompt":"hi"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        t_post.elapsed() < std::time::Duration::from_secs(2),
+        "skipped POST SSE frame delay must not be awaited"
+    );
+    let post_resume_text = String::from_utf8_lossy(&post_resume_bytes);
+    assert!(!post_resume_text.contains("first"));
+    assert!(post_resume_text.contains("event: done\nid: p2\ndata: second\n\n"));
+
     // ------------------------------------------------------------------------
     // 5. WebSocket Mock (`tokio_tungstenite` 101 handshake + on_connect + on_message)
     // ------------------------------------------------------------------------
@@ -1064,7 +1170,7 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    let (st, _, ssrf_tpl_bytes) = http1_call(
+    let (st, ssrf_tpl_hdrs, ssrf_tpl_bytes) = http1_call(
         strict_addr,
         Method::GET,
         "/mock/gw-demo/v1/ssrf-tpl",
@@ -1074,8 +1180,14 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     .await;
     assert!(st.is_server_error() || st == StatusCode::FORBIDDEN, "template SSRF must be blocked, got {st}");
     let ssrf_tpl_json: Value = serde_json::from_slice(&ssrf_tpl_bytes).expect("ssrf json");
-    let err_en = ssrf_tpl_json["error"]["message_en"].as_str().unwrap_or_default();
-    assert!(!err_en.is_empty());
+    let ssrf_err_obj = ssrf_tpl_json["error"].as_object().expect("error object");
+    assert_eq!(ssrf_err_obj.len(), 2, "error envelope must only contain code and message: {ssrf_tpl_json}");
+    assert_eq!(ssrf_err_obj["code"], json!(st.as_u16()));
+    assert!(ssrf_err_obj["message"].as_str().is_some_and(|m| !m.trim().is_empty()));
+    assert!(
+        ssrf_tpl_hdrs.get("x-simmock-error-code").and_then(|v| v.to_str().ok()).is_some_and(|s| !s.is_empty()),
+        "expected x-simmock-error-code header"
+    );
 
     // Configure upstream_proxy targeting 127.0.0.1 under strict policy -> 502 + server.proxy_blocked
     let (st, _) = api_call(
@@ -1094,7 +1206,7 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, _, proxy_blk_bytes) = http1_call(
+    let (st, proxy_blk_hdrs, proxy_blk_bytes) = http1_call(
         strict_addr,
         Method::GET,
         "/mock/gw-demo/v1/unmatched-ssrf",
@@ -1104,7 +1216,14 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     .await;
     assert_eq!(st, StatusCode::BAD_GATEWAY);
     let proxy_blk_json: Value = serde_json::from_slice(&proxy_blk_bytes).expect("proxy blocked json");
-    assert_eq!(proxy_blk_json["error"]["code"], json!("server.proxy_blocked"));
+    let proxy_err = proxy_blk_json["error"].as_object().expect("error object");
+    assert_eq!(proxy_err.len(), 2);
+    assert_eq!(proxy_err["code"], json!(502));
+    assert!(proxy_err["message"].as_str().is_some_and(|m| !m.trim().is_empty()));
+    assert_eq!(
+        proxy_blk_hdrs.get("x-simmock-error-code").and_then(|v| v.to_str().ok()),
+        Some("server.proxy_blocked")
+    );
 
     // upstream_proxy.base_url with userinfo/query/fragment must be rejected
     for bad_url in [
@@ -1393,7 +1512,7 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    let (st, _, write_op_bytes) = http1_call(
+    let (st, write_op_hdrs, write_op_bytes) = http1_call(
         strict_addr,
         Method::POST,
         "/mock/gw-demo/v1/gw-write-bank",
@@ -1403,7 +1522,12 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     let write_op_json: Value = serde_json::from_slice(&write_op_bytes).expect("write op err json");
-    assert_eq!(write_op_json["error"]["code"], json!("server.gateway_write_bank_op_forbidden"));
+    assert_eq!(write_op_json["error"]["code"], json!(403));
+    assert!(write_op_json["error"]["message"].as_str().is_some_and(|m| !m.trim().is_empty()));
+    assert_eq!(
+        write_op_hdrs.get("x-simmock-error-code").and_then(|v| v.to_str().ok()),
+        Some("server.gateway_write_bank_op_forbidden")
+    );
 
     // Preset datasource + non-write bank_op -> 403 on public gateway, and unauthorized member cannot bind operation to preset
     let (st, preset_res) = api_call(
@@ -1480,7 +1604,7 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    let (st, _, preset_op_bytes) = http1_call(
+    let (st, preset_op_hdrs, preset_op_bytes) = http1_call(
         strict_addr,
         Method::GET,
         "/mock/gw-demo/v1/gw-preset-bank",
@@ -1490,9 +1614,11 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     let preset_op_json: Value = serde_json::from_slice(&preset_op_bytes).expect("preset op err json");
+    assert_eq!(preset_op_json["error"]["code"], json!(403));
+    assert!(preset_op_json["error"]["message"].as_str().is_some_and(|m| !m.trim().is_empty()));
     assert_eq!(
-        preset_op_json["error"]["code"],
-        json!("server.gateway_preset_bank_op_forbidden")
+        preset_op_hdrs.get("x-simmock-error-code").and_then(|v| v.to_str().ok()),
+        Some("server.gateway_preset_bank_op_forbidden")
     );
 
     // Create a Member (without user_grant) and a Viewer user for RBAC regression checks
@@ -1775,7 +1901,7 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     assert!(rec_api_name.chars().count() <= 120);
 
     // Batch 7 regressions: P1-14 hop >= 5 block (502), P1-24 sensitive header strip, P2-31 framing header strip
-    let (st, _, hop_err_bytes) = http1_call(
+    let (st, hop_err_hdrs, hop_err_bytes) = http1_call(
         lb_addr,
         Method::GET,
         "/mock/gw-demo/v1/hop-limit-check",
@@ -1785,10 +1911,43 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     .await;
     assert_eq!(st, StatusCode::BAD_GATEWAY);
     let hop_err_json: Value = serde_json::from_slice(&hop_err_bytes).expect("hop err json");
+    let hop_err_obj = hop_err_json["error"].as_object().expect("error object");
+    assert_eq!(hop_err_obj.len(), 2);
+    assert_eq!(hop_err_obj["code"], json!(502));
+    assert!(hop_err_obj["message"].as_str().is_some_and(|m| !m.trim().is_empty()));
     assert_eq!(
-        hop_err_json["error"]["code"],
-        json!("server.proxy_hop_limit_exceeded")
+        hop_err_hdrs.get("x-simmock-error-code").and_then(|v| v.to_str().ok()),
+        Some("server.proxy_hop_limit_exceeded")
     );
+
+    // Timezone-driven single-language error responses (including unknown project 404).
+    for (hdr_name, hdr_val, expect_zh) in [
+        ("x-timezone", "Asia/Shanghai", true),
+        ("x-timezone", "+08:00", true),
+        ("x-timezone", "America/New_York", false),
+        ("time-zone", "Asia/Singapore", false),
+    ] {
+        let (st, tz_hdrs, tz_bytes) = http1_call(
+            lb_addr,
+            Method::GET,
+            "/mock/nonexistent-project-tz/check",
+            &[(hdr_name, hdr_val)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let tz_json: Value = serde_json::from_slice(&tz_bytes).expect("tz err json");
+        let tz_obj = tz_json["error"].as_object().expect("error object");
+        assert_eq!(tz_obj.len(), 2);
+        assert_eq!(tz_obj["code"], json!(404));
+        let msg = tz_obj["message"].as_str().expect("error.message string");
+        let has_cjk = msg.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        assert_eq!(has_cjk, expect_zh, "{hdr_name}={hdr_val} msg={msg}");
+        assert_eq!(
+            tz_hdrs.get("x-simmock-error-code").and_then(|v| v.to_str().ok()),
+            Some("server.not_found")
+        );
+    }
 
     let (st, strip_hdrs, strip_bytes) = http1_call(
         lb_addr,

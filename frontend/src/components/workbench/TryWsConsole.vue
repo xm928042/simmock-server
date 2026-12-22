@@ -232,9 +232,9 @@ function kindLabel(kind: WsKind): string {
 }
 
 function pushMessage(dir: WsDir, kind: WsKind, payload: string) {
-  messages.value.push({ id: ++messageSeq, dir, ts: Date.now(), kind, payload })
+  messages.value.unshift({ id: ++messageSeq, dir, ts: Date.now(), kind, payload })
   if (messages.value.length > MAX_MESSAGES) {
-    messages.value = messages.value.slice(messages.value.length - MAX_MESSAGES)
+    messages.value = messages.value.slice(0, MAX_MESSAGES)
     truncated.value = true
   }
 }

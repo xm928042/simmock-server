@@ -188,6 +188,7 @@ export default {
   trySseInvalidHeaders: 'Headers must be a valid JSON object',
   trySseFrameLimit: 'Reached the 500-frame limit; streaming stopped',
   trySseHeadersTab: 'Headers',
+  trySseFillLastEventId: 'Insert Last-Event-ID',
   trySseBodyTab: 'Body',
   tryWsIdle: 'Not connected',
   tryWsConnect: 'Connect',

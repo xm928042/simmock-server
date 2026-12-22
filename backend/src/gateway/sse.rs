@@ -10,10 +10,10 @@ use futures_util::Stream;
 use http::Response;
 use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
-use serde_json::Value;
-use simmock_matcher::{match_sse, MatchRequest, SseRequest, SseStubRule};
+use serde_json::{json, Value};
+use simmock_matcher::{match_sse, resolve_sse_resume, MatchRequest, SseRequest, SseResumePlan, SseStubRule};
 use simmock_protocol::SseEventSpec;
-use simmock_template::BilingualError;
+use simmock_template::{resolve_error_locale_from_headers, BilingualError};
 use tokio::sync::mpsc;
 
 use crate::bank::scrub_text_with_secret_values;
@@ -21,9 +21,9 @@ use crate::state::AppState;
 
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
-    AiGatewayAttribution, bilingual_error_json, build_full_response, build_streaming_response, build_template_context,
-    compute_delay_ms_capped, elapsed_ms_i32, execute_pre_steps, gateway_error_status,
-    json_content_type_headers, match_protocol_table, merge_api_scoped_vars, merge_headers,
+    AiGatewayAttribution, build_full_response, build_streaming_response, build_template_context,
+    compute_delay_ms_capped, elapsed_ms_i32, execute_pre_steps, gateway_error_headers,
+    gateway_error_json, gateway_error_status, match_protocol_table, merge_api_scoped_vars, merge_headers,
     non_empty_owned, render_response_headers_async, render_text_async, scrub_bilingual_error,
     scrub_headers_map, select_stub_example, BoxBody, GatewayProjectData, MAX_GATEWAY_DELAY_MS,
     TemplateRequestContext,
@@ -53,6 +53,7 @@ pub async fn handle_sse_request(
     started_at: Instant,
     ai_attribution: Option<&AiGatewayAttribution>,
 ) -> Response<BoxBody> {
+    let err_locale = resolve_error_locale_from_headers(&headers);
     let Some((effective_path, route_match)) =
         match_protocol_table(&data.sse_table, &method, stripped_path.as_deref())
     else {
@@ -61,8 +62,8 @@ pub async fn handle_sse_request(
             "未匹配到对应的 SSE 路由",
             "No matching SSE route found",
         );
-        let body = bilingual_error_json(&err);
-        let resp_headers = json_content_type_headers();
+        let body = gateway_error_json(404, &err, err_locale);
+        let resp_headers = gateway_error_headers(&err.code);
         return build_full_response(404, &resp_headers, Bytes::from(body));
     };
 
@@ -112,8 +113,8 @@ pub async fn handle_sse_request(
             "未匹配到对应的 SSE 示例桩",
             "No matching SSE stub example found",
         );
-        let resp_body = bilingual_error_json(&err);
-        let resp_headers = json_content_type_headers();
+        let resp_body = gateway_error_json(404, &err, err_locale);
+        let resp_headers = gateway_error_headers(&err.code);
         persist_gateway_log(
             &state,
             GatewayLogEntry {
@@ -183,10 +184,10 @@ pub async fn handle_sse_request(
                 let safe_err = scrub_bilingual_error(err, &data.secret_values);
                 let err_status = gateway_error_status(&safe_err);
                 let err_body = scrub_text_with_secret_values(
-                    &bilingual_error_json(&safe_err),
+                    &gateway_error_json(err_status, &safe_err, err_locale),
                     &data.secret_values,
                 );
-                let err_headers = json_content_type_headers();
+                let err_headers = gateway_error_headers(&safe_err.code);
                 persist_gateway_log(
                     &state,
                     GatewayLogEntry {
@@ -234,7 +235,7 @@ pub async fn handle_sse_request(
         tokio::time::sleep(Duration::from_millis(initial_delay)).await;
     }
 
-    let events: Vec<SseEventSpec> = match &stub.sse_events {
+    let all_events: Vec<SseEventSpec> = match &stub.sse_events {
         Some(list) if !list.is_empty() => list.clone(),
         _ if !stub.response_body.is_empty() => vec![SseEventSpec {
             event: String::new(),
@@ -243,6 +244,16 @@ pub async fn handle_sse_request(
             data: stub.response_body.clone(),
         }],
         _ => Vec::new(),
+    };
+    let total_event_count = all_events.len();
+    let resume_plan = resolve_sse_resume(&headers, all_events.iter().map(|ev| ev.id.as_deref()));
+    let events: Vec<SseEventSpec> = if resume_plan.resumed {
+        all_events
+            .into_iter()
+            .skip(resume_plan.start_index)
+            .collect()
+    } else {
+        all_events
     };
 
     let status_code = if stub.status_code == 0 {
@@ -312,7 +323,7 @@ pub async fn handle_sse_request(
                 Err(err) => {
                     tracing::warn!(error_code = %err.code, "SSE frame template render failed");
                     let safe_err = scrub_bilingual_error(err, &secret_values);
-                    bilingual_error_json(&safe_err)
+                    gateway_error_json(500, &safe_err, err_locale)
                 }
             };
             let safe_data = scrub_text_with_secret_values(&rendered_data, &secret_values);
@@ -325,6 +336,12 @@ pub async fn handle_sse_request(
 
     let total_ms = elapsed_ms_i32(started_at);
     let delay_i32 = i32::try_from(initial_delay).unwrap_or(i32::MAX);
+    let (response_summary, match_diag) = build_sse_log_summary(
+        &resume_plan,
+        event_count,
+        total_event_count,
+        &data.secret_values,
+    );
     persist_gateway_log(
         &state,
         GatewayLogEntry {
@@ -343,9 +360,9 @@ pub async fn handle_sse_request(
             request_body: Some(request_text),
             response_status: Some(i32::from(status_code)),
             response_headers: resp_headers.clone(),
-            response_body: Some(format!("sse_stream({event_count} events)")),
+            response_body: Some(response_summary),
             response_body_raw: None,
-            match_diagnostics: Some(diagnostics_json("stub", None)),
+            match_diagnostics: Some(match_diag),
             latency_ms: Some(total_ms.saturating_sub(delay_i32)),
             delay_ms: Some(delay_i32),
             total_ms: Some(total_ms),
@@ -360,6 +377,45 @@ pub async fn handle_sse_request(
 
     let body = BodyExt::boxed(StreamBody::new(ReceiverStream(rx)));
     build_streaming_response(status_code, &resp_headers, body)
+}
+
+fn truncate_resume_id(raw: &str) -> String {
+    raw.chars().take(64).collect()
+}
+
+fn build_sse_log_summary(
+    resume_plan: &SseResumePlan,
+    emitted_events: usize,
+    total_events: usize,
+    secret_values: &[String],
+) -> (String, Value) {
+    let mut diag = diagnostics_json("stub", None);
+    if let Some(matched_id) = resume_plan
+        .matched_last_event_id
+        .as_deref()
+        .filter(|_| resume_plan.resumed)
+    {
+        let scrubbed = scrub_text_with_secret_values(matched_id, secret_values);
+        let safe_resume_id = truncate_resume_id(&scrubbed);
+        if let Value::Object(ref mut map) = diag {
+            map.insert(
+                "sse_resume".to_owned(),
+                json!({
+                    "resumed": true,
+                    "matched_last_event_id": safe_resume_id,
+                    "start_index": resume_plan.start_index,
+                    "emitted_events": emitted_events,
+                    "total_events": total_events,
+                }),
+            );
+        }
+        let summary = format!(
+            "sse_stream({emitted_events}/{total_events} events, resumed_after={safe_resume_id})"
+        );
+        (summary, diag)
+    } else {
+        (format!("sse_stream({emitted_events} events)"), diag)
+    }
 }
 
 fn format_sse_wire_frame(event: &str, id: Option<&str>, data: &str) -> String {
@@ -385,4 +441,60 @@ fn format_sse_wire_frame(event: &str, id: Option<&str>, data: &str) -> String {
     }
     out.push('\n');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_sse_wire_frame_strips_control_line_breaks() {
+        assert_eq!(
+            format_sse_wire_frame("tick\r\n", Some("ev\n1"), "a\nb\r"),
+            "event: tick\nid: ev1\ndata: a\ndata: b\n\n"
+        );
+        assert_eq!(format_sse_wire_frame("\r\n", Some("\n"), "ok"), "data: ok\n\n");
+    }
+
+    #[test]
+    fn build_sse_log_summary_keeps_non_resumed_format_and_scrubs_resumed_id() {
+        let (summary, diag) = build_sse_log_summary(&SseResumePlan::default(), 3, 3, &[]);
+        assert_eq!(summary, "sse_stream(3 events)");
+        assert_eq!(diag, json!({ "source": "stub" }));
+
+        let secret = "super-secret-token-xyz".to_owned();
+        let plan = SseResumePlan {
+            start_index: 2,
+            resumed: true,
+            matched_last_event_id: Some(format!("prefix-{secret}")),
+        };
+        let (resumed_summary, resumed_diag) =
+            build_sse_log_summary(&plan, 1, 3, std::slice::from_ref(&secret));
+        assert!(!resumed_summary.contains(&secret));
+        assert!(resumed_summary.starts_with("sse_stream(1/3 events, resumed_after=prefix-"));
+        assert_eq!(resumed_diag["source"], json!("stub"));
+        assert_eq!(resumed_diag["sse_resume"]["resumed"], json!(true));
+        assert_eq!(resumed_diag["sse_resume"]["start_index"], json!(2));
+        assert_eq!(resumed_diag["sse_resume"]["emitted_events"], json!(1));
+        assert_eq!(resumed_diag["sse_resume"]["total_events"], json!(3));
+        assert!(!resumed_diag["sse_resume"]["matched_last_event_id"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&secret));
+
+        let long_plan = SseResumePlan {
+            start_index: 1,
+            resumed: true,
+            matched_last_event_id: Some("字".repeat(80)),
+        };
+        let (_, long_diag) = build_sse_log_summary(&long_plan, 0, 1, &[]);
+        assert_eq!(
+            long_diag["sse_resume"]["matched_last_event_id"]
+                .as_str()
+                .expect("safe id")
+                .chars()
+                .count(),
+            64
+        );
+    }
 }

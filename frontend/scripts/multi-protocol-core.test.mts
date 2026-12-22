@@ -892,6 +892,8 @@ console.log('\n== 10) TryRunner 多协议在线调试组件契约 ==')
     'TrySseTimeline.vue 对 JSON data 自动格式化并保留纯文本兜底')
   yes(sseSrc.includes('MAX_FRAMES = 500') && sseSrc.includes('truncated.value = true'),
     'TrySseTimeline.vue 帧上限 500 并记录 truncated')
+  yes(sseSrc.includes('frames.value.unshift(') && sseSrc.includes('frames.value.slice(0, MAX_FRAMES)'),
+    'TrySseTimeline.vue 新帧置顶首行并保留最新 500 条')
   yes(sseSrc.includes('controllerRef.value.abort()'), 'TrySseTimeline.vue 停止时立即 abort')
   yes(/watch\(\s*\(\)\s*=>\s*props\.visible/.test(sseSrc) && sseSrc.includes('if (!v)') && sseSrc.includes('stopStream()')
     && sseSrc.includes('onBeforeUnmount(stopStream)'),
@@ -907,6 +909,20 @@ console.log('\n== 10) TryRunner 多协议在线调试组件契约 ==')
     && sseSrc.includes('protocol.trySseHeadersTab')
     && sseSrc.includes(':rows="6"'),
     'TrySseTimeline.vue 使用 .sse-req-card 请求参数卡片、Headers 页签与 :rows="6" 文本域')
+  yes(sseSrc.includes('function fillLastEventId')
+    && sseSrc.includes("'Last-Event-ID'")
+    && sseSrc.includes('protocol.trySseFillLastEventId'),
+    'TrySseTimeline.vue 提供一键填入 Last-Event-ID 按钮并支持携带最新帧 ID')
+
+  const kvEditorSrc = read('src/components/workbench/KvEditor.vue')
+  for (const h of ['ETag', 'Content-Disposition', 'X-Accel-Buffering', 'Sec-WebSocket-Protocol']) {
+    yes(kvEditorSrc.includes(`'${h}'`), `KvEditor.vue 响应头联想包含 ${h}`)
+  }
+
+  const exampleHeadersSrc = read('src/components/workbench/ExampleEditor.vue')
+  for (const h of ['Last-Event-ID', 'Sec-WebSocket-Protocol', 'X-SimMock-Project', 'Idempotency-Key']) {
+    yes(exampleHeadersSrc.includes(`'${h}'`), `ExampleEditor.vue 请求头联想包含 ${h}`)
+  }
 
   const wsRulesSrc = read('src/components/workbench/WsRulesEditor.vue')
   yes(wsRulesSrc.includes('.wsr-frame-box') && wsRulesSrc.includes('.wsr-type-seg'),
@@ -932,6 +948,8 @@ console.log('\n== 10) TryRunner 多协议在线调试组件契约 ==')
   yes(wsSrc.includes('socket.binaryType = \'arraybuffer\''), 'TryWsConsole.vue 使用 arraybuffer 接收二进制帧')
   yes(wsSrc.includes('MAX_MESSAGES = 500') && wsSrc.includes('truncated.value = true'),
     'TryWsConsole.vue 消息上限 500 并记录 truncated')
+  yes(wsSrc.includes('messages.value.unshift(') && wsSrc.includes('messages.value.slice(0, MAX_MESSAGES)'),
+    'TryWsConsole.vue 新消息置顶首行并保留最新 500 条')
   yes(wsSrc.includes("protocol.tryWsBrowserHeaderLimit"), 'TryWsConsole.vue 展示浏览器握手 Header 限制提示')
   yes(/watch\(\s*\(\)\s*=>\s*props\.visible/.test(wsSrc) && wsSrc.includes('disconnect()')
     && wsSrc.includes('onBeforeUnmount(() => disconnect())'),

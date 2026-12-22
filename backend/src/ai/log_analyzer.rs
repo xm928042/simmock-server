@@ -2338,6 +2338,7 @@ struct SingleLogRow {
     request_query: Option<Value>,
     request_body: Option<String>,
     response_status: Option<i32>,
+    response_headers: Option<Value>,
     response_body: Option<String>,
     steps_detail: Option<Value>,
     match_diagnostics: Option<Value>,
@@ -2445,7 +2446,7 @@ pub async fn inspect_single_request_log(
         r#"
         SELECT id, project_id, api_id, example_id, protocol, api_name, example_name,
                request_method, request_path, request_headers, request_query, request_body,
-               response_status, response_body, steps_detail, match_diagnostics, matched_rule, created_at
+               response_status, response_headers, response_body, steps_detail, match_diagnostics, matched_rule, created_at
         FROM simmock_request_logs
         WHERE id = $1
         LIMIT 1
@@ -2678,7 +2679,11 @@ pub async fn inspect_single_request_log(
     }
 
     let stored_match_diagnostics = sanitize_stored_match_diagnostics(log.match_diagnostics);
-    let gateway_error = extract_gateway_error_summary(log.response_body.as_deref());
+    let gateway_error = extract_gateway_error_summary_with_context(
+        log.response_body.as_deref(),
+        log.response_headers.as_ref(),
+        log.matched_rule.as_deref(),
+    );
     let failed_steps = extract_failed_steps(log.steps_detail.as_ref());
     let detected_body_format = parsed_body.format.as_str().to_owned();
     let body_parse_note = parsed_body.parse_note;
@@ -2763,14 +2768,84 @@ fn template_expr_regex() -> &'static Regex {
     })
 }
 
-/// Extracts structured SimMock gateway error JSON only; ignores arbitrary business payloads.
+fn extract_error_code_header(response_headers: Option<&Value>) -> Option<String> {
+    let map = response_headers?.as_object()?;
+    for (k, v) in map {
+        if k.eq_ignore_ascii_case(simmock_template::SIMMOCK_ERROR_CODE_HEADER) {
+            let trimmed = v.as_str()?.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 80
+                && gateway_error_code_regex().is_match(trimmed)
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{3400}'..='\u{4DBF}').contains(&c)
+            || ('\u{3000}'..='\u{303F}').contains(&c)
+    })
+}
+
+/// Extracts structured SimMock gateway error JSON (new minimal envelope + legacy bilingual format);
+/// ignores arbitrary business mock payloads.
 #[must_use]
 pub fn extract_gateway_error_summary(response_body: Option<&str>) -> Option<GatewayErrorSummary> {
+    extract_gateway_error_summary_with_context(response_body, None, None)
+}
+
+/// Extracts structured SimMock gateway error summary using optional response headers and `matched_rule`.
+#[must_use]
+pub fn extract_gateway_error_summary_with_context(
+    response_body: Option<&str>,
+    response_headers: Option<&Value>,
+    matched_rule: Option<&str>,
+) -> Option<GatewayErrorSummary> {
     let raw = response_body?.trim();
     if raw.is_empty() || !raw.starts_with('{') {
         return None;
     }
     let val: Value = serde_json::from_str(raw).ok()?;
+    let header_code = extract_error_code_header(response_headers);
+    let is_gateway_rule = matches!(
+        matched_rule,
+        Some("stub_error" | "proxy_error" | "miss" | "stub_miss")
+    );
+
+    // New minimal envelope: { "error": { "code": <http_status>, "message": "<zh|en>" } }
+    if let Some(err_obj) = val.get("error").and_then(Value::as_object) {
+        if let (Some(status_num), Some(raw_msg)) = (
+            err_obj.get("code").and_then(Value::as_u64),
+            err_obj.get("message").and_then(Value::as_str),
+        ) {
+            if header_code.is_some() || is_gateway_rule {
+                let msg = raw_msg.trim();
+                if msg.is_empty() {
+                    return None;
+                }
+                let truncated = truncate_diag_chars(msg, 300);
+                let (message_zh, message_en) = if contains_cjk(&truncated) {
+                    (Some(truncated), None)
+                } else {
+                    (None, Some(truncated))
+                };
+                return Some(GatewayErrorSummary {
+                    code: header_code
+                        .unwrap_or_else(|| format!("gateway.http_{status_num}")),
+                    message_zh,
+                    message_en,
+                });
+            }
+            return None;
+        }
+    }
+
+    // Legacy bilingual format compatibility (historical logs without header).
     let target = val
         .get("error")
         .and_then(Value::as_object)
@@ -3937,11 +4012,34 @@ mod tests {
 
     #[test]
     fn extracts_gateway_error_and_template_expressions_safely() {
+        // Legacy format backward compatibility
         let gw_json = r#"{"error":{"code":"template.render_failed","message_zh":"字段不存在","message_en":"Field missing"}}"#;
-        let err = extract_gateway_error_summary(Some(gw_json)).expect("gateway error");
+        let err = extract_gateway_error_summary(Some(gw_json)).expect("legacy gateway error");
         assert_eq!(err.code, "template.render_failed");
         assert_eq!(err.message_zh.as_deref(), Some("字段不存在"));
         assert_eq!(err.message_en.as_deref(), Some("Field missing"));
+
+        // New minimal format with semantic error code header
+        let min_zh = r#"{"error":{"code":500,"message":"函数 `template` 参数无效"}}"#;
+        let hdrs = json!({ "X-SimMock-Error-Code": "template.invalid_argument" });
+        let parsed_zh = extract_gateway_error_summary_with_context(Some(min_zh), Some(&hdrs), Some("stub_error"))
+            .expect("minimal zh gateway error");
+        assert_eq!(parsed_zh.code, "template.invalid_argument");
+        assert_eq!(parsed_zh.message_zh.as_deref(), Some("函数 `template` 参数无效"));
+        assert!(parsed_zh.message_en.is_none());
+
+        // New minimal format without header but with gateway matched_rule
+        let min_en = r#"{"error":{"code":502,"message":"Upstream blocked"}}"#;
+        let parsed_en = extract_gateway_error_summary_with_context(Some(min_en), None, Some("proxy_error"))
+            .expect("minimal en gateway error via matched_rule");
+        assert_eq!(parsed_en.code, "gateway.http_502");
+        assert!(parsed_en.message_zh.is_none());
+        assert_eq!(parsed_en.message_en.as_deref(), Some("Upstream blocked"));
+
+        // Business mock returning identical shape under `stub` rule with no header MUST be ignored
+        let biz_same_shape = r#"{"error":{"code":500,"message":"余额不足"}}"#;
+        assert!(extract_gateway_error_summary_with_context(Some(biz_same_shape), None, Some("stub")).is_none());
+        assert!(extract_gateway_error_summary(Some(biz_same_shape)).is_none());
 
         let biz_json = r#"{"code":"200","message_zh":"ok","data":{"secret":"abc"}}"#;
         assert!(extract_gateway_error_summary(Some(biz_json)).is_none());

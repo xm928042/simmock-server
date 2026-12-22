@@ -37,8 +37,9 @@ use simmock_runner::{
     DynamicProtoRegistry, RunnerHttpClient, RunnerHttpTransport,
 };
 use simmock_template::{
-    parse_request_body, BilingualError, GuardedHttpClient, OutboundCaller, OutboundPolicy,
-    ParsedRequestBody, TemplateEngine,
+    mock_error_json, mock_error_json_raw, parse_request_body, resolve_error_locale_from_headers,
+    BilingualError, ErrorLocale, GuardedHttpClient, OutboundCaller, OutboundPolicy,
+    ParsedRequestBody, TemplateEngine, SIMMOCK_ERROR_CODE_HEADER,
 };
 pub use simmock_template::{
     build_template_context, is_form_urlencoded_headers, is_multipart_form_headers,
@@ -465,9 +466,10 @@ pub async fn handle_gateway_request_with_attribution(
     }
 
     // `/mock/{project_code}/{*sub_path}`
+    let err_locale = resolve_error_locale_from_headers(&headers_map);
     let (project_code, sub_path) = match parse_mock_path(&raw_path) {
         Ok(pair) => pair,
-        Err(err) => return gateway_server_error_response(err, &request_id, None),
+        Err(err) => return gateway_server_error_response(err, &request_id, None, err_locale),
     };
 
     let entry = match load_cached_gateway_project(&state, &project_code).await {
@@ -480,9 +482,10 @@ pub async fn handle_gateway_request_with_attribution(
                 ),
                 &request_id,
                 None,
+                err_locale,
             );
         }
-        Err(err) => return gateway_server_error_response(err, &request_id, None),
+        Err(err) => return gateway_server_error_response(err, &request_id, None, err_locale),
     };
 
     let cors_origin = resolve_cors_origin(&parts.headers, entry.data.project.cors_origins.as_ref());
@@ -1483,8 +1486,12 @@ pub fn apply_cors_headers(headers: &mut HeaderMap, matched_origin: Option<&str>)
             headers.insert(
                 ACCESS_CONTROL_ALLOW_HEADERS,
                 HeaderValue::from_static(
-                    "Content-Type, Authorization, X-Request-Id, X-SimMock-Project",
+                    "Content-Type, Authorization, X-Request-Id, X-SimMock-Project, X-Timezone, Time-Zone",
                 ),
+            );
+            headers.insert(
+                ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static("X-SimMock-Error-Code, X-Request-Id"),
             );
         }
     }
@@ -1529,35 +1536,45 @@ pub fn attach_request_id_box(resp: &mut Response<BoxBody>, request_id: &str) {
 }
 
 #[must_use]
+pub fn gateway_error_headers(err_code: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            "content-type".to_owned(),
+            "application/json; charset=utf-8".to_owned(),
+        ),
+        (SIMMOCK_ERROR_CODE_HEADER.to_owned(), err_code.to_owned()),
+    ])
+}
+
+#[must_use]
 pub fn gateway_server_error_response(
     err: ServerError,
     request_id: &str,
     cors_origin: Option<&str>,
+    locale: ErrorLocale,
 ) -> Response<BoxBody> {
-    let mut resp = err
-        .with_request_id(request_id)
-        .into_http_response()
-        .map(|b| b.boxed());
+    let status = err.status;
+    let body = mock_error_json_raw(status.as_u16(), &err.message_zh, &err.message_en, locale);
+    let mut resp = Response::new(Full::new(Bytes::from(body)).boxed());
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    if let Ok(code_val) = HeaderValue::from_str(err.code) {
+        resp.headers_mut().insert(
+            HeaderName::from_static(SIMMOCK_ERROR_CODE_HEADER),
+            code_val,
+        );
+    }
     apply_cors_headers(resp.headers_mut(), cors_origin);
     attach_request_id_box(&mut resp, request_id);
     resp
 }
 
 #[must_use]
-pub fn bilingual_error_json(err: &BilingualError) -> String {
-    serde_json::to_string(&json!({
-        "error": {
-            "code": err.code,
-            "message_zh": err.zh,
-            "message_en": err.en,
-            "zh": err.zh,
-            "en": err.en,
-        }
-    }))
-    .unwrap_or_else(|_| {
-        r#"{"error":{"code":"mock.internal","message_zh":"内部错误","message_en":"Internal error"}}"#
-            .to_owned()
-    })
+pub fn gateway_error_json(status_code: u16, err: &BilingualError, locale: ErrorLocale) -> String {
+    mock_error_json(status_code, err, locale)
 }
 
 fn should_strip_gateway_response_header(status_code: u16, name: &str) -> bool {

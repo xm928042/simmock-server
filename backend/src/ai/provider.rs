@@ -1213,6 +1213,7 @@ async fn run_provider_stream_attempt(
         method: "POST".to_string(),
         max_response_bytes: Some(8 * 1024 * 1024),
         headers: headers.clone(),
+        unlimited_stream: false,
     };
     let (sse_tx, mut sse_rx) = mpsc::channel::<SseReceivedEvent>(64);
     let exec_fut = sse_client.execute_streaming(sse_req, Some(sse_tx));
