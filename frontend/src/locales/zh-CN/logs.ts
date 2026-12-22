@@ -99,6 +99,7 @@ export default {
   ruleRegex: '正则匹配',
   ruleNotMatched: '未命中模板',
   ruleStubMiss: '接口已命中但未匹配示例',
+  stubMissTag: '未匹配到模板',
   ruleNoApi: '未命中接口',
   ruleRenderFailed: '模板渲染失败',
   rulePreFailed: '前置步骤失败',

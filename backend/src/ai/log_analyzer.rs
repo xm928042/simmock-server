@@ -2243,6 +2243,48 @@ pub struct ExampleRuleSummary {
     pub rules: Vec<RuleKeySummary>,
 }
 
+/// Summary of one failed pre-step / post-step entry recorded in `steps_detail`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailedStepSummary {
+    pub step_id: Option<String>,
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+/// Structured summary of a SimMock gateway error JSON response (`error.code` / bilingual message).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayErrorSummary {
+    pub code: String,
+    pub message_zh: Option<String>,
+    pub message_en: Option<String>,
+}
+
+/// Expression-only inspection summary for the matched example template (zero literal values).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchedExampleInspection {
+    pub id: Uuid,
+    pub name: String,
+    pub configured_status_code: i32,
+    pub response_format: String,
+    pub pre_steps_count: usize,
+    pub body_expressions: Vec<String>,
+    pub header_expressions: Vec<String>,
+    pub uses_request_body_refs: Vec<String>,
+    pub uses_request_form_refs: Vec<String>,
+}
+
+/// Deterministic root-cause finding derived directly from backend facts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootCauseFinding {
+    pub code: String,
+    pub summary_zh: String,
+    pub summary_en: String,
+    pub fix_zh: String,
+    pub fix_en: String,
+}
+
 /// Full secret-free diagnostic snapshot for a single `simmock_request_logs` row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SingleLogDiagnosis {
@@ -2269,6 +2311,10 @@ pub struct SingleLogDiagnosis {
     pub body_parse_note: Option<String>,
     pub body_field_keys: Vec<String>,
     pub stored_match_diagnostics: Option<Value>,
+    pub gateway_error: Option<GatewayErrorSummary>,
+    pub failed_steps: Vec<FailedStepSummary>,
+    pub matched_example_inspection: Option<MatchedExampleInspection>,
+    pub root_causes: Vec<RootCauseFinding>,
     pub route_resolved_by_path_fallback: bool,
     pub candidate_methods: Vec<String>,
     pub example_summaries: Vec<ExampleRuleSummary>,
@@ -2292,6 +2338,8 @@ struct SingleLogRow {
     request_query: Option<Value>,
     request_body: Option<String>,
     response_status: Option<i32>,
+    response_body: Option<String>,
+    steps_detail: Option<Value>,
     match_diagnostics: Option<Value>,
     matched_rule: Option<String>,
     created_at: DateTime<Utc>,
@@ -2397,7 +2445,7 @@ pub async fn inspect_single_request_log(
         r#"
         SELECT id, project_id, api_id, example_id, protocol, api_name, example_name,
                request_method, request_path, request_headers, request_query, request_body,
-               response_status, match_diagnostics, matched_rule, created_at
+               response_status, response_body, steps_detail, match_diagnostics, matched_rule, created_at
         FROM simmock_request_logs
         WHERE id = $1
         LIMIT 1
@@ -2550,6 +2598,7 @@ pub async fn inspect_single_request_log(
     let mut example_summaries = Vec::new();
     let mut examples_truncated = false;
     let mut replay_result = None;
+    let mut matched_example_inspection = None;
 
     if let Some(ref api) = resolved_api {
         let examples = sqlx::query_as::<_, crate::routers::examples::ExampleRecord>(
@@ -2573,6 +2622,9 @@ pub async fn inspect_single_request_log(
 
         let mut stub_candidates = Vec::with_capacity(bounded.len());
         for ex in &bounded {
+            if log.example_id == Some(ex.id) {
+                matched_example_inspection = Some(inspect_matched_example(ex));
+            }
             let mut rules = Vec::new();
             collect_rule_key_summaries("headers", &ex.match_headers, &mut rules);
             collect_rule_key_summaries("query", &ex.match_query, &mut rules);
@@ -2625,6 +2677,27 @@ pub async fn inspect_single_request_log(
         ));
     }
 
+    let stored_match_diagnostics = sanitize_stored_match_diagnostics(log.match_diagnostics);
+    let gateway_error = extract_gateway_error_summary(log.response_body.as_deref());
+    let failed_steps = extract_failed_steps(log.steps_detail.as_ref());
+    let detected_body_format = parsed_body.format.as_str().to_owned();
+    let body_parse_note = parsed_body.parse_note;
+    let root_causes = compute_deterministic_root_causes(
+        log.response_status,
+        log.matched_rule.as_deref(),
+        log.api_id.is_some() || resolved_api.is_some(),
+        parsed_body.content_type.as_deref(),
+        &detected_body_format,
+        body_parse_note.as_deref(),
+        &body_field_keys,
+        stored_match_diagnostics.as_ref(),
+        gateway_error.as_ref(),
+        &failed_steps,
+        matched_example_inspection.as_ref(),
+        replay_result.as_ref(),
+        &candidate_methods,
+    );
+
     Ok(Some(SingleLogDiagnosis {
         log_id: log.id,
         project_id: project.id,
@@ -2648,10 +2721,14 @@ pub async fn inspect_single_request_log(
         header_names,
         redacted_headers,
         query_keys,
-        detected_body_format: parsed_body.format.as_str().to_owned(),
-        body_parse_note: parsed_body.parse_note,
+        detected_body_format,
+        body_parse_note,
         body_field_keys,
-        stored_match_diagnostics: sanitize_stored_match_diagnostics(log.match_diagnostics),
+        stored_match_diagnostics,
+        gateway_error,
+        failed_steps,
+        matched_example_inspection,
+        root_causes,
         route_resolved_by_path_fallback,
         candidate_methods,
         example_summaries,
@@ -2659,6 +2736,569 @@ pub async fn inspect_single_request_log(
         replay_result,
         created_at: log.created_at,
     }))
+}
+
+fn truncate_diag_chars(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
+fn gateway_error_code_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^[a-z0-9_]+\.[a-z0-9_.-]+$").expect("gateway error code regex must compile")
+    })
+}
+
+fn template_expr_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\$\{([^{}]{1,120})\}|\{\{([^{}]{1,120})\}\}")
+            .expect("template expr regex must compile")
+    })
+}
+
+/// Extracts structured SimMock gateway error JSON only; ignores arbitrary business payloads.
+#[must_use]
+pub fn extract_gateway_error_summary(response_body: Option<&str>) -> Option<GatewayErrorSummary> {
+    let raw = response_body?.trim();
+    if raw.is_empty() || !raw.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let target = val
+        .get("error")
+        .and_then(Value::as_object)
+        .or_else(|| val.as_object())?;
+    let code = target.get("code").and_then(Value::as_str)?.trim();
+    if code.is_empty() || code.len() > 80 || !gateway_error_code_regex().is_match(code) {
+        return None;
+    }
+    let message_zh = target
+        .get("message_zh")
+        .or_else(|| target.get("zh"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_diag_chars(s, 300));
+    let message_en = target
+        .get("message_en")
+        .or_else(|| target.get("en"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_diag_chars(s, 300));
+    if message_zh.is_none() && message_en.is_none() {
+        return None;
+    }
+    Some(GatewayErrorSummary {
+        code: code.to_owned(),
+        message_zh,
+        message_en,
+    })
+}
+
+/// Extracts failed step summaries from `steps_detail` (zero secret payload exposure).
+#[must_use]
+pub fn extract_failed_steps(steps_detail: Option<&Value>) -> Vec<FailedStepSummary> {
+    let Some(Value::Array(items)) = steps_detail else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let failed = obj.get("ok").and_then(Value::as_bool) == Some(false)
+            || obj.get("passed").and_then(Value::as_bool) == Some(false)
+            || obj
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed"))
+            || obj.get("error").is_some_and(|v| !v.is_null());
+        if !failed {
+            continue;
+        }
+        let step_id = obj
+            .get("step_id")
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .map(|s| truncate_diag_chars(s.trim(), 80));
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("target"))
+            .and_then(Value::as_str)
+            .map(|s| truncate_diag_chars(s.trim(), 120));
+        let kind = obj
+            .get("kind")
+            .or_else(|| obj.get("type"))
+            .and_then(Value::as_str)
+            .map(|s| truncate_diag_chars(s.trim(), 60));
+        let (error_code, error_message) = match obj.get("error") {
+            Some(Value::Object(err)) => (
+                err.get("code")
+                    .and_then(Value::as_str)
+                    .map(|s| truncate_diag_chars(s.trim(), 80)),
+                err.get("message_zh")
+                    .or_else(|| err.get("message"))
+                    .or_else(|| err.get("zh"))
+                    .or_else(|| err.get("message_en"))
+                    .and_then(Value::as_str)
+                    .map(|s| truncate_diag_chars(s.trim(), 240)),
+            ),
+            Some(Value::String(s)) => (None, Some(truncate_diag_chars(s.trim(), 240))),
+            _ => (
+                obj.get("error_code")
+                    .and_then(Value::as_str)
+                    .map(|s| truncate_diag_chars(s.trim(), 80)),
+                obj.get("message")
+                    .and_then(Value::as_str)
+                    .map(|s| truncate_diag_chars(s.trim(), 240)),
+            ),
+        };
+        out.push(FailedStepSummary {
+            step_id,
+            name,
+            kind,
+            error_code,
+            error_message,
+        });
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    out
+}
+
+/// Extracts unique `${...}` and `{{...}}` expression strings from template text (max 30, <=120 chars each).
+#[must_use]
+pub fn extract_template_expressions(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for caps in template_expr_regex().captures_iter(raw) {
+        let Some(expr) = caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str().trim()) else {
+            continue;
+        };
+        if expr.is_empty() {
+            continue;
+        }
+        let bounded = truncate_diag_chars(expr, 120);
+        if !out.contains(&bounded) {
+            out.push(bounded);
+        }
+        if out.len() >= 30 {
+            break;
+        }
+    }
+    out
+}
+
+fn inspect_matched_example(ex: &crate::routers::examples::ExampleRecord) -> MatchedExampleInspection {
+    let body_expressions = extract_template_expressions(&ex.response_body);
+    let mut header_expressions = Vec::new();
+    if let Some(map) = ex.response_headers.as_object() {
+        for v in map.values() {
+            if let Some(s) = v.as_str() {
+                for expr in extract_template_expressions(s) {
+                    if !header_expressions.contains(&expr) && header_expressions.len() < 30 {
+                        header_expressions.push(expr);
+                    }
+                }
+            }
+        }
+    }
+    let mut uses_request_body_refs = Vec::new();
+    let mut uses_request_form_refs = Vec::new();
+    for expr in body_expressions.iter().chain(header_expressions.iter()) {
+        if expr.contains("request.body") && !uses_request_body_refs.contains(expr) {
+            uses_request_body_refs.push(expr.clone());
+        }
+        if expr.contains("request.form") && !uses_request_form_refs.contains(expr) {
+            uses_request_form_refs.push(expr.clone());
+        }
+    }
+    let pre_steps_count = ex.pre_steps.as_array().map_or(0, Vec::len);
+    MatchedExampleInspection {
+        id: ex.id,
+        name: ex.name.clone(),
+        configured_status_code: ex.status_code,
+        response_format: ex.response_format.clone(),
+        pre_steps_count,
+        body_expressions,
+        header_expressions,
+        uses_request_body_refs,
+        uses_request_form_refs,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_deterministic_root_causes(
+    response_status: Option<i32>,
+    matched_rule: Option<&str>,
+    has_api: bool,
+    content_type: Option<&str>,
+    detected_body_format: &str,
+    body_parse_note: Option<&str>,
+    body_field_keys: &[String],
+    stored_match_diagnostics: Option<&Value>,
+    gateway_error: Option<&GatewayErrorSummary>,
+    failed_steps: &[FailedStepSummary],
+    matched_example: Option<&MatchedExampleInspection>,
+    replay_result: Option<&simmock_matcher::DetailedStubMatchResult>,
+    candidate_methods: &[String],
+) -> Vec<RootCauseFinding> {
+    let mut findings = Vec::new();
+    let is_stub_error = matched_rule == Some("stub_error");
+    let is_server_error = response_status.is_some_and(|s| s >= 500);
+    let is_non_json_body = matches!(
+        detected_body_format,
+        "form_urlencoded" | "multipart_form_data" | "xml" | "text"
+    );
+
+    // Rule A: Non-JSON request body + matched template references request.body.*
+    if let Some(ex) = matched_example {
+        if is_non_json_body
+            && !ex.uses_request_body_refs.is_empty()
+            && (is_server_error || is_stub_error || gateway_error.is_some())
+        {
+            let refs = ex.uses_request_body_refs.join("、");
+            let refs_en = ex.uses_request_body_refs.join(", ");
+            let replacement_zh = if matches!(
+                detected_body_format,
+                "form_urlencoded" | "multipart_form_data"
+            ) {
+                "改为 `${request.form.<字段名>}`"
+            } else {
+                "改为 `${request.raw_body}`"
+            };
+            let replacement_en = if matches!(
+                detected_body_format,
+                "form_urlencoded" | "multipart_form_data"
+            ) {
+                "replace with `${request.form.<field>}`"
+            } else {
+                "replace with `${request.raw_body}`"
+            };
+            findings.push(RootCauseFinding {
+                code: "non_json_template_body_ref".to_owned(),
+                summary_zh: format!(
+                    "命中模板「{}」引用了 `{refs}`，但本次请求体格式为 `{detected_body_format}`（非 JSON），`request.body` 在非 JSON 请求下为空导致渲染异常。",
+                    ex.name
+                ),
+                summary_en: format!(
+                    "Matched template `{}` references `{refs_en}`, but the request body format is `{detected_body_format}` (non-JSON), so `request.body` is empty during rendering.",
+                    ex.name
+                ),
+                fix_zh: format!(
+                    "编辑模板「{}」，将 `{refs}` {replacement_zh}。",
+                    ex.name
+                ),
+                fix_en: format!(
+                    "Edit template `{}` and {replacement_en} instead of `{refs_en}`.",
+                    ex.name
+                ),
+            });
+        }
+    }
+
+    // Rule B: Explicit body parse failure
+    if let Some(note) = body_parse_note {
+        if matches!(
+            note,
+            "invalid_json"
+                | "malformed_multipart_boundary"
+                | "invalid_xml"
+                | "xml_depth_limit"
+                | "xml_node_limit"
+        ) {
+            let ct = content_type.unwrap_or("未声明");
+            let ct_en = content_type.unwrap_or("unset");
+            findings.push(RootCauseFinding {
+                code: "body_parse_failed".to_owned(),
+                summary_zh: format!(
+                    "请求头 `Content-Type` 为 `{ct}`，但请求体解析失败（`{note}`），已降级为 `{detected_body_format}`，导致结构化 `match_body` 无法提取字段。"
+                ),
+                summary_en: format!(
+                    "`Content-Type` is `{ct_en}` but structured body parsing failed (`{note}`), falling back to `{detected_body_format}` so `match_body` cannot extract fields."
+                ),
+                fix_zh: "修正请求头 `Content-Type` 与实际正文格式保持一致（或修复畸形 JSON/XML/multipart boundary），再重试请求。".to_owned(),
+                fix_en: "Align `Content-Type` with the actual payload format (or fix malformed JSON/XML/multipart boundary) and retry.".to_owned(),
+            });
+        }
+    }
+
+    // Rule C: Concrete gateway error or failed pre-steps
+    if let Some(err) = gateway_error {
+        let msg_zh = err
+            .message_zh
+            .as_deref()
+            .or(err.message_en.as_deref())
+            .unwrap_or("");
+        let msg_en = err
+            .message_en
+            .as_deref()
+            .or(err.message_zh.as_deref())
+            .unwrap_or("");
+        findings.push(RootCauseFinding {
+            code: "gateway_execution_error".to_owned(),
+            summary_zh: format!("网关直接报错（`{}`）：{msg_zh}", err.code),
+            summary_en: format!("Gateway returned explicit error (`{}`): {msg_en}", err.code),
+            fix_zh: format!(
+                "根据错误码 `{}` 直接修复对应的模板表达式、变量定义或前置步骤。",
+                err.code
+            ),
+            fix_en: format!(
+                "Fix the referenced template expression, variable, or pre-step indicated by `{}`.",
+                err.code
+            ),
+        });
+    }
+    if !failed_steps.is_empty() {
+        let desc_zh: Vec<String> = failed_steps
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}{}",
+                    s.name
+                        .as_deref()
+                        .or(s.step_id.as_deref())
+                        .unwrap_or("未命名步骤"),
+                    s.error_message
+                        .as_deref()
+                        .or(s.error_code.as_deref())
+                        .map_or_else(String::new, |m| format!("（{m}）"))
+                )
+            })
+            .collect();
+        let desc_en: Vec<String> = failed_steps
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}{}",
+                    s.name
+                        .as_deref()
+                        .or(s.step_id.as_deref())
+                        .unwrap_or("unnamed step"),
+                    s.error_message
+                        .as_deref()
+                        .or(s.error_code.as_deref())
+                        .map_or_else(String::new, |m| format!(" ({m})"))
+                )
+            })
+            .collect();
+        findings.push(RootCauseFinding {
+            code: "pre_step_failed".to_owned(),
+            summary_zh: format!("前置步骤执行失败：{}。", desc_zh.join("；")),
+            summary_en: format!("Pre-step execution failed: {}.", desc_en.join("; ")),
+            fix_zh: "检查上述失败前置步骤的参数、数据源连接或变量绑定。".to_owned(),
+            fix_en: "Inspect parameters, datasource connectivity, or variable bindings for the failed pre-step(s).".to_owned(),
+        });
+    }
+
+    // Rule D: Template itself configures >=400 status (not a platform execution error)
+    if let (Some(ex), Some(status)) = (matched_example, response_status) {
+        if !is_stub_error
+            && gateway_error.is_none()
+            && failed_steps.is_empty()
+            && status >= 400
+            && ex.configured_status_code == status
+        {
+            findings.push(RootCauseFinding {
+                code: "configured_error_status".to_owned(),
+                summary_zh: format!(
+                    "并非平台报错：命中模板「{}」本身配置的状态码就是 `{status}`，已按模板正常返回。",
+                    ex.name
+                ),
+                summary_en: format!(
+                    "Not a platform error: matched template `{}` is explicitly configured to return status `{status}`.",
+                    ex.name
+                ),
+                fix_zh: format!(
+                    "若不预期返回 `{status}`，请编辑模板「{}」将响应状态码改为 `200`（或调整其匹配条件）。",
+                    ex.name
+                ),
+                fix_en: format!(
+                    "If `{status}` is unintended, change the status code of template `{}` to `200` or refine its match rules.",
+                    ex.name
+                ),
+            });
+        }
+    }
+
+    // Rule E: Fine-grained 406 stub_miss diagnostics
+    let is_stub_miss = matched_rule == Some("stub_miss")
+        || (has_api && matched_example.is_none() && response_status == Some(406));
+    if is_stub_miss {
+        let mut emitted_body_finding = false;
+        if let Some(replay) = replay_result {
+            if !replay.matched {
+                for ex in &replay.failed_examples {
+                    if ex.reason == "no_enabled_conditions" {
+                        findings.push(RootCauseFinding {
+                            code: "all_conditions_disabled".to_owned(),
+                            summary_zh: format!("模板「{}」的所有匹配条件均已停用，无法参与匹配。", ex.name),
+                            summary_en: format!("All match conditions on template `{}` are disabled.", ex.name),
+                            fix_zh: format!("在模板「{}」中重新启用至少一条匹配条件，或将其设为默认兜底模板。", ex.name),
+                            fix_en: format!("Re-enable at least one condition on template `{}` or mark it as default.", ex.name),
+                        });
+                        continue;
+                    }
+                    for cond in &ex.failed {
+                        if cond.group != "body" {
+                            continue;
+                        }
+                        if cond.kind == simmock_matcher::FailedConditionKind::Missing {
+                            if !body_field_keys.is_empty() {
+                                let actual_zh = body_field_keys.join("、");
+                                let actual_en = body_field_keys.join(", ");
+                                findings.push(RootCauseFinding {
+                                    code: "body_key_missing".to_owned(),
+                                    summary_zh: format!(
+                                        "模板「{}」匹配 `body:{}`（`{}`）失败：按 `{detected_body_format}` 解析出的实际键名为 `{actual_zh}`，缺少 `{}`。",
+                                        ex.name, cond.key, cond.operator, cond.key
+                                    ),
+                                    summary_en: format!(
+                                        "Template `{}` failed `body:{}` (`{}`): parsed `{detected_body_format}` keys are `{actual_en}`, missing `{}`.",
+                                        ex.name, cond.key, cond.operator, cond.key
+                                    ),
+                                    fix_zh: format!(
+                                        "将模板「{}」的 `match_body` 键名对齐为实际键名，或修正请求体字段名。",
+                                        ex.name
+                                    ),
+                                    fix_en: format!(
+                                        "Align the `match_body` key in template `{}` with the actual parsed key(s), or fix the request payload field name.",
+                                        ex.name
+                                    ),
+                                });
+                            } else if body_parse_note.is_none() {
+                                findings.push(RootCauseFinding {
+                                    code: "body_unstructured_or_empty".to_owned(),
+                                    summary_zh: format!(
+                                        "模板「{}」需要 `body:{}`，但请求体被识别为无结构格式 `{detected_body_format}`，未提取到任何字段。",
+                                        ex.name, cond.key
+                                    ),
+                                    summary_en: format!(
+                                        "Template `{}` requires `body:{}`, but the body was detected as unstructured `{detected_body_format}` with zero extracted keys.",
+                                        ex.name, cond.key
+                                    ),
+                                    fix_zh: "确认请求携带了正确的 `Content-Type`（如 `application/json` / `application/x-www-form-urlencoded` / `multipart/form-data`），或将匹配键改为 `$raw`。".to_owned(),
+                                    fix_en: "Ensure the request sets a valid `Content-Type` (JSON / form-urlencoded / multipart) or switch the rule key to `$raw`.".to_owned(),
+                                });
+                            }
+                            emitted_body_finding = true;
+                        } else if cond.kind == simmock_matcher::FailedConditionKind::Mismatch {
+                            findings.push(RootCauseFinding {
+                                code: "body_value_mismatch".to_owned(),
+                                summary_zh: format!(
+                                    "模板「{}」已提取到 `body:{}`（格式 `{detected_body_format}`），但值不满足 `{}` 条件。",
+                                    ex.name, cond.key, cond.operator
+                                ),
+                                summary_en: format!(
+                                    "Template `{}` extracted `body:{}` (`{detected_body_format}`), but its value did not satisfy `{}`.",
+                                    ex.name, cond.key, cond.operator
+                                ),
+                                fix_zh: format!(
+                                    "核对模板「{}」中 `body:{}` 的期望值与算子（`{}`），必要时开启 `caseInsensitive` 或改为 `contains`/`matches`。",
+                                    ex.name, cond.key, cond.operator
+                                ),
+                                fix_en: format!(
+                                    "Check the expected value and operator (`{}`) for `body:{}` in template `{}`; consider `caseInsensitive`, `contains`, or `matches`.",
+                                    cond.operator, cond.key, ex.name
+                                ),
+                            });
+                            emitted_body_finding = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !emitted_body_finding {
+            if let Some(examples) = stored_match_diagnostics
+                .and_then(|d| d.get("examples"))
+                .and_then(Value::as_array)
+            {
+                for ex in examples {
+                    let ex_name = ex.get("name").and_then(Value::as_str).unwrap_or("—");
+                    if ex.get("reason").and_then(Value::as_str) == Some("no_enabled_conditions") {
+                        findings.push(RootCauseFinding {
+                            code: "all_conditions_disabled".to_owned(),
+                            summary_zh: format!("模板「{ex_name}」的所有匹配条件均已停用，无法参与匹配。"),
+                            summary_en: format!("All match conditions on template `{ex_name}` are disabled."),
+                            fix_zh: format!("在模板「{ex_name}」中重新启用匹配条件或设为默认兜底模板。"),
+                            fix_en: format!("Re-enable conditions on template `{ex_name}` or mark it as default."),
+                        });
+                        continue;
+                    }
+                    if let Some(failed) = ex.get("failed").and_then(Value::as_array) {
+                        for cond in failed {
+                            if cond.get("group").and_then(Value::as_str) != Some("body") {
+                                continue;
+                            }
+                            let key = cond.get("key").and_then(Value::as_str).unwrap_or("—");
+                            let op = cond.get("operator").and_then(Value::as_str).unwrap_or("equalTo");
+                            let kind = cond.get("kind").and_then(Value::as_str).unwrap_or("mismatch");
+                            if kind == "missing" && !body_field_keys.is_empty() {
+                                findings.push(RootCauseFinding {
+                                    code: "body_key_missing".to_owned(),
+                                    summary_zh: format!(
+                                        "模板「{ex_name}」匹配 `body:{key}`（`{op}`）失败：实际解析出键名 `{}`（格式 `{detected_body_format}`），缺少 `{key}`。",
+                                        body_field_keys.join("、")
+                                    ),
+                                    summary_en: format!(
+                                        "Template `{ex_name}` failed `body:{key}` (`{op}`): parsed `{detected_body_format}` keys are `{}`, missing `{key}`.",
+                                        body_field_keys.join(", ")
+                                    ),
+                                    fix_zh: format!("将模板「{ex_name}」的 `match_body` 键名对齐为实际键名，或修正请求体字段名。"),
+                                    fix_en: format!("Align `match_body` key in template `{ex_name}` with actual parsed key(s)."),
+                                });
+                            } else if kind == "mismatch" {
+                                findings.push(RootCauseFinding {
+                                    code: "body_value_mismatch".to_owned(),
+                                    summary_zh: format!("模板「{ex_name}」已提取到 `body:{key}`，但值不满足 `{op}` 条件。"),
+                                    summary_en: format!("Template `{ex_name}` extracted `body:{key}`, but value did not satisfy `{op}`."),
+                                    fix_zh: format!("核对模板「{ex_name}」中 `body:{key}` 的期望值与算子 `{op}`。"),
+                                    fix_en: format!("Check expected value and operator `{op}` for `body:{key}` in template `{ex_name}`."),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Rule F: 404 route miss
+    if !has_api && response_status == Some(404) {
+        if !candidate_methods.is_empty() {
+            findings.push(RootCauseFinding {
+                code: "method_not_matched".to_owned(),
+                summary_zh: format!(
+                    "路径已存在但请求方法不匹配：当前项目该路径仅配置了 `{}`。",
+                    candidate_methods.join(" / ")
+                ),
+                summary_en: format!(
+                    "Path exists but HTTP method does not match; configured method(s): `{}`.",
+                    candidate_methods.join(" / ")
+                ),
+                fix_zh: "修改调用方请求方法，或在接口中新增对应方法的路由。".to_owned(),
+                fix_en: "Change the client HTTP method or add an API route for this method.".to_owned(),
+            });
+        } else {
+            findings.push(RootCauseFinding {
+                code: "route_not_found".to_owned(),
+                summary_zh: "未匹配到项目中的任何接口路由（请核对路径与项目 `base_path` 前缀）。".to_owned(),
+                summary_en: "No API route matched in this project (check path and project `base_path`).".to_owned(),
+                fix_zh: "核对请求路径（含 `/mock/{project_code}` 与 `base_path`），或在项目中创建对应接口。".to_owned(),
+                fix_en: "Verify the request path (including `/mock/{project_code}` and `base_path`) or create the missing API.".to_owned(),
+            });
+        }
+    }
+
+    findings
 }
 
 fn sanitize_stored_match_diagnostics(raw: Option<Value>) -> Option<Value> {
@@ -2669,6 +3309,7 @@ fn sanitize_stored_match_diagnostics(raw: Option<Value>) -> Option<Value> {
     for key in [
         "source",
         "reason",
+        "detail",
         "body_format",
         "content_type",
         "parse_note",
@@ -2676,7 +3317,13 @@ fn sanitize_stored_match_diagnostics(raw: Option<Value>) -> Option<Value> {
         "truncated",
     ] {
         if let Some(val) = obj.get(key) {
-            out.insert(key.to_owned(), val.clone());
+            if key == "detail" {
+                if let Some(s) = val.as_str() {
+                    out.insert(key.to_owned(), Value::String(truncate_diag_chars(s, 200)));
+                }
+            } else {
+                out.insert(key.to_owned(), val.clone());
+            }
         }
     }
     if let Some(Value::Array(examples)) = obj.get("examples") {
@@ -2785,6 +3432,68 @@ pub fn render_single_log_diagnosis_markdown(diag: &SingleLogDiagnosis, is_en: bo
             ));
         } else {
             out.push_str("- Route lookup: no matching API found in project.\n");
+        }
+        if !diag.root_causes.is_empty() {
+            out.push_str("\n## Deterministic Root Causes & Direct Fixes\n");
+            for finding in &diag.root_causes {
+                out.push_str(&format!(
+                    "- [`{}`] {}\n  - Fix: {}\n",
+                    finding.code, finding.summary_en, finding.fix_en
+                ));
+            }
+        }
+        if diag.gateway_error.is_some() || !diag.failed_steps.is_empty() {
+            out.push_str("\n## Gateway Error Details\n");
+            if let Some(ref err) = diag.gateway_error {
+                out.push_str(&format!(
+                    "- Error code: `{}` | Message: {}\n",
+                    err.code,
+                    err.message_en
+                        .as_deref()
+                        .or(err.message_zh.as_deref())
+                        .unwrap_or("—")
+                ));
+            }
+            for step in &diag.failed_steps {
+                out.push_str(&format!(
+                    "- Failed step `{}` ({}): {} {}\n",
+                    step.name.as_deref().or(step.step_id.as_deref()).unwrap_or("—"),
+                    step.kind.as_deref().unwrap_or("step"),
+                    step.error_code.as_deref().unwrap_or(""),
+                    step.error_message.as_deref().unwrap_or("")
+                ));
+            }
+        }
+        if let Some(ref ex) = diag.matched_example_inspection {
+            out.push_str("\n## Matched Template Summary\n");
+            out.push_str(&format!(
+                "- Template: `{}` (`{}`) | Configured status: `{}` | Format: `{}` | Pre-steps: `{}`\n",
+                ex.name, ex.id, ex.configured_status_code, ex.response_format, ex.pre_steps_count
+            ));
+            if !ex.uses_request_body_refs.is_empty() {
+                out.push_str(&format!(
+                    "- **`request.body` references**: {}\n",
+                    ex.uses_request_body_refs.join(", ")
+                ));
+            }
+            if !ex.uses_request_form_refs.is_empty() {
+                out.push_str(&format!(
+                    "- `request.form` references: {}\n",
+                    ex.uses_request_form_refs.join(", ")
+                ));
+            }
+            if !ex.body_expressions.is_empty() {
+                out.push_str(&format!(
+                    "- Body expressions: {}\n",
+                    ex.body_expressions.join(", ")
+                ));
+            }
+            if !ex.header_expressions.is_empty() {
+                out.push_str(&format!(
+                    "- Header expressions: {}\n",
+                    ex.header_expressions.join(", ")
+                ));
+            }
         }
         if let Some(ref stored) = diag.stored_match_diagnostics {
             out.push_str(&format!("\n## Stored `match_diagnostics`\n```json\n{}\n```\n", stored));
@@ -2901,6 +3610,68 @@ pub fn render_single_log_diagnosis_markdown(diag: &SingleLogDiagnosis, is_en: bo
             ));
         } else {
             out.push_str("- 路由反查：当前项目中未找到匹配该路径的接口。\n");
+        }
+        if !diag.root_causes.is_empty() {
+            out.push_str("\n## 确定根因与直接修复方案\n");
+            for finding in &diag.root_causes {
+                out.push_str(&format!(
+                    "- [`{}`] {}\n  - 修复：{}\n",
+                    finding.code, finding.summary_zh, finding.fix_zh
+                ));
+            }
+        }
+        if diag.gateway_error.is_some() || !diag.failed_steps.is_empty() {
+            out.push_str("\n## 网关实际报错详情\n");
+            if let Some(ref err) = diag.gateway_error {
+                out.push_str(&format!(
+                    "- 错误码：`{}` | 原因：{}\n",
+                    err.code,
+                    err.message_zh
+                        .as_deref()
+                        .or(err.message_en.as_deref())
+                        .unwrap_or("—")
+                ));
+            }
+            for step in &diag.failed_steps {
+                out.push_str(&format!(
+                    "- 失败步骤 `{}`（{}）：{} {}\n",
+                    step.name.as_deref().or(step.step_id.as_deref()).unwrap_or("—"),
+                    step.kind.as_deref().unwrap_or("step"),
+                    step.error_code.as_deref().unwrap_or(""),
+                    step.error_message.as_deref().unwrap_or("")
+                ));
+            }
+        }
+        if let Some(ref ex) = diag.matched_example_inspection {
+            out.push_str("\n## 命中模板配置摘要\n");
+            out.push_str(&format!(
+                "- 模板：`{}`（`{}`）| 配置状态码：`{}` | 格式：`{}` | 前置步骤数：`{}`\n",
+                ex.name, ex.id, ex.configured_status_code, ex.response_format, ex.pre_steps_count
+            ));
+            if !ex.uses_request_body_refs.is_empty() {
+                out.push_str(&format!(
+                    "- **引用 `request.body` 表达式**：{}\n",
+                    ex.uses_request_body_refs.join("、")
+                ));
+            }
+            if !ex.uses_request_form_refs.is_empty() {
+                out.push_str(&format!(
+                    "- 引用 `request.form` 表达式：{}\n",
+                    ex.uses_request_form_refs.join("、")
+                ));
+            }
+            if !ex.body_expressions.is_empty() {
+                out.push_str(&format!(
+                    "- 响应体表达式：{}\n",
+                    ex.body_expressions.join("、")
+                ));
+            }
+            if !ex.header_expressions.is_empty() {
+                out.push_str(&format!(
+                    "- 响应头表达式：{}\n",
+                    ex.header_expressions.join("、")
+                ));
+            }
         }
         if let Some(ref stored) = diag.stored_match_diagnostics {
             out.push_str(&format!("\n## 日志原始 `match_diagnostics`\n```json\n{}\n```\n", stored));
@@ -3152,5 +3923,145 @@ mod tests {
         assert!(sanitize_stored_match_diagnostics(Some(json!(["bad"]))).is_none());
         assert!(sanitize_stored_match_diagnostics(Some(json!({ "expected": "x" }))).is_none());
         assert!(sanitize_stored_match_diagnostics(None).is_none());
+
+        let with_detail = sanitize_stored_match_diagnostics(Some(json!({
+            "source": "template_error",
+            "detail": "template.render_failed",
+            "authorization": "Bearer nope"
+        })))
+        .expect("detail preserved");
+        assert_eq!(with_detail["source"], "template_error");
+        assert_eq!(with_detail["detail"], "template.render_failed");
+        assert!(with_detail.get("authorization").is_none());
+    }
+
+    #[test]
+    fn extracts_gateway_error_and_template_expressions_safely() {
+        let gw_json = r#"{"error":{"code":"template.render_failed","message_zh":"字段不存在","message_en":"Field missing"}}"#;
+        let err = extract_gateway_error_summary(Some(gw_json)).expect("gateway error");
+        assert_eq!(err.code, "template.render_failed");
+        assert_eq!(err.message_zh.as_deref(), Some("字段不存在"));
+        assert_eq!(err.message_en.as_deref(), Some("Field missing"));
+
+        let biz_json = r#"{"code":"200","message_zh":"ok","data":{"secret":"abc"}}"#;
+        assert!(extract_gateway_error_summary(Some(biz_json)).is_none());
+        assert!(extract_gateway_error_summary(Some("plain text")).is_none());
+
+        let exprs = extract_template_expressions(
+            r#"{"no":"${request.body.requisitionNo}","dup":"${request.body.requisitionNo}","f":"{{ request.form.a }}"}"#,
+        );
+        assert_eq!(
+            exprs,
+            vec![
+                "request.body.requisitionNo".to_owned(),
+                "request.form.a".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn computes_deterministic_root_causes_for_common_failures() {
+        let matched = MatchedExampleInspection {
+            id: Uuid::new_v4(),
+            name: "领用成功".to_owned(),
+            configured_status_code: 200,
+            response_format: "json".to_owned(),
+            pre_steps_count: 0,
+            body_expressions: vec!["request.body.requisitionNo".to_owned()],
+            header_expressions: Vec::new(),
+            uses_request_body_refs: vec!["request.body.requisitionNo".to_owned()],
+            uses_request_form_refs: Vec::new(),
+        };
+        let gw_err = GatewayErrorSummary {
+            code: "template.render_failed".to_owned(),
+            message_zh: Some("无法读取属性 requisitionNo".to_owned()),
+            message_en: Some("Cannot read property requisitionNo".to_owned()),
+        };
+        let causes = compute_deterministic_root_causes(
+            Some(500),
+            Some("stub_error"),
+            true,
+            Some("multipart/form-data"),
+            "multipart_form_data",
+            None,
+            &["requisitionNo".to_owned()],
+            None,
+            Some(&gw_err),
+            &[],
+            Some(&matched),
+            None,
+            &[],
+        );
+        assert!(causes.iter().any(|c| c.code == "non_json_template_body_ref"));
+        assert!(causes.iter().any(|c| c.code == "gateway_execution_error"));
+
+        let parse_causes = compute_deterministic_root_causes(
+            Some(406),
+            Some("stub_miss"),
+            true,
+            Some("application/json"),
+            "text",
+            Some("invalid_json"),
+            &[],
+            None,
+            None,
+            &[],
+            None,
+            None,
+            &[],
+        );
+        assert!(parse_causes.iter().any(|c| c.code == "body_parse_failed"));
+
+        let self_500 = MatchedExampleInspection {
+            configured_status_code: 500,
+            uses_request_body_refs: Vec::new(),
+            ..matched.clone()
+        };
+        let self_causes = compute_deterministic_root_causes(
+            Some(500),
+            Some("stub"),
+            true,
+            Some("application/json"),
+            "json",
+            None,
+            &[],
+            None,
+            None,
+            &[],
+            Some(&self_500),
+            None,
+            &[],
+        );
+        assert!(self_causes.iter().any(|c| c.code == "configured_error_status"));
+
+        let miss_diag = json!({
+            "source": "stub_miss",
+            "reason": "conditions_failed",
+            "examples": [
+                {
+                    "name": "表单模板",
+                    "reason": "conditions_failed",
+                    "failed": [
+                        { "group": "body", "key": "reqNo", "operator": "equalTo", "kind": "missing" }
+                    ]
+                }
+            ]
+        });
+        let miss_causes = compute_deterministic_root_causes(
+            Some(406),
+            Some("stub_miss"),
+            true,
+            Some("application/x-www-form-urlencoded"),
+            "form_urlencoded",
+            None,
+            &["requisitionNo".to_owned()],
+            Some(&miss_diag),
+            None,
+            &[],
+            None,
+            None,
+            &[],
+        );
+        assert!(miss_causes.iter().any(|c| c.code == "body_key_missing"));
     }
 }

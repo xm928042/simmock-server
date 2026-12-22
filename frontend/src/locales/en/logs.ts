@@ -102,6 +102,7 @@ export default {
   ruleRegex: 'Regex match',
   ruleNotMatched: 'No template matched',
   ruleStubMiss: 'API matched, no stub matched',
+  stubMissTag: 'No template',
   ruleNoApi: 'No API matched',
   ruleRenderFailed: 'Template render failed',
   rulePreFailed: 'Pre-steps failed',
