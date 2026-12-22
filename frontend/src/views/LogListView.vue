@@ -221,9 +221,15 @@
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column :label="t('logs.colHit')" width="84" resizable>
+      <el-table-column :label="t('logs.colHit')" min-width="96" resizable>
         <template #default="{ row }">
-          <el-tag v-if="row.api_id" size="small" type="success" effect="plain">{{ t('logs.matched') }}</el-tag>
+          <el-tag
+            v-if="row.matched_rule === 'stub_miss' || (row.api_id && !row.example_id && row.response_status === 406)"
+            size="small"
+            type="warning"
+            effect="plain"
+          >{{ t('logs.ruleStubMiss') }}</el-tag>
+          <el-tag v-else-if="row.api_id" size="small" type="success" effect="plain">{{ t('logs.matched') }}</el-tag>
           <el-tag v-else size="small" type="warning" effect="plain">{{ t('logs.unmatched') }}</el-tag>
         </template>
       </el-table-column>

@@ -15,9 +15,112 @@
  */
 export const ASK_AI_STORAGE_KEY = 'simmock:ai-ask'
 export const ASK_AI_DRAFT_LIMIT = 3900
+const ASK_AI_PLACEHOLDER_LIMIT = 300
+const ASK_AI_LOG_LABEL_LIMIT = 120
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export type AskAiLogStatusKind =
+  | 'success_hit'
+  | 'stub_miss'
+  | 'route_miss'
+  | 'server_error'
+  | 'client_error_hit'
+  | 'client_error_miss'
+  | 'unknown'
+
+const VALID_STATUS_KINDS: ReadonlySet<string> = new Set<AskAiLogStatusKind>([
+  'success_hit',
+  'stub_miss',
+  'route_miss',
+  'server_error',
+  'client_error_hit',
+  'client_error_miss',
+  'unknown',
+])
+
+export interface AskAiLogContext {
+  id: string
+  label: string
+  statusKind: AskAiLogStatusKind
+  status?: number | null
+}
 
 export interface AskAiSlot {
   question: string
+  placeholder?: string
+  log?: AskAiLogContext
+}
+
+export interface AskAiLogSummaryInput {
+  response_status?: number | null
+  api_id?: string | null
+  example_id?: string | null
+  example_name?: string | null
+  matched_rule?: string | null
+}
+
+/** 按日志真实状态与命中结果分类，决定默认预填提问与底部占位提示。 */
+export function classifyLogStatusForAi(detail: AskAiLogSummaryInput): AskAiLogStatusKind {
+  const status = typeof detail.response_status === 'number' && Number.isFinite(detail.response_status)
+    ? detail.response_status
+    : null
+  const hasApi = Boolean(detail.api_id && String(detail.api_id).trim())
+  const hasExampleId = Boolean(detail.example_id && String(detail.example_id).trim())
+  const hasExample = hasExampleId || Boolean(detail.example_name && String(detail.example_name).trim())
+  const rule = typeof detail.matched_rule === 'string' ? detail.matched_rule.trim().toLowerCase() : ''
+
+  if (rule === 'stub_miss' || (hasApi && !hasExampleId && status === 406)) {
+    return 'stub_miss'
+  }
+  if (!hasApi && (status === 404 || rule === 'miss')) {
+    return 'route_miss'
+  }
+  if (status != null && status >= 500) {
+    return 'server_error'
+  }
+  if (status != null && status >= 400) {
+    return hasExample ? 'client_error_hit' : 'client_error_miss'
+  }
+  if (status != null && status >= 200 && status < 400 && (hasExample || hasApi)) {
+    return 'success_hit'
+  }
+  return 'unknown'
+}
+
+/** 构造安全的日志上下文短标签：只使用白名单方法/协议与数字状态码，避免拼入用户可控路径或模板名。 */
+export function buildSafeLogMethodSummary(
+  method?: string | null,
+  protocol?: string | null,
+  status?: number | null,
+): string {
+  const rawMethod = (method || '').trim().toUpperCase()
+  const rawProto = (protocol || '').trim().toUpperCase()
+  const verb = /^[A-Z]{2,12}$/.test(rawMethod)
+    ? rawMethod
+    : /^[A-Z0-9]{2,10}$/.test(rawProto)
+      ? rawProto
+      : ''
+  const code = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599
+    ? String(status)
+    : ''
+  return [verb, code].filter(Boolean).join(' ')
+}
+
+function cleanLogContext(raw: unknown): AskAiLogContext | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+  if (!id || !UUID_RE.test(id)) return null
+  const label = typeof rec.label === 'string' ? rec.label.trim().slice(0, ASK_AI_LOG_LABEL_LIMIT) : ''
+  if (!label) return null
+  const rawKind = typeof rec.statusKind === 'string' ? rec.statusKind.trim() : ''
+  const statusKind: AskAiLogStatusKind = VALID_STATUS_KINDS.has(rawKind)
+    ? (rawKind as AskAiLogStatusKind)
+    : 'unknown'
+  const status = typeof rec.status === 'number' && Number.isInteger(rec.status) && rec.status >= 100 && rec.status <= 599
+    ? rec.status
+    : null
+  return { id, label, statusKind, status }
 }
 
 export interface AskAiStorage {
@@ -42,7 +145,7 @@ function removeQuietly(storage: AskAiStorage | null): void {
   }
 }
 
-/** 只读解析；不删除。坏 JSON / 空问题一律返回 null。 */
+/** 只读解析；不删除。坏 JSON 或既无问题也无有效日志上下文时返回 null。 */
 export function readAskAiSlot(
   storage: AskAiStorage | null = defaultStorage(),
 ): AskAiSlot | null {
@@ -56,13 +159,20 @@ export function readAskAiSlot(
   if (!raw) return null
   try {
     const parsed: unknown = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object') return null
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
     const record = parsed as Record<string, unknown>
     const question = typeof record.question === 'string'
       ? record.question.trim()
       : ''
-    if (!question) return null
-    return { question }
+    const placeholder = typeof record.placeholder === 'string'
+      ? record.placeholder.trim().slice(0, ASK_AI_PLACEHOLDER_LIMIT)
+      : ''
+    const log = cleanLogContext(record.log)
+    if (!question && !log) return null
+    const slot: AskAiSlot = { question }
+    if (placeholder) slot.placeholder = placeholder
+    if (log) slot.log = log
+    return slot
   } catch {
     return null
   }
@@ -108,10 +218,25 @@ export function mergeAskAiDraft(
   return `${existing}${separator}${incoming.slice(0, budget)}`
 }
 
-/** 面板打开时调用：返回可直接赋给输入框的草稿。 */
+/** 面板打开时调用：返回可直接赋给输入框的草稿（兼容旧调用方）。 */
 export function consumeAskAiDraft(
   storage: AskAiStorage | null = defaultStorage(),
 ): string | null {
   const slot = consumeAskAiSlot(storage)
-  return slot ? buildAskAiDraft(slot) : null
+  if (!slot) return null
+  const draft = buildAskAiDraft(slot)
+  return draft || null
+}
+
+/** 面板打开时调用：返回完整的日志上下文、占位提示与截断后草稿。 */
+export function consumeAskAiHandoff(
+  storage: AskAiStorage | null = defaultStorage(),
+): AskAiSlot | null {
+  const slot = consumeAskAiSlot(storage)
+  if (!slot) return null
+  return {
+    question: buildAskAiDraft(slot),
+    placeholder: slot.placeholder,
+    log: slot.log,
+  }
 }

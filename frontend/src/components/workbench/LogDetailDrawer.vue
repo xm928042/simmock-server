@@ -269,7 +269,12 @@ import { computed, defineComponent, h, nextTick, onBeforeUnmount, ref, watch } f
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useAssistantStore } from '@/stores/assistant'
-import { ASK_AI_STORAGE_KEY } from '@/utils/askAiHandoff'
+import {
+  ASK_AI_STORAGE_KEY,
+  buildSafeLogMethodSummary,
+  classifyLogStatusForAi,
+  type AskAiSlot,
+} from '@/utils/askAiHandoff'
 import { ChatDotRound, Close, Document, DocumentCopy, Link, Picture, VideoPlay } from '@/components/icons'
 import { ElIcon, ElMessage } from 'element-plus'
 import { logToExample } from '@/api/logs'
@@ -416,13 +421,57 @@ async function onRecord() {
 function onAskAi() {
   const d = props.detail
   if (!d) return
-  const question = [
-    t('logs.aiPromptIntro', { status: d.response_status ?? '—' }),
-    d.example_name ? t('logs.aiPromptHit') : t('logs.aiPromptMiss'),
-    t('logs.aiPromptId', { id: d.id }),
-  ].join('\n')
+  const statusKind = classifyLogStatusForAi(d)
+  const statusLabel = d.response_status ?? '—'
+  const summary = buildSafeLogMethodSummary(d.request_method, d.protocol, d.response_status) || '—'
+  const label = t('logs.aiContextLogChip', {
+    shortId: shortId(d.id),
+    summary,
+  })
+  let question = ''
+  let placeholder = t('logs.aiPlaceholderGeneric')
+  switch (statusKind) {
+    case 'stub_miss':
+      question = t('logs.aiPromptStubMiss')
+      placeholder = t('logs.aiPlaceholderStubMiss')
+      break
+    case 'route_miss':
+      question = t('logs.aiPromptRouteMiss')
+      placeholder = t('logs.aiPlaceholderRouteMiss')
+      break
+    case 'server_error':
+      question = t('logs.aiPromptServerError', { status: statusLabel })
+      placeholder = t('logs.aiPlaceholderServerError', { status: statusLabel })
+      break
+    case 'client_error_hit':
+      question = t('logs.aiPromptClientErrorHit', { status: statusLabel })
+      placeholder = t('logs.aiPlaceholderClientError', { status: statusLabel })
+      break
+    case 'client_error_miss':
+      question = t('logs.aiPromptClientErrorMiss', { status: statusLabel })
+      placeholder = t('logs.aiPlaceholderClientError', { status: statusLabel })
+      break
+    case 'success_hit':
+      question = ''
+      placeholder = t('logs.aiPlaceholderSuccessHit', { status: statusLabel })
+      break
+    default:
+      question = ''
+      placeholder = t('logs.aiPlaceholderGeneric')
+      break
+  }
+  const slot: AskAiSlot = {
+    question,
+    placeholder,
+    log: {
+      id: d.id,
+      label,
+      statusKind,
+      status: d.response_status ?? null,
+    },
+  }
   try {
-    sessionStorage.setItem(ASK_AI_STORAGE_KEY, JSON.stringify({ question }))
+    sessionStorage.setItem(ASK_AI_STORAGE_KEY, JSON.stringify(slot))
   } catch {
     ElMessage.error(t('logs.stashFailed'))
     return
@@ -433,6 +482,7 @@ function onAskAi() {
     items: [],
     project_id: props.projectId ?? d.project_id ?? null,
     api_id: d.api_id ?? null,
+    log_id: d.id,
   })
 }
 

@@ -18,6 +18,7 @@ export default {
   history: '历史会话',
   currentConversation: '当前会话：',
   currentPage: '当前页面：',
+  contextLogTitle: '调用日志：',
   pageApiDetail: '接口详情',
   contextAdd: '添加上下文',
   contextRemove: '移除该上下文',

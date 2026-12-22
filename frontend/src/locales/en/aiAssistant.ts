@@ -19,6 +19,7 @@ export default {
   history: 'History',
   currentConversation: 'Current conversation: ',
   currentPage: 'Current page: ',
+  contextLogTitle: 'Request log: ',
   pageApiDetail: 'API detail',
   contextAdd: 'Add context',
   contextRemove: 'Remove this context',

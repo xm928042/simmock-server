@@ -15,7 +15,7 @@ const BASE = '/api/ai/assistant'
 
 export interface AssistantContextItem {
   client_id: string
-  kind: 'api' | 'page' | 'overlay'
+  kind: 'api' | 'page' | 'overlay' | 'log'
   id?: string
   key?: string
   label?: string
@@ -26,6 +26,7 @@ export interface AssistantContext {
   items: AssistantContextItem[]
   project_id?: string | null
   api_id?: string | null
+  log_id?: string | null
 }
 
 export interface AssistantConversation {

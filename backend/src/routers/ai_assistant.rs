@@ -1157,7 +1157,7 @@ fn describe_context(context: Option<&Value>, target_client_id: Option<&str>) -> 
         return "无".to_string();
     };
     let mut lines = Vec::new();
-    for key in ["route", "project_id", "api_id"] {
+    for key in ["route", "project_id", "api_id", "log_id"] {
         if let Some(text) = ctx.get(key).and_then(Value::as_str) {
             if !text.trim().is_empty() {
                 lines.push(format!("{key}: {}", text.trim()));

@@ -2182,7 +2182,8 @@ fn log_id_uuid_regex() -> &'static Regex {
     })
 }
 
-/// Extracts a target request log UUID from `context.log_id` first, then from explicit log-ID hints in `query`.
+/// Extracts a target request log UUID from `context.log_id` first, then `context.items` (`kind = "log"`),
+/// and finally from explicit log-ID hints in `query`.
 #[must_use]
 pub fn extract_log_id_from_query(query: &str, context: Option<&Value>) -> Option<Uuid> {
     if let Some(raw) = context
@@ -2191,6 +2192,25 @@ pub fn extract_log_id_from_query(query: &str, context: Option<&Value>) -> Option
     {
         if let Ok(id) = Uuid::parse_str(raw.trim()) {
             return Some(id);
+        }
+    }
+    if let Some(items) = context
+        .and_then(|c| c.get("items"))
+        .and_then(Value::as_array)
+    {
+        for item in items.iter().rev() {
+            let is_log = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.eq_ignore_ascii_case("log"));
+            if !is_log {
+                continue;
+            }
+            if let Some(raw) = item.get("id").and_then(Value::as_str) {
+                if let Ok(id) = Uuid::parse_str(raw.trim()) {
+                    return Some(id);
+                }
+            }
         }
     }
     if let Some(caps) = log_id_uuid_regex().captures(query) {
@@ -3046,6 +3066,28 @@ mod tests {
             Some(id)
         );
         assert_eq!(extract_log_id_from_query("没有日志 UUID", None), None);
+
+        let item_id = Uuid::new_v4();
+        let item_ctx = json!({
+            "items": [
+                { "client_id": "c1", "kind": "api", "id": Uuid::new_v4().to_string(), "label": "POST /demo" },
+                { "client_id": "c2", "kind": "log", "id": item_id.to_string(), "label": "日志 #deadbeef · POST 200" }
+            ]
+        });
+        assert_eq!(
+            extract_log_id_from_query("解释为何命中该模板", Some(&item_ctx)),
+            Some(item_id)
+        );
+        let item_override = json!({
+            "log_id": id.to_string(),
+            "items": [
+                { "client_id": "c1", "kind": "log", "id": item_id.to_string(), "label": "日志" }
+            ]
+        });
+        assert_eq!(
+            extract_log_id_from_query("请分析", Some(&item_override)),
+            Some(id)
+        );
 
         assert!(is_sensitive_header_name("Authorization"));
         assert!(is_sensitive_header_name("X-Mock-Token"));

@@ -275,7 +275,7 @@
         的页面桥实时 chip（示例编辑器 / 数据银行操作弹窗）也
         挂在这一行，无 provider 时隐藏——不再单独占一行。
       -->
-      <div v-if="!noModelAvailable" class="ai-context-tray">
+      <div v-if="!noModelAvailable || contextItems.length" class="ai-context-tray">
         <div v-if="activePage" class="ai-page-chip" :title="activePage.label">
           <el-icon><Location /></el-icon>
           <span class="ai-page-chip-text">{{ activePage.label }}</span>
@@ -284,9 +284,11 @@
           v-for="ctx in contextItems"
           :key="ctx.client_id"
           class="ai-context-chip"
-          :title="t('aiAssistant.currentPage') + (ctx.label ?? '')"
+          :title="ctx.kind === 'log'
+            ? t('aiAssistant.contextLogTitle') + (ctx.id ?? ctx.label ?? '')
+            : t('aiAssistant.currentPage') + (ctx.label ?? '')"
         >
-          <el-icon><Location /></el-icon>
+          <el-icon><Document v-if="ctx.kind === 'log'" /><Location v-else /></el-icon>
           <span class="ai-context-text">{{ ctx.label }}</span>
           <button
             class="ai-context-remove"
@@ -296,6 +298,7 @@
           ><el-icon><Close /></el-icon></button>
         </span>
         <el-dropdown
+          v-if="!noModelAvailable"
           trigger="click"
           placement="top-start"
           popper-class="ai-context-popper ai-context-menu ai-dock-popper"
@@ -375,7 +378,7 @@
             :autosize="{ minRows: 3, maxRows: 6 }"
             resize="none"
             :maxlength="MESSAGE_LIMIT"
-            :placeholder="t('aiAssistant.placeholder')"
+            :placeholder="composerPlaceholder"
             @keydown.enter.exact.prevent="onEnter"
           />
           <div class="ai-composer-actions">
@@ -468,7 +471,7 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { ArrowDown, ArrowUpBold, ChatDotRound, Check, CircleCheck, Clock, Close, Delete, EditPen, Loading, Location, MagicStick, Monitor, Picture, Plus, RefreshLeft, Setting, VideoPause } from '@/components/icons'
+import { ArrowDown, ArrowUpBold, ChatDotRound, Check, CircleCheck, Clock, Close, Delete, Document, EditPen, Loading, Location, MagicStick, Monitor, Picture, Plus, RefreshLeft, Setting, VideoPause } from '@/components/icons'
 
 import AssistantMessage from '@/components/assistant/AssistantMessage.vue'
 import AssistantImagePreview from '@/components/assistant/AssistantImagePreview.vue'
@@ -503,7 +506,7 @@ import { useAssistantPageBridgeStore } from '@/stores/assistantPageBridge'
 import {
   isNavigationIntent, mayBeCallLogQuery, mayBeCapabilityOverview,
 } from '@/utils/assistantIntents'
-import { ASK_AI_DRAFT_LIMIT, consumeAskAiDraft, mergeAskAiDraft } from '@/utils/askAiHandoff'
+import { ASK_AI_DRAFT_LIMIT, consumeAskAiHandoff, mergeAskAiDraft, type AskAiLogContext } from '@/utils/askAiHandoff'
 import { AIInputImageError, compressImageFile } from '@/utils/aiImage'
 import { specificErrorText, userFacingErrorText } from '@/utils/errorText'
 import { nextPendingHint, pageStateRecord } from '@/utils/generationHint'
@@ -1070,6 +1073,9 @@ const activeConversationTitle = computed(() => store.conversations.find((item) =
 // 才把当前实体（接口/页面/弹窗）作为一条加入；切换页面不自动增删已有条目
 // （A+B 素材模型：用户可加两条不同接口做「参考 A 改 B」）。
 const contextItems = ref<AssistantContextItem[]>([])
+const contextPlaceholder = ref<string | null>(null)
+const composerPlaceholder = computed(() => contextPlaceholder.value || t('aiAssistant.placeholder'))
+const hasLogContext = computed(() => contextItems.value.some((item) => item.kind === 'log'))
 let clientIdSeq = 0
 
 /** 会话内唯一 client_id（c1,c2,…）；plan 响应用它回指条目。 */
@@ -1155,8 +1161,24 @@ function addItem(kind: 'api' | 'page' | 'overlay', payload: { id?: string; key?:
   syncContext()
 }
 
+function addLogItem(log: AskAiLogContext): void {
+  const others = contextItems.value.filter((item) => item.kind !== 'log')
+  others.push({
+    client_id: nextClientId(),
+    kind: 'log',
+    id: log.id,
+    label: log.label,
+  })
+  contextItems.value = others
+  syncContext()
+}
+
 function removeItem(clientId: string): void {
+  const removed = contextItems.value.find((item) => item.client_id === clientId)
   contextItems.value = contextItems.value.filter((item) => item.client_id !== clientId)
+  if (removed?.kind === 'log' && !contextItems.value.some((item) => item.kind === 'log')) {
+    contextPlaceholder.value = null
+  }
   syncContext()
 }
 
@@ -1202,7 +1224,7 @@ const canSend = computed(() => {
   // 导航、能力总览与调用日志诊断都不依赖模型：无 AI 配置时也必须能发。
   // 日志问题的真正回答由后端确定性事实回答兜底。
   if (isNavigationIntent(text) || mayBeCapabilityOverview(text)
-      || mayBeCallLogQuery(text)) return true
+      || mayBeCallLogQuery(text) || hasLogContext.value) return true
   if (selectedModelId.value != null) return true
   return store.config?.configured !== false
 })
@@ -1212,11 +1234,13 @@ function currentContext(): AssistantContext {
   const params = route.params as Record<string, string | string[] | undefined>
   const pid = typeof params.id === 'string' ? params.id.trim() : ''
   const aid = typeof params.apiId === 'string' ? params.apiId.trim() : ''
+  const logItem = contextItems.value.find((item) => item.kind === 'log')
   return {
     route: route.path,
     items: contextItems.value.map((item) => ({ ...item })),
     project_id: pid || null,
     api_id: aid || null,
+    log_id: logItem?.id ?? null,
   }
 }
 
@@ -1407,6 +1431,7 @@ watch(
       && (store.context?.project_id ?? null) !== nextProjectId
     ) {
       contextItems.value = []
+      contextPlaceholder.value = null
       ElMessage.info(t('aiAssistant.contextClearedByProjectSwitch'))
     }
     store.updateContext(currentContext())
@@ -2226,11 +2251,18 @@ watch(
   () => [store.open, store.askRequestSeq] as const,
   ([isOpen], prev) => {
     if (!isOpen) return
-    const handoff = consumeAskAiDraft()
+    const handoff = consumeAskAiHandoff()
     if (handoff) {
+      if (handoff.log) {
+        addLogItem(handoff.log)
+        contextPlaceholder.value = handoff.placeholder ?? null
+      }
       // 输入框已有未发送草稿时追加，不覆盖用户正在写的内容；
+      // 正常 2xx/3xx 命中场景只挂载日志上下文与占位引导，不硬塞草稿。
       // 合并后按 3900 预算截断，避免程序化赋值绕过 maxlength 撞后端 422。
-      draft.value = mergeAskAiDraft(draft.value, handoff)
+      if (handoff.question) {
+        draft.value = mergeAskAiDraft(draft.value, handoff.question)
+      }
     }
     const manualDraft = store.consumePendingManualDraft()
     if (manualDraft) {
