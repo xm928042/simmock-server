@@ -6,22 +6,32 @@
     vars.global.*，选中后补全成 `${…}`。用 EP 的 el-autocomplete 而不是 Monaco
     Monaco 主题是全局单例，浅色面板里塞深色编辑器会很突兀（见下方 plain 的说明）。
   -->
-  <el-autocomplete
-    v-else
-    ref="inputRef"
-    :model-value="modelValue"
-    :fetch-suggestions="fetchPlainSuggestions"
-    :trigger-on-focus="false"
-    :placeholder="placeholder"
-    :disabled="readonly"
-    size="small"
-    class="var-input-plain"
-    :class="{ 'is-var-error': invalid }"
-    @input="emit('update:modelValue', $event)"
-    @select="onPickPlainSuggestion"
-    @mousemove="onPlainMouseMove"
-    @mouseleave="hidePlainHover"
-  />
+  <div v-else class="var-input-plain-wrap" :class="{ 'has-var-trigger': !readonly }">
+    <el-autocomplete
+      ref="inputRef"
+      :model-value="modelValue"
+      :fetch-suggestions="fetchPlainSuggestions"
+      :trigger-on-focus="false"
+      :placeholder="placeholder"
+      :disabled="readonly"
+      size="small"
+      class="var-input-plain"
+      :class="{ 'is-var-error': invalid }"
+      @input="onPlainInput"
+      @select="onPickPlainSuggestion"
+      @mousemove="onPlainMouseMove"
+      @mouseleave="hidePlainHover"
+    />
+    <button
+      v-if="!readonly"
+      type="button"
+      class="var-insert-btn"
+      :title="t('varInput.insertVarTrigger')"
+      :aria-label="t('varInput.insertVarTrigger')"
+      tabindex="-1"
+      @mousedown.prevent="handlePlainInsertVarTrigger"
+    >{x}</button>
+  </div>
   <!-- 字段级变量错误只标红框：具体文案统一由「试一试」的聚合提示渲染一次
        （行内再抄一遍就是同一条消息出现两次）。 -->
   <!--
@@ -55,7 +65,7 @@ import { previewEntry } from '@/api/varPreview'
 import { charOffsetAt, placeHoverCard, spanAtOffset } from '@/utils/varHover'
 import { getCachedBankVarNames, getCachedBankVars, loadBankVarNames, onBankVarsInvalidated } from '@/utils/bankVarNames'
 import { copyToClipboard } from '@/utils/clipboard'
-import { buildVarSuggestions, insertSuggestion, typedTemplateFragment } from '@/utils/varSuggest'
+import { autoCloseTemplateBrace, buildVarSuggestions, insertSuggestion, typedTemplateFragment } from '@/utils/varSuggest'
 import { useCodeThemeStore } from '@/stores/codeTheme'
 import { applyMonacoTheme, registerMockapiMonacoThemes } from '@/utils/monacoThemes'
 
@@ -164,8 +174,59 @@ async function ensurePlainRoster() {
   }
 }
 
+let lastPlainText = props.modelValue || ''
 let lastPlainCaret = 0
 let lastPlainSelEnd = 0
+
+function onPlainInput(val: string) {
+  const nextVal = val ?? ''
+  const el = plainInputEl()
+  const caret = el ? (el.selectionStart ?? nextVal.length) : nextVal.length
+  const closed =
+    nextVal !== lastPlainText ? autoCloseTemplateBrace(lastPlainText, nextVal, caret) : null
+  if (closed) {
+    lastPlainText = closed.text
+    emit('update:modelValue', closed.text)
+    void nextTick(() => {
+      const target = plainInputEl()
+      if (!target) return
+      target.focus()
+      target.setSelectionRange(closed.caret, closed.caret)
+      void inputRef.value?.getData(closed.text)
+    })
+    return
+  }
+  lastPlainText = nextVal
+  emit('update:modelValue', nextVal)
+}
+
+function handlePlainInsertVarTrigger() {
+  if (props.readonly) return
+  const el = plainInputEl()
+  const cur = props.modelValue || ''
+  const start = el && document.activeElement === el ? (el.selectionStart ?? cur.length) : cur.length
+  const end = el && document.activeElement === el ? (el.selectionEnd ?? start) : start
+  if (typedTemplateFragment(cur.slice(0, start)) !== null) {
+    if (el) {
+      el.focus()
+      void inputRef.value?.getData(cur)
+    }
+    return
+  }
+  const next = cur.slice(0, start) + '${}' + cur.slice(end)
+  const caret = start + 2
+  lastPlainText = next
+  lastPlainCaret = caret
+  lastPlainSelEnd = caret
+  emit('update:modelValue', next)
+  void nextTick(() => {
+    const target = plainInputEl()
+    if (!target) return
+    target.focus()
+    target.setSelectionRange(caret, caret)
+    target.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
 
 function fetchPlainSuggestions(query: string, cb: (items: { value: string }[]) => void) {
   const el = plainInputEl()
@@ -191,6 +252,7 @@ function onPickPlainSuggestion(item: { value: string }) {
   const end =
     el && document.activeElement === el ? (el.selectionEnd ?? lastPlainSelEnd) : lastPlainSelEnd
   const res = insertSuggestion(v, start, item.value, end)
+  lastPlainText = res.text
   emit('update:modelValue', res.text)
   void nextTick(() => {
     const target = plainInputEl()
@@ -539,6 +601,7 @@ onBeforeUnmount(() => {
 })
 watch(() => props.modelValue, (v) => {
   // 值变了，旧悬浮值就不再对应当前文本（也可能已删掉那个变量）。
+  lastPlainText = v ?? ''
   if (props.plain) hidePlainHover()
   if (!editor) return
   const next = v ?? ''
@@ -583,7 +646,57 @@ defineExpose({ focus: () => { if (editor) editor.focus(); else inputRef.value?.f
 .var-input { height: 24px; box-sizing: border-box; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px var(--el-border-color) inset; overflow: hidden; }
 .var-input:focus-within { box-shadow: 0 0 0 1px var(--el-color-primary) inset; }
 /* plain 分支吃满容器（路径框 / 键值行都按列宽布局） */
+.var-input-plain-wrap { position: relative; display: flex; align-items: center; width: 100%; min-width: 0; }
 .var-input-plain { width: 100%; }
+.var-insert-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--mp-color-border);
+  border-radius: 4px;
+  background: var(--mp-color-bg-card);
+  color: var(--mp-color-text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    background-color 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.var-insert-btn:hover {
+  color: var(--mp-color-primary);
+  border-color: var(--mp-color-primary);
+  background: var(--mp-color-primary-soft);
+}
+.var-insert-btn:active {
+  transform: translateY(-50%) scale(0.94);
+}
+.var-input-plain-wrap:hover .var-insert-btn,
+.var-input-plain-wrap:focus-within .var-insert-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+.var-input-plain-wrap.has-var-trigger:hover :deep(.el-input__wrapper),
+.var-input-plain-wrap.has-var-trigger:focus-within :deep(.el-input__wrapper) {
+  padding-right: 32px;
+}
+@media (hover: none) {
+  .var-insert-btn { opacity: 1; pointer-events: auto; }
+  .var-input-plain-wrap.has-var-trigger :deep(.el-input__wrapper) { padding-right: 32px; }
+}
 /* 字段级变量错误：与 el-form 的 is-error 同一语义色，不写第二套色值。
    plain 分支（el-autocomplete 内部 .el-input__wrapper）的红框放在 theme.css：
    该组件的根是 fragment，scoped 的 data-v 属性落不到外层元素上，写在这里

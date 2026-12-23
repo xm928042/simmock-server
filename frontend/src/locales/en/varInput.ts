@@ -27,4 +27,5 @@ export default {
 
   unclosedHover: '**Unclosed variable** — missing `{\'}\'}`, fix it before rendering',
   unclosedMarker: 'Unclosed variable: missing `{\'}\'}`',
+  insertVarTrigger: "Insert variable or function ({'${...}'})",
 }

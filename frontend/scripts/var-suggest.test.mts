@@ -12,6 +12,7 @@
  * 光标后内容守恒都钉住。
  */
 import {
+  autoCloseTemplateBrace,
   typedTemplateFragment,
   buildVarSuggestions,
   insertSuggestion,
@@ -35,7 +36,14 @@ eq(typedTemplateFragment('x ${vars.gl'), 'vars.gl', '串尾的未完成片段被
 eq(typedTemplateFragment('${'), '', '刚打出 ${ → 空片段（不是 null）')
 eq(typedTemplateFragment('x'), null, '不在占位符里 → null')
 eq(typedTemplateFragment(''), null, '空串 → null')
-eq(typedTemplateFragment('$'), null, '单个 $ → null')
+eq(typedTemplateFragment('$'), '', '单个 $ → 空片段（直接触发联想）')
+eq(typedTemplateFragment('Bearer $'), '', '空格后的单个 $ → 空片段（直接触发联想）')
+eq(typedTemplateFragment('$vars.gl'), 'vars.gl', '裸 $ 前缀被识别')
+eq(typedTemplateFragment('$用户'), '用户', '裸 $ 中文前缀被识别')
+eq(typedTemplateFragment('$$'), null, '转义 $$ → null（不触发）')
+eq(typedTemplateFragment('$$foo'), null, '转义 $$foo → null（不触发）')
+eq(typedTemplateFragment('$100'), null, '价格 $100 → null（不误触）')
+eq(typedTemplateFragment('$ '), null, '$ 后跟空格 → null（不误触）')
 eq(typedTemplateFragment('${a b'), null, '片段里有空格 → null（不是合法表达式前缀）')
 eq(typedTemplateFragment('$${vars.gl'), 'vars.gl', '$${ 从第二个 $ 起识别（与引擎转义同口径）')
 
@@ -153,6 +161,43 @@ eq(
   insertSuggestion('{\n  "id": "${"\n}', 13, 'vars.global.uid', 13),
   { text: '{\n  "id": "${vars.global.uid}"\n}', caret: 29 },
   '多行 JSON 不跨行误吞外层 }',
+)
+
+// ---- 8) 裸 $ 补全替换与 ${ 自动闭合 ----
+eq(
+  insertSuggestion('$', 1, 'vars.global.uid', 1),
+  { text: '${vars.global.uid}', caret: 18 },
+  '单个 $ 补全升级为完整 ${...}',
+)
+eq(
+  insertSuggestion('Bearer $tok', 11, 'vars.global.uid', 11),
+  { text: 'Bearer ${vars.global.uid}', caret: 25 },
+  'Bearer $tok 补全替换为完整 ${...}',
+)
+eq(
+  insertSuggestion('$old}', 4, 'vars.global.uid', 4),
+  { text: '${vars.global.uid}}', caret: 18 },
+  '裸 $ 不吞后方无关 }',
+)
+eq(
+  autoCloseTemplateBrace('$', '${', 2),
+  { text: '${}', caret: 2 },
+  '键入 { 紧跟 $ 时自动闭合为 ${|}',
+)
+eq(
+  autoCloseTemplateBrace('${}', '${', 2),
+  null,
+  '退格删除不触发自动闭合',
+)
+eq(
+  autoCloseTemplateBrace('', '${', 2),
+  null,
+  '多字符粘贴不触发自动闭合',
+)
+eq(
+  autoCloseTemplateBrace('$}', '${}', 2),
+  null,
+  '光标后已有 } 不重复补齐',
 )
 
 console.log(`\n${pass + fails} 条断言：${pass} 通过, ${fails} 失败`)

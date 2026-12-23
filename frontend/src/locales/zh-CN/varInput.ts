@@ -24,4 +24,5 @@ export default {
 
   unclosedHover: '**变量未闭合** — 缺少 `{\'}\'}`，补全后方可渲染',
   unclosedMarker: '变量未闭合：缺少 `{\'}\'}`',
+  insertVarTrigger: "插入变量或函数（{'${...}'}）",
 }

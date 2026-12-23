@@ -65,7 +65,7 @@ import type { InputInstance } from 'element-plus'
 import { listFunctions } from '@/api/template'
 import type { RequestCtx } from '@/api/template'
 import { previewEntry } from '@/api/varPreview'
-import { buildVarSuggestions, insertSuggestion, typedTemplateFragment } from '@/utils/varSuggest'
+import { autoCloseTemplateBrace, buildVarSuggestions, insertSuggestion, typedTemplateFragment } from '@/utils/varSuggest'
 import { charOffsetAt, placeHoverCard, spanAtOffset } from '@/utils/varHover'
 import { getCachedBankVarNames, getCachedBankVars, loadBankVarNames, onBankVarsInvalidated } from '@/utils/bankVarNames'
 
@@ -220,7 +220,23 @@ watch(suggestions, () => {
 })
 
 function onInput(v: string) {
-  lastText = v ?? ''
+  const nextVal = v ?? ''
+  const el = textareaEl.value
+  const pos = el ? (el.selectionStart ?? nextVal.length) : nextVal.length
+  const closed = autoCloseTemplateBrace(lastText, nextVal, pos)
+  if (closed) {
+    lastText = closed.text
+    emit('update:modelValue', closed.text)
+    void nextTick(() => {
+      const target = textareaEl.value
+      if (!target) return
+      target.focus()
+      target.setSelectionRange(closed.caret, closed.caret)
+      refreshSuggestions(closed.text)
+    })
+    return
+  }
+  lastText = nextVal
   emit('update:modelValue', lastText)
   refreshSuggestions(lastText)
 }

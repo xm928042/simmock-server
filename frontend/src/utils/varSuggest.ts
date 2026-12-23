@@ -15,10 +15,42 @@
  * request / path / vars.* 永远被截掉，打 `${` 只能看到 base64_* / date_* / faker.*。
  */
 
-/** 光标前是否处在 `${xxx` 里；是则返回已打的片段（可为空串），否则 null。 */
+const BRACED_FRAGMENT_RE = /\$\{([\p{ID_Start}_$][\p{ID_Continue}$.]*)?$/u
+const BARE_DOLLAR_FRAGMENT_RE = /(^|[^$])\$([\p{ID_Start}_][\p{ID_Continue}$.]*)?$/u
+
+/** 光标前是否处在 `${xxx` 或裸 `$xxx`（排除 `$$`、`$数字`、`$空白`）里；是则返回已打的片段（可为空串），否则 null。 */
 export function typedTemplateFragment(text: string): string | null {
-  const m = /\$\{([\p{ID_Start}_$][\p{ID_Continue}$.]*)?$/u.exec(text || '')
-  return m ? (m[1] ?? '') : null
+  const src = text || ''
+  const braced = BRACED_FRAGMENT_RE.exec(src)
+  if (braced) return braced[1] ?? ''
+  const bare = BARE_DOLLAR_FRAGMENT_RE.exec(src)
+  if (bare) return bare[2] ?? ''
+  return null
+}
+
+/**
+ * 输入单字符 `{` 且紧跟 `$` 时自动闭合为 `${|}`。
+ * 退格、删除、多字符粘贴或光标后已有 `}` 时返回 null。
+ */
+export function autoCloseTemplateBrace(
+  prevText: string,
+  nextText: string,
+  caretAfterInput: number,
+): { text: string; caret: number } | null {
+  const prev = prevText || ''
+  const next = nextText || ''
+  if (next.length !== prev.length + 1) return null
+  if (!Number.isFinite(caretAfterInput) || caretAfterInput < 2 || caretAfterInput > next.length) {
+    return null
+  }
+  if (next[caretAfterInput - 1] !== '{' || next[caretAfterInput - 2] !== '$') return null
+  if (prev.slice(0, caretAfterInput - 1) !== next.slice(0, caretAfterInput - 1)) return null
+  if (prev.slice(caretAfterInput - 1) !== next.slice(caretAfterInput)) return null
+  if (next[caretAfterInput] === '}') return null
+  return {
+    text: next.slice(0, caretAfterInput) + '}' + next.slice(caretAfterInput),
+    caret: caretAfterInput,
+  }
 }
 
 export interface VarSuggestOptions {
@@ -121,13 +153,21 @@ export function insertSuggestion(
   const rawEnd = selectionEnd === undefined || !Number.isFinite(selectionEnd) ? at : selectionEnd
   const selEnd = Math.max(at, Math.min(rawEnd, src.length))
   const before = src.slice(0, at)
-  const m = /\$\{([\p{ID_Start}_$][\p{ID_Continue}$.]*)?$/u.exec(before)
-  const hasOpen = Boolean(m)
-  const start = m ? m.index : at
-  const replaceEnd = hasOpen ? findTemplateReplaceEnd(src, start, selEnd) : selEnd
+  const braced = BRACED_FRAGMENT_RE.exec(before)
+  if (braced) {
+    const start = braced.index
+    const replaceEnd = findTemplateReplaceEnd(src, start, selEnd)
+    const inserted = '${' + value + '}'
+    return {
+      text: src.slice(0, start) + inserted + src.slice(replaceEnd),
+      caret: start + inserted.length,
+    }
+  }
+  const bare = BARE_DOLLAR_FRAGMENT_RE.exec(before)
+  const start = bare ? bare.index + bare[1].length : at
   const inserted = '${' + value + '}'
   return {
-    text: src.slice(0, start) + inserted + src.slice(replaceEnd),
+    text: src.slice(0, start) + inserted + src.slice(selEnd),
     caret: start + inserted.length,
   }
 }
