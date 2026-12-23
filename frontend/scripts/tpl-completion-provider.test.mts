@@ -612,6 +612,52 @@ const DEPS = { loadFunctions: async () => [] }
   disposeTplCompletion()
 }
 
+// ===========================================================================
+// 回归：模拟 Vite HMR 重载（旧模块实例遗留全局 disposable 未调用 disposeTplCompletion）
+// ===========================================================================
+{
+  disposeTplCompletion()
+  const key = Symbol.for('simmock.server.tplCompletionDisposables')
+  const root = globalThis as Record<PropertyKey, unknown>
+  let staleCompletionDisposed = 0
+  let staleHoverDisposed = 0
+  let activeCompletion = 1
+  let activeHover = 1
+  root[key] = {
+    completion: { dispose() { staleCompletionDisposed += 1; activeCompletion -= 1 } },
+    hover: { dispose() { staleHoverDisposed += 1; activeHover -= 1 } },
+  }
+  const monaco: any = {
+    languages: {
+      CompletionItemKind: KIND,
+      CompletionItemInsertTextRule: { InsertAsSnippet: 4 },
+      registerCompletionItemProvider() {
+        activeCompletion += 1
+        return { dispose() { activeCompletion -= 1 } }
+      },
+      registerHoverProvider() {
+        activeHover += 1
+        return { dispose() { activeHover -= 1 } }
+      },
+    },
+    Range: FakeRange,
+  }
+
+  registerTplCompletion(monaco, DEPS)
+  eq(staleCompletionDisposed, 1, 'HMR 重注册前销毁旧 completion disposable')
+  eq(staleHoverDisposed, 1, 'HMR 重注册前销毁旧 hover disposable')
+  eq(activeCompletion, 1, '重注册后仅保留 1 个活跃 completion provider')
+  eq(activeHover, 1, '重注册后仅保留 1 个活跃 hover provider')
+
+  disposeTplCompletion()
+  const slot = root[key] as { completion: unknown; hover: unknown }
+  eq(activeCompletion, 0, 'disposeTplCompletion 后无活跃 completion provider')
+  eq(activeHover, 0, 'disposeTplCompletion 后无活跃 hover provider')
+  eq(slot.completion, null, 'disposeTplCompletion 清空全局 completion 槽')
+  eq(slot.hover, null, 'disposeTplCompletion 清空全局 hover 槽')
+}
+
+
 if (fails) {
   console.error(`\ntpl-completion-provider：${checks} 条断言，${fails} 条失败`)
   process.exit(1)

@@ -240,6 +240,21 @@ let _completionDisposable: MonacoType.IDisposable | null = null
 let _hoverDisposable: MonacoType.IDisposable | null = null
 let _deps: TplCompletionDeps | null = null
 
+interface GlobalTplDisposables {
+  completion: MonacoType.IDisposable | null
+  hover: MonacoType.IDisposable | null
+}
+const GLOBAL_DISPOSABLES_KEY = Symbol.for('simmock.server.tplCompletionDisposables')
+function getGlobalDisposables(): GlobalTplDisposables {
+  const root = globalThis as Record<PropertyKey, unknown>
+  let slot = root[GLOBAL_DISPOSABLES_KEY] as GlobalTplDisposables | undefined
+  if (!slot) {
+    slot = { completion: null, hover: null }
+    root[GLOBAL_DISPOSABLES_KEY] = slot
+  }
+  return slot
+}
+
 /** 函数清单缓存。同样必须是模块级：provider 闭包是模块级的，它抓的缓存也必须是，
  *  否则每个编辑器实例各拉一次 /template/functions。 */
 let _functionsCache: FunctionMeta[] | null = null
@@ -261,7 +276,7 @@ let bankVarsSeq = 0
 let bankVarsStale = false
 let bankVarsInvSeq = 0
 
-onBankVarsInvalidated((pid) => {
+const _unsubscribeBankVarsInvalidated = onBankVarsInvalidated((pid) => {
   if (pid === undefined || pid === currentProjectId) {
     bankVars = []
     bankVarsStale = true
@@ -430,10 +445,21 @@ export async function refreshCompletionVars(force = false): Promise<void> {
 
 /** 测试/HMR 用：摘掉 provider 并清空模块级状态。 */
 export function disposeTplCompletion(): void {
-  _completionDisposable?.dispose()
-  _hoverDisposable?.dispose()
+  const globalSlot = getGlobalDisposables()
+  const localCompletion = _completionDisposable
+  const localHover = _hoverDisposable
+  localCompletion?.dispose()
+  if (globalSlot.completion && globalSlot.completion !== localCompletion) {
+    globalSlot.completion.dispose()
+  }
+  localHover?.dispose()
+  if (globalSlot.hover && globalSlot.hover !== localHover) {
+    globalSlot.hover.dispose()
+  }
   _completionDisposable = null
   _hoverDisposable = null
+  globalSlot.completion = null
+  globalSlot.hover = null
   _completionRegistered = false
   _hoverRegistered = false
   _functionsCache = null
@@ -459,6 +485,10 @@ export function registerTplCompletion(
   _deps = deps
   if (_completionRegistered) return false
   _completionRegistered = true
+
+  const globalSlot = getGlobalDisposables()
+  globalSlot.completion?.dispose()
+  globalSlot.completion = null
 
   _completionDisposable = m.languages.registerCompletionItemProvider(LANG_ID, {
     // ., $ 都触发；其它字母靠 quickSuggestions
@@ -603,9 +633,12 @@ export function registerTplCompletion(
       return { incomplete: true, suggestions: [...rootVarItems, ...varItems, ...fnItems] }
     },
   })
+  globalSlot.completion = _completionDisposable
 
   if (!_hoverRegistered) {
     _hoverRegistered = true
+    globalSlot.hover?.dispose()
+    globalSlot.hover = null
     _hoverDisposable = m.languages.registerHoverProvider(LANG_ID, {
       /**
        * Hover 提示：
@@ -681,7 +714,15 @@ export function registerTplCompletion(
         return null
       },
     })
+    globalSlot.hover = _hoverDisposable
   }
 
   return true
+}
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    _unsubscribeBankVarsInvalidated()
+    disposeTplCompletion()
+  })
 }
