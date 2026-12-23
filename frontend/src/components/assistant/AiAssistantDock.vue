@@ -30,13 +30,14 @@
     </button>
 
     <!-- 展开态：面板 -->
-    <section
-      v-else
-      class="ai-panel"
-      role="dialog"
-      :aria-label="t('aiAssistant.title')"
-      @keydown.esc="store.closeAssistant()"
-    >
+    <Transition name="ai-dock-slide">
+      <section
+        v-if="store.open"
+        class="ai-panel"
+        role="dialog"
+        :aria-label="t('aiAssistant.title')"
+        @keydown.esc="store.closeAssistant()"
+      >
       <header class="ai-head">
         <div class="ai-brand">
           <span class="ai-brand-mark"><el-icon><ChatDotRound /></el-icon></span>
@@ -433,7 +434,8 @@
           </div>
         </div>
       </footer>
-    </section>
+      </section>
+    </Transition>
   </div>
   <GenerationHintDialog
     v-model:visible="hintDialogVisible"
@@ -2328,12 +2330,30 @@ watch(
  * 而不是盖在页面上。
  */
 .ai-dock { position:fixed; top:0; right:0; bottom:0; z-index:3000; }
-.ai-ball { position:fixed; right:24px; bottom:24px; display:inline-flex; align-items:center; justify-content:center; width:58px; height:58px; border:5px solid var(--mp-color-bg-page); border-radius:50%; background:var(--mp-color-text-primary); color:var(--mp-color-bg-page); cursor:grab; touch-action:none; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; box-shadow:var(--mp-shadow-lg); transition:transform .18s ease; }
-.ai-ball:hover { transform:translateY(-3px) scale(1.03); }
+.ai-ball { position:fixed; right:24px; bottom:24px; display:inline-flex; align-items:center; justify-content:center; width:58px; height:58px; border:5px solid var(--mp-color-bg-page); border-radius:50%; background:var(--mp-color-text-primary); color:var(--mp-color-bg-page); cursor:grab; touch-action:none; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; box-shadow:var(--mp-shadow-lg); transition:transform 160ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
+@media (hover: hover) and (pointer: fine) {
+  .ai-ball:hover { transform:translateY(-3px) scale(1.03); }
+}
+.ai-ball:active:not(.dragging) { transform:scale(0.95); }
 .ai-ball.dragging { cursor:grabbing; transition:none; }
 .ai-ball.dragging:hover { transform:none; }
 .ai-ball:focus-visible { outline:2px solid var(--mp-color-text-primary); outline-offset:3px; }
 .ai-panel { box-sizing:border-box; display:flex; flex-direction:column; width:var(--ai-dock-width, 420px); height:100%; height:100vh; height:100dvh; border-left:1px solid var(--mp-color-border); background:var(--mp-color-bg-card); box-shadow:var(--mp-shadow-lg); overflow:hidden; }
+.ai-dock-slide-enter-active {
+  transition:
+    transform 220ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    opacity 180ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.ai-dock-slide-leave-active {
+  transition:
+    transform 160ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    opacity 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.ai-dock-slide-enter-from,
+.ai-dock-slide-leave-to {
+  opacity: 0;
+  transform: translateX(24px);
+}
 .ai-permission-message { margin:8px 0 0; color:var(--mp-color-text-regular); font-size:12px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
 .ai-head { display:flex; flex:0 0 auto; align-items:center; justify-content:space-between; gap:10px; padding:14px 18px; background:var(--mp-color-bg-soft); border-bottom:1px solid var(--mp-color-border-light); }
 .ai-brand { display:flex; align-items:center; gap:11px; min-width:0; }
@@ -2352,7 +2372,7 @@ watch(
 .ai-context-chip { display:inline-flex; align-items:center; gap:4px; max-width:100%; padding:3px 4px 3px 8px; border:1px solid var(--mp-color-border); border-radius:999px; background:var(--mp-color-bg-soft); color:var(--mp-color-text-regular); font-size:11px; }
 .ai-context-chip .el-icon { flex:0 0 auto; color:var(--mp-color-text-secondary); }
 .ai-context-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:180px; }
-.ai-context-remove { display:inline-flex; align-items:center; justify-content:center; width:18px; height:18px; padding:0; border:0; border-radius:50%; background:transparent; color:var(--mp-color-text-secondary); cursor:pointer; }
+.ai-context-remove { display:inline-flex; align-items:center; justify-content:center; width:22px; height:22px; padding:0; border:0; border-radius:50%; background:transparent; color:var(--mp-color-text-secondary); cursor:pointer; }
 .ai-context-remove:hover { background:var(--mp-color-bg-soft); color:var(--mp-color-text-primary); }
 .ai-context-add { display:inline-flex; align-items:center; gap:3px; padding:3px 8px; border:1px dashed var(--mp-color-border); border-radius:999px; background:transparent; color:var(--mp-color-text-secondary); font-size:11px; cursor:pointer; }
 .ai-context-add:hover { border-color:var(--mp-color-border-strong); color:var(--mp-color-text-primary); }
@@ -2368,7 +2388,7 @@ watch(
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-:global(.ai-context-menu .ai-context-group) { color:var(--mp-color-text-secondary); font-size:10px; }
+:global(.ai-context-menu .ai-context-group) { color:var(--mp-color-text-secondary); font-size:11px; }
 :global(.ai-context-menu .ai-context-option) { margin-right:18px; min-width:0; overflow-wrap:anywhere; }
 :global(.ai-context-menu .ai-context-check) { color:var(--mp-color-text-primary); }
 /* 下拉 popper teleport 到 body，默认 z-index 2000+；.ai-dock 是 3000，
@@ -2386,17 +2406,22 @@ watch(
 .ai-content { position:relative; display:flex; flex:1 1 auto; min-height:0; }
 .ai-history-overlay { position:absolute; inset:0; z-index:5; display:flex; flex-direction:column; gap:10px; padding:13px 14px; background:var(--mp-color-bg-card); border-left:1px solid var(--mp-color-border-light); box-shadow:var(--mp-shadow-md); min-height:0; }
 .ai-history-list { display:flex; flex-direction:column; gap:4px; overflow:auto; }
-.history-group-title { padding:8px 9px 3px; color:var(--mp-color-text-secondary); font-size:10px; font-weight:600; }
+.history-group-title { padding:8px 9px 3px; color:var(--mp-color-text-secondary); font-size:11px; font-weight:600; }
 .ai-history-entry { display:flex; align-items:center; gap:3px; min-width:0; border-radius:9px; }
 .ai-history-entry.selected { background:var(--mp-color-bg-soft); }
 .ai-history-entry .ai-history-row { flex:1; min-width:0; }
-.history-actions { display:flex; flex:0 0 auto; opacity:0; }
-.ai-history-entry:hover .history-actions,.ai-history-entry.selected .history-actions { opacity:1; }
-.history-actions button { display:inline-flex; align-items:center; justify-content:center; width:23px; height:27px; border:0; border-radius:6px; background:transparent; color:var(--mp-color-text-secondary); cursor:pointer; }
+.history-actions { display:flex; flex:0 0 auto; opacity:0; transition:opacity 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
+.ai-history-entry:hover .history-actions,
+.ai-history-entry:focus-within .history-actions,
+.ai-history-entry.selected .history-actions { opacity:1; }
+@media (hover: none) {
+  .history-actions { opacity:1; }
+}
+.history-actions button { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; border:0; border-radius:6px; background:transparent; color:var(--mp-color-text-secondary); cursor:pointer; }
 .history-actions button:hover { background:var(--mp-color-bg-soft); color:var(--mp-color-text-primary); }
 .ai-history-row { display:flex; flex-direction:column; align-items:flex-start; gap:2px; min-width:0; padding:8px 10px; border:0; border-radius:9px; background:transparent; color:var(--mp-color-text-regular); text-align:left; font-size:12px; cursor:pointer; overflow:hidden; }
 .ai-history-row span { width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.ai-history-row small { color:var(--mp-color-text-secondary); font-size:10px; }
+.ai-history-row small { color:var(--mp-color-text-secondary); font-size:11px; }
 .ai-history-row:hover { background:var(--mp-color-bg-soft); }
 .ai-history-row.selected { background:var(--mp-color-bg-soft); color:var(--mp-color-text-primary); font-weight:600; }
 .ai-history-empty { color:var(--mp-color-text-secondary); font-size:12px; text-align:center; }
@@ -2450,6 +2475,17 @@ watch(
   100% { transform:translateX(0); }
 }
 @media (prefers-reduced-motion: reduce) {
+  .ai-dock-slide-enter-active,
+  .ai-dock-slide-leave-active {
+    transition: opacity 120ms ease;
+  }
+  .ai-dock-slide-enter-from,
+  .ai-dock-slide-leave-to {
+    transform: none;
+  }
+  .ai-ball:active:not(.dragging) {
+    transform: none;
+  }
   :global(.ai-model-option.is-marquee:hover .ai-model-option-marquee),
   :global(.ai-model-option.is-marquee:focus-within .ai-model-option-marquee) { display:none; animation:none; }
   :global(.ai-model-option.is-marquee:hover .ai-model-option-text),
@@ -2492,7 +2528,7 @@ watch(
 .ai-composer-thumb { position:relative; flex:0 0 auto; width:32px; height:32px; border:1px solid var(--mp-color-border-light); border-radius:8px; background:var(--mp-color-bg-soft); overflow:visible; }
 .ai-composer-thumb-open { display:block; width:100%; height:100%; padding:0; border:0; border-radius:7px; background:transparent; overflow:hidden; cursor:zoom-in; }
 .ai-composer-thumb img { display:block; width:100%; height:100%; object-fit:cover; border-radius:7px; }
-.ai-composer-thumb-remove { position:absolute; top:-5px; right:-5px; display:inline-flex; align-items:center; justify-content:center; width:16px; height:16px; padding:0; border:1px solid var(--mp-color-border-light); border-radius:50%; background:var(--mp-color-bg-card); color:var(--mp-color-text-secondary); font-size:9px; cursor:pointer; }
+.ai-composer-thumb-remove { position:absolute; top:-6px; right:-6px; display:inline-flex; align-items:center; justify-content:center; width:20px; height:20px; padding:0; border:1px solid var(--mp-color-border-light); border-radius:50%; background:var(--mp-color-bg-card); color:var(--mp-color-text-secondary); font-size:10px; cursor:pointer; }
 .ai-composer-icon { flex:0 0 auto; display:inline-flex; align-items:center; justify-content:center; width:32px; height:32px; padding:0; border:0; border-radius:50%; background:transparent; color:var(--mp-color-text-secondary); cursor:pointer; }
 .ai-composer-icon:hover { background:var(--mp-color-bg-soft); color:var(--mp-color-text-primary); }
 .ai-composer-icon:disabled { opacity:.45; cursor:not-allowed; }

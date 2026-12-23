@@ -99,7 +99,7 @@ html, body, #app {
   height: 100%;
 }
 /* 助手停靠宽度 token 定义在 styles/theme.css 的 :root（单处真源）。 */
-.app-view { min-height: 100vh; transition: padding-right .22s ease; }
+.app-view { min-height: 100vh; }
 @media (min-width: 1100px) {
   .app-view.is-dock-open { padding-right: var(--ai-dock-width); }
   /* 弹层同样让位：否则右上角关闭键被助手面板盖住（body 是 append-to-body 的根）。 */

@@ -33,6 +33,11 @@
     sans-serif;
   --el-font-family: var(--mp-font-sans);
 
+  /* Motion Curves */
+  --mp-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --mp-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --mp-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
   --mp-color-primary: #2f6690;
   --mp-color-primary-hover: #255578;
   --mp-color-primary-active: #1e465f;
@@ -42,7 +47,7 @@
   --mp-color-text-primary: #0f172a;
   --mp-color-text-regular: #334155;
   --mp-color-text-secondary: #5f6b7a;
-  --mp-color-text-placeholder: #64748b;
+  --mp-color-text-placeholder: #5b6675;
   --mp-color-border: #e2e8f0;
   --mp-color-border-light: #f1f5f9;
   --mp-color-border-strong: #cbd5e1;
@@ -218,10 +223,14 @@ input[type='password']::placeholder {
   border-radius: var(--mp-radius-md);
   padding: 8px 14px;
   transition:
-    background-color 200ms ease,
-    border-color 200ms ease,
-    color 200ms ease,
-    box-shadow 200ms ease;
+    background-color 160ms var(--mp-ease-out),
+    border-color 160ms var(--mp-ease-out),
+    color 160ms var(--mp-ease-out),
+    box-shadow 160ms var(--mp-ease-out),
+    transform 150ms var(--mp-ease-out);
+}
+.el-button:active:not(.is-disabled):not(.is-link) {
+  transform: scale(0.97);
 }
 .el-button--small {
   font-size: 12.5px;
@@ -995,15 +1004,58 @@ input[type='password']::placeholder {
     opacity   var(--modal-close-dur) var(--modal-ease);
 }
 
-/* 可访问性守护：用户在系统层面要求减少动效时，立刻关闭过渡 */
+/* Popper 触发点感知缩放动效（不影响纯 Tooltip 的最大宽度与层级守卫） */
+.el-popper[data-popper-placement^="bottom"] { transform-origin: top center; }
+.el-popper[data-popper-placement^="top"] { transform-origin: bottom center; }
+.el-popper[data-popper-placement^="left"] { transform-origin: right center; }
+.el-popper[data-popper-placement^="right"] { transform-origin: left center; }
+
+.el-zoom-in-top-enter-active,
+.el-zoom-in-bottom-enter-active {
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    transform 160ms var(--mp-ease-out),
+    opacity 160ms var(--mp-ease-out);
+}
+.el-zoom-in-top-leave-active,
+.el-zoom-in-bottom-leave-active {
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    transform 110ms var(--mp-ease-out),
+    opacity 110ms var(--mp-ease-out);
+}
+.el-zoom-in-top-enter-from,
+.el-zoom-in-top-leave-to {
+  opacity: 0;
+  transform: scale(0.96) translateY(-4px);
+}
+.el-zoom-in-bottom-enter-from,
+.el-zoom-in-bottom-leave-to {
+  opacity: 0;
+  transform: scale(0.96) translateY(4px);
+}
+
+/* 可访问性守护：减弱动态时移除位移/缩放，保留轻量透明度淡入淡出 */
 @media (prefers-reduced-motion: reduce) {
   .dialog-fade-enter-active .el-dialog,
   .dialog-fade-leave-active .el-dialog,
-  .dialog-fade-enter-active .el-overlay,
-  .dialog-fade-leave-active .el-overlay,
   .msgbox-fade-enter-active .el-message-box,
-  .msgbox-fade-leave-active .el-message-box {
-    transition: none !important;
+  .msgbox-fade-leave-active .el-message-box,
+  .el-zoom-in-top-enter-active,
+  .el-zoom-in-top-leave-active,
+  .el-zoom-in-bottom-enter-active,
+  .el-zoom-in-bottom-leave-active {
+    transform: none !important;
+    transition: opacity 120ms ease !important;
+  }
+  .dialog-fade-enter-active .el-overlay,
+  .dialog-fade-leave-active .el-overlay {
+    transition: opacity 120ms ease !important;
+  }
+  .el-button:active:not(.is-disabled):not(.is-link) {
+    transform: none;
   }
 }
 
@@ -2858,4 +2910,18 @@ a:not([class]):visited,
 }
 .el-popper[role="tooltip"]:not(.is-pure):not(.el-popover):not(.el-select__popper):not(.el-dropdown__popper):not(.el-picker__popper):not(.ap-url-tip) {
   max-width: min(320px, calc(100vw - 24px));
+}
+
+/* 高对比度 / 强制色模式键盘焦点兜底 */
+@media (prefers-contrast: more) {
+  :focus-visible {
+    outline: 2px solid var(--mp-color-primary);
+    outline-offset: 2px;
+  }
+}
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }

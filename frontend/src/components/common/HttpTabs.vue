@@ -119,8 +119,12 @@ function onKeydown(e: KeyboardEvent, key: string) {
   border: 1px solid var(--code-border-strong); border-radius: 999px; line-height: 1;
   font-variant-numeric: tabular-nums;
   /* 勾选/取消时宽度平滑展开/收起，tab 名不瞬移 */
-  transition: max-width .16s ease, min-width .16s ease, padding .16s ease,
-              margin-left .16s ease, border-width .16s ease, opacity .12s ease;
+  transition: max-width 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+              min-width 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+              padding 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+              margin-left 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+              border-width 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+              opacity 120ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 .htt-tab.is-on .htt-tab-n { color: var(--code-tok-key); border-color: var(--code-border-selected); background: var(--code-bg-selected); }
 .htt-tab-n.is-blank {
@@ -137,7 +141,7 @@ function onKeydown(e: KeyboardEvent, key: string) {
    这里补齐 trc/op 同款声明，让旧选择器单独拿出来用时也不会掉回默认按钮。 */
 .trc-tabs, .op-tabs { display: flex; align-items: flex-end; gap: 2px; min-width: 0; }
 .trc-tab, .op-tab { display: inline-flex; align-items: center; gap: 0; }
-.trc-tab-n, .op-tab-n { min-width: 20px; max-width: 48px; height: 17px; box-sizing: border-box; display: inline-grid; place-items: center; padding: 0 5px; margin-left: 6px; font-size: 11px; font-weight: 600; color: var(--code-text-secondary); background: var(--code-bg-chip); border: 1px solid var(--code-border-strong); border-radius: 999px; line-height: 1; font-variant-numeric: tabular-nums; transition: max-width .16s ease, min-width .16s ease, padding .16s ease, margin-left .16s ease, border-width .16s ease, opacity .12s ease; }
+.trc-tab-n, .op-tab-n { min-width: 20px; max-width: 48px; height: 17px; box-sizing: border-box; display: inline-grid; place-items: center; padding: 0 5px; margin-left: 6px; font-size: 11px; font-weight: 600; color: var(--code-text-secondary); background: var(--code-bg-chip); border: 1px solid var(--code-border-strong); border-radius: 999px; line-height: 1; font-variant-numeric: tabular-nums; transition: max-width 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)), min-width 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)), padding 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)), margin-left 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)), border-width 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)), opacity 120ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
 .trc-tab.is-on, .op-tab.is-on {
   color: var(--code-tok-key);
   border-bottom-color: transparent;

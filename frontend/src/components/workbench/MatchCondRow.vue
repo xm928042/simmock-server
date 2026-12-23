@@ -270,7 +270,14 @@ async function testMatchRegex() {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: all .15s;
+  transition:
+    background-color 150ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color 150ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color 150ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 150ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.ci-toggle:active:not(:disabled) {
+  transform: scale(0.95);
 }
 .ci-toggle:hover {
   border-color: var(--mp-color-text-secondary);

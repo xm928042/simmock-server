@@ -1578,7 +1578,14 @@ async function onDeleteVar(row: BankVariable) {
   background: var(--mp-color-bg-card);
   color: var(--el-color-primary);
   cursor: pointer;
-  transition: all 0.15s;
+  transition:
+    background-color 150ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color 150ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color 150ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 150ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.ai-op:active:not(:disabled) {
+  transform: scale(0.96);
 }
 .ai-op:hover {
   border-color: var(--el-color-primary);

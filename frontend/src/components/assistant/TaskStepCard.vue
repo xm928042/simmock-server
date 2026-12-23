@@ -2635,7 +2635,7 @@ watch(() => props.authoritativeTask, (next) => {
 .tsc-impact-error { color:#b45309; }
 .tsc-reject { display:flex; flex-direction:column; gap:3px; margin-top:8px; padding:10px 11px; border-radius:9px; background:var(--mp-color-bg-card); border:1px solid var(--mp-color-border-light); }
 .tsc-reject-body { display:flex; flex-direction:column; gap:6px; }
-.tsc-reject-hint { margin:0; color:var(--mp-color-text-placeholder); font-size:10px; line-height:1.5; }
+.tsc-reject-hint { margin:0; color:var(--mp-color-text-placeholder); font-size:11px; line-height:1.5; }
 .tsc-reject :deep(.el-textarea__inner) { font-size:12px; line-height:1.55; }
 .tsc-form-acts { display:flex; justify-content:flex-end; margin-top:6px; }
 .tsc-reject-acts { display:flex; align-items:center; justify-content:flex-end; gap:8px; }
@@ -2644,7 +2644,7 @@ watch(() => props.authoritativeTask, (next) => {
 .tsc-replan-error { flex:1 1 100%; margin:0; color:var(--mp-color-danger); font-size:11px; }
 .tsc-load-error { display:flex; flex-direction:column; align-items:flex-start; gap:8px; padding:10px; border:1px solid var(--mp-color-border-light); border-radius:9px; background:var(--mp-color-bg-soft); color:var(--mp-color-danger); font-size:12px; }
 .tsc-load-error p { margin:0; }
-.tsc-spinner { flex:0 0 auto; width:12px; height:12px; border-radius:50%; border:2px solid #c7d8f2; border-top-color:#2563eb; animation:tsc-spin .8s linear infinite; }
+.tsc-spinner { flex:0 0 auto; width:12px; height:12px; border-radius:50%; border:2px solid var(--mp-color-border-strong); border-top-color:var(--mp-color-primary); animation:tsc-spin .8s linear infinite; }
 @keyframes tsc-spin { to { transform:rotate(360deg); } }
 .tsc-proposal { display:flex; flex-direction:column; gap:7px; padding:10px; border-radius:10px; background:#f7f9ff; border:1px solid #cfdcf6; }
 .tsc-proposal-title { color:#1e3a66; font-size:12px; }
@@ -2654,7 +2654,7 @@ watch(() => props.authoritativeTask, (next) => {
 .tsc-proposal-step { display:flex; align-items:flex-start; gap:7px; }
 .tsc-proposal-step-text { display:flex; flex-direction:column; gap:2px; min-width:0; }
 .tsc-proposal-step-title { color:#3e4c63; font-size:11px; overflow-wrap:anywhere; }
-.tsc-proposal-step-preview { color:#7b8799; font-size:10px; line-height:1.5; overflow-wrap:anywhere; }
+.tsc-proposal-step-preview { color:#7b8799; font-size:11px; line-height:1.5; overflow-wrap:anywhere; }
 .tsc-proposal-impact { margin:0; color:#9a5a4e; font-size:11px; }
 .tsc-proposal-delete { margin:0; color:#b45309; font-size:11px; }
 .tsc-proposal-acts { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; }

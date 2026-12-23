@@ -214,7 +214,7 @@ function onPicked(asset: Asset) {
 }
 .bkr-in::placeholder { color: #7a7a7a; }
 .bkr-in:hover:not(:disabled) { border-color: var(--code-border-hover); }
-.bkr-in:focus-visible { outline: none; border-color: var(--mp-color-primary, #2563eb); }
+.bkr-in:focus-visible { outline: 2px solid var(--mp-color-primary); outline-offset: -1px; border-color: var(--mp-color-primary); }
 .bkr-in:disabled { background: var(--code-bg-disabled); color: var(--code-text-secondary); }
 .bkr-type {
   appearance: none; -webkit-appearance: none; cursor: pointer; padding-right: 22px;

@@ -768,7 +768,6 @@ async function onPwdSaved() {
   /* 左边距 = 侧栏**常驻**宽度（展开 232 / 窄栏 64）。rail 用 fixed 脱离文档流，
      主内容位置只跟这个值走；悬停预览不改它 → 内容区不参与逐帧重排。 */
   padding-left: 232px;
-  transition: padding-left 220ms ease;
 }
 .app-shell.is-rail-layout-narrow {
   padding-left: 64px;
@@ -793,7 +792,9 @@ async function onPwdSaved() {
   z-index: 40;
   height: 100vh;
   overflow: hidden;
-  transition: width 220ms ease;
+  transition:
+    width 180ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    box-shadow 180ms ease;
 }
 .app-shell.is-collapsed .app-rail {
   width: 64px;

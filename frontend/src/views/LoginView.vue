@@ -984,10 +984,10 @@ watch(currentLocale, () => {
 .star-tip.achievement {
   width: 350px;
   border-width: 2px;
-  animation: achieve-pop 0.45s cubic-bezier(0.2, 1.4, 0.4, 1);
+  animation: achieve-pop 260ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 @keyframes achieve-pop {
-  from { opacity: 0; transform: scale(0.8); }
+  from { opacity: 0; transform: scale(0.94); }
   to { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1099,6 +1099,12 @@ watch(currentLocale, () => {
   backdrop-filter: blur(10px);
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
   text-align: left;
+}
+@media (prefers-reduced-transparency: reduce) {
+  .terminal {
+    backdrop-filter: none;
+    background: rgba(15, 23, 42, 0.94);
+  }
 }
 .terminal-header {
   display: flex;
