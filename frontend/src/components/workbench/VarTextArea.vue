@@ -100,6 +100,7 @@ let functionNames: string[] = []
 // 受控组件：props.modelValue 可能晚一拍，输入/选中都以本地最新文本为准。
 let lastText = props.modelValue || ''
 let caret = lastText.length
+let selEnd = caret
 
 /*
  * 变量名册 ----------------
@@ -178,6 +179,7 @@ watch([() => props.modelValue, () => props.projectId, () => props.apiId], () => 
 function refreshSuggestions(text = lastText) {
   const el = textareaEl.value
   caret = el ? (el.selectionStart ?? text.length) : text.length
+  selEnd = el ? (el.selectionEnd ?? caret) : caret
   const typed = typedTemplateFragment(text.slice(0, caret))
   if (typed === null) {
     suggestions.value = []
@@ -251,12 +253,13 @@ function pick(index: number) {
   if (!value) return
   const el = textareaEl.value
   const at = el ? (el.selectionStart ?? caret) : caret
+  const end = el ? (el.selectionEnd ?? at) : selEnd
   // 候选展开后光标可能已移走：此时插入会把候选拼到无关位置（M-1）。
   if (typedTemplateFragment(lastText.slice(0, at)) === null) {
     closeSuggest()
     return
   }
-  const res = insertSuggestion(lastText, at, value)
+  const res = insertSuggestion(lastText, at, value, end)
   lastText = res.text
   suggestions.value = []
   emit('update:modelValue', res.text)

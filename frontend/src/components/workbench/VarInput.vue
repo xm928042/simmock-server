@@ -43,7 +43,7 @@ let hoverCopySeq = 0
 let hoverCopyCmdRegistered = false
 </script>
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { fnDescriptionOf, fnNameOf, fnSignatureOf } from '@/utils/fnText'
 import type * as MonacoType from 'monaco-editor/esm/vs/editor/editor.api'
@@ -164,8 +164,16 @@ async function ensurePlainRoster() {
   }
 }
 
+let lastPlainCaret = 0
+let lastPlainSelEnd = 0
+
 function fetchPlainSuggestions(query: string, cb: (items: { value: string }[]) => void) {
-  const typed = typedTemplateFragment(query)
+  const el = plainInputEl()
+  const start = el ? (el.selectionStart ?? query.length) : query.length
+  const end = el ? (el.selectionEnd ?? start) : start
+  lastPlainCaret = start
+  lastPlainSelEnd = end
+  const typed = typedTemplateFragment(query.slice(0, start))
   if (typed === null) return cb([])
   const names = buildVarSuggestions(typed, {
     globalNames: globalNameList.value,
@@ -177,9 +185,19 @@ function fetchPlainSuggestions(query: string, cb: (items: { value: string }[]) =
 
 function onPickPlainSuggestion(item: { value: string }) {
   const v = props.modelValue || ''
-  // 联想只在「片段位于串尾」时出现（el-autocomplete 的 query 是整串），
-  // 传串长即原行为；insertSuggestion 本身支持任意光标位置（VarTextArea 用）。
-  emit('update:modelValue', insertSuggestion(v, v.length, item.value).text)
+  const el = plainInputEl()
+  const start =
+    el && document.activeElement === el ? (el.selectionStart ?? lastPlainCaret) : lastPlainCaret
+  const end =
+    el && document.activeElement === el ? (el.selectionEnd ?? lastPlainSelEnd) : lastPlainSelEnd
+  const res = insertSuggestion(v, start, item.value, end)
+  emit('update:modelValue', res.text)
+  void nextTick(() => {
+    const target = plainInputEl()
+    if (!target) return
+    target.focus()
+    target.setSelectionRange(res.caret, res.caret)
+  })
 }
 
 /*

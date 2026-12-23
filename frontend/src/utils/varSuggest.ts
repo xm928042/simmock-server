@@ -59,26 +59,75 @@ export function buildVarSuggestions(query: string, opts: VarSuggestOptions): str
   return ordered.filter((n) => n.startsWith(typed)).slice(0, 40)
 }
 
+function hasEvenUnescapedDoubleQuotes(slice: string): boolean {
+  let count = 0
+  let escaped = false
+  for (let i = 0; i < slice.length; i += 1) {
+    const ch = slice[i]
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === '\\') {
+      escaped = true
+      continue
+    }
+    if (ch === '"') count += 1
+  }
+  return count % 2 === 0
+}
+
+function findTemplateReplaceEnd(src: string, openIdx: number, tailStart: number): number {
+  if (src[tailStart] === '}') return tailStart + 1
+  let braceDepth = 0
+  for (let j = tailStart; j < src.length; j += 1) {
+    const ch = src[j]
+    if (ch === '\n' || ch === '\r') break
+    if (ch === '$' && src[j + 1] === '{') break
+    if (ch === '{') {
+      braceDepth += 1
+      continue
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) {
+        braceDepth -= 1
+        continue
+      }
+      if (hasEvenUnescapedDoubleQuotes(src.slice(openIdx + 2, j))) {
+        return j + 1
+      }
+      break
+    }
+  }
+  return tailStart
+}
+
 /**
  * 把候选补全进 `${...}`。
  *
- * `caret` 之前的文本里，若以未完成的 `${片段` 结尾，则把从 `${` 到 caret 的
- * 整段替换为 `${value}`（caret 之后的内容原样保留）；没有片段就在 caret 处
+ * `caret` 之前的文本里，若以未完成的 `${片段` 结尾，则把整段 `${...}`
+ * （含选区及同一占位符内紧随其后的旧内容与闭合 `}`，不跨行、不越过下一处 `${`、
+ * 也不误吞未闭合 JSON 字符串的外层 `}`）替换为 `${value}`；没有片段就在选区处
  * 插入 `${value}`。返回的新 caret 落在 `}` 之后。
  */
 export function insertSuggestion(
   text: string,
   caret: number,
   value: string,
+  selectionEnd?: number,
 ): { text: string; caret: number } {
   const src = text || ''
   const at = Math.max(0, Math.min(Number.isFinite(caret) ? caret : src.length, src.length))
+  const rawEnd = selectionEnd === undefined || !Number.isFinite(selectionEnd) ? at : selectionEnd
+  const selEnd = Math.max(at, Math.min(rawEnd, src.length))
   const before = src.slice(0, at)
   const m = /\$\{([\p{ID_Start}_$][\p{ID_Continue}$.]*)?$/u.exec(before)
+  const hasOpen = Boolean(m)
   const start = m ? m.index : at
+  const replaceEnd = hasOpen ? findTemplateReplaceEnd(src, start, selEnd) : selEnd
   const inserted = '${' + value + '}'
   return {
-    text: src.slice(0, start) + inserted + src.slice(at),
+    text: src.slice(0, start) + inserted + src.slice(replaceEnd),
     caret: start + inserted.length,
   }
 }

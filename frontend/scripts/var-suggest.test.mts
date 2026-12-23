@@ -113,5 +113,47 @@ eq(
   '中文变量名插入替换整段片段',
 )
 
+// ---- 7) 已有闭合花括号与选区重选：吞掉旧表达式及尾部 } ----
+eq(
+  insertSuggestion('${}', 2, 'vars.global.uid', 2),
+  { text: '${vars.global.uid}', caret: 18 },
+  '${|} 补全自动吞掉相邻 } 不产生双花括号',
+)
+eq(
+  insertSuggestion('${vars.global.old}', 2, 'vars.global.uid', 17),
+  { text: '${vars.global.uid}', caret: 18 },
+  '选中 ${...} 内部旧变量重选 → 完整替换旧内容及尾部 }',
+)
+eq(
+  insertSuggestion('${vars.global.old}', 2, 'vars.global.uid', 2),
+  { text: '${vars.global.uid}', caret: 18 },
+  '光标在 ${|old} 开头重选 → 完整替换旧内容及尾部 }',
+)
+eq(
+  insertSuggestion('${vars.global.old}', 7, 'vars.global.uid', 7),
+  { text: '${vars.global.uid}', caret: 18 },
+  '光标在 ${vars.|global.old} 中间重选 → 完整替换旧内容及尾部 }',
+)
+eq(
+  insertSuggestion('${vars.a} + ${vars.b}', 2, 'vars.global.uid', 8),
+  { text: '${vars.global.uid} + ${vars.b}', caret: 18 },
+  '多占位符行修改第一个不影响第二个',
+)
+eq(
+  insertSuggestion('${vars.gl ${other}', 9, 'vars.global.uid', 9),
+  { text: '${vars.global.uid} ${other}', caret: 18 },
+  '遇下一处 ${ 立即停止，不吞掉后面占位符的 }',
+)
+eq(
+  insertSuggestion('{"a": "${foo", "b": 1}', 12, 'vars.global.uid', 12),
+  { text: '{"a": "${vars.global.uid}", "b": 1}', caret: 25 },
+  '未闭合 JSON 字符串不误吞外层 JSON 的 }',
+)
+eq(
+  insertSuggestion('{\n  "id": "${"\n}', 13, 'vars.global.uid', 13),
+  { text: '{\n  "id": "${vars.global.uid}"\n}', caret: 29 },
+  '多行 JSON 不跨行误吞外层 }',
+)
+
 console.log(`\n${pass + fails} 条断言：${pass} 通过, ${fails} 失败`)
 if (fails > 0) process.exit(1)
