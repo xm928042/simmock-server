@@ -495,6 +495,120 @@ const DEPS = { loadFunctions: async () => [] }
     '★`${request.` 的替换区间覆盖 `request.`',
   )
 
+  // 根级 `${` / `${v` / `${var` 必须暴露 vars. (带 triggerSuggest) 与 vars.interface.* / vars.global.*
+  setBankVarFetcher(async () => ({
+    global: [
+      { name: 'tenant_id', description: null, source: 'manual' },
+      { name: 'secret_key', description: 'hidden', source: 'manual', isSecret: true },
+    ],
+    interface: [],
+  }))
+  setCompletionProject('99')
+  setCompletionCaptureVars(['req_tok'])
+  await settle()
+
+  const rootEmpty = await ask(completion[0].provider, '${')
+  const rootLabels = labels(rootEmpty)
+  eq(rootLabels.includes('vars.'), true, '根级 `${` 包含 vars. 命名空间')
+  eq(rootLabels.includes('vars.interface.req_tok'), true, '根级 `${` 包含 vars.interface.*')
+  eq(rootLabels.includes('vars.global.tenant_id'), true, '根级 `${` 包含 vars.global.*')
+  eq(rootLabels.includes('vars.tenant_id'), false, '根级 `${` 不生成扁平 vars.<name>')
+  const varsItem = (rootEmpty?.suggestions ?? []).find((x: any) => x.label === 'vars.')
+  eq(varsItem?.command?.id, 'editor.action.triggerSuggest', 'vars. 附带 triggerSuggest 命令以继续展开二级补全')
+  const secretItem = (rootEmpty?.suggestions ?? []).find((x: any) => x.label === 'vars.global.secret_key')
+  eq(secretItem?.detail, '密钥变量（已脱敏）', '根级密钥变量脱敏')
+  eq(secretItem?.documentation, undefined, '根级密钥变量不泄密 description')
+
+  const rootVar = await ask(completion[0].provider, '${var')
+  eq(labels(rootVar).includes('vars.'), true, '输入 `${var` 也能看到 vars.')
+  eq(labels(rootVar).includes('vars.global.tenant_id'), true, '输入 `${var` 也能看到 vars.global.*')
+
+  setBankVarFetcher(null)
+  disposeTplCompletion()
+}
+
+// ===========================================================================
+// 裸 $ 触发（JSON 键位指令补全 + 字符串值/表达式自动包裹 ${...}）
+// ===========================================================================
+{
+  const askAt = async (provider: any, line: string, column: number) =>
+    provider.provideCompletionItems(
+      {
+        getLineContent: () => line,
+        getWordUntilPosition: () => ({ startColumn: column, endColumn: column, word: '' }),
+        getWordAtPosition: () => null,
+      },
+      { lineNumber: 1, column },
+    )
+
+  disposeTplCompletion()
+  invalidateBankVars()
+  const { monaco, completion } = makeMonaco()
+  registerTplCompletion(monaco, {
+    loadFunctions: async () => [
+      {
+        name: 'random_int',
+        category: 'random',
+        signature: 'random_int(min, max)',
+        returns: 'int',
+        description: '随机整数',
+        example: '${random_int(1, 10)}',
+      },
+      {
+        name: 'uuid',
+        category: 'id',
+        signature: 'uuid()',
+        returns: 'str',
+        description: 'UUID',
+        example: '${uuid()}',
+      },
+    ],
+  })
+  setBankVarFetcher(async () => ({
+    global: [{ name: 'uid', description: null, source: '手动' }],
+    interface: [{ name: 'tok', description: null, source: '捕获' }],
+  }))
+  setCompletionProject('93')
+  setCompletionCaptureVars(['tok'])
+  await settle()
+  const p = completion[0].provider
+
+  // 1) JSON 键位 `"$": "${x}"`（光标在 $ 后第 3 列）→ 指令置顶 + 字面量插入，变量包裹 ${...}
+  const keyRes = await askAt(p, '"$": "${x}"', 3)
+  const ifItem = keyRes.suggestions.find((s: any) => s.label === '$if')
+  const rawItem = keyRes.suggestions.find((s: any) => s.label === '$raw')
+  const keyUid = keyRes.suggestions.find((s: any) => s.label === 'vars.global.uid')
+  eq(ifItem?.insertText, '$if', 'JSON 键位 $ 补全 $if 为字面量指令')
+  eq(ifItem?.sortText, '00_$if', 'JSON 键位 $if 排在最前')
+  eq(rawItem?.insertText, '$raw', 'JSON 键位 $ 含 $raw 指令')
+  eq(ifItem?.range ? { s: ifItem.range.startColumn, e: ifItem.range.endColumn } : null, { s: 2, e: 3 }, 'JSON 键位替换区间覆盖 $')
+  eq(keyUid?.insertText, '${vars.global.uid}', 'JSON 键位也可回退包裹变量 ${...}')
+  eq(keyUid?.filterText, '$vars.global.uid', '裸 $ 变量候选项 filterText 以 $ 开头')
+
+  // 2) JSON 值位 `"id": "$"` → 不含指令，函数用 Snippet 转义 \${...($0)}
+  const valRes = await askAt(p, '"id": "$"', 9)
+  eq(valRes.suggestions.some((s: any) => s.label === '$if'), false, 'JSON 值位 $ 不提示指令')
+  const valUid = valRes.suggestions.find((s: any) => s.label === 'vars.global.uid')
+  const valRand = valRes.suggestions.find((s: any) => s.label === 'random_int')
+  eq(valUid?.insertText, '${vars.global.uid}', 'JSON 值位 $ 变量插入 ${vars.global.uid}')
+  eq(valRand?.insertText, '\\${random_int($0)}', 'JSON 值位 $ 带参函数插入转义 snippet')
+  eq(valRand?.insertTextRules, 4, 'JSON 值位 $ 带参函数启用 InsertAsSnippet')
+
+  // 3) 钻取路径 `"id": "$vars.global."` 与 `"id": "$request."`
+  const gvRes = await askAt(p, '"id": "$vars.global."', 21)
+  eq(gvRes.suggestions[0]?.insertText, '${vars.global.uid}', '$vars.global. 钻取包裹为 ${vars.global.uid}')
+  eq(gvRes.suggestions[0]?.range ? { s: gvRes.suggestions[0].range.startColumn, e: gvRes.suggestions[0].range.endColumn } : null, { s: 8, e: 21 }, '$vars.global. 替换区间从 $ 开始')
+  const rqRes = await askAt(p, '"id": "$request."', 17)
+  eq(rqRes.suggestions.find((s: any) => s.label === 'method')?.insertText, '${request.method}', '$request. 钻取包裹为 ${request.method}')
+
+  // 4) 防误触：$$、$$foo、$100、$ 空格、普通文本
+  eq(labels(await askAt(p, '"$$"', 4)), [], '$$ 不触发补全')
+  eq(labels(await askAt(p, '"$$foo"', 7)), [], '$$foo 不触发补全')
+  eq(labels(await askAt(p, '"$100"', 6)), [], '$100 不触发补全')
+  eq(labels(await askAt(p, '"$ "', 4)), [], '$ 空格不触发补全')
+  eq(labels(await askAt(p, '"hello"', 7)), [], '普通文本不触发补全')
+
+  setBankVarFetcher(null)
   disposeTplCompletion()
 }
 

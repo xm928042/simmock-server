@@ -37,6 +37,7 @@ import {
   buildVarsNamespaceSeeds,
   buildGlobalVarSeeds,
   buildInterfaceVarSeeds,
+  buildRootTemplateVarSeeds,
   typedReplaceRange,
   memberExprAt,
   type BankVarMeta,
@@ -70,6 +71,163 @@ export const LANG_ID = 'simmock-template'
  * 真函数（裸标识符）仍插原始 `f.name` —— 引擎只认中文名。
  */
 const INSERTABLE = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/
+const BARE_DOLLAR_RE = /(^|[^$])\$([\p{ID_Start}_][\p{ID_Continue}$.]*)?$/u
+
+function isJsonDirectiveKeyPos(prefix: string, afterCursor: string): boolean {
+  if (!/"\$[\p{ID_Start}_]*$/u.test(prefix)) return false
+  return /^"\s*:/.test(afterCursor) || /^\s*(?:[{,]\s*)?"\$[\p{ID_Start}_]*$/u.test(prefix)
+}
+
+async function provideBareDollarCompletions(
+  prefix: string,
+  afterCursor: string,
+  position: MonacoType.IPosition,
+): Promise<MonacoType.languages.CompletionList> {
+  const m = BARE_DOLLAR_RE.exec(prefix)
+  if (!m) return { suggestions: [] }
+
+  const bareTyped = m[2] ?? ''
+  const bareRange = new monacoRef!.Range(
+    position.lineNumber,
+    Math.max(1, position.column - (1 + bareTyped.length)),
+    position.lineNumber,
+    position.column,
+  )
+  const suggestions: MonacoType.languages.CompletionItem[] = []
+
+  // JSON 键位（如 `"$": ...`）优先补全 SimMock 指令（$if / $then / $else / $set / $switch / $raw）
+  if (isJsonDirectiveKeyPos(prefix, afterCursor)) {
+    const qLower = bareTyped.toLowerCase()
+    for (const [key, doc] of Object.entries(DIRECTIVE_DOCS)) {
+      if (qLower && !key.slice(1).toLowerCase().startsWith(qLower)) continue
+      suggestions.push({
+        label: key,
+        kind: monacoRef!.languages.CompletionItemKind.Keyword,
+        insertText: key,
+        filterText: key,
+        detail: tr(doc.descriptionKey),
+        documentation: { value: '```\n' + doc.signature + '\n```\n\n' + tr(doc.descriptionKey) },
+        sortText: `00_${key}`,
+        range: bareRange,
+      })
+    }
+  }
+
+  // $request.xxx 钻取
+  if (bareTyped.startsWith('request.')) {
+    const reqItems: MonacoType.languages.CompletionItem[] = REQUEST_PROPS.map((p) => {
+      const fullExpr = `request.${p.label}`
+      return {
+        label: p.label,
+        kind: monacoRef!.languages.CompletionItemKind.Field,
+        insertText: `\${${fullExpr}}`,
+        filterText: `$${fullExpr}`,
+        detail: tr(p.detailKey),
+        range: bareRange,
+      }
+    })
+    return { incomplete: true, suggestions: [...suggestions, ...reqItems] }
+  }
+
+  // $vars.* 钻取
+  const varsMatch = matchVarsPrefix(bareTyped)
+  if (varsMatch) {
+    const seeds =
+      varsMatch.level === 'members'
+        ? varsMatch.ns === 'interface'
+          ? buildInterfaceVarSeeds(interfaceCaps, varsMatch.typed)
+          : buildGlobalVarSeeds(bankVars, varsMatch.typed)
+        : buildVarsNamespaceSeeds(bareTyped)
+    const varsItems: MonacoType.languages.CompletionItem[] = seeds.map((s) => {
+      if (varsMatch.level === 'members') {
+        const fullExpr = `vars.${varsMatch.ns}.${s.insertText}`
+        return {
+          ...s,
+          kind: seedKindToMonaco(s.kind),
+          insertText: `\${${fullExpr}}`,
+          filterText: `$${fullExpr}`,
+          range: bareRange,
+        }
+      }
+      const fullNs = `vars.${s.label}`
+      return {
+        ...s,
+        kind: seedKindToMonaco(s.kind),
+        insertText: `\\\${${fullNs}.$0}`,
+        insertTextRules: monacoRef!.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+        command: { id: 'editor.action.triggerSuggest', title: 'Trigger Suggest' },
+        filterText: `$${fullNs}`,
+        range: bareRange,
+      }
+    })
+    return { incomplete: true, suggestions: [...suggestions, ...varsItems] }
+  }
+
+  // 根级变量 + 上下文命名空间 + 函数（自动包裹 `${...}`）
+  const rootVarItems: MonacoType.languages.CompletionItem[] = buildRootTemplateVarSeeds(
+    bankVars,
+    interfaceCaps,
+    bareTyped,
+  ).map((s) => ({
+    ...s,
+    kind: seedKindToMonaco(s.kind),
+    insertText: `\${${s.insertText}}`,
+    filterText: `$${s.insertText}`,
+    range: bareRange,
+  }))
+
+  const varItems: MonacoType.languages.CompletionItem[] = CTX_VARS.map((v) =>
+    v.triggerSuggest
+      ? {
+          label: v.label,
+          kind: monacoRef!.languages.CompletionItemKind.Variable,
+          insertText: `\\\${${v.insertText}$0}`,
+          insertTextRules: monacoRef!.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+          filterText: `$${v.insertText}`,
+          detail: tr(v.detailKey),
+          sortText: v.sortText,
+          command: { id: 'editor.action.triggerSuggest', title: 'Trigger Suggest' },
+          range: bareRange,
+        }
+      : {
+          label: v.label,
+          kind: monacoRef!.languages.CompletionItemKind.Variable,
+          insertText: `\${${v.insertText}}`,
+          filterText: `$${v.insertText}`,
+          detail: tr(v.detailKey),
+          sortText: v.sortText,
+          range: bareRange,
+        },
+  )
+
+  const functions = await ensureFunctions()
+  const fnItems: MonacoType.languages.CompletionItem[] = functions.map((f) => {
+    const insertable = INSERTABLE.test(f.name)
+    const hasParens = insertable && f.signature.includes('(')
+    const displayName = fnNameOf(f)
+    return {
+      label: displayName,
+      kind: monacoRef!.languages.CompletionItemKind.Function,
+      insertText: hasParens
+        ? `\\\${${f.name}($0)}`
+        : insertable
+          ? `\${${f.name}}`
+          : displayName,
+      ...(hasParens
+        ? { insertTextRules: monacoRef!.languages.CompletionItemInsertTextRule.InsertAsSnippet }
+        : {}),
+      filterText: `$${insertable ? f.name : displayName}`,
+      detail: `${fnSignatureOf(f)} -> ${f.returns}`,
+      documentation: {
+        value: fnDescriptionOf(f) + '\n\n' + tr('tplProvider.examplePrefix') + f.example + '`',
+      },
+      sortText: `20_${f.name}`,
+      range: bareRange,
+    }
+  })
+
+  return { incomplete: true, suggestions: [...suggestions, ...rootVarItems, ...varItems, ...fnItems] }
+}
 
 // ---------------------------------------------------------------------------
 // 模块级状态：整个页面生命周期内只有一份
@@ -119,9 +277,10 @@ export interface TplCompletionDeps {
 
 // 上下文里能直接访问的变量名（来自 build_default_context）
 const CTX_VARS = [
-  { label: 'request', detailKey: 'tplProvider.ctxRequest' },
-  { label: 'path', detailKey: 'tplProvider.ctxPath' },
-  { label: 'faker', detailKey: 'tplProvider.ctxFaker' },
+  { label: 'vars.', insertText: 'vars.', detailKey: 'tplProvider.ctxVars', triggerSuggest: true, sortText: '00_vars' },
+  { label: 'request', insertText: 'request', detailKey: 'tplProvider.ctxRequest', triggerSuggest: false, sortText: '01_request' },
+  { label: 'path', insertText: 'path', detailKey: 'tplProvider.ctxPath', triggerSuggest: false, sortText: '02_path' },
+  { label: 'faker', insertText: 'faker', detailKey: 'tplProvider.ctxFaker', triggerSuggest: false, sortText: '03_faker' },
   // ⚠️ **没有裸 `client_ip`**：它在引擎里是 `request.client_ip`（手册 §7.2 明写
   // "必须带 `request.` 前缀，裸写会报变量未定义"）。这里原来列了裸名，补出来必然报错
   // 。`request.client_ip` 在 REQUEST_PROPS 里 ✓。
@@ -320,7 +479,9 @@ export function registerTplCompletion(
       const prefix = line.slice(0, position.column - 1)
       const lastOpen = prefix.lastIndexOf('${')
       const lastClose = prefix.lastIndexOf('}')
-      if (lastOpen < 0 || lastOpen < lastClose) return { suggestions: [] }
+      if (lastOpen < 0 || lastOpen < lastClose) {
+        return provideBareDollarCompletions(prefix, line.slice(position.column - 1), position)
+      }
 
       // 触发段：${ 之后到光标
       const inner = prefix.slice(lastOpen + 2)
@@ -397,7 +558,12 @@ export function registerTplCompletion(
         }
       }
 
-      // 通用：函数 + 上下文变量
+      // 通用：根级变量（vars.interface.* / vars.global.*）+ 上下文命名空间 + 函数
+      const rootVarItems = buildRootTemplateVarSeeds(bankVars, interfaceCaps, expr).map((s) => ({
+        ...s,
+        kind: seedKindToMonaco(s.kind),
+        range,
+      }))
       const functions = await ensureFunctions()
       const fnItems = functions.map((f) => ({
         // ⚠️ label 走 `fnNameOf`（英文界面显示 `name_en`），但 `insertText`
@@ -420,16 +586,21 @@ export function registerTplCompletion(
         documentation: {
           value: fnDescriptionOf(f) + '\n\n' + tr('tplProvider.examplePrefix') + f.example + '`',
         },
+        sortText: `20_${f.name}`,
         range,
       }))
       const varItems = CTX_VARS.map((v) => ({
         label: v.label,
         kind: monacoRef!.languages.CompletionItemKind.Variable,
-        insertText: v.label,
+        insertText: v.insertText,
         detail: tr(v.detailKey),
+        sortText: v.sortText,
+        ...(v.triggerSuggest
+          ? { command: { id: 'editor.action.triggerSuggest', title: 'Trigger Suggest' } }
+          : {}),
         range,
       }))
-      return { incomplete: true, suggestions: [...fnItems, ...varItems] }
+      return { incomplete: true, suggestions: [...rootVarItems, ...varItems, ...fnItems] }
     },
   })
 
@@ -500,7 +671,7 @@ export function registerTplCompletion(
         }
 
         // 2.2 上下文变量
-        const ctx = CTX_VARS.find((v) => v.label === token)
+        const ctx = CTX_VARS.find((v) => v.label.replace(/\.$/, '') === token)
         if (ctx) {
           return {
             contents: [{ value: `**${ctx.label}** — ${tr(ctx.detailKey)}` }],
