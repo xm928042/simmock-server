@@ -1027,7 +1027,15 @@ async fn workbench_profile_comments_template_and_search_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(tfn["functions"].as_array().unwrap().len(), 41);
+    let funcs = tfn["functions"].as_array().unwrap();
+    assert_eq!(funcs.len(), 74);
+    assert!(tfn["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["key"] == "faker"));
+    assert!(funcs.iter().any(|f| f["name"] == "faker.name"));
+    assert!(funcs.iter().any(|f| f["name"] == "faker.id_card_cn"));
 
     let (st, tman) = send_json(
         &state,

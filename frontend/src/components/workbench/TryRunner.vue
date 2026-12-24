@@ -13,9 +13,6 @@
   <el-drawer v-model="open" :title="t('try.drawerTitle')" direction="rtl" :size="drawerSize">
     <!-- 内容列：撑满抽屉高度，请求卡吃剩余空间（见 .try-body 注释） -->
     <div class="try-body" :class="{ 'try-body--graphql': currentProtocol === 'graphql' }">
-    <div v-if="httpLikeProtocol" class="ctx-hint">
-      {{ t('try.sharedHint') }}
-    </div>
 
     <!-- GraphQL 请求构建区：把 Query / OperationName / Variables 同步进
          模拟请求上下文，发送与预判仍走下方 TryRequestCard + onSend。 -->
@@ -71,6 +68,7 @@
       :mock-base-url="mockBaseUrl"
       :project-id="projectId || ''"
       :api-id="apiId ?? null"
+      :interface-vars="interfaceVars"
       :var-errors="varErrors"
       :blocked-title="varBlockMessage"
       :blocked-detail="varBlockDetail"
@@ -96,6 +94,9 @@
       :mock-base-url="props.mockBaseUrl"
       :api-path="props.apiPath"
       :initial-subprotocol="initialWsSubprotocol"
+      :project-id="props.projectId || ''"
+      :api-id="props.apiId ?? null"
+      :interface-vars="props.interfaceVars"
     />
 
     <try-grpc-card
@@ -566,6 +567,8 @@ const props = defineProps<{
   /** 所属接口 id（变量解析：`vars.interface.*` 的持久值与名册都按接口读）。
    *  缺省时不读接口作用域，任何 `vars.interface.*` 都会被后端判成未定义。 */
   apiId?: string | null
+  /** 当前接口实时捕获的变量名（含未落库的前置步骤捕获）。 */
+  interfaceVars?: string[]
   /** 访客看不到调用日志入口（后端 member-only，点了必 403） */
   canViewLogs?: boolean
   /** 当前 API 的协议类型（http / graphql / sse / websocket / grpc） */
@@ -1177,9 +1180,15 @@ function flattenItems(): ResolveVarsItem[] {
   const sendsBody = !['GET', 'HEAD'].includes(method)
   const items: ResolveVarsItem[] = [{ key: 'path', text: ctx.path || '' }]
   for (const [k, v] of Object.entries(ctx.headers || {})) {
+    if (k.includes('${')) {
+      items.push({ key: `headers_key.${k}`, text: k })
+    }
     items.push({ key: `headers.${k}`, text: v == null ? '' : String(v) })
   }
   for (const [k, v] of Object.entries(ctx.query || {})) {
+    if (k.includes('${')) {
+      items.push({ key: `query_key.${k}`, text: k })
+    }
     items.push({ key: `query.${k}`, text: v == null ? '' : String(v) })
   }
   const fmt = ctx.body_format ?? 'raw'
@@ -1187,6 +1196,9 @@ function flattenItems(): ResolveVarsItem[] {
   if (fmt === 'urlencoded' || fmt === 'form_data') {
     effectiveBodyRows(ctx).forEach((r, i) => {
       if (r.enabled === false || !r.key || r.type === 'file') return
+      if (r.key.includes('${')) {
+        items.push({ key: `body_rows.${i}.key`, text: r.key })
+      }
       items.push({ key: `body_rows.${i}.value`, text: r.value ?? '' })
     })
   } else if (fmt === 'raw' && ctx.body) {
@@ -1318,22 +1330,24 @@ function applyResolvedCtx(values: Map<string, string>): RequestCtx {
   ctx.path = val('path', ctx.path || '/')
   const headers: Record<string, any> = {}
   for (const [k, v] of Object.entries(ctx.headers || {})) {
-    headers[k] = val(`headers.${k}`, v == null ? '' : String(v))
+    const rk = val(`headers_key.${k}`, k)
+    headers[rk] = val(`headers.${k}`, v == null ? '' : String(v))
   }
   ctx.headers = headers
   const query: Record<string, any> = {}
   for (const [k, v] of Object.entries(ctx.query || {})) {
-    query[k] = val(`query.${k}`, v == null ? '' : String(v))
+    const rk = val(`query_key.${k}`, k)
+    query[rk] = val(`query.${k}`, v == null ? '' : String(v))
   }
   ctx.query = query
   const fmt = ctx.body_format ?? 'raw'
   if (fmt === 'raw' && values.has('body')) ctx.body = values.get('body') ?? ''
   if (fmt === 'urlencoded' || fmt === 'form_data') {
-    const rows = effectiveBodyRows(ctx).map((r, i) => (
-      values.has(`body_rows.${i}.value`)
-        ? { ...r, value: values.get(`body_rows.${i}.value`) ?? '' }
-        : { ...r }
-    ))
+    const rows = effectiveBodyRows(ctx).map((r, i) => ({
+      ...r,
+      key: values.has(`body_rows.${i}.key`) ? (values.get(`body_rows.${i}.key`) ?? r.key) : r.key,
+      value: values.has(`body_rows.${i}.value`) ? (values.get(`body_rows.${i}.value`) ?? '') : r.value,
+    }))
     ctx.body_rows = rows
     // urlencoded 的正文由行序列化而来；form-data 的正文由浏览器生成（保持空串）
     if (fmt === 'urlencoded') {
@@ -1773,22 +1787,11 @@ onBeforeUnmount(() => {
 .try-body--graphql :deep(.trc-card) {
   min-height: 320px;
 }
-.ctx-hint,
 .action-bar,
 .dry-result,
 .send-result,
 .try-history {
   flex: none;
-}
-.ctx-hint {
-  font-size: 12px;
-  color: var(--mp-color-text-regular);
-  background: var(--mp-color-bg-soft);
-  border: 1px solid var(--mp-color-border-light);
-  border-radius: 4px;
-  padding: 8px 10px;
-  margin-bottom: 10px;
-  line-height: 1.5;
 }
 .action-bar {
   margin: 14px 0 8px;

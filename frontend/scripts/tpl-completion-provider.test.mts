@@ -573,25 +573,28 @@ const DEPS = { loadFunctions: async () => [] }
   await settle()
   const p = completion[0].provider
 
-  // 1) JSON 键位 `"$": "${x}"`（光标在 $ 后第 3 列）→ 指令置顶 + 字面量插入，变量包裹 ${...}
+  // 1) JSON 键位 `"$": "${x}"`（光标在 $ 后第 3 列）→ 仅返回合法 $ 指令，绝不混入函数或变量
   const keyRes = await askAt(p, '"$": "${x}"', 3)
   const ifItem = keyRes.suggestions.find((s: any) => s.label === '$if')
   const rawItem = keyRes.suggestions.find((s: any) => s.label === '$raw')
   const keyUid = keyRes.suggestions.find((s: any) => s.label === 'vars.global.uid')
+  const keyRand = keyRes.suggestions.find((s: any) => s.label === 'random_int')
   eq(ifItem?.insertText, '$if', 'JSON 键位 $ 补全 $if 为字面量指令')
   eq(ifItem?.sortText, '00_$if', 'JSON 键位 $if 排在最前')
   eq(rawItem?.insertText, '$raw', 'JSON 键位 $ 含 $raw 指令')
   eq(ifItem?.range ? { s: ifItem.range.startColumn, e: ifItem.range.endColumn } : null, { s: 2, e: 3 }, 'JSON 键位替换区间覆盖 $')
-  eq(keyUid?.insertText, '${vars.global.uid}', 'JSON 键位也可回退包裹变量 ${...}')
-  eq(keyUid?.filterText, '$vars.global.uid', '裸 $ 变量候选项 filterText 以 $ 开头')
+  eq(Boolean(keyUid), false, 'JSON 键位 $ 不混入变量')
+  eq(Boolean(keyRand), false, 'JSON 键位 $ 不混入函数')
+  eq(keyRes.suggestions.some((s: any) => s.label === '$default'), true, 'JSON 键位 $ 含 $default 指令')
+  eq(keyRes.suggestions.length, 7, 'JSON 键位 $ 仅返回 7 个合法指令')
 
-  // 2) JSON 值位 `"id": "$"` → 不含指令，函数用 Snippet 转义 \${...($0)}
+  // 2) JSON 值位 `"id": "$"` → 不含指令，函数用 Snippet 转义 \${...(${1:default_args})}
   const valRes = await askAt(p, '"id": "$"', 9)
   eq(valRes.suggestions.some((s: any) => s.label === '$if'), false, 'JSON 值位 $ 不提示指令')
   const valUid = valRes.suggestions.find((s: any) => s.label === 'vars.global.uid')
   const valRand = valRes.suggestions.find((s: any) => s.label === 'random_int')
   eq(valUid?.insertText, '${vars.global.uid}', 'JSON 值位 $ 变量插入 ${vars.global.uid}')
-  eq(valRand?.insertText, '\\${random_int($0)}', 'JSON 值位 $ 带参函数插入转义 snippet')
+  eq(valRand?.insertText, '\\${random_int(${1:1, 100})}', 'JSON 值位 $ 带参函数插入默认参数 snippet')
   eq(valRand?.insertTextRules, 4, 'JSON 值位 $ 带参函数启用 InsertAsSnippet')
 
   // 3) 钻取路径 `"id": "$vars.global."` 与 `"id": "$request."`
@@ -657,6 +660,118 @@ const DEPS = { loadFunctions: async () => [] }
   eq(slot.hover, null, 'disposeTplCompletion 清空全局 hover 槽')
 }
 
+// ===========================================================================
+// 回归：${faker.} 必须返回 faker.* 方法并覆盖整段 faker.（不产生 faker.faker.）
+// ===========================================================================
+{
+  disposeTplCompletion()
+  invalidateBankVars()
+  const { monaco, completion } = makeMonaco()
+  registerTplCompletion(monaco, {
+    loadFunctions: async () => [
+      {
+        name: 'faker.name',
+        category: 'faker',
+        signature: 'faker.name()',
+        description: '随机姓名',
+        description_en: 'Random name',
+        example: '${faker.name()}',
+        returns: 'str',
+        kind: 'expr',
+      },
+      {
+        name: 'faker.id_card_cn',
+        category: 'faker',
+        signature: 'faker.id_card_cn()',
+        description: '中国身份证号（仅 zh_CN 语种）',
+        description_en: 'Chinese ID card (zh_CN only)',
+        example: '${faker.id_card_cn()}',
+        returns: 'str',
+        kind: 'expr',
+      },
+    ],
+  })
+  setCompletionProject('')
+  const res = await ask(completion[0].provider, '${faker.')
+  const nameItem = (res?.suggestions ?? []).find((x: any) => x.label === 'faker.name')
+  const idItem = (res?.suggestions ?? []).find((x: any) => x.label === 'faker.id_card_cn')
+  eq(Boolean(nameItem), true, '${faker. 返回 faker.name')
+  eq(Boolean(idItem), true, '${faker. 返回 faker.id_card_cn')
+  eq(nameItem?.insertText, 'faker.name($0)', 'faker.name 插入 snippet faker.name($0)')
+  eq(idItem?.insertText, 'faker.id_card_cn($0)', 'faker.id_card_cn 插入 snippet faker.id_card_cn($0)')
+  eq(
+    nameItem ? { s: nameItem.range.startColumn, e: nameItem.range.endColumn } : null,
+    { s: 3, e: 9 },
+    'faker.name 替换区间覆盖整段 faker.（不产生 faker.faker.）',
+  )
+  eq(
+    idItem ? { s: idItem.range.startColumn, e: idItem.range.endColumn } : null,
+    { s: 3, e: 9 },
+    'faker.id_card_cn 替换区间覆盖整段 faker.（不产生 faker.faker.）',
+  )
+
+  const rootRes = await ask(completion[0].provider, '${')
+  eq(
+    (rootRes?.suggestions ?? []).some((x: any) => x.label === 'faker.name'),
+    false,
+    '根级 `${` 不再平铺 faker.name',
+  )
+  const jaNs = (rootRes?.suggestions ?? []).find((x: any) => x.label === 'faker_ja.')
+  eq(Boolean(jaNs), true, '根级 `${` 包含 faker_ja. 语种命名空间')
+  eq(jaNs?.command?.id, 'editor.action.triggerSuggest', 'faker_ja. 附带 triggerSuggest 命令')
+
+  const jaRes = await ask(completion[0].provider, '${faker_ja.')
+  eq(
+    (jaRes?.suggestions ?? []).some((x: any) => x.label === 'faker_ja.name'),
+    true,
+    '${faker_ja. 返回 faker_ja.name',
+  )
+  eq(
+    (jaRes?.suggestions ?? []).some((x: any) => x.label === 'faker_ja.id_card_cn'),
+    false,
+    '${faker_ja. 自动排除 cn_only 方法 faker_ja.id_card_cn',
+  )
+
+  // 别名纠偏：${faker_jp.} / ${faker_cn.} / ${faker_us.} / ${faker_kr.} / ${faker_tw.} / ${faker_uk.} / ${faker_br.}
+  const aliasCases: Array<[string, string, boolean]> = [
+    ['faker_jp.', 'faker_ja.', false],
+    ['faker_cn.', 'faker_zh.', true],
+    ['faker_us.', 'faker_en_us.', false],
+    ['faker_kr.', 'faker_ko.', false],
+    ['faker_tw.', 'faker_zh_tw.', false],
+    ['faker_uk.', 'faker_en_gb.', false],
+    ['faker_br.', 'faker_pt.', false],
+  ]
+  for (const [typed, canonical, allowCnOnly] of aliasCases) {
+    const r = await ask(completion[0].provider, `\${${typed}`)
+    const hit = (r?.suggestions ?? []).find((x: any) => x.label === `${canonical}name`)
+    eq(Boolean(hit), true, `\${${typed} 纠偏并联想出 ${canonical}name`)
+    eq(hit?.filterText, `${typed}name`, `\${${typed} 的 filterText 必须以实际输入前缀开头（防 Monaco 滤空）`)
+    eq(hit?.insertText, `${canonical}name($0)`, `\${${typed} 插入规范前缀 ${canonical}name($0)`)
+    const hasCnOnly = (r?.suggestions ?? []).some((x: any) => x.label === `${canonical}id_card_cn`)
+    eq(hasCnOnly, allowCnOnly, `\${${typed} cn_only 过滤符合预期 (${allowCnOnly})`)
+  }
+
+  // 裸 $faker. 与 $faker_jp. 同样生效
+  const bareFaker = await ask(completion[0].provider, '$faker.')
+  const bareName = (bareFaker?.suggestions ?? []).find((x: any) => x.label === 'faker.name')
+  eq(bareName?.filterText, '$faker.name', '裸 $faker. filterText 含 $faker.')
+  eq(bareName?.insertText, '\\${faker.name($0)}', '裸 $faker. 插入转义 snippet')
+
+  const bareJp = await ask(completion[0].provider, '$faker_jp.')
+  const bareJpName = (bareJp?.suggestions ?? []).find((x: any) => x.label === 'faker_ja.name')
+  eq(bareJpName?.filterText, '$faker_jp.name', '裸 $faker_jp. filterText 含 $faker_jp.')
+  eq(bareJpName?.insertText, '\\${faker_ja.name($0)}', '裸 $faker_jp. 纠偏插入 \\${faker_ja.name($0)}')
+
+  // ${request.} 的 filterText 必须带 request. 前缀
+  const reqFilterCheck = await ask(completion[0].provider, '${request.')
+  eq(
+    (reqFilterCheck?.suggestions ?? []).every((x: any) => String(x.filterText).startsWith('request.')),
+    true,
+    '${request. 每条 filterText 均以 request. 开头',
+  )
+  disposeTplCompletion()
+}
 
 if (fails) {
   console.error(`\ntpl-completion-provider：${checks} 条断言，${fails} 条失败`)

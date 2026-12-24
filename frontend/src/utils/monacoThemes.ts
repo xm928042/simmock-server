@@ -58,13 +58,17 @@ export function registerMockapiMonacoThemes(monaco: typeof MonacoType): void {
       'editorCursor.foreground': '#2563eb',
       'editor.selectionBackground': '#dbeafe',
       'editorWidget.background': '#ffffff',
+      'editorWidget.border': '#cbd5e1',
       'editorSuggestWidget.background': '#ffffff',
-      'editorSuggestWidget.selectedBackground': '#eff6ff',
-      // 选中行前景必须显式给：monaco 内置浅色主题的默认是 list.activeSelectionForeground
-      // = 纯白（配内置 #0060C0 深蓝底），这里选中底是极浅蓝 #eff6ff，白字 ≈1.1:1 全隐形
-      // 。取工程蓝深档，同色相、6.2:1。
-      // 与 theme.css 的 --mp-color-primary-hover(#1d4ed8) 同值；monaco 主题是字面量表，取不了 var()。
-      'editorSuggestWidget.selectedForeground': '#1d4ed8',
+      'editorSuggestWidget.border': '#cbd5e1',
+      'editorSuggestWidget.foreground': '#0f172a',
+      'editorSuggestWidget.selectedBackground': '#e8eef3',
+      // 选中行前景与匹配高亮均显式指定 Graphite Blueprint 高对比档，避免内置主题白字/亮青发虚。
+      'editorSuggestWidget.selectedForeground': '#0f172a',
+      'editorSuggestWidget.selectedIconForeground': '#2f6690',
+      'editorSuggestWidget.highlightForeground': '#2f6690',
+      'editorSuggestWidget.focusHighlightForeground': '#1e465f',
+      'editorSuggestWidgetStatus.foreground': '#5f6b7a',
       'editorHoverWidget.background': '#ffffff',
       // 滚动条滑块与代码面原生滚动条同色（theme.css 的 --code-scroll-thumb /
       // --code-scroll-thumb-hover）。Monaco 主题色表是字面量，取不了 CSS 变量；
@@ -98,6 +102,17 @@ export function registerMockapiMonacoThemes(monaco: typeof MonacoType): void {
     ],
     colors: {
       'editor.background': '#1e1e1e',
+      'editorWidget.background': '#2a2d34',
+      'editorWidget.border': '#3a3b40',
+      'editorSuggestWidget.background': '#2a2d34',
+      'editorSuggestWidget.border': '#3a3b40',
+      'editorSuggestWidget.foreground': '#e9e7e2',
+      'editorSuggestWidget.selectedBackground': '#374252',
+      'editorSuggestWidget.selectedForeground': '#e9e7e2',
+      'editorSuggestWidget.selectedIconForeground': '#8fb3d9',
+      'editorSuggestWidget.highlightForeground': '#8fb3d9',
+      'editorSuggestWidget.focusHighlightForeground': '#a8c6e6',
+      'editorSuggestWidgetStatus.foreground': '#a7a6a2',
       'scrollbarSlider.background': '#4a4a4a',
       'scrollbarSlider.hoverBackground': '#6b6b6b',
       'scrollbarSlider.activeBackground': '#6b6b6b',

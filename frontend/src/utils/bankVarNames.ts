@@ -45,8 +45,18 @@ export function setBankVarFetcher(fn: Fetcher | null): void {
   fetcher = fn
 }
 
-function toMeta(i: { name: string; description?: string | null; source?: string | null }): BankVarMeta {
-  return { name: i.name, description: i.description, source: i.source }
+function toMeta(i: {
+  name: string
+  description?: string | null
+  source?: string | null
+  is_secret?: boolean
+}): BankVarMeta {
+  return {
+    name: i.name,
+    description: i.description,
+    source: i.source,
+    isSecret: Boolean(i.is_secret),
+  }
 }
 
 async function defaultFetcher(

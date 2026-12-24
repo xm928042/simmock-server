@@ -45,16 +45,9 @@ export default {
   expandPath: '路径',
 
   send: '测试发送',
-  paramsHint: '这些参数会拼到 Mock URL 的查询串里；取消勾选的行不发送，但留在表里。',
-  headersHint: 'JSON 对象；解析失败时保留上一次的合法值，不会把半截 JSON 静默吞掉。',
   bodyNoneHint: '该请求不带 Body。切回其它格式时，之前填的正文/字段还在。',
-  rawHint: "按原始字符串发送：发出去的就是这一段字节；JSON 会自动解析，模板里用 {code} 取字段（原文在 {'${request.raw_body}'}）。",
-  urlencodedHint: '按 {type} 发送；停用的行不会发出。',
-  formDataHint: '按 {type} 发送，boundary 由浏览器生成 —— 所以不要手写 Content-Type。文件字段只能选资产库的{kind}。',
-  formDataKindAsset: '上传型',
 
   drawerTitle: '试一试',
-  sharedHint: '与「实时预览」共享同一份模拟数据；点「测试发送」看该请求经 Mock 路由返回的完整响应。',
   riskTitle: '真实发送（写日志{dial}）：{list}',
   riskDial: '、可能外呼',
   pasteImportTip: '粘贴 curl / wget / PowerShell / fetch / HTTP 报文 / URL / JSON，自动解析并填入上方字段',

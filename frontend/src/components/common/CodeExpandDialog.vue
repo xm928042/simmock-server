@@ -54,7 +54,23 @@
         </span>
         <span class="cex-meta">{{ t('common.codeExpand.chars', { n: text.length }) }}</span>
       </header>
+      <var-text-area
+        v-if="varsEnabled && !readonly"
+        :model-value="inner"
+        class="cex-var-input"
+        :rows="24"
+        :project-id="projectId"
+        :api-id="apiId ?? null"
+        :interface-names="interfaceNames"
+        :global-names="globalNames"
+        :scene="scene"
+        tone="dark"
+        :style="wrapStyle"
+        data-testid="cex-textarea"
+        @update:model-value="inner = $event"
+      />
       <textarea
+        v-else
         v-model="inner"
         class="op-code-input cex-input"
         rows="24"
@@ -87,6 +103,7 @@ import { formatXml } from '@/utils/highlight'
 import { formatSql } from '@/utils/sqlFormat'
 import { loadSqlKeywordSource } from '@/utils/sqlTokens'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
+import VarTextArea from '@/components/workbench/VarTextArea.vue'
 
 const props = withDefaults(defineProps<{
   modelValue: boolean
@@ -107,11 +124,24 @@ const props = withDefaults(defineProps<{
    *    showFormat 的逻辑里有它，删了要同步改那一行。
    */
   canFormat?: boolean
+  /** 启用 `${...}` 联想（仅非只读态生效）。 */
+  varsEnabled?: boolean
+  projectId?: string | null
+  apiId?: string | null
+  interfaceNames?: string[]
+  globalNames?: string[]
+  scene?: import('@/utils/varSuggest').VarSuggestScene
 }>(), {
   readonly: false,
   format: 'json',
   storageKey: '',
   canFormat: true,
+  varsEnabled: false,
+  projectId: null,
+  apiId: null,
+  interfaceNames: undefined,
+  globalNames: undefined,
+  scene: undefined,
 })
 
 const emit = defineEmits<{
@@ -249,6 +279,22 @@ async function onFormat() {
 /* el-tooltip 包按钮时的 wrapper（EP 的既有写法） */
 .cex-wrap {
   display: inline-flex;
+}
+.cex-var-input :deep(.el-textarea__inner) {
+  width: 100%;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none !important;
+  color: var(--code-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 20px;
+  padding: 6px 2px;
+  resize: vertical;
+  white-space: inherit;
+  overflow-wrap: inherit;
 }
 /* 代码框在卡内：去掉自己的边框与底色，让卡的 #1e1e1e 透上来当底
    （响应模板卡的编辑器区就是没有内框的）。.op-code-input 的 #262626 与

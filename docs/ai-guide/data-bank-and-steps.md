@@ -13,6 +13,8 @@
      - `delay`：必填合理毫秒数 `delay_ms`（`0..=30000`）。
    - **严禁**输出 `{"type": "script", ...}`、任意脚本代码或不支持的 step 类型。
 
-3. **项目变量与安全红线**
+3. **项目变量、动态键与安全红线**
    - `upsert_project_variable` 支持 `scope` = `global`（`vars.global.*`）或 `api`（`vars.interface.*`，此时必须提供 `api_id`）。
+   - 变量值本身支持 `${...}` 模板表达式与变量组合引用，运行时受限展开（默认最多 3 层）；**严禁**制造自引用或互引用环，否则会触发 `template.var_cycle_detected`。
+   - HTTP 数据银行操作的 `http_headers` / `http_query` 与 Mock 响应头均支持 `${...}` 动态 Key 与 Value 渲染（如 `X-${vars.global.hdr_name}`）。
    - **严禁**通过 AI 步骤设置 `is_secret: true`，也**严禁**覆盖或读取任何已有 Secret 变量、数据库密码、AI API Key 或连接串明文；如必须配置新数据源或真实密钥，应交由用户通过界面人工完成。

@@ -6,10 +6,6 @@ export default {
   titlePost: 'Post-steps',
   hintPre: 'Runs in order; falls back to the template level when empty',
   hintPost: 'Runs after the response, writing variables back by scope',
-  descPre:
-    'Runs the selected Data Bank operations in order. Captured variables split by the “Global” checkbox: unchecked writes the interface level {\'${vars.interface.name}\'}, checked writes the project level {\'${vars.global.name}\'}.',
-  descPost:
-    'Runs in order once the response renders; a failure returns a post-steps error — see the call log.',
   helpTipPre: 'Open the manual: pre-steps and the Data Bank',
   helpTipPost: 'Open the manual: post-steps and the Data Bank',
   emptyPre: 'No pre-steps yet',

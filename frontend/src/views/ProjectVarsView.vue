@@ -307,7 +307,13 @@
           <el-input v-model="form.name" :placeholder="t('projectVars.namePH')" maxlength="100" :disabled="!!form.id" />
         </el-form-item>
         <el-form-item :label="t('projectVars.colValue')" prop="value">
-          <el-input v-model="form.value" type="textarea" :rows="3" />
+          <var-text-area
+            :model-value="form.value"
+            :rows="3"
+            :project-id="projectId"
+            scene="bank_var"
+            @update:model-value="form.value = $event"
+          />
         </el-form-item>
         <el-form-item :label="t('projectVars.colNotes')" prop="description">
           <el-input v-model="form.description" type="textarea" :rows="2" maxlength="500" />
@@ -321,6 +327,13 @@
         <el-button size="small" type="primary" :loading="saving" @click="onSave" :icon="Check">{{ t('common.action.save') }}</el-button>
       </template>
     </el-dialog>
+
+    <batch-var-editor-dialog
+      v-model:visible="batchVisible"
+      :project-id="projectId"
+      scope="global"
+      @saved="onBatchSaved"
+    />
 
     <!--
       放大查看：
@@ -378,6 +391,8 @@ import { formatTime, utcTitle } from '@/utils/datetime'
 import { makeRowIndex } from '@/utils/rowIndex'
 import { sourceLabel, sourceOptions as sourceOptionList } from '@/utils/varSource'
 import CodeExpandDialog from '@/components/common/CodeExpandDialog.vue'
+import BatchVarEditorDialog from '@/components/workbench/BatchVarEditorDialog.vue'
+import VarTextArea from '@/components/workbench/VarTextArea.vue'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
 import { shortId } from '@/utils/shortId'
 
@@ -571,6 +586,8 @@ const rules: FormRules = {
   name: [{ required: true, message: t('projectVars.nameRequired'), trigger: 'blur' }],
 }
 
+const batchVisible = ref(false)
+
 async function openDialog(row?: BankVariable) {
   if (!canEdit.value) return
   if (row) {
@@ -581,11 +598,15 @@ async function openDialog(row?: BankVariable) {
       description: row.description ?? '',
     }
     editingSource.value = row.source || ''
+    dialogVisible.value = true
   } else {
-    form.value = { name: '', value: '', description: '' }
-    editingSource.value = ''
+    batchVisible.value = true
   }
-  dialogVisible.value = true
+}
+
+async function onBatchSaved(created: BankVariable[]) {
+  const nextTotal = total.value + created.length
+  await reload(Math.max(1, Math.ceil(nextTotal / pageSize.value)))
 }
 
 async function onSave() {

@@ -389,12 +389,13 @@ pub fn assemble_all_protocol_guides() -> String {
 pub fn render_core_catalog_markdown() -> String {
     let mut out = String::from("# SimMock 内核动态能力目录（从 simmock-core 实时派生）\n\n");
     out.push_str("## 内置模板函数（`builtin_function_catalog`）\n\n");
-    out.push_str("| 分类 | 签名 | 说明 |\n| :--- | :--- | :--- |\n");
+    out.push_str("| 分类 | 签名 | 默认可运行参数 | 说明 |\n| :--- | :--- | :--- | :--- |\n");
     for doc in builtin_function_catalog() {
+        let default_args = doc.default_args.unwrap_or("—");
         let _ = writeln!(
             out,
-            "| `{}` | `{}` | {} |",
-            doc.category, doc.signature, doc.description_zh
+            "| `{}` | `{}` | `{}` | {} |",
+            doc.category, doc.signature, default_args, doc.description_zh
         );
     }
 
@@ -436,10 +437,12 @@ pub fn render_llms_txt() -> String {
                 "# SimMock\n\n\
 > SimMock 是一个多协议 API Mock、数据银行与团队协作平台（支持 HTTP / GraphQL / SSE / WebSocket / gRPC）。本文档面向外部 LLM 与 Coding Agent，提供零冗余的官方模板语法与多协议契约。\n\n\
 ## 核心模板铁律（Quick Rules）\n\n\
-- 统一使用 `request.*` 读取请求上下文（`request.body` / `request.query` / `request.path_params` / `request.headers` / `request.form`），严禁写 `req.*` 或裸 `query.*`/`body.*`。\n\
+- 统一使用 `request.*` 读取请求上下文（`request.body` / `request.query` / `request.path_params` / `request.headers` / `request.form` / `request.client_ip` 等 9 项），严禁写 `req.*` 或裸 `query.*`/`body.*`。\n\
 - 空请求/实时预览时 `request.body` 为 `null`，取请求体字段必须使用 `${{default(request.body, {{}}).get('k', '默认值')}}`，禁止裸写 `${{request.body.k}}`。\n\
 - 逻辑表达遵循原生 Jinja 风格语法（`and` / `or` / `not` / `x if cond else y`），禁止写 `&&`、`||`、`!`、`? :` 或 JS 函数。\n\
-- `faker.*()` 必须带尾随括号，支持 12 语种：{locales_joined}。\n\
+- 全部 7 个 JSON AST 指令为 `$set` / `$if` / `$then` / `$else` / `$switch`（配 `cases` 对象）/ `$default` / `$raw`；对象键支持 `\"${{...}}\"` 动态渲染，字面量转义为 `\"$${{...}}\"`；变量值最多递归展开 3 层（环引用报 `template.var_cycle_detected`）。\n\
+- `random_int(min, max)` / `random_float(min, max)` 为顶层内置函数（严禁 `faker.random_int()`）且必填参数不可省；`faker.*()` 必须带尾随括号，严禁写不存在的 `faker_cn.*`/`faker_jp.*`/`faker_us.*`，仅使用 12 语种官方前缀：{locales_joined}。\n\
+- 匹配条件支持 `${{vars.*}}`、`${{request.*}}`（跨字段签名比对如 `${{md5(request.body.id + vars.global.secret)}}`）与确定性内置函数，不支持随机函数/`faker.*`/`http_*`；主动请求/试一试与独立数据银行无 `request.*` 上下文；前后置步骤、独立数据银行与压测主循环不支持 `http_*`。\n\
 - `pre_steps` / `post_steps` 仅支持标准 `ScenarioStepSpec`（`set_var` / `bank_op` / `delay`），严禁输出 `{{\"type\": \"script\"}}`。\n\n\
 ## 完整规范与专题卡片（Guides）\n\n\
 - [完整 AI 指导手册（含实时派生全量函数与 Faker 清单）](/llms-full.txt): 外部 Agent 一次加载即可覆盖全部模板函数、12 语种与 5 种协议规范\n\

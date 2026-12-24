@@ -435,9 +435,7 @@ Each match condition has a checkbox in front of it that switches just that one e
 > The match condition value input supports static variable coloring and hover preview. Only known prefixes such as `${function()}`, `vars.global`, `request` get colored,
 > unknown ones show as-is. The edit entry points are the match / response / pre-step tabs.
 > Before matching, `${vars.global.*}` / `${vars.interface.*}` are resolved and **the current value is compared with the configured operator** — not the literal text.
-> An undefined variable makes that condition fail, and the dry run names the variable as "undefined". Match conditions resolve
-> only `${vars.global.*}` / `${vars.interface.*}`; any other `${...}` (for example `${request.query.id}`) is an invalid reference:
-> the condition fails and the dry run reports an invalid expression, but it does not block this send or the dry run.
+> An undefined variable makes that condition fail, and the dry run names the variable as "undefined". Match conditions resolve `${vars.global.*}` / `${vars.interface.*}`, the incoming `${request.*}` context (enabling cross-field checks such as `${md5(request.body.id + vars.global.secret)}`), and deterministic built-in functions; unsupported expressions (for example `${http_get('https://example.com')}`) are invalid references: the condition fails and the dry run reports an invalid expression, but it does not block this send or the dry run.
 > To output a literal `${...}`, write `$${...}`. Response-header rendering follows different rules: known items are rendered
 > and everything else passes through as-is (see §6.2).
 > "Try It" resolves the variables in its own request fields (path / headers / query / body) before sending; a missing value
@@ -1095,6 +1093,7 @@ sub-tabs, "Global variables" and "Interface variables". Datasources live in "Pro
   - **Captured write-back**: when a pre-/post-step runs a data bank operation, the value is extracted from the response with JSONPath (+regex) and written back
 - Example: variable `env_name = staging`, template `{"env": "${vars.global.env_name}"}`
   → response `{"env": "staging"}`
+- **Bounded variable expansion and dynamic keys**: Data Bank variable values themselves support `${...}` template expressions and references to other variables (expanded up to 3 hops at runtime; self- or mutual-reference cycles fail immediately with the bilingual `template.var_cycle_detected` error). Try-It and pre-/post-step HTTP Headers default to KV table mode (with one-click bidirectional switch to Raw JSON), and both keys and values of Query/Headers support `${...}` autocomplete and dynamic rendering.
 - **Interface-level variables** (`${vars.interface.variableName}`): viewed/created per API in the "API variables" sub-tab
   (the API dropdown is mandatory — an interface-level variable's identity is the tuple "which API + variable name").
   When opened from an API editor via "Manage data bank", the dropdown defaults to **that API** and lists
@@ -1787,7 +1786,7 @@ Inspect the active locale with `${faker.locale}`. Open the **"Function library"*
 
 1. **Always include trailing parentheses `()`**, e.g. `${faker.name()}` (except `${faker.locale}`).
 2. **`id_card_cn()` / `bank_card_cn()` / `plate_cn()` / `uscc()` / `mobile()` apply to `zh_CN` only**; use `faker.phone()` for other locales.
-3. **Use the exact shorthand prefixes above** (e.g. `faker_zh.name()`, never `faker_cn.*`).
+3. **Use the exact shorthand prefixes above** (e.g. `faker_zh.name()`, never `faker_cn.*`). Editor autocomplete recognizes common aliases such as `faker_jp.` / `faker_cn.` / `faker_us.` and auto-corrects them on selection to the canonical engine prefixes (e.g. `faker_ja.` / `faker_zh.` / `faker_en_us.`); runtime evaluation only executes canonical prefixes.
 
 </details>
 

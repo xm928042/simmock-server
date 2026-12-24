@@ -87,6 +87,27 @@
   --mp-chip-proto-ws-solid: #553894;
   --mp-chip-proto-grpc-solid: #2b4c7e;
 
+  /* 变量联想弹窗（与 simmock-desktop 深色主题保持同源，叠底对比度均 ≥ 4.5:1） */
+  --mp-suggest-bg: #2a2d34;
+  --mp-suggest-border: var(--mp-color-border-strong);
+  --mp-suggest-shadow: 0 10px 28px rgba(0, 0, 0, 0.44);
+  --mp-suggest-hover-bg: rgba(143, 179, 217, 0.14);
+  --mp-suggest-footer-bg: #1a1c20;
+  --mp-suggest-badge-env-bg: rgba(94, 234, 212, 0.13);
+  --mp-suggest-badge-env-fg: #5eead4;
+  --mp-suggest-badge-global-bg: rgba(143, 179, 217, 0.14);
+  --mp-suggest-badge-global-fg: #8fb3d9;
+  --mp-suggest-badge-interface-bg: rgba(94, 234, 212, 0.14);
+  --mp-suggest-badge-interface-fg: #5eead4;
+  --mp-suggest-badge-context-bg: rgba(184, 160, 240, 0.16);
+  --mp-suggest-badge-context-fg: #b8a0f0;
+  --mp-suggest-badge-faker-bg: rgba(217, 164, 65, 0.15);
+  --mp-suggest-badge-faker-fg: #d9a441;
+  --mp-suggest-badge-function-bg: rgba(227, 179, 65, 0.14);
+  --mp-suggest-badge-function-fg: #e3b341;
+  --mp-suggest-badge-preset-bg: rgba(201, 209, 217, 0.12);
+  --mp-suggest-badge-preset-fg: #c9d1d9;
+
   /* ============ Element Plus：颜色 ============ */
   --el-color-primary: var(--mp-color-primary);
   --el-color-primary-light-3: #a8c6e6;

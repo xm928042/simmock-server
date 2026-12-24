@@ -26,18 +26,22 @@
             </el-tooltip>
           </td>
           <td>
-            <el-autocomplete
-              v-model="row.k"
-              :disabled="readonly || isLocked(row.k)"
-              :fetch-suggestions="responseHeaderSuggestions"
-              size="small"
-              placeholder="字段名（支持联想）"
-              clearable
-              @select="(v: any) => { row.k = v.value; emitUp() }"
-              @clear="emitUp"
-              @change="emitUp"
-              @input="emitUp"
-              @update:model-value="emitUp"
+            <VarInput
+              :model-value="row.k"
+              plain
+              :readonly="readonly || isLocked(row.k)"
+              :static-suggestions="responseHeaderNames"
+              :open-static-on-focus="true"
+              :template-suggest="varsEnabled"
+              placeholder="Header Key"
+              :interface-vars="interfaceVars"
+              :interface-var-sources="interfaceVarSources"
+              :global-var-sources="globalVarSources"
+              :request-ctx="requestCtx"
+              :project-id="projectId"
+              :api-id="apiId"
+              :scene="scene || 'mock_text'"
+              @update:model-value="row.k = $event; emitUp()"
             />
           </td>
           <td>
@@ -47,11 +51,11 @@
                  且 readonly 仍会把值显示出来（disabled 的空框会让人以为值丢了）。 -->
             <el-tooltip v-if="isLocked(row.k)" :content="lockedHint" placement="top">
               <span class="kv-locked-cell">
-                <VarInput v-if="varsEnabled" :model-value="row.v" plain :readonly="true" :interface-vars="interfaceVars" :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="projectId" :api-id="apiId" @update:model-value="row.v = $event; emitUp()" />
+                <VarInput v-if="varsEnabled" :model-value="row.v" plain :readonly="true" :interface-vars="interfaceVars" :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="projectId" :api-id="apiId" :scene="scene || 'mock_text'" @update:model-value="row.v = $event; emitUp()" />
                 <el-input v-else v-model="row.v" size="small" readonly />
               </span>
             </el-tooltip>
-            <VarInput v-else-if="varsEnabled" :model-value="row.v" plain :readonly="readonly" placeholder="值（支持 ${函数} / ${vars.interface.*} / ${vars.global.*}）" :interface-vars="interfaceVars" :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="projectId" :api-id="apiId" @update:model-value="row.v = $event; emitUp()" />
+            <VarInput v-else-if="varsEnabled" :model-value="row.v" plain :readonly="readonly" placeholder="值（支持 ${函数} / ${vars.interface.*} / ${vars.global.*}）" :static-suggestions="getHeaderValueSuggestions(row.k)" :open-static-on-focus="getHeaderValueSuggestions(row.k).length > 0" :interface-vars="interfaceVars" :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="projectId" :api-id="apiId" :scene="scene || 'mock_text'" @update:model-value="row.v = $event; emitUp()" />
             <el-input v-else v-model="row.v" size="small" placeholder="值" :disabled="readonly" @change="emitUp" @input="emitUp" />
           </td>
           <!--
@@ -81,6 +85,12 @@ import { Delete, Plus } from '@/components/icons'
 import type { RequestCtx } from '@/api/template'
 import VarInput from './VarInput.vue'
 import { isHeaderKeyLocked } from '@/utils/assetLibrary'
+import {
+  COMMON_RESPONSE_HEADER_NAMES,
+  getHeaderValueSuggestions,
+} from '@/utils/httpBodyFormat'
+
+const responseHeaderNames = [...COMMON_RESPONSE_HEADER_NAMES]
 
 const props = defineProps<{
   /** 内标题：为空不渲染（外层已有表单 label 时可省略，避免重复） */
@@ -129,6 +139,8 @@ const props = defineProps<{
   lockedKeys?: readonly string[]
   /** 锁定行的 tooltip 文案。默认给一句中性的，调用方可覆盖成具体原因。 */
   lockedHint?: string
+  /** 联想能力场景收口（默认 mock_text）。 */
+  scene?: import('@/utils/varSuggest').VarSuggestScene
 }>()
 const emit = defineEmits<{
   (e: 'update:modelValue', v: Record<string, string>): void
@@ -220,44 +232,6 @@ function removeRow(idx: number) {
   if (rows.value.length === 0) rows.value.push({ _id: newId(), k: '', v: '' })
   emitUp()
 }
-const RESPONSE_HEADER_SUGGESTIONS = [
-  { value: 'Content-Type' },
-  { value: 'Content-Length' },
-  { value: 'Content-Disposition' },
-  { value: 'Content-Encoding' },
-  { value: 'Accept-Ranges' },
-  { value: 'Content-Range' },
-  { value: 'Cache-Control' },
-  { value: 'ETag' },
-  { value: 'Last-Modified' },
-  { value: 'Expires' },
-  { value: 'Vary' },
-  { value: 'Set-Cookie' },
-  { value: 'Access-Control-Allow-Origin' },
-  { value: 'Access-Control-Allow-Methods' },
-  { value: 'Access-Control-Allow-Headers' },
-  { value: 'Access-Control-Allow-Credentials' },
-  { value: 'Access-Control-Expose-Headers' },
-  { value: 'Access-Control-Max-Age' },
-  { value: 'X-Accel-Buffering' },
-  { value: 'Sec-WebSocket-Protocol' },
-  { value: 'X-RateLimit-Limit' },
-  { value: 'X-RateLimit-Remaining' },
-  { value: 'X-RateLimit-Reset' },
-  { value: 'X-Content-Type-Options' },
-  { value: 'X-Request-Id' },
-  { value: 'X-Trace-Id' },
-  { value: 'Location' },
-  { value: 'Retry-After' },
-  { value: 'WWW-Authenticate' },
-]
-
-function responseHeaderSuggestions(query: string, cb: (results: { value: string }[]) => void) {
-  const q = query.toLowerCase()
-  const filtered = RESPONSE_HEADER_SUGGESTIONS.filter(h => h.value.toLowerCase().includes(q))
-  cb(filtered.length > 0 ? filtered : RESPONSE_HEADER_SUGGESTIONS)
-}
-
 function emitUp() {
   emit('update:modelValue', rowsToDict(rows.value))
 }

@@ -88,6 +88,10 @@ export interface FunctionMeta {
   signature_en?: string
   example: string
   returns: string
+  /** 仅 faker 分类：为 true 时仅支持 zh_CN 语种。 */
+  cn_only?: boolean
+  /** 合法默认参数（不含括号），由 simmock-core 实测验证可直接执行。 */
+  default_args?: string | null
   /**
    * 面板行为开关：
    * - `expr`（缺省）：合法表达式，给「试运行」「插入」两个按钮

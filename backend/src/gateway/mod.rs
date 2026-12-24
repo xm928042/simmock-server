@@ -1152,7 +1152,11 @@ pub async fn execute_pre_steps(
                 })?;
                 let rendered = tokio::task::spawn_blocking(move || {
                     let mut engine = build_template_engine(locale_owned.as_deref(), policy);
-                    engine.render_json(&tpl_val, &ctx)
+                    let expanded = engine.expand_context_vars(
+                        &ctx,
+                        simmock_template::VarExpandOptions::default(),
+                    )?;
+                    engine.render_json(&tpl_val, &expanded)
                 })
                 .await
                 .map_err(|e| {
@@ -2067,7 +2071,11 @@ pub async fn render_text_async(
     }
     run_blocking_template(render_semaphore, move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy);
-        engine.render_text(&template, &ctx)
+        let expanded = engine.expand_context_vars(
+            &ctx,
+            simmock_template::VarExpandOptions::default(),
+        )?;
+        engine.render_text(&template, &expanded)
     })
     .await?
 }
@@ -2081,10 +2089,14 @@ pub async fn render_json_value_async(
 ) -> Result<Value, BilingualError> {
     run_blocking_template(render_semaphore, move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy);
+        let expanded = engine.expand_context_vars(
+            &ctx,
+            simmock_template::VarExpandOptions::default(),
+        )?;
         if let Ok(parsed) = serde_json::from_str::<Value>(&template) {
-            engine.render_json(&parsed, &ctx)
+            engine.render_json(&parsed, &expanded)
         } else {
-            let rendered_text = engine.render_text(&template, &ctx)?;
+            let rendered_text = engine.render_text(&template, &expanded)?;
             serde_json::from_str::<Value>(&rendered_text).map_err(|e| {
                 BilingualError::new(
                     "gateway.invalid_json_output",
@@ -2110,6 +2122,10 @@ pub async fn render_stub_body_async(
     }
     run_blocking_template(render_semaphore, move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy);
+        let expanded = engine.expand_context_vars(
+            &ctx,
+            simmock_template::VarExpandOptions::default(),
+        )?;
         let prefer_json =
             response_format.is_empty() || response_format.eq_ignore_ascii_case("json");
         if prefer_json {
@@ -2117,7 +2133,7 @@ pub async fn render_stub_body_async(
                 if matches!(parsed, Value::Object(_) | Value::Array(_))
                     || response_format.eq_ignore_ascii_case("json")
                 {
-                    let rendered = engine.render_json(&parsed, &ctx)?;
+                    let rendered = engine.render_json(&parsed, &expanded)?;
                     return serde_json::to_string(&rendered).map_err(|e| {
                         BilingualError::new(
                             "gateway.serialize_failed",
@@ -2128,7 +2144,7 @@ pub async fn render_stub_body_async(
                 }
             }
         }
-        engine.render_text(&response_body, &ctx)
+        engine.render_text(&response_body, &expanded)
     })
     .await?
 }
@@ -2144,20 +2160,30 @@ pub async fn render_response_headers_async(
         .into_iter()
         .filter(|(k, _)| !is_hop_by_hop_header(k) && !k.eq_ignore_ascii_case("content-length"))
         .collect();
-    let has_templates = filtered.values().any(|v| v.contains("${"));
+    let has_templates = filtered
+        .iter()
+        .any(|(k, v)| k.contains("${") || v.contains("${"));
     if !has_templates {
         return filtered;
     }
     run_blocking_template(render_semaphore, move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound_policy);
+        let expanded = engine
+            .expand_context_vars(&ctx, simmock_template::VarExpandOptions::default())
+            .unwrap_or(ctx);
         let mut out = BTreeMap::new();
         for (k, v) in filtered {
-            let rendered = if v.contains("${") {
-                engine.render_text(&v, &ctx).unwrap_or(v)
+            let rendered_k = if k.contains("${") {
+                engine.render_text(&k, &expanded).unwrap_or(k)
+            } else {
+                k
+            };
+            let rendered_v = if v.contains("${") {
+                engine.render_text(&v, &expanded).unwrap_or(v)
             } else {
                 v
             };
-            out.insert(k, rendered);
+            out.insert(rendered_k, rendered_v);
         }
         out
     })

@@ -21,7 +21,6 @@
         <el-icon><Collection /></el-icon>{{ t('apiSteps.manageBank') }}
       </el-button>
     </div>
-    <p class="ad-steps-desc">{{ desc }}</p>
     <div class="ad-steps-list">
       <div
         v-for="(step, i) in steps || []"
@@ -315,7 +314,6 @@ const title = computed(() => t(isPre.value ? 'apiSteps.titlePre' : 'apiSteps.tit
 // 教的是错命名空间：用户照它写 ${vars.global.token}，而捕获默认落接口级 ——
 // 真跑直接报「变量未定义：vars.global 里没有名为「token」的变量」。
 const hint = computed(() => t(isPre.value ? 'apiSteps.hintPre' : 'apiSteps.hintPost'))
-const desc = computed(() => t(isPre.value ? 'apiSteps.descPre' : 'apiSteps.descPost'))
 const helpTip = computed(() => t(isPre.value ? 'apiSteps.helpTipPre' : 'apiSteps.helpTipPost'))
 const emptyText = computed(() => t(isPre.value ? 'apiSteps.emptyPre' : 'apiSteps.emptyPost'))
 
@@ -448,12 +446,6 @@ function addStep() {
 }
 /* 「管理数据银行」靠右：标题行左半是只读说明，右半留给动作 */
 .ad-steps-bank-btn { margin-left: auto; }
-.ad-steps-desc {
-  font-size: 12px;
-  color: var(--mp-color-text-secondary);
-  line-height: 1.6;
-  margin: 0 0 8px;
-}
 .ad-steps-list {
   margin-top: 6px;
   display: flex;
@@ -742,8 +734,7 @@ function addStep() {
   --el-border-color-lighter: var(--code-border);
 }
 .ad-steps-title { color: var(--code-text-strong); }
-.ad-steps-hint,
-.ad-steps-desc { color: var(--code-text-secondary); }
+.ad-steps-hint { color: var(--code-text-secondary); }
 .ad-steps-row {
   background: var(--code-bg-soft);
   border-color: var(--code-border);

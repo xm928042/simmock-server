@@ -1924,7 +1924,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 [[package]]
 name = "simmock-faker"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=ed4dd184e3358b70cad35ab5340141452ffdd5d9#ed4dd184e3358b70cad35ab5340141452ffdd5d9"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=a710a9cc8650f8ac8568df2fc43dd014e2161223#a710a9cc8650f8ac8568df2fc43dd014e2161223"
 dependencies = [
  "rand 0.8.8",
  "schemars",
@@ -1935,7 +1935,7 @@ dependencies = [
 [[package]]
 name = "simmock-matcher"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=ed4dd184e3358b70cad35ab5340141452ffdd5d9#ed4dd184e3358b70cad35ab5340141452ffdd5d9"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=a710a9cc8650f8ac8568df2fc43dd014e2161223#a710a9cc8650f8ac8568df2fc43dd014e2161223"
 dependencies = [
  "regex",
  "schemars",
@@ -1948,7 +1948,7 @@ dependencies = [
 [[package]]
 name = "simmock-protocol"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=ed4dd184e3358b70cad35ab5340141452ffdd5d9#ed4dd184e3358b70cad35ab5340141452ffdd5d9"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=a710a9cc8650f8ac8568df2fc43dd014e2161223#a710a9cc8650f8ac8568df2fc43dd014e2161223"
 dependencies = [
  "base64",
  "chrono",
@@ -1967,7 +1967,7 @@ dependencies = [
 [[package]]
 name = "simmock-runner"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=ed4dd184e3358b70cad35ab5340141452ffdd5d9#ed4dd184e3358b70cad35ab5340141452ffdd5d9"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=a710a9cc8650f8ac8568df2fc43dd014e2161223#a710a9cc8650f8ac8568df2fc43dd014e2161223"
 dependencies = [
  "async-trait",
  "base64",
@@ -2054,7 +2054,7 @@ dependencies = [
 [[package]]
 name = "simmock-template"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=ed4dd184e3358b70cad35ab5340141452ffdd5d9#ed4dd184e3358b70cad35ab5340141452ffdd5d9"
+source = "git+https://github.com/xm928042/simmock-core.git?rev=a710a9cc8650f8ac8568df2fc43dd014e2161223#a710a9cc8650f8ac8568df2fc43dd014e2161223"
 dependencies = [
  "async-trait",
  "base64",

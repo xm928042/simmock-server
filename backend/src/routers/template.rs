@@ -8,6 +8,7 @@ use http_body_util::Full;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use simmock_faker::locales::{resolve_locale, DEFAULT_LOCALE_CODE, EMBEDDED_LOCALES};
+use simmock_faker::method_catalog;
 use simmock_template::{
     build_template_context, builtin_function_catalog, parse_request_body, parse_urlencoded_form,
     TemplateRequestContext,
@@ -1073,16 +1074,18 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
     let _permit = ctx.state.acquire_template_render_permit().await?;
     let render_res = tokio::task::spawn_blocking(move || {
         let mut engine = build_template_engine(Some(engine_locale.as_str()), outbound);
+        let expanded_ctx =
+            engine.expand_context_vars(&eval_ctx, simmock_template::VarExpandOptions::default())?;
         if prefer_json {
             if let Ok(parsed) = serde_json::from_str::<Value>(&template_str) {
-                let val = engine.render_json(&parsed, &eval_ctx)?;
+                let val = engine.render_json(&parsed, &expanded_ctx)?;
                 let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                 return Ok::<(Value, String, &'static str), simmock_template::BilingualError>((
                     val, text, "json",
                 ));
             }
         }
-        let text = engine.render_text(&template_str, &eval_ctx)?;
+        let text = engine.render_text(&template_str, &expanded_ctx)?;
         Ok((Value::String(text.clone()), text, "text"))
     })
     .await
@@ -1685,20 +1688,38 @@ pub async fn resolve_vars(ctx: &RequestContext) -> Result<Response<Full<Bytes>>,
     let _permit = ctx.state.acquire_template_render_permit().await?;
     let results = tokio::task::spawn_blocking(move || {
         let mut engine = build_template_engine(faker_locale.as_deref(), outbound);
+        let (expanded_ctx, expand_err) = match engine
+            .expand_context_vars(&eval_ctx, simmock_template::VarExpandOptions::default())
+        {
+            Ok(c) => (c, None),
+            Err(err) => (eval_ctx, Some(err)),
+        };
         let mut out = Vec::with_capacity(items_input.len());
         for item in items_input {
+            if let Some(ref err) = expand_err {
+                let msg = scrub_text_with_secret_values(&err.en, &secrets);
+                out.push(json!({
+                    "key": item.key,
+                    "text": null,
+                    "value": null,
+                    "missing": [],
+                    "bad_expr": [msg],
+                    "truncated": false
+                }));
+                continue;
+            }
             let source_text = item.text.or(item.value).unwrap_or_default();
             let is_json_kind = item.kind.as_deref() == Some("json");
             let render_attempt = if is_json_kind {
                 if let Ok(parsed) = serde_json::from_str::<Value>(&source_text) {
                     engine
-                        .render_json(&parsed, &eval_ctx)
+                        .render_json(&parsed, &expanded_ctx)
                         .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| v.to_string()))
                 } else {
-                    engine.render_text(&source_text, &eval_ctx)
+                    engine.render_text(&source_text, &expanded_ctx)
                 }
             } else {
-                engine.render_text(&source_text, &eval_ctx)
+                engine.render_text(&source_text, &expanded_ctx)
             };
 
             match render_attempt {
@@ -1774,7 +1795,64 @@ pub async fn faker_locales(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
     ))
 }
 
-/// `GET /api/template/functions` — returns built-in template function catalog (JWT User).
+pub(crate) fn collect_template_function_catalog(category_filter: Option<&str>) -> Vec<Value> {
+    let builtin = builtin_function_catalog();
+    let faker = method_catalog();
+    let mut functions = Vec::with_capacity(builtin.len() + faker.len());
+
+    for doc in builtin {
+        if category_filter.is_some_and(|c| !doc.category.eq_ignore_ascii_case(c)) {
+            continue;
+        }
+        let example = match doc.default_args {
+            Some(args) if !args.is_empty() => format!("${{{}({})}}", doc.name, args),
+            _ if doc.signature.contains('(') => format!("${{{}()}}", doc.name),
+            _ => format!("${{{}}}", doc.signature),
+        };
+        functions.push(json!({
+            "name": doc.name,
+            "signature": doc.signature,
+            "default_args": doc.default_args,
+            "category": doc.category,
+            "description": doc.description_zh,
+            "description_en": doc.description_en,
+            "example": example,
+            "returns": "any",
+            "kind": "expr"
+        }));
+    }
+
+    if category_filter.is_none_or(|c| c.eq_ignore_ascii_case("faker")) {
+        for doc in faker {
+            let (description, description_en) = if doc.cn_only {
+                (
+                    format!("{}（仅 zh_CN 语种）", doc.description_zh),
+                    format!("{} (zh_CN only)", doc.description_en),
+                )
+            } else {
+                (
+                    doc.description_zh.to_string(),
+                    doc.description_en.to_string(),
+                )
+            };
+            functions.push(json!({
+                "name": format!("faker.{}", doc.name),
+                "signature": format!("faker.{}", doc.signature),
+                "category": "faker",
+                "cn_only": doc.cn_only,
+                "description": description,
+                "description_en": description_en,
+                "example": format!("${{faker.{}}}", doc.signature),
+                "returns": "str",
+                "kind": "expr"
+            }));
+        }
+    }
+
+    functions
+}
+
+/// `GET /api/template/functions` — returns built-in template function + Faker method catalog (JWT User).
 pub async fn functions(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
     let _user = principal.require_user()?;
@@ -1790,29 +1868,11 @@ pub async fn functions(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Se
         { "key": "time", "label": "日期时间", "label_en": "Time & Date" },
         { "key": "encode", "label": "编码摘要", "label_en": "Encode & Hash" },
         { "key": "utils", "label": "实用工具", "label_en": "Utilities" },
-        { "key": "http", "label": "HTTP 调用", "label_en": "HTTP Calls" }
+        { "key": "http", "label": "HTTP 调用", "label_en": "HTTP Calls" },
+        { "key": "faker", "label": "Faker 假数据", "label_en": "Faker" }
     ]);
 
-    let functions: Vec<Value> = builtin_function_catalog()
-        .iter()
-        .filter(|doc| {
-            category_filter
-                .as_deref()
-                .is_none_or(|c| doc.category.eq_ignore_ascii_case(c))
-        })
-        .map(|doc| {
-            json!({
-                "name": doc.name,
-                "signature": doc.signature,
-                "category": doc.category,
-                "description": doc.description_zh,
-                "description_en": doc.description_en,
-                "example": format!("${{{}}}", doc.signature),
-                "returns": "any",
-                "kind": "expr"
-            })
-        })
-        .collect();
+    let functions = collect_template_function_catalog(category_filter.as_deref());
 
     Ok(json_response(
         StatusCode::OK,
@@ -2436,5 +2496,59 @@ mod tests {
             !zh_city.is_ascii() && !zh_city.is_empty(),
             "expected Chinese city for zh_CN, got: {zh_city}"
         );
+    }
+
+    #[test]
+    fn template_function_catalog_includes_builtin_and_faker_methods() {
+        let all = collect_template_function_catalog(None);
+        let expected_total = builtin_function_catalog().len() + method_catalog().len();
+        assert_eq!(all.len(), expected_total);
+
+        let mut seen = HashSet::new();
+        for item in &all {
+            let name = item["name"].as_str().expect("function name string");
+            assert!(seen.insert(name.to_string()), "duplicate function name: {name}");
+        }
+        assert!(seen.contains("uuid"));
+        assert!(seen.contains("random_int"));
+        assert!(seen.contains("faker.name"));
+        assert!(seen.contains("faker.id_card_cn"));
+
+        let id_card = all
+            .iter()
+            .find(|item| item["name"] == "faker.id_card_cn")
+            .expect("faker.id_card_cn present");
+        assert_eq!(id_card["category"], "faker");
+        assert_eq!(id_card["returns"], "str");
+        assert_eq!(id_card["cn_only"], true);
+        let faker_name = all
+            .iter()
+            .find(|item| item["name"] == "faker.name")
+            .expect("faker.name present");
+        assert_eq!(faker_name["cn_only"], false);
+        let rand_int = all
+            .iter()
+            .find(|item| item["name"] == "random_int")
+            .expect("random_int present");
+        assert_eq!(rand_int["default_args"], "1, 100");
+        assert_eq!(rand_int["example"], "${random_int(1, 100)}");
+        assert!(id_card["description"]
+            .as_str()
+            .expect("description")
+            .contains("zh_CN"));
+        assert!(id_card["description_en"]
+            .as_str()
+            .expect("description_en")
+            .contains("zh_CN"));
+
+        let faker_only = collect_template_function_catalog(Some("faker"));
+        assert_eq!(faker_only.len(), method_catalog().len());
+        for item in &faker_only {
+            assert_eq!(item["category"], "faker");
+            assert!(item["name"]
+                .as_str()
+                .expect("faker name")
+                .starts_with("faker."));
+        }
     }
 }

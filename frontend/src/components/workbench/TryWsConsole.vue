@@ -14,14 +14,19 @@
 
     <div class="ws-controls">
       <div class="ws-url-bar">
-        <el-input
-          v-model="pathInput"
-          size="small"
-          class="ws-path"
-          :aria-label="t('try.pathAria')"
-          :disabled="active"
-          placeholder="/ws/chat"
-        />
+        <div class="ws-path">
+          <var-input
+            :model-value="pathInput"
+            plain
+            :readonly="active"
+            :project-id="props.projectId || ''"
+            :api-id="props.apiId ?? null"
+            :interface-vars="props.interfaceVars"
+            scene="outbound_request"
+            placeholder="/ws/chat"
+            @update:model-value="pathInput = $event"
+          />
+        </div>
         <el-tooltip
           :content="t('try.notConfigured')"
           :disabled="active || !!props.mockBaseUrl"
@@ -72,17 +77,21 @@
         <el-option :label="t('protocol.tryWsFrameTypeText')" value="text" />
         <el-option :label="t('protocol.tryWsFrameTypeBinary')" value="binary" />
       </el-select>
-      <el-input
-        v-model="payloadInput"
-        size="small"
-        class="ws-payload"
-        :aria-label="t('protocol.tryWsSendPlaceholder')"
-        :disabled="!isConnected"
-        :placeholder="frameType === 'binary'
-          ? t('protocol.tryWsSendBinaryHint')
-          : t('protocol.tryWsSendPlaceholder')"
-        @keyup.enter="sendMessage"
-      />
+      <div class="ws-payload">
+        <var-text-area
+          :model-value="payloadInput"
+          :rows="2"
+          :readonly="!isConnected"
+          :project-id="props.projectId || ''"
+          :api-id="props.apiId ?? null"
+          :interface-names="props.interfaceVars"
+          scene="outbound_request"
+          :placeholder="frameType === 'binary'
+            ? t('protocol.tryWsSendBinaryHint')
+            : t('protocol.tryWsSendPlaceholder')"
+          @update:model-value="payloadInput = $event"
+        />
+      </div>
       <el-button
         type="primary"
         size="small"
@@ -128,12 +137,17 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { CircleClose, Connection, Delete, Promotion } from '@/components/icons'
+import VarInput from './VarInput.vue'
+import VarTextArea from './VarTextArea.vue'
 
 const props = defineProps<{
   visible: boolean
   mockBaseUrl?: string
   apiPath?: string
   initialSubprotocol?: string
+  projectId?: string
+  apiId?: string | null
+  interfaceVars?: string[]
 }>()
 
 const { t } = useI18n()

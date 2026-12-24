@@ -45,16 +45,9 @@ export default {
   expandPath: 'Path',
 
   send: 'Send test request',
-  paramsHint: 'These parameters are appended to the mock URL query string; unchecked rows are not sent but stay in the table.',
-  headersHint: 'A JSON object; if parsing fails the last valid value is kept, so a half-written JSON is never silently swallowed.',
   bodyNoneHint: 'This request has no body. Switching back to another format keeps what you typed.',
-  rawHint: "Sent as a raw string: the bytes go out exactly as written; JSON is auto-parsed so use {code} to read a field (raw text in {'${request.raw_body}'}).",
-  urlencodedHint: 'Sent as {type}; disabled rows are not sent.',
-  formDataHint: 'Sent as {type}; the browser generates the boundary, so do not write Content-Type by hand. File fields can only use {kind} assets from the asset library.',
-  formDataKindAsset: 'uploaded',
 
   drawerTitle: 'Try It',
-  sharedHint: 'Shares the same simulated data as the live preview; click “Send test request” to see the full response the mock route returns.',
   riskTitle: 'Real send (writes a log{dial}): {list}',
   riskDial: ' — may call out',
   pasteImportTip: 'Paste curl / wget / PowerShell / fetch / raw HTTP / URL / JSON — it is parsed and fills the fields above',

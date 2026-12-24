@@ -56,7 +56,6 @@ export default {
   graphqlAddVariable: 'Add variable',
   graphqlRemoveVariable: 'Remove',
   graphqlEmptyHint: "Add path conditions for variables.{'{'}name{'}'} to constrain GraphQL variables quickly.",
-  graphqlQueryHint: 'The request body query is handled by the match operator or template',
   graphqlDefaultBody: "{'{'}\"data\":{'{'}{'}'},\"errors\":[]{'}'}",
 
   sseSectionEvents: 'SSE event stream',

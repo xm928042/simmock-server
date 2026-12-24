@@ -19,6 +19,12 @@ export default {
 
   addField: 'Add field',
   addParam: 'Add parameter',
+  addHeader: 'Add header',
+  modeTable: 'Table',
+  modeJson: 'JSON',
+  switchToTable: 'Switch to key-value table',
+  switchToJson: 'Switch to raw JSON',
+  headersJsonInvalidSwitch: 'Headers JSON is invalid; fix it before switching to table view',
 
   urlAssetRejected:
     '{name} is an external link; it stores no file content and cannot be used as a request body',

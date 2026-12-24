@@ -221,7 +221,7 @@ yes(bodyFingerprint(enSection) === EN_BODY_SHA256,
 const ZH_CLAIMS = [
   '命中判定前会先解析 `${vars.global.*}` / `${vars.interface.*}`：**用变量当前值按原算子比对**，不是按字面文本比。',
   '变量未定义时该条条件判为不满足，预判里会显示变量名与「未定义」。',
-  '匹配条件只解析 `${vars.global.*}` / `${vars.interface.*}`；其它 `${...}`（如 `${request.query.id}`）属非法引用：该条条件判为不满足，预判里标明非法表达式，但不会阻止本次发送或预判。',
+  '匹配条件解析 `${vars.global.*}` / `${vars.interface.*}`、当前入站请求 `${request.*}`（支持跨字段比对，如 `${md5(request.body.id + vars.global.secret)}`）及确定性内置函数；不支持的表达式（如 `${http_get(\'https://example.com\')}`）属非法引用：该条条件判为不满足，预判里标明非法表达式，但不会阻止本次发送或预判。',
   '要输出字面 `${...}` 请写 `$${...}`。',
   '响应头渲染另有规则：已知项渲染，其余原样透出（见 §6.2）。',
   '「试一试」自身请求字段（路径 / 头 / 查询 / 正文）里的变量会在发送前解析：缺值或非法引用会标红，并同时阻止发送与预判。',
@@ -229,7 +229,7 @@ const ZH_CLAIMS = [
 const EN_CLAIMS = [
   'Before matching, `${vars.global.*}` / `${vars.interface.*}` are resolved and **the current value is compared with the configured operator** — not the literal text.',
   'An undefined variable makes that condition fail, and the dry run names the variable as "undefined".',
-  'Match conditions resolve only `${vars.global.*}` / `${vars.interface.*}`; any other `${...}` (for example `${request.query.id}`) is an invalid reference: the condition fails and the dry run reports an invalid expression, but it does not block this send or the dry run.',
+  'Match conditions resolve `${vars.global.*}` / `${vars.interface.*}`, the incoming `${request.*}` context (enabling cross-field checks such as `${md5(request.body.id + vars.global.secret)}`), and deterministic built-in functions; unsupported expressions (for example `${http_get(\'https://example.com\')}`) are invalid references: the condition fails and the dry run reports an invalid expression, but it does not block this send or the dry run.',
   'To output a literal `${...}`, write `$${...}`.',
   'Response-header rendering follows different rules: known items are rendered and everything else passes through as-is (see §6.2).',
   '"Try It" resolves the variables in its own request fields (path / headers / query / body) before sending; a missing value or invalid reference is highlighted and blocks both sending and the dry run.',

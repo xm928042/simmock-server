@@ -23,82 +23,76 @@
         clearable
       />
       <div class="fn-search-count">
-        {{ t('workbench.fnLib.count', { shown: functionsOf(activeCat).length, total: totalOf(activeCat) }) }}
+        {{ t('workbench.fnLib.count', { shown: displayedFunctions.length, total: displayedTotal }) }}
       </div>
     </div>
 
-    <el-tabs v-model="activeCat" v-loading="loading">
-      <el-tab-pane
-        v-for="cat in categories"
+    <div v-if="keyword.trim()" class="fn-search-scope-hint">
+      {{ t('workbench.fnLib.searchAllHint') }}
+    </div>
+
+    <div class="fn-cats" role="tablist" :aria-label="t('workbench.fnLib.title')">
+      <button
+        v-for="cat in orderedCategories"
         :key="cat.key"
-        :label="catLabel(cat)"
-        :name="cat.key"
+        type="button"
+        role="tab"
+        :aria-selected="activeCat === cat.key && !keyword.trim()"
+        class="fn-cat-pill"
+        :class="{ 'is-active': activeCat === cat.key && !keyword.trim() }"
+        @click="activeCat = cat.key"
       >
-        <div class="fn-list">
-          <div
-            v-for="fn in functionsOf(cat.key)"
-            :key="fn.name"
-            class="fn-card"
-          >
-            <div class="fn-head">
-              <span class="fn-name">{{ fnNameOf(fn) }}</span>
-              <!--
-                刻意写得很短：完整理由只保留脚本里 `isSnippet` 上方那**一份**。
-                同一段声明散落在模板、脚本、后端注释多处，正是本系列上一次
-                「改 2 处漏第 3 处」返工的成因 —— 模板这份只留指针。
-              -->
-              <div
-                v-if="isSnippet(fn)"
-                class="fn-badge"
-              >
-                {{ t('workbench.fnLib.snippet') }}
-              </div>
-              <div
-                v-else
-                class="fn-head-actions"
-              >
-                <!-- 运行中禁用：连点会晚发先至（见 onRun 的 resultSeq 注释） -->
-                <el-button size="small" plain :disabled="running" @click="onTry(fn.example)" :icon="VideoPlay">{{ t('workbench.fnLib.tryRun') }}</el-button>
-                <el-button size="small" type="primary" plain @click="onInsert(fn.example)" :icon="Plus">{{ t('workbench.fnLib.insert') }}</el-button>
-              </div>
-            </div>
-            <div class="fn-sig">{{ fnSignatureOf(fn) }}</div>
-            <!-- description 是 markdown（后端 manual.py 里 102 条带 `**`/反引号，
-                 同一份文本也是 LLM 的副本，故只能前端渲染、不能剥后端） -->
-            <div class="fn-desc" v-html="renderInlineMarkdown(fnDescriptionOf(fn))" />
-            <component
-              :is="isSnippet(fn) ? 'pre' : 'code'"
-              class="fn-eg"
-              :class="{ 'fn-eg-multi': isSnippet(fn) }"
-            >{{ fn.example }}</component>
+        <span>{{ catLabel(cat) }}</span>
+        <span class="fn-cat-count">{{ totalOf(cat.key) }}</span>
+      </button>
+    </div>
+
+    <div v-loading="loading" class="fn-list">
+      <div
+        v-for="fn in displayedFunctions"
+        :key="fn.name"
+        class="fn-card"
+      >
+        <div class="fn-head">
+          <span class="fn-name">{{ fnNameOf(fn) }}</span>
+          <div v-if="isSnippet(fn)" class="fn-badge">
+            {{ t('workbench.fnLib.snippet') }}
+          </div>
+          <div v-else class="fn-head-actions">
+            <el-button size="small" plain :disabled="running" :icon="VideoPlay" @click="onTry(fn.example)">{{ t('workbench.fnLib.tryRun') }}</el-button>
+            <el-button size="small" type="primary" plain :icon="Plus" @click="onInsert(fn.example)">{{ t('workbench.fnLib.insert') }}</el-button>
           </div>
         </div>
-      </el-tab-pane>
-    </el-tabs>
+        <div class="fn-sig">{{ fnSignatureOf(fn) }}</div>
+        <div class="fn-desc" v-html="renderInlineMarkdown(fnDescriptionOf(fn))" />
+        <component
+          :is="isSnippet(fn) ? 'pre' : 'code'"
+          class="fn-eg"
+          :class="{ 'fn-eg-multi': isSnippet(fn) }"
+        >{{ fn.example }}</component>
+      </div>
+    </div>
 
-    <!--
-      表达式即试：放到 el-drawer 的 #footer 插槽里。
-      之前直接写在主体最下面会被超长函数列表顶到视口外，
-      用户得反复滚动才能看到，不直观。footer 插槽是粘性底部，
-      列表怎么滚都不会盖住它。
-    -->
     <template #footer>
       <section class="expr-runner">
         <div class="expr-title">{{ t('workbench.fnLib.runTitle') }}</div>
-        <!-- 一句完整文案 + 四处行内代码插槽：不拆句拼接（i18n 设计 §5.3）。 -->
         <div class="expr-hint">
           <i18n-t keypath="workbench.fnLib.runHint" tag="span">
             <template #bare><code>random_int(1,100)</code></template>
             <template #query><code>request.query.x</code></template>
-            <template #tpl><code>${'$'}{...}</code></template>
-            <template #wrapped><code>"${'$'}{random_int(1,100)}"</code></template>
+            <template #tpl><code>{{ '${...}' }}</code></template>
+            <template #wrapped><code>{{ '"${random_int(1,100)}"' }}</code></template>
           </i18n-t>
         </div>
-        <el-input
-          v-model="expr"
-          type="textarea"
+        <var-text-area
+          :model-value="expr"
           :rows="2"
+          :project-id="props.projectId"
+          :api-id="props.apiId"
+          :request-ctx="props.requestCtx"
+          scene="mock_text"
           :placeholder="t('workbench.fnLib.runPlaceholder')"
+          @update:model-value="onExprChange"
         />
         <div class="expr-actions">
           <el-button type="primary" plain :loading="running" @click="onRun" :icon="VideoPlay">{{ t('workbench.fnLib.run') }}</el-button>
@@ -135,6 +129,7 @@ import {
   type TryResult,
 } from '@/api/template'
 import BodyPreviewBox from '@/components/common/BodyPreviewBox.vue'
+import VarTextArea from './VarTextArea.vue'
 import { renderInlineMarkdown } from '@/utils/markdown'
 import { fnDescriptionOf, fnNameOf, fnSignatureOf, localizedText } from '@/utils/fnText'
 import { templateErrorText, userFacingErrorText } from '@/utils/errorText'
@@ -192,12 +187,18 @@ const open = computed({
  */
 const drawerSize = useDrawerSize('40%', '95%')
 
-const categories = ref<{ key: string; label: string }[]>([])
+const categories = ref<{ key: string; label: string; label_en?: string }[]>([])
 const functions = ref<FunctionMeta[]>([])
-const activeCat = ref('random')
+const activeCat = ref('all')
 const loading = ref(false)
-/** 函数库搜索词。faker 分类有 288 条，没这个基本没法用 */
 const keyword = ref('')
+
+const orderedCategories = computed(() => {
+  const allTab = { key: 'all', label: t('workbench.fnLib.catAll') }
+  const fakerCats = categories.value.filter((c) => c.key === 'faker')
+  const others = categories.value.filter((c) => c.key !== 'faker')
+  return [allTab, ...fakerCats, ...others]
+})
 
 onMounted(async () => {
   loading.value = true
@@ -252,7 +253,7 @@ function isSnippet(fn: FunctionMeta): boolean {
  * 找 `state` 时可能只记得「州」，找 `iban` 时只记得「银行账号」。
  */
 function functionsOf(cat: string) {
-  const list = functions.value.filter((f) => f.category === cat)
+  const list = cat === 'all' ? functions.value : functions.value.filter((f) => f.category === cat)
   const kw = keyword.value.trim().toLowerCase()
   if (!kw) return list
   /* 两种语言的说明**都**参与匹配：英文界面里用户可能按中文关键词找
@@ -267,9 +268,23 @@ function functionsOf(cat: string) {
   )
 }
 
+const displayedFunctions = computed(() =>
+  keyword.value.trim() ? functionsOf('all') : functionsOf(activeCat.value),
+)
+
+const displayedTotal = computed(() =>
+  keyword.value.trim() ? functions.value.length : totalOf(activeCat.value),
+)
+
 /** 该分类的条目总数（搜索前），给「N / M 条」用 */
 function totalOf(cat: string) {
+  if (cat === 'all') return functions.value.length
   return functions.value.filter((f) => f.category === cat).length
+}
+
+function onExprChange(val: string) {
+  resultSeq += 1
+  expr.value = val
 }
 
 function onInsert(snippet: string) {
@@ -400,6 +415,48 @@ function formatResult(v: unknown): string {
   font-size: 12px;
   color: var(--el-text-color-secondary);
   white-space: nowrap;
+}
+.fn-search-scope-hint {
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  color: var(--mp-color-text-secondary);
+}
+.fn-cats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.fn-cat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--mp-color-border);
+  border-radius: 999px;
+  background: var(--mp-color-bg-soft);
+  color: var(--mp-color-text-regular);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.fn-cat-pill:hover {
+  border-color: var(--mp-color-primary);
+  color: var(--mp-color-primary);
+}
+.fn-cat-pill.is-active {
+  border-color: var(--mp-color-primary);
+  background: var(--mp-color-primary-soft);
+  color: var(--mp-color-primary);
+  font-weight: 600;
+}
+.fn-cat-count {
+  font-size: 11px;
+  color: var(--mp-color-text-secondary);
+}
+.fn-cat-pill.is-active .fn-cat-count {
+  color: var(--mp-color-primary);
 }
 .fn-list { display: flex; flex-direction: column; gap: 10px; }
 .fn-card {

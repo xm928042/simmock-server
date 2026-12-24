@@ -102,6 +102,7 @@
                 :placeholder="frame.frame_type === 'binary' ? t('protocol.wsBinaryHint') : t('protocol.wsPayloadPlaceholder')"
                 :project-id="props.projectId"
                 :api-id="props.apiId"
+                scene="mock_text"
                 @update:model-value="(val: string) => updateConnectFrame(idx, { payload: val })"
               />
             </div>
@@ -249,6 +250,7 @@
                         :placeholder="reply.frame_type === 'binary' ? t('protocol.wsBinaryHint') : t('protocol.wsPayloadPlaceholder')"
                         :project-id="props.projectId"
                         :api-id="props.apiId"
+                        scene="mock_text"
                         @update:model-value="(val: string) => updateReply(ruleIdx, replyIdx, { payload: val })"
                       />
                     </div>
@@ -330,6 +332,7 @@
                   :placeholder="interval.frame_type === 'binary' ? t('protocol.wsBinaryHint') : t('protocol.wsPayloadPlaceholder')"
                   :project-id="props.projectId"
                   :api-id="props.apiId"
+                  scene="mock_text"
                   @update:model-value="(val: string) => updateInterval({ payload: val })"
                 />
               </div>

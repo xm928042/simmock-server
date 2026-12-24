@@ -139,6 +139,8 @@ function stripCssComments(src: string): string {
     'Monaco 滚动条热区 10px（对齐 ::-webkit-scrollbar width:10px）')
   yes(/verticalSliderSize:\s*6\b/.test(sbOpts) && /horizontalSliderSize:\s*6\b/.test(sbOpts),
     'Monaco 滑块 6px（居中 2px 留白，对齐原生 thumb 可见宽）')
+  yes(/alwaysConsumeMouseWheel:\s*false\b/.test(sbOpts),
+    'TemplateEditor 未产生内部滚动时放行滚轮给外层容器（alwaysConsumeMouseWheel: false）')
   yes(/theme: monacoThemeId\(codeThemeStore\.theme\)/.test(te),
     '★create 时主题取 store（写死 simmock-dark 会让深色用户永远进不了浅色）')
   yes(/if \(monaco\) applyMonacoTheme\(monaco, next\)/.test(te),
@@ -149,6 +151,9 @@ function stripCssComments(src: string): string {
   yes(/applyMonacoTheme\(monaco, codeThemeStore\.theme\)/.test(vi),
     'VarInput 先挂载时也把用户选的主题补上一次')
   yes(/registerMockapiMonacoThemes\(monaco\)/.test(vi), 'VarInput 也调用共享注册（保证 ID 已定义）')
+  const viSbOpts = /scrollbar:\s*\{([^}]*)\}/.exec(vi)?.[1] ?? ''
+  yes(/alwaysConsumeMouseWheel:\s*false\b/.test(viSbOpts),
+    'VarInput 单行框不吞掉外层页面滚轮（alwaysConsumeMouseWheel: false）')
 
   for (const [label, rel] of [
     ['ExampleEditor', 'src/components/workbench/ExampleEditor.vue'],
@@ -262,6 +267,72 @@ function stripCssComments(src: string): string {
   for (const loc of ['zh-CN', 'en']) {
     const s = readFileSync(`${root}src/locales/${loc}/common.ts`, 'utf8')
     yes(/codeThemeToLight:/.test(s) && /codeThemeToDark:/.test(s), `${loc} 有主题按钮文案`)
+  }
+}
+
+/* ============ 8) Monaco 补全弹窗主题对比度与样式统一守卫 ============ */
+{
+  const { MONACO_THEME_LIGHT, MONACO_THEME_DARK, registerMockapiMonacoThemes } =
+    await import('../src/utils/monacoThemes.ts')
+  const captured: Record<string, any> = {}
+  registerMockapiMonacoThemes({
+    editor: {
+      defineTheme: (id: string, data: unknown) => { captured[id] = data },
+    },
+  } as any)
+
+  const requiredKeys = [
+    'editorSuggestWidget.background',
+    'editorSuggestWidget.border',
+    'editorSuggestWidget.foreground',
+    'editorSuggestWidget.selectedBackground',
+    'editorSuggestWidget.selectedForeground',
+    'editorSuggestWidget.highlightForeground',
+    'editorSuggestWidget.focusHighlightForeground',
+  ]
+  const hexToRgb = (hex: string): [number, number, number] => {
+    const m = hex.match(/^#([0-9a-f]{6})$/i)
+    if (!m) throw new Error(`Invalid hex color: ${hex}`)
+    return [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16)) as [number, number, number]
+  }
+  const lin = (c: number) => {
+    const v = c / 255
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
+  }
+  const contrast = (a: string, b: string) => {
+    const lum = (rgb: [number, number, number]) => 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+    const [hi, lo] = [lum(hexToRgb(a)), lum(hexToRgb(b))].sort((x, y) => y - x)
+    return (hi + 0.05) / (lo + 0.05)
+  }
+
+  for (const [label, id] of [['浅色', MONACO_THEME_LIGHT], ['深色', MONACO_THEME_DARK]] as const) {
+    const colors = (captured[id]?.colors ?? {}) as Record<string, string>
+    for (const key of requiredKeys) {
+      yes(Boolean(colors[key]), `${label} Monaco 主题定义 ${key}`)
+    }
+    const pairs: [string, string][] = [
+      ['editorSuggestWidget.selectedForeground', 'editorSuggestWidget.selectedBackground'],
+      ['editorSuggestWidget.focusHighlightForeground', 'editorSuggestWidget.selectedBackground'],
+      ['editorSuggestWidget.foreground', 'editorSuggestWidget.background'],
+      ['editorSuggestWidget.highlightForeground', 'editorSuggestWidget.background'],
+    ]
+    for (const [fgK, bgK] of pairs) {
+      const r = contrast(colors[fgK], colors[bgK])
+      yes(r >= 4.5, `${label} ${fgK} 在 ${bgK} 上 ${r.toFixed(2)}:1 ≥ 4.5`)
+    }
+  }
+
+  const themeCss = readFileSync(`${root}src/styles/theme.css`, 'utf8')
+  yes(themeCss.includes('body .monaco-editor .suggest-widget'), 'theme.css 定义 Monaco .suggest-widget 统一皮肤')
+  yes(themeCss.includes('var(--mp-suggest-bg)'), 'theme.css Monaco 补全弹窗复用 --mp-suggest-bg')
+  yes(themeCss.includes('body .monaco-editor .suggest-details'), 'theme.css 定义 Monaco .suggest-details 统一皮肤')
+
+  for (const [label, rel] of [
+    ['TemplateEditor', 'src/components/workbench/TemplateEditor.vue'],
+    ['VarInput', 'src/components/workbench/VarInput.vue'],
+  ] as const) {
+    const sfc = codeOnly(readFileSync(`${root}${rel}`, 'utf8'))
+    yes(/showStatusBar:\s*true/.test(sfc), `${label} 开启 Monaco suggest.showStatusBar: true`)
   }
 }
 

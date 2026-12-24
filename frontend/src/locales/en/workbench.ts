@@ -177,7 +177,9 @@ export default {
   /** Built-in function library panel (components/workbench/FunctionLibrary.vue). */
   fnLib: {
     title: 'Built-in function library',
-    searchPlaceholder: 'Search by name or description, e.g. zipcode / iban',
+    catAll: 'All',
+    searchAllHint: 'Searching across all categories',
+    searchPlaceholder: 'Search by name or description, e.g. faker / uuid / date',
     count: '{shown} / {total}',
     snippet: 'Snippet',
     tryRun: 'Try',

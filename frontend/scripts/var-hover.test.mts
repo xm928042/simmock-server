@@ -202,18 +202,21 @@ function eq(actual: unknown, expected: unknown, label: string) {
   }
 }
 
-// ---- 5c) 静态接线：VarInput 的 plain 分支必须给 el-autocomplete 挂 ref="inputRef" ----
-// 缺 ref 时 `plainInputEl()` 恒为 null（`inputRef.value?.inputRef?.input`），
-// 所有 plain 面（匹配条件值 / 响应头 / KV 编辑器 / 数据银行弹窗）的悬浮预览
-// 静默全失效且不报错。切片必须带「取不到就 fail」的前置断言，否则空串会让
-// includes 恒为 false（看起来像红）或改错断言后恒为 true（假绿）。
+// ---- 5c) 静态接线：VarInput 的 plain 分支必须给 el-input 挂 ref="inputRef" 且 plainInputEl 读取 inputRef.value?.input ----
+// 缺 ref 或属性路径错位时 `plainInputEl()` 恒为 null，所有 plain 面（匹配条件值 /
+// 响应头 / KV 编辑器 / 数据银行弹窗）的联想与悬浮预览都会静默全失效且不报错。
 {
   const vue = read('src', 'components', 'workbench', 'VarInput.vue')
-  const start = vue.indexOf('<el-autocomplete')
+  const start = vue.indexOf('<el-input')
   const end = start >= 0 ? vue.indexOf('/>', start) : -1
   const tag = start >= 0 && end > start ? vue.slice(start, end + 2) : ''
-  eq(tag.length > 0, true, '前置：取到 VarInput.vue 的 <el-autocomplete …/> 标签体')
-  eq(tag.includes('ref="inputRef"'), true, '★ el-autocomplete 绑定 ref="inputRef"（plainInputEl 的唯一前提）')
+  eq(tag.length > 0, true, '前置：取到 VarInput.vue 的 <el-input …/> 标签体')
+  eq(tag.includes('ref="inputRef"'), true, '★ el-input 绑定 ref="inputRef"（plainInputEl 的唯一前提）')
+  eq(tag.includes('class="var-input-plain"'), true, '★ el-input 保留 class="var-input-plain"（错误红框全局选择器依赖）')
+  const fnStart = vue.indexOf('function plainInputEl()')
+  const fnEnd = fnStart >= 0 ? vue.indexOf('}', fnStart) : -1
+  const fnBody = fnStart >= 0 && fnEnd > fnStart ? vue.slice(fnStart, fnEnd + 1) : ''
+  eq(fnBody.includes('inputRef.value?.input'), true, '★ plainInputEl() 读取 inputRef.value?.input')
 }
 
 // ---- 6) 共享预览入口：缓存键的**返回串**含 apiId，而不只是签名 ----

@@ -70,17 +70,41 @@ pub fn build_ai_preview_context(
 /// Formats a `BilingualError` from `simmock-template` with concrete LLM self-repair instructions.
 #[must_use]
 pub fn format_template_repair_hint(err: &BilingualError) -> (String, String) {
+    if err.code == "template.var_cycle_detected" {
+        return (
+            format!(
+                "{}（修复指引：检测到变量自引用或互引用环，请拆解变量依赖，确保 vars.global.* / vars.interface.* 引用为无环且不超过 3 层）",
+                err.zh
+            ),
+            format!(
+                "{} (Repair hint: a variable self- or mutual-reference cycle was detected; break the cycle so references form a DAG within 3 hops.)",
+                err.en
+            ),
+        );
+    }
+    if err.code == "template.unknown_directive" {
+        return (
+            format!(
+                "{}（修复指引：JSON 对象键位仅允许 7 个指令 $set/$if/$then/$else/$switch/$default/$raw；$switch 须配合 cases 对象与可选 $default；若需动态键请写 \"${{...}}\"，字面量键请写 \"$${{...}}\"）",
+                err.zh
+            ),
+            format!(
+                "{} (Repair hint: only 7 JSON directives are valid: $set/$if/$then/$else/$switch/$default/$raw; $switch requires a `cases` object and optional `$default`; write dynamic keys as \"${{...}}\" and literal keys as \"$${{...}}\".)",
+                err.en
+            ),
+        );
+    }
     if err.code == "template.undefined_variable"
         || err.zh.contains("未定义")
         || err.en.to_ascii_lowercase().contains("undefined")
     {
         return (
             format!(
-                "{}（修复指引：空请求预览时 request.body 为 null，取 body 字段须写 ${{default(request.body, {{}}).get('k', '默认值')}}，不要写 req.body.k 或 default(request.body.k, ...)；query/path_params/headers/vars 须用 default(val, fallback) 严格传 2 个参数兜底；时间用 now()/now_iso()/date_format(now(), '%Y-%m-%d %H:%M:%S')，禁止 datetime.now；中文/默认语种直接写 faker.method() 或 faker_zh.method()，严禁写不存在的 faker_cn.* / faker_zh_CN.*，且 Faker 仅用官方白名单方法带 ()，禁止 faker.numerify）",
+                "{}（修复指引：空请求预览时 request.body 为 null，取 body 字段须写 ${{default(request.body, {{}}).get('k', '默认值')}}，不要写 req.body.k 或 default(request.body.k, ...)；query/path_params/headers/vars 须用 default(val, fallback) 严格传 2 个参数兜底；时间用 now()/now_iso()/date_format(now(), '%Y-%m-%d %H:%M:%S')，禁止 datetime.now；random_int(min, max)/random_float(min, max) 为顶层内置函数（严禁写 faker.random_int）；中文/默认语种直接写 faker.method() 或 faker_zh.method()，严禁写不存在的 faker_cn.*/faker_zh_CN.*/faker_jp.*/faker_us.*/faker_kr.*/faker_tw.*/faker_uk.*/faker_br.*，请改用官方前缀如 faker_zh.*/faker_ja.*/faker_en_us.* 并带 ()，禁止 faker.numerify）",
                 err.zh
             ),
             format!(
-                "{} (Repair hint: in empty preview `request.body` is null, use `${{default(request.body, {{}}).get('k', 'fallback')}}` instead of `req.body.k` or `default(request.body.k, ...)`; wrap query/path_params/headers/vars in `default(val, fallback)` with strictly 2 arguments; use `now()`/`now_iso()`/`date_format(now(), ...)` instead of `datetime.now`; use `faker.method()` or `faker_zh.method()` and never `faker_cn.*`/`faker_zh_CN.*`, using only whitelisted `faker.*()` methods and never `faker.numerify`.)",
+                "{} (Repair hint: in empty preview `request.body` is null, use `${{default(request.body, {{}}).get('k', 'fallback')}}` instead of `req.body.k` or `default(request.body.k, ...)`; wrap query/path_params/headers/vars in `default(val, fallback)` with strictly 2 arguments; use `now()`/`now_iso()`/`date_format(now(), ...)` instead of `datetime.now`; `random_int(min, max)` and `random_float(min, max)` are top-level builtins (never `faker.random_int`); use `faker.method()` or canonical locale prefixes (`faker_zh.*`/`faker_ja.*`/`faker_en_us.*`), never `faker_cn.*`/`faker_zh_CN.*`/`faker_jp.*`/`faker_us.*`/`faker_kr.*`/`faker_tw.*`/`faker_uk.*`/`faker_br.*`, and never `faker.numerify`.)",
                 err.en
             ),
         );
@@ -92,11 +116,11 @@ pub fn format_template_repair_hint(err: &BilingualError) -> (String, String) {
     {
         return (
             format!(
-                "{}（修复指引：default(val, fallback) 必须严格传入 2 个参数，如 ${{default(request.query.id, '')}} 或 ${{default(request.body, {{}})}}，不可省略第二个默认值参数）",
+                "{}（修复指引：必填参数不可省略，例如 default(val, fallback) 须传 2 参、random_int(1, 100) 与 random_float(0, 1) 须传 min/max 两个参数）",
                 err.zh
             ),
             format!(
-                "{} (Repair hint: `default(val, fallback)` strictly requires 2 arguments, e.g. `${{default(request.query.id, '')}}` or `${{default(request.body, {{}})}}`.)",
+                "{} (Repair hint: required arguments cannot be omitted, e.g. `default(val, fallback)` needs 2 args and `random_int(1, 100)` / `random_float(0, 1)` need `min, max`.)",
                 err.en
             ),
         );

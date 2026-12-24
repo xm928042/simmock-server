@@ -23,6 +23,7 @@ export interface BankVarMeta {
   name: string
   description?: string | null
   source?: string | null
+  isSecret?: boolean
 }
 
 /** 纯区间（不依赖 monaco.Range，适配层再转）。 */
@@ -205,18 +206,71 @@ export function buildInterfaceVarSeeds(caps: string[], typed: string): Completio
  */
 /** SOURCE_AUTO 是后端返回的 source 值（数据哨兵），不是界面文案；
  *  复用 varSource.ts 的常量，避免重复硬编码并保持与后端精确匹配。 */
+/**
+ * 根级 `${...}` 变量种子：用户输入 `${` / `${v` / `${var` 时即可直接看到
+ * 服务端合法的 `vars.interface.<name>` 与 `vars.global.<name>`（严禁生成扁平 `vars.<name>`）。
+ */
+export function buildRootTemplateVarSeeds(
+  bankVars: BankVarMeta[],
+  interfaceCaps: string[],
+  typed: string,
+): CompletionSeed[] {
+  const out: CompletionSeed[] = []
+  const seen = new Set<string>()
+  const needle = (typed || '').toLowerCase()
+  const matches = (candidate: string): boolean => !needle || candidate.toLowerCase().includes(needle)
+
+  for (const name of interfaceCaps) {
+    const expr = `${INTERFACE_VAR_PREFIX}${name}`
+    if (seen.has(expr) || !matches(expr)) continue
+    seen.add(expr)
+    out.push({
+      label: expr,
+      kind: 'Variable',
+      insertText: expr,
+      detail: tr('tplCompletion.ifaceVarDetail'),
+      filterText: expr,
+      sortText: `01_${name}`,
+    })
+  }
+
+  for (const v of bankVars) {
+    const expr = `${GLOBAL_VAR_PREFIX}${v.name}`
+    if (seen.has(expr) || !matches(expr)) continue
+    seen.add(expr)
+    const desc = v.isSecret ? undefined : v.description?.trim()
+    out.push({
+      label: expr,
+      kind: 'Variable',
+      insertText: expr,
+      detail: v.isSecret
+        ? tr('varInput.secretMasked')
+        : desc || (v.source === SOURCE_AUTO
+          ? tr('tplCompletion.globalFromWriteback')
+          : tr('tplCompletion.globalPlain')),
+      documentation: desc || undefined,
+      filterText: expr,
+      sortText: `02_${v.name}`,
+    })
+  }
+
+  return out
+}
+
 export function buildGlobalVarSeeds(vars: BankVarMeta[], typed: string): CompletionSeed[] {
   const out: CompletionSeed[] = []
   for (const v of vars) {
     if (typed && !v.name.startsWith(typed)) continue
-    const desc = v.description?.trim()
+    const desc = v.isSecret ? undefined : v.description?.trim()
     out.push({
       label: v.name,
       kind: 'Variable',
       insertText: v.name,
-      detail: desc || (v.source === SOURCE_AUTO
-        ? tr('tplCompletion.globalFromWriteback')
-        : tr('tplCompletion.globalPlain')),
+      detail: v.isSecret
+        ? tr('varInput.secretMasked')
+        : desc || (v.source === SOURCE_AUTO
+          ? tr('tplCompletion.globalFromWriteback')
+          : tr('tplCompletion.globalPlain')),
       documentation: desc || undefined,
       filterText: v.name,
       sortText: `${v.source === SOURCE_AUTO ? '1' : '0'}_${v.name}`,

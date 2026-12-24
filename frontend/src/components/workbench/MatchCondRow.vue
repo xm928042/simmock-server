@@ -21,16 +21,22 @@
       </el-tooltip>
     </td>
     <td class="mcr-td mcr-td-key">
-      <el-autocomplete
+      <VarInput
         v-if="keyMode === 'autocomplete'"
         v-model="item.key"
-        :disabled="readonly"
-        :fetch-suggestions="suggestions"
+        plain
+        tone="dark"
+        :readonly="readonly"
         :placeholder="keyPlaceholder"
-        size="small"
-        clearable
-        popper-class="ee-dark-popper"
-        @select="(v: any) => { item.key = v.value }"
+        :static-suggestions="staticKeySuggestions"
+        :open-static-on-focus="staticKeySuggestions.length > 0"
+        :interface-vars="interfaceVars"
+        :interface-var-sources="interfaceVarSources"
+        :global-var-sources="globalVarSources"
+        :request-ctx="requestCtx"
+        :project-id="projectId"
+        :api-id="apiId"
+        scene="match_condition"
       />
       <el-input
         v-else
@@ -62,6 +68,7 @@
         v-if="showsValueInput(item.operator)"
         v-model="item.value"
         plain
+        tone="dark"
         :readonly="readonly"
         :placeholder="matchValuePlaceholder(item.operator)"
         :interface-vars="interfaceVars"
@@ -70,6 +77,7 @@
         :request-ctx="requestCtx"
         :project-id="projectId"
         :api-id="apiId"
+        scene="match_condition"
       />
     </td>
 
@@ -154,6 +162,15 @@ const emit = defineEmits<{ (e: 'remove'): void; (e: 'change'): void }>()
 
 const { t } = useI18n()
 
+const staticKeySuggestions = computed<string[]>(() => {
+  if (props.keyMode !== 'autocomplete' || !props.suggestions) return []
+  let captured: string[] = []
+  props.suggestions('', (rows) => {
+    captured = (rows || []).map((r) => r.value).filter(Boolean)
+  })
+  return captured
+})
+
 /**
  * 勾选框跟随内容自动切换：
  * 空行（没有 key）→ 不勾选；
@@ -206,7 +223,7 @@ async function testMatchRegex() {
 .mcr-td-act { padding: 3px 2px; }
 .mcr-td :deep(.el-input),
 .mcr-td :deep(.el-select),
-.mcr-td :deep(.el-autocomplete) { width: 100%; }
+.mcr-td :deep(.var-input-plain-wrap) { width: 100%; }
 /* key 字段名用等宽：header/query/body 的 key 常含 . - _ 等，等宽更好对齐 */
 .mcr-td-key :deep(input) {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

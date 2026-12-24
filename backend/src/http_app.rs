@@ -1182,6 +1182,10 @@ async fn route_request(
             Method::POST => bank::create_bank_variable(ctx, project_ref).await,
             _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
         },
+        ["api", "projects", project_ref, "bank-variables", "batch"] => match *method {
+            Method::POST => bank::batch_create_bank_variables(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
         ["api", "projects", project_ref, "bank-variables", var_id] => match *method {
             Method::PATCH => bank::patch_bank_variable(ctx, project_ref, var_id).await,
             Method::DELETE => bank::delete_bank_variable(ctx, project_ref, var_id).await,

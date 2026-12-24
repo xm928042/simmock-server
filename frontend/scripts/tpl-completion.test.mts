@@ -20,6 +20,7 @@ import {
   buildVarsNamespaceSeeds,
   buildGlobalVarSeeds,
   buildInterfaceVarSeeds,
+  buildRootTemplateVarSeeds,
   typedReplaceRange,
   GLOBAL_VAR_PREFIX,
   INTERFACE_VAR_PREFIX,
@@ -224,6 +225,29 @@ function eq(actual: unknown, expected: unknown, label: string) {
     buildGlobalVarSeeds(CN_VARS, '阿萨').map((s) => s.label),
     ['阿萨德阿萨德'],
     "buildGlobalVarSeeds 中文前缀过滤",
+  )
+}
+
+// ---- buildRootTemplateVarSeeds：根级仅生成 vars.interface.* / vars.global.*，密钥脱敏 ----
+{
+  const globals: (BankVarMeta & { value?: string })[] = [
+    { name: 'API_SECRET', description: '敏感描述', source: 'manual', isSecret: true, value: 'sk-secret-val' },
+    { name: 'tenant_id', description: '租户编号', source: SOURCE_AUTO },
+  ]
+  const roots = buildRootTemplateVarSeeds(globals, ['session_tok'], 'VAR')
+  eq(
+    roots.map((s) => s.label),
+    ['vars.interface.session_tok', 'vars.global.API_SECRET', 'vars.global.tenant_id'],
+    '根级大小写不敏感列出 vars.interface.* 与 vars.global.*（无扁平 vars.<name>）',
+  )
+  const secretSeed = roots.find((s) => s.label === 'vars.global.API_SECRET')!
+  eq(secretSeed.detail, '密钥变量（已脱敏）', '根级密钥变量展示脱敏文案')
+  eq(secretSeed.documentation, undefined, '根级密钥变量不泄露 description')
+  eq(JSON.stringify(roots).includes('sk-secret-val'), false, '根级种子不包含 value')
+  eq(
+    buildGlobalVarSeeds(globals, 'API_')[0].detail,
+    '密钥变量（已脱敏）',
+    'buildGlobalVarSeeds 对 isSecret 变量脱敏',
   )
 }
 

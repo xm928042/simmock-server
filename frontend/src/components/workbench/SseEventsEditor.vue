@@ -112,6 +112,7 @@
               :placeholder="t('protocol.sseDataPlaceholder')"
               :project-id="props.projectId"
               :api-id="props.apiId"
+              scene="mock_text"
               @update:model-value="(val: string) => updateFrame(idx, { data: val })"
             />
           </div>

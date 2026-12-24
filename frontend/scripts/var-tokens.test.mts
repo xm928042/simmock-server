@@ -62,6 +62,14 @@ eq(classifyInner('path_params.id', ctx()), 'path_params', 'path_params → 可�
 eq(shouldRender(closed('path_params.id'), ctx()), true, 'path_params → 可渲染')
 eq(shouldRender(closed('faker_ar.name()'), ctx([], ['faker_ar'])), true, '命名空间 + 方法 → 可渲染')
 eq(shouldRender(closed('faker("en_US").ein()'), ctx()), true, 'faker(...) 调用形态 → 可渲染')
+eq(classifyInner('faker_ja.name()', ctx()), 'faker', 'faker_ja. → faker')
+eq(shouldRender(closed('faker_ja.name()'), ctx()), true, 'faker_ja.name() → 可渲染')
+eq(classifyInner('faker_en_us.email()', ctx()), 'faker', 'faker_en_us. → faker')
+eq(shouldRender(closed('faker_en_us.email()'), ctx()), true, 'faker_en_us.email() → 可渲染')
+eq(classifyInner('faker_zh_cn.mobile()', ctx()), 'faker', 'faker_zh_cn. → faker')
+eq(shouldRender(closed('faker_zh_cn.mobile()'), ctx()), true, 'faker_zh_cn.mobile() → 可渲染')
+eq(classifyInner('faker_xx.name()', ctx()), 'unknown', '非法语种 faker_xx. → unknown')
+eq(shouldRender(closed('faker_xx.name()'), ctx()), false, '非法语种 faker_xx. → 不可渲染')
 eq(shouldRender(closed(''), ctx()), false, '空 → 不可渲染')
 
 // ---- 3) 硬切：vars.bank / vars.project 一律 unknown ----

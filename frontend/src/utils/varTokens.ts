@@ -73,6 +73,9 @@ export function classifyInner(inner: string, ctx: ClassifyCtx): VarKind {
   // upstream（0053）：后端 `_HEADER_KNOWN_NS` 已收录，前端不同步就会"后端渲染、前端不着色"。
   const m = /^(request|faker|path|path_params|upstream)[.(]/.exec(s);
   if (m) return m[1] as VarKind;
+  if (/^faker_(?:zh|zh_cn|zh_tw|en|en_us|en_gb|ja|ja_jp|ko|ko_kr|de|de_de|fr|fr_fr|es|es_es|pt|pt_br|ru|ru_ru)\./.test(s)) {
+    return 'faker';
+  }
   // `[` 形态单独认（不并进上面那条正则：test_manual_consistency 用 `[.(]`
   // 的形状对账前后端名单，改形状会破坏该守卫）。后端 `_HEADER_FN_CALL_RE`
   // 已支持 `request['method']` 等形态，前端必须同口径，否则"后端渲染、前端不着色"。

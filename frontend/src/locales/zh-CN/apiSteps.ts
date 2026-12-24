@@ -1,18 +1,12 @@
 /**
  * 接口级前后置步骤编辑区（ApiStepsPane）：页头、每行的超时/失败继续/移除、
  * 试运行预览。
- *
- * ⚠️ `descPre` 里的 `${vars.interface.变量名}` 用 `{'…'}` 包住：花括号会被
- * vue-i18n 当占位符，裸写直接抛 "Unbalanced closing brace"。
  */
 export default {
   titlePre: '前置步骤',
   titlePost: '后置步骤',
   hintPre: '按序执行，空则回落模板级',
   hintPost: '响应后执行，按作用域写回变量表',
-  descPre:
-    '按顺序执行选中的数据银行操作。捕获的变量按「全局」复选框分层：不勾进接口级 {\'${vars.interface.变量名}\'}，勾了进项目级 {\'${vars.global.变量名}\'}。',
-  descPost: '响应渲染成功后按序执行，执行失败返回后置失败错误，详情见调用日志。',
   helpTipPre: '查看手册：前置步骤与数据银行',
   helpTipPost: '查看手册：后置步骤与数据银行',
   emptyPre: '暂无前置步骤',

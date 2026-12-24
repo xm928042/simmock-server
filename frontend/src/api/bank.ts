@@ -663,6 +663,7 @@ export async function listBankVarNames(projectId: string, apiId?: string | null)
       name: v.name,
       description: v.description ?? null,
       source: v.source ?? 'manual',
+      is_secret: Boolean(v.is_secret),
       updated_at: v.updated_at ?? null,
     }))
   const interfaceItems = apiId
@@ -672,6 +673,7 @@ export async function listBankVarNames(projectId: string, apiId?: string | null)
           name: v.name,
           description: v.description ?? null,
           source: v.source ?? 'manual',
+          is_secret: Boolean(v.is_secret),
           updated_at: v.updated_at ?? null,
         }))
     : undefined
@@ -703,6 +705,49 @@ export async function createVariable(
     body,
   )
   return { ...res, data: normalizeVariable(res.data.variable) }
+}
+
+export interface BatchBankVarIssue {
+  index: number
+  name: string
+  field: string
+  code: string
+  message_zh: string
+  message_en: string
+}
+
+export interface BatchCreateVariablesResp {
+  variables: BankVariable[]
+  count: number
+}
+
+export async function batchCreateVariables(
+  projectId: string,
+  items: Partial<BankVariable>[],
+): Promise<AxiosResponse<BatchCreateVariablesResp>> {
+  const body = {
+    items: items.map((payload) => ({
+      key: payload.key?.trim() || makeSlugKey('var', payload.name),
+      name: (payload.name || '').trim(),
+      scope: payload.scope === 'interface' ? 'api' : payload.scope || 'global',
+      api_id: payload.scope === 'interface' ? (payload.api_id || null) : null,
+      value: payload.value ?? '',
+      is_secret: payload.is_secret ?? false,
+      source: payload.source || 'manual',
+      description: payload.description ?? '',
+    })),
+  }
+  const res = await api.post<{ variables: BackendBankVariable[]; count: number }>(
+    `/api/projects/${projectId}/bank-variables/batch`,
+    body,
+  )
+  return {
+    ...res,
+    data: {
+      variables: (res.data.variables || []).map(normalizeVariable),
+      count: res.data.count ?? (res.data.variables || []).length,
+    },
+  }
 }
 
 export async function updateVariable(

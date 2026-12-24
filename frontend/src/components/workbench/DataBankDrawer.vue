@@ -23,15 +23,6 @@
       <!-- ============ 操作 ============ -->
       <el-tab-pane :label="t('dataBank.tabOps', { n: opTotal })" name="operations">
         <!--
-          订正：原只写 ${vars.global.变量名}，而**不勾「全局」是多数**
-          照原话写会拿到 undefined。
-          ⚠️ 这种 changelog 括注**只能待在注释里**：写进 `<span>` 就是用户可见的，
-          而且 SFC 的 `<span>` 不渲染 markdown，`**` 会原样显示成字面星号。
-        -->
-        <div class="db-toolbar">
-          <span class="db-hint">{{ t('dataBank.opsHint') }}</span>
-        </div>
-        <!--
           操作查询栏：list_operations 改成**服务端分页 + 服务端
           筛选**后，查询变成显式动作 —— 改输入框不发请求，点「查询」才发并回第 1 页。
           两条理由：① 与五页 .mp-query 口径一致（ProjectVarsView 的注释逐条写了
@@ -192,9 +183,6 @@
 
       <!-- ============ 变量 ============ -->
       <el-tab-pane :label="t('dataBank.tabVars')" name="variables" lazy>
-        <div class="db-toolbar">
-          <span class="db-hint">{{ t('dataBank.varsHint') }}</span>
-        </div>
         <!--
           变量按作用域分两级：全局（项目内，scope=global）/
           接口（绑定具体接口，scope=interface）。各自带查询栏。
@@ -458,7 +446,14 @@
           <el-input v-model="varForm.name" :placeholder="t('dataBank.varNamePH')" maxlength="100" />
         </el-form-item>
         <el-form-item :label="t('dataBank.varValueLabel')">
-          <el-input v-model="varForm.value" type="textarea" :rows="3" />
+          <var-text-area
+            :model-value="varForm.value ?? ''"
+            :rows="3"
+            :project-id="props.projectId"
+            :api-id="varForm.scope === 'interface' ? (varForm.api_id || props.apiId || null) : (props.apiId ?? null)"
+            scene="bank_var"
+            @update:model-value="varForm.value = $event"
+          />
         </el-form-item>
         <!-- 接口级变量必须选接口（后端硬校验：scope='interface' 不带 api_id → 400）。
              只在 scope='interface' 时出现 —— 全局变量弹窗里摆一个用不上的接口下拉，
@@ -477,6 +472,15 @@
         <el-button size="small" type="primary" :loading="saving" @click="onSaveVar" :icon="Check">{{ t('dataBank.save') }}</el-button>
       </template>
     </el-dialog>
+
+    <batch-var-editor-dialog
+      v-model:visible="batchVarVisible"
+      :project-id="props.projectId"
+      :scope="batchVarScope"
+      :default-api-id="batchVarApiId"
+      :api-options="apiOptions"
+      @saved="onBatchVarsSaved"
+    />
   </el-drawer>
 </template>
 
@@ -510,7 +514,9 @@ import { formatTime, utcTitle } from '@/utils/datetime'
 import { sourceLabel, sourceOptions } from '@/utils/varSource'
 import { shortId } from '@/utils/shortId'
 import BankOpDialog from './BankOpDialog.vue'
+import BatchVarEditorDialog from './BatchVarEditorDialog.vue'
 import CodeExpandDialog from '@/components/common/CodeExpandDialog.vue'
+import VarTextArea from './VarTextArea.vue'
 import { useAssistantOverlay } from '@/composables/useAssistantOverlay'
 import {
   deletedResourceIds,
@@ -1282,31 +1288,51 @@ async function onRunOp(row: BankOperation) {
 // ---- 变量 ----
 const varDialogVisible = ref(false)
 const varForm = ref<Partial<BankVariable> & { id?: string }>({})
+const batchVarVisible = ref(false)
+const batchVarScope = ref<'global' | 'interface'>('global')
+const batchVarApiId = ref<string | null>(null)
 
 function openVarDialog(row?: BankVariable) {
-  // scope/api_id 一并带上：编辑接口变量时后端要按 (scope, api_id) 复核一致性，
-  // 漏掉它们会被判成"把接口级变量降级成项目级"（api_id 缺省 = 不清空 → 400）。
-  varForm.value = row
-    ? {
-        id: row.id, name: row.name, value: row.value, description: row.description,
-        scope: row.scope, api_id: row.api_id,
-      }
-    : {}
-  varDialogVisible.value = true
+  if (row) {
+    varForm.value = {
+      id: row.id, name: row.name, value: row.value, description: row.description,
+      scope: row.scope, api_id: row.api_id,
+    }
+    varDialogVisible.value = true
+  } else {
+    batchVarScope.value = 'global'
+    batchVarApiId.value = null
+    batchVarVisible.value = true
+  }
 }
 
-/** 接口变量 Tab 的「新建变量」：预置 scope='interface' + 当前筛选的接口。
- *
- *  为什么预置当前筛选而不是留空：用户是在**某个接口的列表**上点的新建，意图就是
- *  「给这个接口加一个变量」；留空还要他在弹窗里再选一次同一个接口。
- *  未选接口时 api_id 留空 —— 弹窗里那个下拉是必填项，用户当场选。 */
 function openIfaceVarDialog() {
   if (props.readonly) return
-  varForm.value = {
-    scope: 'interface',
-    api_id: ifaceApiFilter.value || undefined,
+  batchVarScope.value = 'interface'
+  batchVarApiId.value = ifaceApiFilter.value || props.apiId || null
+  batchVarVisible.value = true
+}
+
+async function onBatchVarsSaved(_created: BankVariable[], apiId: string | null) {
+  varKeyword.value = ''
+  varSourceFilter.value = ''
+  ifaceKeyword.value = ''
+  if (apiId) ifaceApiFilter.value = apiId
+  await reload()
+  if (apiId) {
+    const last = Math.max(1, Math.ceil(ifaceTotal.value / ifacePageSize.value))
+    if (ifacePage.value !== last) {
+      ifacePage.value = last
+      await loadInterfaceVars()
+    }
+  } else {
+    const last = Math.max(1, Math.ceil(varTotal.value / varPageSize.value))
+    if (varPage.value !== last) {
+      varPage.value = last
+      await loadVariables()
+    }
   }
-  varDialogVisible.value = true
+  emit('changed')
 }
 
 async function onSaveVar() {
@@ -1436,12 +1462,6 @@ async function onDeleteVar(row: BankVariable) {
 </script>
 
 <style scoped>
-.db-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 10px;
-}
 /* 查询栏：抽屉内紧凑一行（不套 .mp-* 全屏骨架，那是五页专用）。
    关键词输入占主要宽度、类型/来源下拉定宽。 */
 .db-filter {

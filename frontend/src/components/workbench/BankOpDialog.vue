@@ -199,8 +199,11 @@
               <var-text-area
                 :model-value="opForm.sql_text ?? ''" class="op-var-code" :rows="6"
                 :class="{ 'is-invalid': formatErr?.field === 'sql' }"
+                tone="dark"
                 :readonly="readonly"
                 :project-id="projectId" :api-id="apiId ?? null"
+                :interface-names="interfaceVars"
+                :scene="apiId ? 'api_step' : 'bank_step'"
                 :placeholder="opForm.is_write
                   ? t('bankOp.sqlPlaceholderWrite')
                   : t('bankOp.sqlPlaceholderRead')"
@@ -288,8 +291,12 @@
                 <div class="op-url-field" role="group" :aria-label="t('bankOp.urlAria')">
                   <var-input
                     :model-value="opForm.http_url ?? ''" plain
+                    tone="dark"
+                    :trigger-offset-right="68"
                     placeholder="https://example.com/api/xxx" :readonly="readonly"
                     :project-id="projectId" :api-id="apiId ?? null"
+                    :interface-vars="interfaceVars"
+                    :scene="apiId ? 'api_step' : 'bank_step'"
                     @update:model-value="opForm.http_url = $event"
                   />
                   <span class="op-url-acts">
@@ -361,18 +368,42 @@
               <div v-show="activeTab === 'params'" id="op-pane-params" role="tabpanel" aria-labelledby="op-tab-params">
                 <body-kv-rows
                   v-model="paramRows" mode="params" :project-id="projectId" :readonly="readonly"
-                  vars-enabled :api-id="apiId ?? null"
+                  vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars"
                 />
-                <p class="op-pane-note">
-                  {{ t('bankOp.paramsHint') }}
-                </p>
               </div>
 
               <div v-show="activeTab === 'headers'" id="op-pane-headers" role="tabpanel" aria-labelledby="op-tab-headers">
+                <div class="op-fmt-row">
+                  <div class="op-fmt-group">
+                    <button
+                      type="button" class="op-fmt-btn"
+                      :class="{ 'is-on': headersMode === 'table' }"
+                      :disabled="readonly"
+                      @click="switchHeadersMode('table')"
+                    >{{ t('bodyKvRows.modeTable') }}</button>
+                    <button
+                      type="button" class="op-fmt-btn"
+                      :class="{ 'is-on': headersMode === 'json' }"
+                      :disabled="readonly"
+                      @click="switchHeadersMode('json')"
+                    >{{ t('bodyKvRows.modeJson') }}</button>
+                  </div>
+                </div>
+                <body-kv-rows
+                  v-if="headersMode === 'table'"
+                  :model-value="headerRows" mode="headers" :project-id="projectId" :readonly="readonly"
+                  vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars"
+                  :scene="apiId ? 'api_step' : 'bank_step'"
+                  @update:model-value="onHeaderRowsUpdate"
+                />
                 <var-text-area
+                  v-else
                   :model-value="opForm.httpHeadersText ?? ''" class="op-var-code" :rows="4"
                   :class="{ 'is-invalid': formatErr?.field === 'headers' }"
+                  tone="dark"
                   :readonly="readonly" :project-id="projectId" :api-id="apiId ?? null"
+                  :interface-names="interfaceVars"
+                  :scene="apiId ? 'api_step' : 'bank_step'"
                   placeholder='{"Authorization": "Bearer xxx"}'
                   @update:model-value="opForm.httpHeadersText = $event"
                 />
@@ -414,7 +445,10 @@
                   <var-text-area
                     :model-value="opForm.http_body ?? ''" class="op-var-code" :rows="6"
                     :class="{ 'is-invalid': formatErr?.field === 'body' }"
+                    tone="dark"
                     :readonly="readonly" :project-id="projectId" :api-id="apiId ?? null"
+                    :interface-names="interfaceVars"
+                    :scene="apiId ? 'api_step' : 'bank_step'"
                     :placeholder="rawPlaceholder"
                     @update:model-value="opForm.http_body = $event"
                   />
@@ -426,21 +460,16 @@
                 <template v-else-if="bodyFormat === 'urlencoded'">
                   <body-kv-rows
                     v-model="urlencRows" mode="urlencoded" :project-id="projectId" :readonly="readonly"
-                    vars-enabled :api-id="apiId ?? null"
+                    vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars"
+                    :scene="apiId ? 'api_step' : 'bank_step'"
                   />
                 </template>
                 <template v-else-if="bodyFormat === 'form_data'">
                   <body-kv-rows
                     v-model="formDataRows" mode="form_data" :project-id="projectId" :readonly="readonly"
-                    vars-enabled :api-id="apiId ?? null"
+                    vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars"
+                    :scene="apiId ? 'api_step' : 'bank_step'"
                   />
-                  <p class="op-pane-note">
-                    <i18n-t keypath="bankOp.formDataHint" tag="span">
-                      <template #files><code>files=</code></template>
-                      <template #data><code>data=</code></template>
-                      <template #upload><b>{{ t('bankOp.uploadAsset') }}</b></template>
-                    </i18n-t>
-                  </p>
                 </template>
               </div>
             </template>
@@ -732,6 +761,11 @@
     :title="expandTitle"
     :format="expandFormat"
     :readonly="readonly"
+    vars-enabled
+    :project-id="projectId"
+    :api-id="apiId ?? null"
+    :interface-names="interfaceVars"
+    :scene="apiId ? 'api_step' : 'bank_step'"
     storage-key="simmock:bank-op-expand-wrap"
   />
 
@@ -780,7 +814,7 @@ import { prettyJsonLossless } from '@/utils/jsonPretty'
 import { escapeHtml } from '@/utils/highlight'
 import {
   applyQueryRows, contentTypeOfFormat, countHeaderKeys, deriveBodyFormat,
-  mergeQueryRows,
+  headerRowsFromText, headersTextFromRows, mergeQueryRows,
   queryPairsFromUrl, rowToWire, serializeUrlencoded, setContentTypeHeader, splitUrl,
   wireToRow, BODY_FORMATS, RAW_TYPES,
   type BodyFormat, type BodyFormRow, type RawType,
@@ -851,6 +885,8 @@ const props = defineProps<{
    * 又决定这里渲染哪一版文案，两处各推一次必然漂。
    */
   apiId?: string | null
+  /** 当前接口实时捕获的变量名（含未落库的前置步骤捕获）。 */
+  interfaceVars?: string[]
   /**
    * 一次性 AI 卡片 handoff。真类型是 assistantHandoff.ts 的
    * BankOpHandoffPayload，不是 bridge 内部用于卡片匹配的 BankOpDraftPayload。
@@ -1053,6 +1089,42 @@ watch(paramRows, (rows) => {
   const next = applyQueryRows(opForm.value.http_url || '', rows)
   if (next !== opForm.value.http_url) opForm.value.http_url = next
 }, { deep: true })
+
+const headersMode = ref<'table' | 'json'>('table')
+const headerRows = ref<BodyFormRow[]>(headerRowsFromText(opForm.value.httpHeadersText || '') ?? [])
+let syncingHeadersFromRows = false
+
+function onHeaderRowsUpdate(rows: BodyFormRow[]) {
+  headerRows.value = rows
+  syncingHeadersFromRows = true
+  opForm.value.httpHeadersText = headersTextFromRows(rows)
+  void nextTick(() => {
+    syncingHeadersFromRows = false
+  })
+}
+
+function switchHeadersMode(mode: 'table' | 'json') {
+  if (headersMode.value === mode) return
+  if (mode === 'table') {
+    const parsedRows = headerRowsFromText(opForm.value.httpHeadersText || '')
+    if (parsedRows === null) {
+      ElMessage.warning(t('bodyKvRows.headersJsonInvalidSwitch'))
+      return
+    }
+    headerRows.value = parsedRows
+  } else {
+    opForm.value.httpHeadersText = headersTextFromRows(headerRows.value)
+  }
+  headersMode.value = mode
+}
+
+watch(() => opForm.value.httpHeadersText, (text) => {
+  if (syncingHeadersFromRows) return
+  const parsedRows = headerRowsFromText(text || '')
+  if (parsedRows !== null && !sameRows(parsedRows, headerRows.value)) {
+    headerRows.value = parsedRows
+  }
+})
 
 watch(() => opForm.value.http_url, (url) => {
   const next = mergeQueryRows(paramRows.value, queryPairsFromUrl(url || ''))
@@ -3161,7 +3233,7 @@ watch(() => opForm.value.op_type, (type, old) => {
    状态规则（:hover / .is-focus）也靠「在本块内、基础规则之后」取胜，不要单独挪走。 */
 .op-url-field :deep(.el-input__wrapper.el-input__wrapper) {
   background: var(--code-bg-soft); border: 1px solid var(--code-border); border-radius: 8px;
-  box-shadow: none; padding: 1px 66px 1px 10px;
+  box-shadow: none; padding: 1px 98px 1px 10px;
 }
 /* 状态规则与基础规则同类级、写在它之后：交互色能压过基础 border-color。
    若降到 2 类级（去掉重复类名），会被基础规则反压，hover/focus 边框恒为基础色。 */

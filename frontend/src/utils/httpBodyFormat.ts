@@ -309,6 +309,122 @@ export function setContentTypeHeader(headersText: string, ct: string | null): Ct
   return { text: JSON.stringify(rec, null, 2), ok: true }
 }
 
+/** Common HTTP request header names for static autocomplete presets. */
+export const COMMON_REQUEST_HEADER_NAMES: readonly string[] = [
+  'Accept',
+  'Accept-Encoding',
+  'Accept-Language',
+  'Authorization',
+  'Cache-Control',
+  'Connection',
+  'Content-Type',
+  'Cookie',
+  'Host',
+  'If-Match',
+  'If-Modified-Since',
+  'If-None-Match',
+  'Origin',
+  'Pragma',
+  'Referer',
+  'User-Agent',
+  'X-API-Key',
+  'X-Auth-Token',
+  'X-Correlation-Id',
+  'X-CSRF-Token',
+  'X-Forwarded-For',
+  'X-Request-Id',
+  'X-Requested-With',
+  'X-Trace-Id',
+]
+
+/** Common HTTP response header names for static autocomplete presets. */
+export const COMMON_RESPONSE_HEADER_NAMES: readonly string[] = [
+  'Content-Type',
+  'Content-Length',
+  'Content-Disposition',
+  'Content-Encoding',
+  'Accept-Ranges',
+  'Content-Range',
+  'Cache-Control',
+  'ETag',
+  'Last-Modified',
+  'Expires',
+  'Vary',
+  'Set-Cookie',
+  'Access-Control-Allow-Origin',
+  'Access-Control-Allow-Methods',
+  'Access-Control-Allow-Headers',
+  'Access-Control-Allow-Credentials',
+  'Access-Control-Expose-Headers',
+  'Access-Control-Max-Age',
+  'X-Accel-Buffering',
+  'Sec-WebSocket-Protocol',
+  'X-RateLimit-Limit',
+  'X-RateLimit-Remaining',
+  'X-RateLimit-Reset',
+  'X-Content-Type-Options',
+  'X-Request-Id',
+  'X-Trace-Id',
+  'Location',
+  'Retry-After',
+  'WWW-Authenticate',
+]
+
+const HEADER_VALUE_PRESETS: Record<string, string[]> = {
+  'content-type': [
+    'application/json',
+    'application/json; charset=utf-8',
+    'application/x-www-form-urlencoded',
+    'multipart/form-data',
+    'text/plain; charset=utf-8',
+    'text/html; charset=utf-8',
+    'application/xml',
+    'text/event-stream',
+    'application/octet-stream',
+  ],
+  accept: ['application/json', '*/*', 'text/event-stream', 'text/plain', 'application/xml'],
+  authorization: ['Bearer ', 'Basic '],
+  'cache-control': ['no-cache', 'no-store', 'max-age=0', 'max-age=3600', 'public, max-age=86400'],
+  connection: ['keep-alive', 'close'],
+  'x-content-type-options': ['nosniff'],
+  'x-accel-buffering': ['no'],
+  'access-control-allow-origin': ['*'],
+}
+
+export function getHeaderValueSuggestions(headerKey: string): string[] {
+  const norm = (headerKey || '').trim().toLowerCase()
+  return HEADER_VALUE_PRESETS[norm] ?? []
+}
+
+/** Parses a Headers JSON object string into ordered KV rows; returns `null` when invalid JSON. */
+export function headerRowsFromText(headersText: string): BodyFormRow[] | null {
+  const src = (headersText || '').trim()
+  if (!src) return []
+  try {
+    const obj = JSON.parse(src)
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null
+    return Object.entries(obj as Record<string, unknown>).map(([k, v]) => ({
+      key: k,
+      value: v === null || v === undefined ? '' : typeof v === 'string' ? v : JSON.stringify(v),
+      enabled: true,
+    }))
+  } catch {
+    return null
+  }
+}
+
+/** Serializes enabled Header KV rows back into formatted JSON object text. */
+export function headersTextFromRows(rows: BodyFormRow[]): string {
+  const out: Record<string, string> = {}
+  for (const r of rows) {
+    if (!r.enabled) continue
+    const k = r.key.trim()
+    if (!k) continue
+    out[k] = r.value
+  }
+  return Object.keys(out).length === 0 ? '' : JSON.stringify(out, null, 2)
+}
+
 /** 从 Headers JSON 文本里读出 Content-Type（读不出返回 null）。 */
 export function readContentType(headersText: string): string | null {
   try {

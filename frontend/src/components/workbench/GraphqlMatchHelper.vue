@@ -71,8 +71,6 @@
         </div>
       </div>
     </div>
-
-    <p class="gmh-hint">{{ t('protocol.graphqlQueryHint') }}</p>
   </section>
 </template>
 
@@ -277,8 +275,7 @@ function removeVariable(rowKey: string): void {
   align-items: center;
   min-width: 0;
 }
-.gmh-empty,
-.gmh-hint {
+.gmh-empty {
   margin: 0;
   font-size: 11px;
   color: var(--code-text-secondary);

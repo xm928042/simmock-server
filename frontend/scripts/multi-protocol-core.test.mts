@@ -915,8 +915,16 @@ console.log('\n== 10) TryRunner 多协议在线调试组件契约 ==')
     'TrySseTimeline.vue 提供一键填入 Last-Event-ID 按钮并支持携带最新帧 ID')
 
   const kvEditorSrc = read('src/components/workbench/KvEditor.vue')
+  yes(kvEditorSrc.includes('COMMON_RESPONSE_HEADER_NAMES'),
+    'KvEditor.vue 复用 COMMON_RESPONSE_HEADER_NAMES 提供响应头联想')
+  const httpBodyFormatSrc = read('src/utils/httpBodyFormat.ts')
+  const respHeadersStart = httpBodyFormatSrc.indexOf('export const COMMON_RESPONSE_HEADER_NAMES')
+  const respHeadersArrStart = respHeadersStart >= 0 ? httpBodyFormatSrc.indexOf('= [', respHeadersStart) : -1
+  const respHeadersBlock = respHeadersArrStart >= 0
+    ? httpBodyFormatSrc.slice(respHeadersArrStart, httpBodyFormatSrc.indexOf(']', respHeadersArrStart) + 1)
+    : ''
   for (const h of ['ETag', 'Content-Disposition', 'X-Accel-Buffering', 'Sec-WebSocket-Protocol']) {
-    yes(kvEditorSrc.includes(`'${h}'`), `KvEditor.vue 响应头联想包含 ${h}`)
+    yes(respHeadersBlock.includes(`'${h}'`), `COMMON_RESPONSE_HEADER_NAMES 响应头联想包含 ${h}`)
   }
 
   const exampleHeadersSrc = read('src/components/workbench/ExampleEditor.vue')
@@ -1002,9 +1010,8 @@ console.log('\n== 10) TryRunner 多协议在线调试组件契约 ==')
     'TryRunner.vue GraphQL 构建区同步 body / POST / JSON Content-Type')
   yes(runnerSrc.includes('v-if="httpLikeProtocol && history.length"'),
     'TryRunner.vue 非 HTTP 协议不渲染 HTTP 试跑历史')
-  yes(/<div\b[^>]*v-if="httpLikeProtocol"[^>]*class="ctx-hint"/.test(runnerSrc)
-    || /<div\b[^>]*class="ctx-hint"[^>]*v-if="httpLikeProtocol"/.test(runnerSrc),
-    'TryRunner.vue 的 .ctx-hint 仅在 HTTP 形态协议下渲染')
+  yes(!runnerSrc.includes('class="ctx-hint"'),
+    'TryRunner.vue 不再渲染多余的 .ctx-hint 说明条')
   yes(runnerSrc.includes(':api-method="props.apiMethod"'),
     'TryRunner.vue 向 SSE 时间线透传 apiMethod')
   yes(runnerSrc.includes(`:project-code="props.projectCode || ''"`),

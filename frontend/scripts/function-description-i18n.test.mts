@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url'
 
 import { i18n } from '../src/locales/index.ts'
 import { fnDescriptionOf, fnNameOf, fnSignatureOf, localizedText } from '../src/utils/fnText.ts'
+import { computeTemplateSuggestions } from '../src/utils/templateSuggestEngine.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SRC = join(HERE, '..', 'src')
@@ -91,14 +92,18 @@ eq(fnDescriptionOf(METHOD), '美国银行账号。', '2.6 zh-CN：函数说明�
  * ========================================================================= */
 const fnLib = readSrc('components/workbench/FunctionLibrary.vue')
 const provider = readSrc('utils/tplCompletionProvider.ts')
+const engine = readSrc('utils/templateSuggestEngine.ts')
 const varInput = readSrc('components/workbench/VarInput.vue')
 
 yes(fnLib.includes("renderInlineMarkdown(fnDescriptionOf(fn))"),
     '★3.1 函数库说明行走 fnDescriptionOf（截图里的面板）')
 yes(!/renderInlineMarkdown\(\s*fn\.description\s*\)/.test(fnLib),
     '3.2 反面：没有直读 `fn.description` 的残留（改回一处就退回中文）')
-yes(provider.includes('documentation:') && provider.includes('fnDescriptionOf(f)'),
-    '★3.3 编辑器补全的 documentation 走 fnDescriptionOf（截图里的弹窗）')
+yes(provider.includes('documentation: doc') && provider.includes('formatDocumentation(item)')
+    && provider.includes('locale: activeLocale()')
+    && engine.includes('detail: localizedDoc(fn, locale)')
+    && engine.includes('fn.description_en && fn.description_en.trim()'),
+    '★3.3 编辑器补全的 documentation 经统一引擎 localizedDoc 产出并由 provider 渲染（截图里的弹窗）')
 yes(!/documentation:\s*\{\s*value:\s*f\.description\b/.test(provider),
     '3.4 反面：补全 documentation 没有直读 `f.description`')
 yes(varInput.includes('fnDescriptionOf(meta)'), '3.5 变量输入的补全头走 fnDescriptionOf')
@@ -166,7 +171,11 @@ yes(!/\{\{\s*fn\.signature\s*\}\}/.test(fnLib), '5.13 反面：模板里没有�
 yes(varInput.includes('fnNameOf(meta)') && varInput.includes('fnSignatureOf(meta)'),
     '★5.14 变量输入补全头走 fnNameOf / fnSignatureOf')
 yes(!/'\+\s*meta\.signature\s*\+'/.test(varInput), '5.15 反面：补全头没有直读 `meta.signature`')
-yes(provider.includes('fnSignatureOf(f)'), '★5.16 补全的 detail 走 fnSignatureOf')
+yes(provider.includes('detail: formatDetail(item)')
+    && provider.includes('return item.signature')
+    && engine.includes('signature: sig')
+    && engine.includes('fnDisplaySignature(fn, locale)'),
+    '★5.16 补全的 detail 经统一引擎 fnDisplaySignature 产出并由 provider 渲染')
 yes(/name_en\?: string/.test(apiTypes) && /signature_en\?: string/.test(apiTypes),
     '5.17 FunctionMeta 声明了可选 name_en / signature_en')
 yes(fnLib.includes('name_en') && fnLib.includes('signature_en'),
@@ -187,18 +196,80 @@ yes(
 )
 yes(!/value:\s*fn\.description\b/.test(provider), '5.22 反面：hover 没有直读 `fn.description`')
 yes(!/value:\s*fn\.signature\b/.test(provider), '5.23 反面：hover 没有直读 `fn.signature`')
-yes(/label:\s*fnNameOf\(f\)/.test(provider), '★5.24 补全列表 label 走 fnNameOf')
-// ⚠️ 上一版 5.25 写成 `/insertText:\s*f\.signature\.includes/`，它只证明
-//   「存在这句」——把 `${f.name}` 变异成 `${fnNameOf(f)}` 仍然为真（审计实测）。
-//   现在直接钉两个片段 + 两条反面。
-yes(provider.includes('`${f.name}($0)`') && provider.includes('? `${f.name}($0)` : f.name'),
-    '5.25 ★insertText 仍用原始 `f.name`（引擎只认中文名，翻译后的名字插不进去）')
-yes(!provider.includes('`${fnNameOf(f)}($0)`'),
+yes(provider.includes('label: item.label')
+    && engine.includes('label: displayName')
+    && engine.includes('fnDisplayName(fn, locale)'),
+    '★5.24 补全列表 label 经统一引擎 fnDisplayName 产出')
+// 统一引擎下：insertText / monacoInsertText 由 buildCallParts(fn.name.trim(), ...) 产出，
+// 永远插原始函数名（绝不插翻译后的 name_en），同时在运行时断言中英双态与占位过滤。
+yes(engine.includes('buildCallParts(fn.name.trim(), fn.signature || sig, defaultArgs, isBareDollar)')
+    && !engine.includes('buildCallParts(displayName'),
+    '5.25 ★insertText 仍用原始 `fn.name.trim()`（引擎只认原始名，翻译后的名字插不进去）')
+yes(!provider.includes('`${fnNameOf(f)}($0)`') && !engine.includes('`${displayName}($0)`'),
     '5.26 反面：insertText 绝不插翻译后的函数名')
-yes(/INSERTABLE\.test\(f\.name\)/.test(provider),
-    '5.27 ★展示型条目（`${repeat(n)}` / `faker("xx_XX")`）不再被补成 `...($0)`')
-yes(/\?\s*\(f\.signature\.includes\('\('\)[\s\S]{0,60}:\s*fnNameOf\(f\)/.test(provider),
-    '5.28 展示型条目插当前语言的名字（英文界面 `vars.<custom>.x`，不是中文占位）')
+yes(engine.includes('INSERTABLE_FN_RE.test(exprName)')
+    && engine.includes('VALID_FN_NAME_RE.test(fn.name) && !DOC_PLACEHOLDER_RE.test(fn.name)'),
+    '5.27 ★展示型条目（`${repeat(n)}` / `faker("xx_XX")`）在统一引擎中被过滤或禁止补成 `...($0)`')
+
+const DEMO_FN = {
+  name: 'demo_fn',
+  name_en: 'demo_fn_en',
+  signature: 'demo_fn(甲)',
+  signature_en: 'demo_fn(a)',
+  description: '中文说明',
+  description_en: 'English description',
+}
+const BLANK_EN_FN = {
+  name: 'blank_en_fn',
+  name_en: '   ',
+  signature: 'blank_en_fn()',
+  signature_en: '   ',
+  description: '仅中文',
+  description_en: '   ',
+}
+const PLACEHOLDER_FNS = [
+  DEMO_FN,
+  BLANK_EN_FN,
+  { name: '${repeat(n)}', signature: '${repeat(n)}', description: 'repeat', description_en: 'repeat' },
+  { name: 'faker("xx_XX")', signature: 'faker("xx_XX")', description: 'faker', description_en: 'faker' },
+  { name: 'vars.<自定义>.x', name_en: 'vars.<custom>.x', signature: 'vars.<自定义>.x', signature_en: 'vars.<custom>.x', description: 'ctx', description_en: 'ctx' },
+  { name: 'foo..bar', signature: 'foo..bar()', description: 'non-insertable', description_en: 'non-insertable' },
+]
+const enRes = computeTemplateSuggestions({
+  beforeCaret: '${',
+  globalVars: [],
+  interfaceVars: [],
+  functions: PLACEHOLDER_FNS,
+  locale: 'en',
+  isMonaco: true,
+})
+const zhRes = computeTemplateSuggestions({
+  beforeCaret: '${',
+  globalVars: [],
+  interfaceVars: [],
+  functions: PLACEHOLDER_FNS,
+  locale: 'zh-CN',
+  isMonaco: true,
+})
+const enDemo = enRes.items.find((it) => it.id === 'fn:demo_fn')
+const zhDemo = zhRes.items.find((it) => it.id === 'fn:demo_fn')
+const enBlank = enRes.items.find((it) => it.id === 'fn:blank_en_fn')
+const enBadDotted = enRes.items.find((it) => it.id === 'fn:foo..bar')
+eq(enDemo?.label, 'demo_fn_en', '5.28a en 运行时：label 取 name_en')
+eq(enDemo?.signature, 'demo_fn(a)', '5.28b en 运行时：signature 取 signature_en')
+eq(enDemo?.detail, 'English description', '5.28c en 运行时：detail 取 description_en')
+eq(enDemo?.insertText, 'demo_fn()', '5.28d en 运行时：insertText 仍插原始 name')
+eq(enDemo?.monacoInsertText, 'demo_fn($0)', '5.28e en 运行时：monacoInsertText 仍插原始 name($0)')
+eq(zhDemo?.label, 'demo_fn', '5.28f zh-CN 运行时：label 回落中文/原始 name')
+eq(zhDemo?.signature, 'demo_fn(甲)', '5.28g zh-CN 运行时：signature 取中文')
+eq(zhDemo?.detail, '中文说明', '5.28h zh-CN 运行时：detail 取中文')
+eq(enBlank?.label, 'blank_en_fn', '5.28i en 运行时：空白 name_en 回落原始 name')
+eq(enBlank?.signature, 'blank_en_fn()', '5.28j en 运行时：空白 signature_en 回落中文')
+eq(enBlank?.detail, '仅中文', '5.28k en 运行时：空白 description_en 回落中文')
+yes(!enRes.items.some((it) => it.label === 'vars.<自定义>.x' || it.insertText.includes('<自定义>') || it.insertText.includes('repeat(n)') || it.insertText.includes('faker("xx_XX")')),
+    '5.28l 展示型占位条目在统一引擎补全列表中被过滤，英文界面绝不插入中文占位')
+eq(enBadDotted?.insertText, 'foo..bar', '5.28m 非法插值形态不会被补成 ...($0)')
+eq(enBadDotted?.monacoIsSnippet, false, '5.28n 非法插值形态不走 snippet 模式')
 
 if (fails > 0) {
   console.error(`\n有 ${fails} 条失败`)

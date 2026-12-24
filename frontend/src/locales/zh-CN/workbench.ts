@@ -182,7 +182,9 @@ export default {
    */
   fnLib: {
     title: '内置函数库',
-    searchPlaceholder: '搜索函数名或说明，如 zipcode / 身份证 / iban',
+    catAll: '全部',
+    searchAllHint: '已跨全部分类匹配',
+    searchPlaceholder: '搜索函数名或说明，如 faker / 身份证 / uuid',
     count: '{shown} / {total} 条',
     snippet: '片段',
     tryRun: '试运行',

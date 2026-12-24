@@ -725,6 +725,7 @@ fn static_core_error_code(code: &str) -> &'static str {
         "runner.secret_not_found" => "runner.secret_not_found",
         "outbound.ssrf_blocked" => "outbound.ssrf_blocked",
         "outbound.self_loop" => "outbound.self_loop",
+        "template.var_cycle_detected" => "template.var_cycle_detected",
         _ if code.starts_with("outbound.") => "outbound.ssrf_blocked",
         _ if code.starts_with("template.") => "template.eval_failed",
         _ if code.starts_with("matcher.") => "matcher.eval_failed",
@@ -1130,6 +1131,10 @@ pub async fn execute_http_bank_call(
     let obj = http_config.as_object().ok_or_else(ServerError::internal_error)?;
 
     let mut engine = TemplateEngine::new();
+    let expanded_ctx = engine
+        .expand_context_vars(template_ctx, simmock_template::VarExpandOptions::default())
+        .map_err(|err| map_core_error(err, None))?;
+    let template_ctx = &expanded_ctx;
     let raw_url = obj
         .get("url")
         .and_then(Value::as_str)
@@ -1148,8 +1153,15 @@ pub async fn execute_http_bank_call(
     if let Some(query_obj) = obj.get("query").and_then(Value::as_object) {
         let mut pairs = parsed_url.query_pairs_mut();
         for (k, v) in query_obj {
+            let rendered_k = if k.contains("${") || k.contains("$${") {
+                engine
+                    .render_text(k, template_ctx)
+                    .map_err(|err| map_core_error(err, None))?
+            } else {
+                k.clone()
+            };
             let rendered_v = render_scalar_value(&mut engine, v, template_ctx)?;
-            pairs.append_pair(k, &rendered_v);
+            pairs.append_pair(&rendered_k, &rendered_v);
         }
     }
 
@@ -1164,8 +1176,15 @@ pub async fn execute_http_bank_call(
     let mut headers_map = BTreeMap::new();
     if let Some(hdr_obj) = obj.get("headers").and_then(Value::as_object) {
         for (k, v) in hdr_obj {
+            let rendered_k = if k.contains("${") || k.contains("$${") {
+                engine
+                    .render_text(k, template_ctx)
+                    .map_err(|err| map_core_error(err, None))?
+            } else {
+                k.clone()
+            };
             let rendered_v = render_scalar_value(&mut engine, v, template_ctx)?;
-            headers_map.insert(k.clone(), rendered_v);
+            headers_map.insert(rendered_k, rendered_v);
         }
     }
 
@@ -1247,4 +1266,88 @@ pub async fn execute_http_bank_call(
         "captured_vars": captured_vars,
         "duration_ms": resp.timings.total_ms,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn execute_http_bank_call_renders_dynamic_keys_and_expands_vars() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.expect("read");
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+            socket.write_all(resp.as_bytes()).await.expect("write");
+            req_text
+        });
+
+        let policy: Arc<dyn simmock_template::OutboundPolicy> =
+            Arc::new(simmock_template::DesktopLocalPolicy::new());
+        let http_cfg = json!({
+            "method": "GET",
+            "url": format!("http://{addr}/echo"),
+            "query": { "${vars.global.qkey}": "${vars.global.qval}" },
+            "headers": { "${vars.global.hkey}": "${vars.global.derived}" }
+        });
+        let template_ctx = json!({
+            "vars": {
+                "global": {
+                    "qkey": "dyn_q",
+                    "qval": "42",
+                    "hkey": "x-dyn-header",
+                    "base": "tok",
+                    "derived": "${vars.global.base}-expanded"
+                }
+            }
+        });
+
+        let res = execute_http_bank_call(
+            policy,
+            "dyn_test",
+            &http_cfg,
+            &[],
+            5_000,
+            &template_ctx,
+        )
+        .await
+        .expect("http bank call should succeed");
+        assert_eq!(res["status_code"], json!(200));
+
+        let raw_req = server.await.expect("server task").to_ascii_lowercase();
+        assert!(raw_req.contains("dyn_q=42"), "raw request missing dynamic query key: {raw_req}");
+        assert!(
+            raw_req.contains("x-dyn-header: tok-expanded"),
+            "raw request missing dynamic header key/expanded value: {raw_req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_http_bank_call_rejects_var_cycle_with_400() {
+        let policy: Arc<dyn simmock_template::OutboundPolicy> =
+            Arc::new(simmock_template::DesktopLocalPolicy::new());
+        let http_cfg = json!({
+            "method": "GET",
+            "url": "https://example.com/ping"
+        });
+        let cyclic_ctx = json!({
+            "vars": {
+                "global": {
+                    "a": "${vars.global.b}",
+                    "b": "${vars.global.a}"
+                }
+            }
+        });
+        let err = execute_http_bank_call(policy, "cyc", &http_cfg, &[], 5_000, &cyclic_ctx)
+            .await
+            .expect_err("cyclic vars must fail");
+        assert_eq!(err.code, "template.var_cycle_detected");
+        assert!(err.status.is_client_error());
+    }
 }

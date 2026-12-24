@@ -169,6 +169,27 @@
   --mp-chip-proto-ws-solid: var(--mp-chip-proto-ws);
   --mp-chip-proto-grpc-solid: var(--mp-chip-proto-grpc);
 
+  /* 变量联想弹窗（与 simmock-desktop workbench.css 保持同源配色，浅色对比度均 ≥ 4.5:1） */
+  --mp-suggest-bg: #ffffff;
+  --mp-suggest-border: var(--mp-color-border-strong);
+  --mp-suggest-shadow: 0 10px 26px rgba(15, 23, 42, 0.14);
+  --mp-suggest-hover-bg: var(--mp-color-primary-soft);
+  --mp-suggest-footer-bg: #f4f6f9;
+  --mp-suggest-badge-env-bg: #f0fdfa;
+  --mp-suggest-badge-env-fg: #0f766e;
+  --mp-suggest-badge-global-bg: #e8eef3;
+  --mp-suggest-badge-global-fg: #2f6690;
+  --mp-suggest-badge-interface-bg: #ccfbf1;
+  --mp-suggest-badge-interface-fg: #0f766e;
+  --mp-suggest-badge-context-bg: #ede9fe;
+  --mp-suggest-badge-context-fg: #6d28d9;
+  --mp-suggest-badge-faker-bg: #f6efdd;
+  --mp-suggest-badge-faker-fg: #805500;
+  --mp-suggest-badge-function-bg: #fef9c3;
+  --mp-suggest-badge-function-fg: #a16207;
+  --mp-suggest-badge-preset-bg: #e2e8f0;
+  --mp-suggest-badge-preset-fg: #334155;
+
   --el-border-color: var(--mp-color-border);
   --el-border-color-light: var(--mp-color-border);
   --el-border-color-lighter: var(--mp-color-border-light);
@@ -427,7 +448,7 @@ input[type='password']::placeholder {
   box-shadow: 0 0 0 1px var(--mp-color-primary) inset !important;
 }
 /* 变量输入框的字段级错误态（VarInput plain 分支）。
-   必须放全局：`.var-input-plain` 挂在 el-autocomplete 根上，而它按 fragment
+   必须放全局：`.var-input-plain` 挂在 el-input 根上，而组件根是 fragment，
    渲染、拿不到 scoped 的 data-v 属性，组件内的 `:deep(.el-input__wrapper)`
    根本匹配不到内层 wrapper（实测红框一直不显示）。选择器比上面的基座高一级，
    且同样带 !important，聚焦时错误色也不会被主色蓝压掉。 */
@@ -2797,6 +2818,161 @@ a:not([class]):visited,
 .monaco-editor .suggest-widget { z-index: 70 !important; }
 .monaco-editor .suggest-details-container { z-index: 71 !important; }
 .monaco-editor .monaco-hover { z-index: 70 !important; }
+
+/*
+ * =========================================================================
+ * Monaco 补全弹窗 / 详情浮卡统一皮肤（对齐 VarSuggestPopup 与 Graphite Blueprint）
+ * 使用 body .monaco-editor + !important 覆盖 Monaco 运行时后注入的样式表；
+ * 全部消费 --mp-suggest-* / --mp-color-* token，自动适配浅/深双主题。
+ * 不使用 :where() 以保持 Chrome 87 兼容。
+ * =========================================================================
+ */
+body .monaco-editor .suggest-widget {
+  border-radius: 8px !important;
+  border: 1px solid var(--mp-suggest-border) !important;
+  background: var(--mp-suggest-bg) !important;
+  box-shadow: var(--mp-suggest-shadow) !important;
+  overflow: hidden !important;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row {
+  box-sizing: border-box;
+  padding: 0 8px !important;
+  border-radius: 5px;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row:hover:not(.focused) {
+  background-color: var(--mp-suggest-hover-bg) !important;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row > .contents > .main {
+  align-items: center;
+  gap: 8px;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row > .contents > .main > .right {
+  align-items: center;
+  gap: 4px;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row > .contents > .main .monaco-highlighted-label .highlight {
+  font-weight: 600;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row > .contents > .main > .right > .details-label {
+  display: inline !important;
+  opacity: 1 !important;
+  color: var(--mp-color-text-secondary) !important;
+  font-family: var(--mp-font-sans);
+  font-size: 11px !important;
+  margin-left: 8px !important;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row .suggest-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  margin-right: 6px;
+  font-size: 12px;
+  background: var(--mp-suggest-badge-preset-bg);
+  color: var(--mp-suggest-badge-preset-fg) !important;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row .suggest-icon.codicon-symbol-function,
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row .suggest-icon.codicon-symbol-method {
+  background: var(--mp-suggest-badge-function-bg);
+  color: var(--mp-suggest-badge-function-fg) !important;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row .suggest-icon.codicon-symbol-variable {
+  background: var(--mp-suggest-badge-global-bg);
+  color: var(--mp-suggest-badge-global-fg) !important;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row .suggest-icon.codicon-symbol-field,
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row .suggest-icon.codicon-symbol-property {
+  background: var(--mp-suggest-badge-context-bg);
+  color: var(--mp-suggest-badge-context-fg) !important;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row .suggest-icon.codicon-symbol-keyword {
+  background: var(--mp-suggest-badge-interface-bg);
+  color: var(--mp-suggest-badge-interface-fg) !important;
+}
+
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row .suggest-icon.codicon-symbol-value,
+body .monaco-editor .suggest-widget .monaco-list .monaco-list-row .suggest-icon.codicon-symbol-enum-member {
+  background: var(--mp-suggest-badge-preset-bg);
+  color: var(--mp-suggest-badge-preset-fg) !important;
+}
+
+body .monaco-editor .suggest-widget.with-status-bar:not(.docs-side) .monaco-list .monaco-list-row.focused > .contents > .main > .right.can-expand-details > .readMore,
+body .monaco-editor .suggest-widget.with-status-bar:not(.docs-side) .monaco-list .monaco-list-row:hover > .contents > .main > .right.can-expand-details > .readMore {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  position: static !important;
+  visibility: visible !important;
+  width: 16px;
+  height: 16px;
+  margin-left: 2px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  color: var(--mp-color-text-secondary) !important;
+}
+
+body .monaco-editor .suggest-widget.with-status-bar:not(.docs-side) .monaco-list .monaco-list-row > .contents > .main > .right.can-expand-details > .readMore:hover {
+  color: var(--mp-color-primary) !important;
+  background: var(--mp-suggest-hover-bg);
+}
+
+body .monaco-editor .suggest-widget .suggest-status-bar {
+  background: var(--mp-suggest-footer-bg) !important;
+  border-top: 1px solid var(--mp-color-border-light) !important;
+  color: var(--mp-color-text-secondary) !important;
+  padding: 3px 8px !important;
+  font-family: var(--mp-font-sans);
+  font-size: 10.5px !important;
+  height: auto !important;
+  line-height: 1.4 !important;
+}
+
+body .monaco-editor .suggest-details {
+  border-radius: 8px !important;
+  border: 1px solid var(--mp-suggest-border) !important;
+  background: var(--mp-suggest-bg) !important;
+  box-shadow: var(--mp-suggest-shadow) !important;
+  color: var(--mp-color-text-regular) !important;
+  font-family: var(--mp-font-sans);
+  font-size: 12px;
+}
+
+body .monaco-editor .suggest-details > .monaco-scrollable-element > .body > .header > .type {
+  white-space: pre-wrap !important;
+  word-break: break-word !important;
+  opacity: 1 !important;
+  color: var(--mp-color-text-primary) !important;
+  font-weight: 600;
+  padding: 8px 26px 6px 10px !important;
+  margin: 0 !important;
+  border-bottom: 1px solid var(--mp-color-border-light);
+}
+
+body .monaco-editor .suggest-details > .monaco-scrollable-element > .body > .docs {
+  padding: 8px 10px !important;
+  line-height: 1.5;
+}
+
+body .monaco-editor .suggest-details code {
+  background: var(--mp-suggest-footer-bg) !important;
+  color: var(--mp-color-text-primary) !important;
+  border: 1px solid var(--mp-color-border-light);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
 
 /* Horizontal overflow affordance for single-row list action bars. The hint fades
    only the edge that still has hidden content; scrolling to an edge restores it. */

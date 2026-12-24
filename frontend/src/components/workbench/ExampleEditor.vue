@@ -157,9 +157,6 @@
                 />
               </span>
             </div>
-            <p class="ee-card-hint ee-card-hint--block">
-              {{ t('exampleEditor.matchModeHint') }}
-            </p>
           </div>
           <p v-if="pathTemplateUnderExact" class="ee-match-warn" data-testid="path-template-warn">
             <i18n-t keypath="exampleEditor.pathTemplateWarn" tag="span">
@@ -544,7 +541,6 @@
               </div>
               <div class="ee-card-title ee-card-title--in-card">
                 {{ t('exampleEditor.respHeaders') }}
-                <span class="ee-card-hint">{{ t('exampleEditor.respHeadersHint') }}</span>
                 <help-icon :tip="t('exampleEditor.respHeadersHelp')" anchor="response-headers" />
               </div>
               <kv-editor label="" :model-value="(form.response_headers as any) || {}" :readonly="readonly" :vars-enabled="true" :interface-vars="captureVarNames" :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="props.projectId || ''" :api-id="props.modelValue?.api_id" :locked-keys="isBinaryFormat ? CONTENT_TYPE_LOCK : []" :locked-hint="CONTENT_TYPE_LOCK_HINT" @update:model-value="form.response_headers = $event" />
@@ -1143,6 +1139,7 @@
       :risks="tryRisks"
       :project-id="props.projectId || ''"
       :project-code="props.projectCode || ''"
+      :interface-vars="captureVarNames"
       :can-view-logs="isStrictMember !== false"
       @refill="refillTryCtx"
       @sent="() => schedulePreview(0)"
@@ -1166,6 +1163,7 @@
       :readonly="readonly"
       :op="bankOpEditing"
       :api-id="props.modelValue?.api_id"
+      :interface-vars="captureVarNames"
       @saved="loadBankOps"
     />
   </div>
@@ -5027,13 +5025,6 @@ useAssistantOverlay(() => expandVisible.value || diffVisible.value || commentsVi
 }
 .ee-card-title-row .ee-mode-sel { flex: 0 0 auto; }
 .ee-card-help-slot { margin-left: auto; display: inline-flex; align-items: center; }
-.ee-card-hint--block {
-  display: block;
-  margin: 6px 0 0;
-  font-size: 11.5px;
-  line-height: 1.6;
-  color: var(--code-text-secondary);
-}
 
 /* 匹配条件卡内的警告（深底琥珀色）：精确匹配 + 路径含 {xx} 时提示 */
 .ee-match-warn {

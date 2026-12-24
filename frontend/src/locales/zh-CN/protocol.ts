@@ -55,7 +55,6 @@ export default {
   graphqlAddVariable: '添加变量',
   graphqlRemoveVariable: '移除',
   graphqlEmptyHint: "添加 variables.{'{'}name{'}'} 的路径匹配条件，快速约束 GraphQL 变量。",
-  graphqlQueryHint: '请求体 query 由匹配操作或模板处理',
   graphqlDefaultBody: "{'{'}\"data\":{'{'}{'}'},\"errors\":[]{'}'}",
 
   sseSectionEvents: 'SSE 事件流',

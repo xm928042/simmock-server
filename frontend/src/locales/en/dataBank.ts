@@ -8,7 +8,6 @@ export default {
   tabOps: 'Operations ({n})',
 
   // ---- Operations tab ----
-  opsHint: "Operations produce JSON, and capture rules extract bank variables from it. Once referenced in pre-steps, templates read the value by the rule’s “Global” checkbox: unchecked stores it at interface level {'${vars.interface.variableName}'}, checked stores it at project level {'${vars.global.variableName}'}.",
   opSearchPH: 'Search name / SQL / URL / notes',
   typeAll: 'All types',
   typeDbQuery: 'Database query',
@@ -44,7 +43,6 @@ export default {
 
   // ---- Variables tab ----
   tabVars: 'Variables',
-  varsHint: "In templates, global variables are referenced as {'${vars.global.variableName}'} and interface variables as {'${vars.interface.variableName}'}.",
   tabGlobal: 'Global variables',
   tabInterface: 'Interface variables',
   varSearchPH: 'Search variable name',

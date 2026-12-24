@@ -73,7 +73,21 @@ const props = defineProps<{
    *  名单（来自当前接口前后置步骤的 capture_rules，且只收 `scope !== 'global'` 的
    *  那些）。父组件算好传进来。 */
   captureVars?: string[]
+  /** 联想能力场景收口（未传时按 language 自动选 mock_body / mock_text）。 */
+  scene?: import('@/utils/varSuggest').VarSuggestScene
 }>()
+
+function resolvedModelScene(): import('@/utils/varSuggest').VarSuggestScene {
+  if (props.scene) return props.scene
+  return !props.language || props.language === 'json' || props.language === LANG_ID
+    ? 'mock_body'
+    : 'mock_text'
+}
+
+function applySceneToModel(model: MonacoType.editor.ITextModel | null | undefined): void {
+  if (!model) return
+  ;(model as unknown as Record<string, unknown>).__simmockScene = resolvedModelScene()
+}
 const emit = defineEmits<{ (e: 'update:modelValue', v: string): void }>()
 
 /** 代码区 light/dark 全局开关（项目 B）。Monaco 主题是全局单例，
@@ -135,6 +149,17 @@ function registerLanguageAndTheme() {
 // Monaco 单例在 Vite HMR 时不会重建，旧的守卫会导致改了标色规则后不生效。
 if (!monaco.languages.getLanguages().some((l) => l.id === LANG_ID)) {
   monaco.languages.register({ id: LANG_ID })
+  monaco.languages.setLanguageConfiguration(LANG_ID, {
+    brackets: [
+      ['{', '}'],
+      ['[', ']'],
+    ],
+    autoClosingPairs: [
+      { open: '{', close: '}' },
+      { open: '[', close: ']' },
+      { open: '"', close: '"' },
+    ],
+  })
 }
 {
   monaco.languages.setMonarchTokensProvider(LANG_ID, {
@@ -165,7 +190,7 @@ if (!monaco.languages.getLanguages().some((l) => l.id === LANG_ID)) {
         [
           // ⚠️ 不含 `$repeat`：**没有这个指令**（数组循环写作 ["${repeat(...)}", ...]）。
           // 把它着色成指令等于教用户一个引擎里不存在的名字。
-          /"(\$if|\$then|\$else|\$set|\$switch|\$raw)"/,
+          /"(\$if|\$then|\$else|\$set|\$switch|\$default|\$raw)"/,
           'type.identifier',
         ],
         // JSON 属性名 key 单独着色（蓝色），与字符串值（暗红）区分
@@ -377,6 +402,7 @@ onMounted(async () => {
         initialAcquired = acquireModelForKey(key, props.modelValue || '', props.language || LANG_ID)
         activeModelKey = key
         activeModelPooled = initialAcquired.pooled
+        applySceneToModel(initialAcquired.model)
         return initialAcquired.model
       })(),
       theme: monacoThemeId(codeThemeStore.theme),
@@ -403,6 +429,7 @@ onMounted(async () => {
         horizontalScrollbarSize: 10,
         verticalSliderSize: 6,
         horizontalSliderSize: 6,
+        alwaysConsumeMouseWheel: false,
       },
       scrollBeyondLastLine: false,
       smoothScrolling: true,
@@ -419,6 +446,8 @@ onMounted(async () => {
       // other / comments 仍然关；strings 打开让 quickSuggestions 在字符串里触发。
       quickSuggestions: { other: true, comments: false, strings: true },
       suggestOnTriggerCharacters: true,
+      wordBasedSuggestions: 'off',
+      suggest: { showWords: false, showStatusBar: true, showInlineDetails: true },
       parameterHints: { enabled: false },
       // M10：开启 hover，让 registerHoverProvider 的提示能显示出来
       hover: { enabled: true },
@@ -528,6 +557,7 @@ watch(
     varDecoIds = []
     isSettingProgrammatically = false
     monaco.editor.setModelMarkers(acquired.model, 'simmock', [])
+    applySceneToModel(acquired.model)
     editor.setModel(acquired.model)
     if (acquired.reused && acquired.viewState) {
       editor.restoreViewState(acquired.viewState)
@@ -559,6 +589,11 @@ watch(
       taText.value = v ?? ''
     }
   },
+)
+
+watch(
+  () => [props.language, props.scene],
+  () => applySceneToModel(editor?.getModel()),
 )
 
 watch(

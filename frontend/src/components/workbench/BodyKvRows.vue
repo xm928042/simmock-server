@@ -27,7 +27,25 @@
         :aria-label="t('bodyKvRows.enableRow', { n: i + 1 })"
         @change="onToggle(i, ($event.target as HTMLInputElement).checked)"
       >
+      <div v-if="varsEnabled" class="bkr-var-key">
+        <var-input
+          :model-value="r.key"
+          plain
+          placeholder="Key"
+          tone="dark"
+          :readonly="readonly"
+          :project-id="projectId"
+          :api-id="apiId ?? null"
+          :interface-vars="interfaceVars"
+          :static-suggestions="mode === 'headers' ? headerKeySuggestions : []"
+          :open-static-on-focus="mode === 'headers'"
+          :scene="scene"
+          :invalid="!!keyErrorOf(i, r)"
+          @update:model-value="onKey(i, $event)"
+        />
+      </div>
       <input
+        v-else
         class="bkr-in" type="text" :value="r.key" :disabled="readonly" placeholder="Key"
         :aria-label="t('bodyKvRows.keyAria', { n: i + 1 })"
         @input="onKey(i, ($event.target as HTMLInputElement).value)"
@@ -54,9 +72,14 @@
           :model-value="r.value"
           plain
           placeholder="Value"
+          tone="dark"
           :readonly="readonly"
           :project-id="projectId"
           :api-id="apiId ?? null"
+          :interface-vars="interfaceVars"
+          :static-suggestions="mode === 'headers' ? getHeaderValueSuggestions(r.key) : []"
+          :open-static-on-focus="mode === 'headers' && getHeaderValueSuggestions(r.key).length > 0"
+          :scene="scene"
           :invalid="!!errorOf(i, r)"
           @update:model-value="onValue(i, $event)"
         />
@@ -74,7 +97,7 @@
       </button>
     </div>
     <button v-if="!readonly" type="button" class="bkr-add" @click="onAdd">
-      <el-icon><plus /></el-icon>{{ mode === 'form_data' ? t('bodyKvRows.addField') : t('bodyKvRows.addParam') }}
+      <el-icon><plus /></el-icon>{{ mode === 'form_data' ? t('bodyKvRows.addField') : mode === 'headers' ? t('bodyKvRows.addHeader') : t('bodyKvRows.addParam') }}
     </button>
 
     <asset-picker v-model="pickerVisible" :project-id="projectId" @pick="onPicked" />
@@ -90,21 +113,31 @@ import { Delete, Plus } from '@/components/icons'
 import AssetPicker from './AssetPicker.vue'
 import VarInput from './VarInput.vue'
 import type { Asset } from '@/api/assets'
-import type { BodyFormRow } from '@/utils/httpBodyFormat'
+import {
+  COMMON_REQUEST_HEADER_NAMES,
+  getHeaderValueSuggestions,
+  type BodyFormRow,
+} from '@/utils/httpBodyFormat'
+
+const headerKeySuggestions = [...COMMON_REQUEST_HEADER_NAMES]
 
 const props = defineProps<{
   modelValue: BodyFormRow[]
-  /** params / urlencoded 只有文本列；form_data 多一列类型，文件行走资产库 */
-  mode: 'params' | 'urlencoded' | 'form_data'
+  /** params / urlencoded / headers 只有文本列；form_data 多一列类型，文件行走资产库 */
+  mode: 'params' | 'urlencoded' | 'form_data' | 'headers'
   projectId: string
   readonly?: boolean
   varsEnabled?: boolean
   apiId?: string | null
+  interfaceVars?: string[]
   /**
    * 字段级变量错误，key 与 TryRunner 的 flattenItems 同口径：
-   * params 行是 `query.<key>`，urlencoded/form-data 行是 `body_rows.<i>.value`。
+   * params 行是 `query.<key>` / `query_key.<i>`，headers 行是 `headers.<key>` / `headers_key.<i>`，
+   * urlencoded/form-data 行是 `body_rows.<i>.value` / `body_rows.<i>.key`。
    */
   varErrors?: Record<string, string>
+  /** 联想能力场景收口（透传给 VarInput）。 */
+  scene?: import('@/utils/varSuggest').VarSuggestScene
 }>()
 const emit = defineEmits<{ (e: 'update:modelValue', v: BodyFormRow[]): void }>()
 const { t } = useI18n()
@@ -140,9 +173,16 @@ function onValue(i: number, v: string) {
 function errorOf(i: number, r: BodyFormRow): string | undefined {
   const errs = props.varErrors
   if (!errs) return undefined
-  return props.mode === 'params'
-    ? errs[`query.${r.key}`]
-    : errs[`body_rows.${i}.value`]
+  if (props.mode === 'params') return errs[`query.${r.key}`]
+  if (props.mode === 'headers') return errs[`headers.${r.key}`]
+  return errs[`body_rows.${i}.value`]
+}
+function keyErrorOf(i: number, r: BodyFormRow): string | undefined {
+  const errs = props.varErrors
+  if (!errs) return undefined
+  if (props.mode === 'params') return errs[`query_key.${i}`] || errs[`query_key.${r.key}`]
+  if (props.mode === 'headers') return errs[`headers_key.${i}`] || errs[`headers_key.${r.key}`]
+  return errs[`body_rows.${i}.key`]
 }
 function onType(i: number, v: 'text' | 'file') {
   const next = rows.value.slice()
@@ -228,20 +268,39 @@ function onPicked(asset: Asset) {
 .bkr-head > span { padding-inline: 2px; }
 .bkr-type { width: 100%; }
 /* 变量输入占满 Value 列；VarInput 的红色行内文案允许换行，不撑破栅格 */
+.bkr-var-key,
 .bkr-var-value { width: 100%; min-width: 0; }
+.bkr-var-key :deep(.el-autocomplete),
 .bkr-var-value :deep(.el-autocomplete) { width: 100%; }
 /* VarInput plain 走 EP 输入框，默认浅底；本组件的表格在深色卡上，
-   与 .bkr-in 同一套 --code-* 皮肤，避免 Value 列变成一块白。 */
+   与 .bkr-in 同一套 --code-* 皮肤，避免 Key/Value 列变成一块白。 */
+.bkr-var-key :deep(.el-input__wrapper),
 .bkr-var-value :deep(.el-input__wrapper) {
   background: var(--code-bg-soft);
   box-shadow: 0 0 0 1px var(--code-border) inset;
 }
+.bkr-var-key :deep(.el-input__wrapper:hover),
 .bkr-var-value :deep(.el-input__wrapper:hover) { box-shadow: 0 0 0 1px var(--code-border-hover) inset; }
+.bkr-var-key :deep(.el-input__wrapper.is-focus),
 .bkr-var-value :deep(.el-input__wrapper.is-focus) {
   box-shadow: 0 0 0 1px var(--mp-color-primary, #2563eb) inset;
 }
+.bkr-var-key :deep(.el-input__inner),
 .bkr-var-value :deep(.el-input__inner) { color: var(--code-text); font-size: 12.5px; }
+.bkr-var-key :deep(.el-input__inner::placeholder),
 .bkr-var-value :deep(.el-input__inner::placeholder) { color: #7a7a7a; }
+.bkr-var-key :deep(.var-insert-btn),
+.bkr-var-value :deep(.var-insert-btn) {
+  border-color: var(--code-border);
+  background: var(--code-bg-soft);
+  color: var(--code-text-secondary);
+}
+.bkr-var-key :deep(.var-insert-btn:hover),
+.bkr-var-value :deep(.var-insert-btn:hover) {
+  color: var(--mp-color-primary);
+  border-color: var(--mp-color-primary);
+  background: var(--mp-color-primary-soft);
+}
 .bkr-file { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .bkr-file-name {
   font-size: 12px; color: var(--code-text); overflow: hidden; text-overflow: ellipsis;

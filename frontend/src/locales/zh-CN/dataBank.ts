@@ -7,7 +7,6 @@ export default {
   tabOps: '操作（{n}）',
 
   // ---- 操作面板 ----
-  opsHint: "操作产出 JSON 后按捕获规则提取银行变量；在前置步骤里引用后，模板按捕获规则的 「全局」复选框分层取值：不勾进接口级 {'${vars.interface.变量名}'}，勾了进项目级 {'${vars.global.变量名}'}。",
   opSearchPH: '搜索名称 / SQL / URL / 备注',
   typeAll: '全部类型',
   typeDbQuery: '数据库查询',
@@ -43,7 +42,6 @@ export default {
 
   // ---- 变量面板 ----
   tabVars: '变量',
-  varsHint: "全局变量在模板里用 {'${vars.global.变量名}'} 引用，接口变量用 {'${vars.interface.变量名}'}。",
   tabGlobal: '全局变量',
   tabInterface: '接口变量',
   varSearchPH: '搜索变量名',

@@ -2,35 +2,48 @@
 <template>
   <div v-if="monacoOk && !plain" ref="hostRef" class="var-input" :class="{ 'is-var-error': invalid }"></div>
   <!--
-    在 `${` 之后给出函数名、上下文命名空间、当前可用的 vars.interface.* /
-    vars.global.*，选中后补全成 `${…}`。用 EP 的 el-autocomplete 而不是 Monaco
-    Monaco 主题是全局单例，浅色面板里塞深色编辑器会很突兀（见下方 plain 的说明）。
+    在 `${` 或裸 `$` 之后给出变量命名空间、vars.interface.* / vars.global.*、上下文与函数候选，
+    选中后补全成 `${…}`。浅色面板不使用 Monaco 单例，改用 el-input + 共享 VarSuggestPopup。
   -->
-  <div v-else class="var-input-plain-wrap" :class="{ 'has-var-trigger': !readonly }">
-    <el-autocomplete
+  <div v-else class="var-input-plain-wrap" :class="{ 'has-var-trigger': templateSuggest && !readonly }">
+    <el-input
       ref="inputRef"
       :model-value="modelValue"
-      :fetch-suggestions="fetchPlainSuggestions"
-      :trigger-on-focus="false"
       :placeholder="placeholder"
       :disabled="readonly"
       size="small"
       class="var-input-plain"
       :class="{ 'is-var-error': invalid }"
+      autocomplete="off"
+      spellcheck="false"
       @input="onPlainInput"
-      @select="onPickPlainSuggestion"
+      @focus="handlePlainFocus"
+      @blur="handlePlainBlur"
+      @click="handlePlainClick"
+      @keyup="handlePlainKeyup"
+      @keydown="handlePlainKeydown"
       @mousemove="onPlainMouseMove"
       @mouseleave="hidePlainHover"
     />
     <button
-      v-if="!readonly"
+      v-if="templateSuggest && !readonly"
       type="button"
       class="var-insert-btn"
+      :style="triggerOffsetRight ? { right: `${triggerOffsetRight}px` } : undefined"
       :title="t('varInput.insertVarTrigger')"
       :aria-label="t('varInput.insertVarTrigger')"
       tabindex="-1"
       @mousedown.prevent="handlePlainInsertVarTrigger"
     >{x}</button>
+    <VarSuggestPopup
+      ref="suggestPopupRef"
+      :items="plainSuggestions"
+      :active-index="plainActiveIndex"
+      :pos="plainSuggestPos"
+      :tone="tone"
+      @update:active-index="plainActiveIndex = $event"
+      @pick="pickPlainSuggestion"
+    />
   </div>
   <!-- 字段级变量错误只标红框：具体文案统一由「试一试」的聚合提示渲染一次
        （行内再抄一遍就是同一条消息出现两次）。 -->
@@ -57,23 +70,35 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { fnDescriptionOf, fnNameOf, fnSignatureOf } from '@/utils/fnText'
 import type * as MonacoType from 'monaco-editor/esm/vs/editor/editor.api'
-import type { AutocompleteInstance } from 'element-plus'
+import type { InputInstance } from 'element-plus'
 import { scanVarSpans, classifyInner } from '@/utils/varTokens'
-import { listFunctions } from '@/api/template'
 import type { FunctionMeta, RequestCtx } from '@/api/template'
 import { previewEntry } from '@/api/varPreview'
 import { charOffsetAt, placeHoverCard, spanAtOffset } from '@/utils/varHover'
 import { getCachedBankVarNames, getCachedBankVars, loadBankVarNames, onBankVarsInvalidated } from '@/utils/bankVarNames'
 import { copyToClipboard } from '@/utils/clipboard'
-import { autoCloseTemplateBrace, buildVarSuggestions, insertSuggestion, typedTemplateFragment } from '@/utils/varSuggest'
+import {
+  autoCloseTemplateBrace,
+  buildVarSuggestionItems,
+  insertSuggestion,
+  resolveStaticSuggestions,
+  typedTemplateFragment,
+  type VarSuggestBankEntry,
+  type VarSuggestScene,
+  type VarSuggestionItem,
+} from '@/utils/varSuggest'
+import type { BankVarMeta } from '@/utils/tplCompletion'
+import { loadTemplateFunctions } from '@/utils/templateFunctions'
+import { SOURCE_AUTO } from '@/utils/varSource'
 import { useCodeThemeStore } from '@/stores/codeTheme'
 import { applyMonacoTheme, registerMockapiMonacoThemes } from '@/utils/monacoThemes'
+import VarSuggestPopup from './VarSuggestPopup.vue'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const codeThemeStore = useCodeThemeStore()
 
 let monaco: typeof MonacoType
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   modelValue: string
   placeholder?: string
   readonly?: boolean
@@ -106,36 +131,67 @@ const props = defineProps<{
   /** 字段级变量错误（如「变量 vars.global.nope 未定义」）：只标红框。
    *  文案由「试一试」的聚合提示统一渲染，字段内不再重复。 */
   invalid?: boolean
-}>()
+  /** 静态预设候选（如常见 HTTP Header 名/值）。 */
+  staticSuggestions?: string[]
+  /** 聚焦时自动展开静态预设列表。 */
+  openStaticOnFocus?: boolean
+  /** 是否启用 `${...}` 模板变量联想（默认 true）。 */
+  templateSuggest?: boolean
+  /** 联想弹窗深浅色调。 */
+  tone?: 'auto' | 'dark' | 'light'
+  /** `{x}` 快捷按钮右侧偏移 px（避让外层复制/放大按钮）。 */
+  triggerOffsetRight?: number
+  /** 联想能力场景收口（决定是否联想 `request.*` / `http_*` / 随机函数 / `faker.*` 等）。 */
+  scene?: VarSuggestScene
+}>(), {
+  templateSuggest: true,
+  tone: 'auto',
+})
 const emit = defineEmits<{ (e: 'update:modelValue', v: string): void }>()
 const hostRef = ref<HTMLDivElement | null>(null)
-const inputRef = ref<AutocompleteInstance | null>(null)
+const inputRef = ref<InputInstance | null>(null)
+const suggestPopupRef = ref<InstanceType<typeof VarSuggestPopup> | null>(null)
 
 /*
  * plain 模式的 `${…}` 联想 ----------------
- * 浅色面板里的 value 输入框是普通输入框（Monaco 主题全局单例，不能半深半浅），
- * 所以这里用 el-autocomplete 自己做一份轻量联想：只在光标前是 `${xxx` 时给候选。
- * 片段识别 / 候选构造 / 插入统一走 utils/varSuggest.ts（VarTextArea 共用同一份，
- * 本组件不再保留第二份词法与排序规则）。函数名清单走 listFunctions()。
- *
- * 名册：
- * 同步首屏：getCachedBankVars(projectId) 的手动全局名；若本次 apiId 的缓存
- * 已存在，连 interface 名册一起并进来（getCachedBankVarNames 精确读）。
- * 异步补全：projectId 有值且本次 apiId 无缓存时调 loadBankVarNames(projectId, apiId)，
- * `.interface` 并进接口名册、`.global` 并进全局名册。失败不毒化
- * （loadBankVarNames 内部不写缓存，下次挂载可重试）。
- * 候选顺序仍由 buildVarSuggestions 决定（命名空间 → 真实变量 → 函数）。
+ * 浅色面板里的 value 输入框走 el-input + 共享 VarSuggestPopup（0ms 响应、分组徽章、
+ * 签名/说明/密钥脱敏与命名空间二级钻取）。片段识别 / 候选构造 / 插入统一走 utils/varSuggest.ts，
+ * 函数目录走模块级缓存 templateFunctions.ts。
  */
-const cachedGlobalNames = ref<string[]>([])
-const cachedInterfaceNames = ref<string[]>([])
-const globalNameList = computed(() => [...new Set([
-  ...Object.keys(props.globalVarSources || {}),
-  ...cachedGlobalNames.value,
-])])
-const interfaceNameList = computed(() => [...new Set([
-  ...(props.interfaceVars || []),
-  ...cachedInterfaceNames.value,
-])])
+const cachedGlobalVars = ref<BankVarMeta[]>([])
+const cachedInterfaceVars = ref<BankVarMeta[]>([])
+
+const globalVarEntries = computed<VarSuggestBankEntry[]>(() => {
+  const byName = new Map<string, VarSuggestBankEntry>()
+  for (const name of Object.keys(props.globalVarSources || {})) {
+    byName.set(name, { name })
+  }
+  for (const v of cachedGlobalVars.value) {
+    byName.set(v.name, {
+      name: v.name,
+      description: v.description,
+      source: v.source === SOURCE_AUTO ? 'auto' : v.source,
+      isSecret: v.isSecret,
+    })
+  }
+  return [...byName.values()]
+})
+
+const interfaceVarEntries = computed<VarSuggestBankEntry[]>(() => {
+  const byName = new Map<string, VarSuggestBankEntry>()
+  for (const name of props.interfaceVars || []) {
+    byName.set(name, { name })
+  }
+  for (const v of cachedInterfaceVars.value) {
+    byName.set(v.name, {
+      name: v.name,
+      description: v.description,
+      source: v.source === SOURCE_AUTO ? 'auto' : v.source,
+      isSecret: v.isSecret,
+    })
+  }
+  return [...byName.values()]
+})
 
 /** 同步读缓存。返回「本次 apiId 的名册是否已完整命中」（false 时调用方补拉一次）。 */
 function applyCachedRoster(): boolean {
@@ -144,14 +200,30 @@ function applyCachedRoster(): boolean {
   const exact = getCachedBankVarNames(pid, props.apiId)
   // 既有语义：同步首屏只看 global 名单（getCachedBankVars）。
   const cachedGlobals = getCachedBankVars(pid) ?? exact?.global ?? null
-  if (cachedGlobals) cachedGlobalNames.value = cachedGlobals.map((v) => v.name)
-  if (exact) cachedInterfaceNames.value = exact.interface.map((v) => v.name)
+  if (cachedGlobals) cachedGlobalVars.value = cachedGlobals.slice()
+  if (exact) cachedInterfaceVars.value = exact.interface.slice()
   return exact !== null
 }
 
 let plainUnmounted = false
 let plainRosterSeq = 0
 let stopBankVarsInvalidated: (() => void) | null = null
+
+const plainSuggestions = ref<VarSuggestionItem[]>([])
+const plainActiveIndex = ref(0)
+const plainSuggestPos = ref({ left: 0, top: 0, width: 280 })
+const isPlainFocused = ref(false)
+let plainBlurTimer: ReturnType<typeof setTimeout> | null = null
+let lastPlainText = props.modelValue || ''
+let lastPlainCaret = 0
+let lastPlainSelEnd = 0
+
+function mergeBankVarMeta(current: BankVarMeta[], incoming: BankVarMeta[]): BankVarMeta[] {
+  const map = new Map<string, BankVarMeta>()
+  for (const item of current) map.set(item.name, item)
+  for (const item of incoming) map.set(item.name, item)
+  return [...map.values()]
+}
 
 async function ensurePlainRoster() {
   const seq = ++plainRosterSeq
@@ -166,50 +238,229 @@ async function ensurePlainRoster() {
     if (plainUnmounted || seq !== plainRosterSeq || props.projectId !== pid) return
     // 项目没变时 global 名册与 apiId 无关（后端 items 是项目级），晚到的 global
     // 名可以安全并入；interface 名册只在发起时的 apiId 仍是当前 apiId 时才并。
-    cachedGlobalNames.value = [...new Set([...cachedGlobalNames.value, ...set.global.map((v) => v.name)])]
-    if (props.apiId !== api) return
-    cachedInterfaceNames.value = [...new Set([...cachedInterfaceNames.value, ...set.interface.map((v) => v.name)])]
+    cachedGlobalVars.value = mergeBankVarMeta(cachedGlobalVars.value, set.global)
+    if (props.apiId === api) {
+      cachedInterfaceVars.value = mergeBankVarMeta(cachedInterfaceVars.value, set.interface)
+    }
+    const el = plainInputEl()
+    if (isPlainFocused.value && el && document.activeElement === el) {
+      refreshPlainSuggestions(lastPlainText)
+    }
   } catch {
     /* 名册拉取失败不影响输入；不写任何「已加载」标记，下次挂载重试 */
   }
 }
 
-let lastPlainText = props.modelValue || ''
-let lastPlainCaret = 0
-let lastPlainSelEnd = 0
+function updatePlainSuggestPos(): void {
+  const el = plainInputEl()
+  if (!el || typeof window === 'undefined') return
+  const rect = el.getBoundingClientRect()
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const width = Math.max(280, Math.min(Math.max(rect.width, 320), vw - 16))
+  const left = Math.max(8, Math.min(rect.left, vw - width - 8))
+  const estHeight = Math.min(268, plainSuggestions.value.length * 29 + 34)
+  const h = suggestPopupRef.value?.getHeight() || estHeight
+  let top = rect.bottom + 4
+  if (top + h > vh - 8 && rect.top - h - 4 >= 8) {
+    top = rect.top - h - 4
+  }
+  top = Math.max(8, Math.min(top, vh - h - 8))
+  plainSuggestPos.value = { left, top, width }
+}
+
+function closePlainSuggest(): void {
+  plainSuggestions.value = []
+  plainActiveIndex.value = 0
+}
+
+function refreshPlainSuggestions(text = lastPlainText, allowStaticOnFocus = false): void {
+  if (props.readonly) {
+    closePlainSuggest()
+    return
+  }
+  const tplEnabled = props.templateSuggest
+  const el = plainInputEl()
+  const caret = el ? (el.selectionStart ?? text.length) : text.length
+  const selEnd = el ? (el.selectionEnd ?? caret) : caret
+  lastPlainCaret = caret
+  lastPlainSelEnd = selEnd
+  const fragment = tplEnabled ? typedTemplateFragment(text.slice(0, caret)) : null
+  if (fragment !== null) {
+    hidePlainHover()
+    void ensurePlainRoster()
+    if (!fnMetas.value.length) void ensureTemplateFunctions()
+    const items = buildVarSuggestionItems(fragment, {
+      scene: props.scene,
+      globalVars: globalVarEntries.value,
+      interfaceVars: interfaceVarEntries.value,
+      functions: fnMetas.value,
+      locale: locale.value,
+    })
+    plainSuggestions.value = items
+    plainActiveIndex.value = 0
+    if (items.length > 0) {
+      void nextTick(updatePlainSuggestPos)
+    }
+    return
+  }
+  const staticList = props.staticSuggestions ?? []
+  if (
+    (allowStaticOnFocus || isPlainFocused.value) &&
+    staticList.length > 0 &&
+    (!tplEnabled || !text.includes('${'))
+  ) {
+    hidePlainHover()
+    const items = resolveStaticSuggestions(text, staticList)
+    plainSuggestions.value = items
+    plainActiveIndex.value = 0
+    if (items.length > 0) {
+      void nextTick(updatePlainSuggestPos)
+    }
+    return
+  }
+  closePlainSuggest()
+}
 
 function onPlainInput(val: string) {
   const nextVal = val ?? ''
+  const tplEnabled = props.templateSuggest
   const el = plainInputEl()
   const caret = el ? (el.selectionStart ?? nextVal.length) : nextVal.length
   const closed =
-    nextVal !== lastPlainText ? autoCloseTemplateBrace(lastPlainText, nextVal, caret) : null
+    tplEnabled && nextVal !== lastPlainText
+      ? autoCloseTemplateBrace(lastPlainText, nextVal, caret)
+      : null
   if (closed) {
     lastPlainText = closed.text
+    hidePlainHover()
     emit('update:modelValue', closed.text)
     void nextTick(() => {
       const target = plainInputEl()
       if (!target) return
+      if (target.value !== closed.text) target.value = closed.text
       target.focus()
       target.setSelectionRange(closed.caret, closed.caret)
-      void inputRef.value?.getData(closed.text)
+      refreshPlainSuggestions(closed.text)
     })
     return
   }
   lastPlainText = nextVal
+  hidePlainHover()
   emit('update:modelValue', nextVal)
+  refreshPlainSuggestions(nextVal)
+}
+
+function handlePlainFocus(): void {
+  if (plainBlurTimer) {
+    clearTimeout(plainBlurTimer)
+    plainBlurTimer = null
+  }
+  isPlainFocused.value = true
+  const tplEnabled = props.templateSuggest
+  const el = plainInputEl()
+  const caret = el ? (el.selectionStart ?? lastPlainText.length) : lastPlainText.length
+  if (tplEnabled && typedTemplateFragment(lastPlainText.slice(0, caret)) !== null) {
+    refreshPlainSuggestions(lastPlainText)
+  } else if (props.openStaticOnFocus && (props.staticSuggestions?.length ?? 0) > 0) {
+    refreshPlainSuggestions(lastPlainText, true)
+  }
+}
+
+function handlePlainBlur(): void {
+  isPlainFocused.value = false
+  hidePlainHover()
+  if (plainBlurTimer) clearTimeout(plainBlurTimer)
+  plainBlurTimer = setTimeout(() => {
+    closePlainSuggest()
+    plainBlurTimer = null
+  }, 120)
+}
+
+function handlePlainClick(): void {
+  if (props.readonly) return
+  const tplEnabled = props.templateSuggest
+  const el = plainInputEl()
+  const caret = el ? (el.selectionStart ?? lastPlainText.length) : lastPlainText.length
+  if (tplEnabled && typedTemplateFragment(lastPlainText.slice(0, caret)) !== null) {
+    refreshPlainSuggestions(lastPlainText)
+  } else if (props.openStaticOnFocus && (props.staticSuggestions?.length ?? 0) > 0) {
+    refreshPlainSuggestions(lastPlainText, true)
+  } else {
+    closePlainSuggest()
+  }
+}
+
+function handlePlainKeyup(ev: KeyboardEvent): void {
+  if (ev.isComposing || ev.keyCode === 229) return
+  if (
+    ev.key === 'ArrowDown' ||
+    ev.key === 'ArrowUp' ||
+    ev.key === 'Enter' ||
+    ev.key === 'Tab' ||
+    ev.key === 'Escape' ||
+    ev.key === 'Shift' ||
+    ev.key === 'Meta' ||
+    ev.key === 'Control' ||
+    ev.key === 'Alt'
+  ) {
+    return
+  }
+  refreshPlainSuggestions(lastPlainText)
+}
+
+function handlePlainKeydown(ev: Event): void {
+  const e = ev as KeyboardEvent
+  if (props.readonly) return
+  if (e.isComposing || e.keyCode === 229) return
+
+  if (e.key === 'Escape' && plainSuggestions.value.length > 0) {
+    e.preventDefault()
+    e.stopPropagation()
+    closePlainSuggest()
+    return
+  }
+
+  if (plainSuggestions.value.length > 0) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      e.stopPropagation()
+      plainActiveIndex.value = (plainActiveIndex.value + 1) % plainSuggestions.value.length
+      void nextTick(() => suggestPopupRef.value?.scrollActiveIntoView())
+      return
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      e.stopPropagation()
+      plainActiveIndex.value =
+        (plainActiveIndex.value - 1 + plainSuggestions.value.length) % plainSuggestions.value.length
+      void nextTick(() => suggestPopupRef.value?.scrollActiveIntoView())
+      return
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault()
+      e.stopPropagation()
+      pickPlainSuggestion(plainActiveIndex.value)
+      return
+    }
+  }
+
+  if ((e.ctrlKey || e.metaKey) && e.key === ' ') {
+    e.preventDefault()
+    refreshPlainSuggestions(lastPlainText, true)
+  }
 }
 
 function handlePlainInsertVarTrigger() {
-  if (props.readonly) return
+  if (props.readonly || !props.templateSuggest) return
   const el = plainInputEl()
-  const cur = props.modelValue || ''
+  const cur = lastPlainText
   const start = el && document.activeElement === el ? (el.selectionStart ?? cur.length) : cur.length
   const end = el && document.activeElement === el ? (el.selectionEnd ?? start) : start
   if (typedTemplateFragment(cur.slice(0, start)) !== null) {
     if (el) {
       el.focus()
-      void inputRef.value?.getData(cur)
+      refreshPlainSuggestions(cur)
     }
     return
   }
@@ -222,43 +473,47 @@ function handlePlainInsertVarTrigger() {
   void nextTick(() => {
     const target = plainInputEl()
     if (!target) return
+    if (target.value !== next) target.value = next
     target.focus()
     target.setSelectionRange(caret, caret)
-    target.dispatchEvent(new Event('input', { bubbles: true }))
+    refreshPlainSuggestions(next)
   })
 }
 
-function fetchPlainSuggestions(query: string, cb: (items: { value: string }[]) => void) {
+function pickPlainSuggestion(index: number) {
+  const item = plainSuggestions.value[index]
+  if (!item || props.readonly) return
+  if (item.isPreset) {
+    lastPlainText = item.insertText
+    closePlainSuggest()
+    emit('update:modelValue', lastPlainText)
+    void nextTick(() => {
+      const target = plainInputEl()
+      if (!target) return
+      if (target.value !== lastPlainText) target.value = lastPlainText
+      target.focus()
+      target.setSelectionRange(lastPlainText.length, lastPlainText.length)
+    })
+    return
+  }
+  const v = lastPlainText
   const el = plainInputEl()
-  const start = el ? (el.selectionStart ?? query.length) : query.length
-  const end = el ? (el.selectionEnd ?? start) : start
-  lastPlainCaret = start
-  lastPlainSelEnd = end
-  const typed = typedTemplateFragment(query.slice(0, start))
-  if (typed === null) return cb([])
-  const names = buildVarSuggestions(typed, {
-    globalNames: globalNameList.value,
-    interfaceNames: interfaceNameList.value,
-    functionNames: [...fnNames.value],
-  })
-  cb(names.map((value) => ({ value })))
-}
-
-function onPickPlainSuggestion(item: { value: string }) {
-  const v = props.modelValue || ''
-  const el = plainInputEl()
-  const start =
-    el && document.activeElement === el ? (el.selectionStart ?? lastPlainCaret) : lastPlainCaret
-  const end =
-    el && document.activeElement === el ? (el.selectionEnd ?? lastPlainSelEnd) : lastPlainSelEnd
-  const res = insertSuggestion(v, start, item.value, end)
+  const hasDomFocus = el && document.activeElement === el
+  const start = hasDomFocus ? (el.selectionStart ?? lastPlainCaret) : lastPlainCaret
+  const end = hasDomFocus ? (el.selectionEnd ?? lastPlainSelEnd) : lastPlainSelEnd
+  const res = insertSuggestion(v, start, item, end)
   lastPlainText = res.text
   emit('update:modelValue', res.text)
+  closePlainSuggest()
   void nextTick(() => {
     const target = plainInputEl()
     if (!target) return
+    if (target.value !== res.text) target.value = res.text
     target.focus()
-    target.setSelectionRange(res.caret, res.caret)
+    target.setSelectionRange(res.caret, res.selectEnd ?? res.caret)
+    if (res.reopenSuggest) {
+      refreshPlainSuggestions(res.text)
+    }
   })
 }
 
@@ -275,8 +530,14 @@ let hoverTimer: ReturnType<typeof setTimeout> | null = null
 let hoverSeq = 0
 
 function plainInputEl(): HTMLInputElement | null {
-  // ElAutocomplete 暴露 inputRef（ElInput 实例）；其 `input` 才是原生 input。
-  return inputRef.value?.inputRef?.input ?? null
+  return inputRef.value?.input ?? null
+}
+
+function onPlainViewportChange() {
+  hidePlainHover()
+  if (plainSuggestions.value.length > 0) {
+    updatePlainSuggestPos()
+  }
 }
 
 function hidePlainHover() {
@@ -359,7 +620,18 @@ function registerLanguage() {
 
 const fnNames = ref<Set<string>>(new Set())
 const fnMetas = ref<FunctionMeta[]>([])
-listFunctions().then((r) => { if (cancelled) return; fnMetas.value = r.data.functions || []; fnNames.value = new Set(fnMetas.value.map((f) => f.name)); refreshDeco() }).catch(() => {})
+async function ensureTemplateFunctions(): Promise<void> {
+  const items = await loadTemplateFunctions()
+  if (cancelled || !items.length) return
+  fnMetas.value = items
+  fnNames.value = new Set(items.map((f) => f.name))
+  refreshDeco()
+  const el = plainInputEl()
+  if (props.plain && isPlainFocused.value && el && document.activeElement === el) {
+    refreshPlainSuggestions(lastPlainText)
+  }
+}
+void ensureTemplateFunctions()
 
 // 任务 5 / 悬浮预览的取值与缓存已搬到 api/varPreview.ts（Monaco、plain、
 // VarTextArea 三处共用同一份实现；缓存键含 projectId + apiId + 表达式）。
@@ -537,10 +809,13 @@ onMounted(async () => {
       fontSize: 12, lineHeight: 22,
       fontFamily: uiFontStack,
       scrollBeyondLastLine: false, overviewRulerLanes: 0,
-      scrollbar: { vertical: 'hidden', horizontal: 'hidden' },
+      scrollbar: { vertical: 'hidden', horizontal: 'hidden', alwaysConsumeMouseWheel: false },
       wordWrap: 'off', readOnly: props.readonly === true,
       quickSuggestions: { other: true, comments: false, strings: true },
-      suggestOnTriggerCharacters: true, hover: { enabled: true },
+      suggestOnTriggerCharacters: true,
+      wordBasedSuggestions: 'off',
+      suggest: { showWords: false, showStatusBar: true, showInlineDetails: true },
+      hover: { enabled: true },
     })
     // webfont 是 swap 加载：首帧按 fallback 度量，字体到位后要重测，否则光标与
     // 装饰区间沿用旧宽度会错位。remeasureFonts 是静态方法，作用于全部编辑器。
@@ -589,9 +864,16 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   plainUnmounted = true
   plainRosterSeq += 1
+  if (plainBlurTimer) {
+    clearTimeout(plainBlurTimer)
+    plainBlurTimer = null
+  }
   stopBankVarsInvalidated?.()
   stopBankVarsInvalidated = null
-  if (typeof window !== 'undefined') window.removeEventListener('scroll', hidePlainHover, true)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('scroll', onPlainViewportChange, true)
+    window.removeEventListener('resize', onPlainViewportChange)
+  }
   hidePlainHover()
   cancelled = true
   hoverDisposable?.dispose()
@@ -614,29 +896,34 @@ watch(() => props.readonly, (v) => editor?.updateOptions({ readOnly: v === true 
 watch(() => props.interfaceVars, refreshDeco)
 
 // plain 名册：首挂同步读缓存，异步补一次；projectId/apiId 变化时重来。
-// 页面滚动任意容器都隐藏悬浮（capture 能收到不冒泡的元素 scroll）。
+// 页面滚动任意容器都隐藏悬浮并重算联想浮层位置（capture 能收到不冒泡的元素 scroll）。
 onMounted(() => {
-  if (typeof window !== 'undefined') window.addEventListener('scroll', hidePlainHover, true)
+  if (typeof window !== 'undefined') {
+    window.addEventListener('scroll', onPlainViewportChange, true)
+    window.addEventListener('resize', onPlainViewportChange)
+  }
   if (props.plain) void ensurePlainRoster()
   stopBankVarsInvalidated = onBankVarsInvalidated((invalidatedPid) => {
     if (!props.plain || plainUnmounted) return
     if (invalidatedPid !== undefined && invalidatedPid !== props.projectId) return
     plainRosterSeq += 1
-    cachedGlobalNames.value = []
-    cachedInterfaceNames.value = []
+    closePlainSuggest()
+    cachedGlobalVars.value = []
+    cachedInterfaceVars.value = []
     void ensurePlainRoster()
   })
 })
 watch([() => props.projectId, () => props.apiId], ([pid, apiId], [oldPid, oldApiId]) => {
   if (!props.plain) return
-  // 先隐藏：作废在飞 hover（hoverSeq++），并把旧上下文的值从屏幕上撤掉。
+  // 先隐藏：作废在飞 hover（hoverSeq++），关闭旧上下文候选，并撤掉旧值。
   hidePlainHover()
+  closePlainSuggest()
   if (pid !== oldPid) {
-    cachedGlobalNames.value = []
-    cachedInterfaceNames.value = []
+    cachedGlobalVars.value = []
+    cachedInterfaceVars.value = []
   } else if (apiId !== oldApiId) {
     // 全局名册跨接口不变，接口名册必须作废（否则会把上一个接口的变量联想出来）。
-    cachedInterfaceNames.value = []
+    cachedInterfaceVars.value = []
   }
   void ensurePlainRoster()
 })
@@ -698,7 +985,7 @@ defineExpose({ focus: () => { if (editor) editor.focus(); else inputRef.value?.f
   .var-input-plain-wrap.has-var-trigger :deep(.el-input__wrapper) { padding-right: 32px; }
 }
 /* 字段级变量错误：与 el-form 的 is-error 同一语义色，不写第二套色值。
-   plain 分支（el-autocomplete 内部 .el-input__wrapper）的红框放在 theme.css：
+   plain 分支（el-input 内部 .el-input__wrapper）的红框放在 theme.css：
    该组件的根是 fragment，scoped 的 data-v 属性落不到外层元素上，写在这里
    匹配不到（实测不生效）。这里只保留 Monaco 分支（.var-input 是普通 div）。 */
 .var-input.is-var-error {

@@ -59,9 +59,13 @@
           <var-input
             :model-value="local.path || ''"
             plain
+            tone="dark"
+            :trigger-offset-right="66"
             placeholder="/api/xxx"
             :project-id="projectId || ''"
             :api-id="apiId ?? null"
+            :interface-vars="interfaceVars"
+            scene="outbound_request"
             :invalid="!!pathVarError"
             @update:model-value="onPathInput"
           />
@@ -159,33 +163,53 @@
         <div class="trc-pane-fill trc-pane-fill--boxed">
           <body-kv-rows
             :model-value="queryRows" mode="params" :project-id="projectId || ''"
-            vars-enabled :api-id="apiId ?? null" :var-errors="varErrors"
+            vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars" :var-errors="varErrors"
+            scene="outbound_request"
             @update:model-value="onQueryRows"
           />
         </div>
         <p v-if="dupKeys.length" class="trc-dup">
           {{ t('try.dupKeys', { keys: dupKeys.join(t('common.sep.list')) }) }}
         </p>
-        <p class="trc-pane-note trc-pane-note--fixed">
-          {{ t('try.paramsHint') }}
-        </p>
       </div>
 
       <div v-show="activeTab === 'headers'" id="trc-pane-headers" class="trc-pane" role="tabpanel" aria-labelledby="trc-tab-headers">
-        <div class="trc-pane-fill">
+        <div class="trc-hdr-toolbar">
+          <div class="trc-fmt-group">
+            <button
+              type="button" class="trc-fmt-btn"
+              :class="{ 'is-on': headersMode === 'table' }"
+              @click="switchHeadersMode('table')"
+            >{{ t('bodyKvRows.modeTable') }}</button>
+            <button
+              type="button" class="trc-fmt-btn"
+              :class="{ 'is-on': headersMode === 'json' }"
+              @click="switchHeadersMode('json')"
+            >{{ t('bodyKvRows.modeJson') }}</button>
+          </div>
+        </div>
+        <div v-if="headersMode === 'table'" class="trc-pane-fill trc-pane-fill--boxed">
+          <body-kv-rows
+            :model-value="headerRows" mode="headers" :project-id="projectId || ''"
+            vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars" :var-errors="varErrors"
+            scene="outbound_request"
+            @update:model-value="onHeaderRows"
+          />
+        </div>
+        <div v-else class="trc-pane-fill">
           <var-text-area
             :model-value="headersText" class="trc-fill-ta"
             :class="{ 'is-invalid': !!headersErr }"
+            tone="dark"
             :project-id="projectId || ''" :api-id="apiId ?? null"
+            :interface-names="interfaceVars"
+            scene="outbound_request"
             :invalid="!!headersVarError"
             placeholder='{"Content-Type": "application/json"}'
             :aria-label="t('try.headersAria')"
             @update:model-value="onHeadersTextInput"
           />
         </div>
-        <p class="trc-pane-note trc-pane-note--fixed">
-          {{ t('try.headersHint') }}
-        </p>
       </div>
 
       <div v-show="activeTab === 'body'" id="trc-pane-body" class="trc-pane" role="tabpanel" aria-labelledby="trc-tab-body">
@@ -222,7 +246,10 @@
               v-else-if="bodyFormat === 'raw'"
               :model-value="local.body || ''" class="trc-body-raw"
               :rows="6"
+              tone="dark"
               :project-id="projectId || ''" :api-id="apiId ?? null"
+              :interface-names="interfaceVars"
+              scene="outbound_request"
               :invalid="!!bodyVarError"
               :placeholder="t('try.rawBodyPlaceholder')"
               :aria-label="t('try.rawBodyAria')"
@@ -231,32 +258,18 @@
             <body-kv-rows
               v-else-if="bodyFormat === 'urlencoded'"
               :model-value="urlencRows" mode="urlencoded" :project-id="projectId ?? ''"
-              vars-enabled :api-id="apiId ?? null" :var-errors="varErrors"
+              vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars" :var-errors="varErrors"
+              scene="outbound_request"
               @update:model-value="onBodyRows"
             />
             <body-kv-rows
               v-else
               :model-value="formDataRows" mode="form_data" :project-id="projectId ?? ''"
-              vars-enabled :api-id="apiId ?? null" :var-errors="varErrors"
+              vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars" :var-errors="varErrors"
+              scene="outbound_request"
               @update:model-value="onBodyRows"
             />
           </div>
-          <p v-if="bodyFormat === 'raw'" class="trc-pane-note trc-pane-note--fixed">
-            <i18n-t keypath="try.rawHint" tag="span">
-              <template #code><code>${request.body.x}</code></template>
-            </i18n-t>
-          </p>
-          <p v-else-if="bodyFormat === 'urlencoded'" class="trc-pane-note trc-pane-note--fixed">
-            <i18n-t keypath="try.urlencodedHint" tag="span">
-              <template #type><code>application/x-www-form-urlencoded</code></template>
-            </i18n-t>
-          </p>
-          <p v-else-if="bodyFormat === 'form_data'" class="trc-pane-note trc-pane-note--fixed">
-            <i18n-t keypath="try.formDataHint" tag="span">
-              <template #type><code>multipart/form-data</code></template>
-              <template #kind><b>{{ t('try.formDataKindAsset') }}</b></template>
-            </i18n-t>
-          </p>
         </div>
       </div>
       </div>
@@ -273,17 +286,20 @@
     </template>
   </code-template-card>
 
-  <!-- 放大编辑：长 JSON / 长 body 用。保存时写回当前页签对应的字段。 -->
-  <el-dialog
-    v-model="expandOpen" :title="t('try.expandTitle', { name: expandTitle })" width="760px" append-to-body
-    :close-on-click-modal="false"
-  >
-    <textarea v-model="expandText" class="op-code-input trc-expand" rows="20" spellcheck="false" />
-    <template #footer>
-      <el-button @click="expandOpen = false" :icon="Close">{{ t('common.action.cancel') }}</el-button>
-      <el-button type="primary" @click="applyExpand" :icon="Check">{{ t('common.action.save') }}</el-button>
-    </template>
-  </el-dialog>
+  <!-- 放大编辑：复用增强版 CodeExpandDialog（保留 `${...}` 联想、格式化与换行记忆）。 -->
+  <code-expand-dialog
+    v-model="expandOpen"
+    v-model:text="expandText"
+    :title="t('try.expandTitle', { name: expandTitle })"
+    :format="expandField === 'path' ? 'text' : 'json'"
+    vars-enabled
+    :project-id="projectId || ''"
+    :api-id="apiId ?? null"
+    :interface-names="interfaceVars"
+    scene="outbound_request"
+    storage-key="simmock:try-card-expand-wrap"
+    @update:model-value="onExpandToggle"
+  />
 </template>
 
 <script setup lang="ts">
@@ -299,12 +315,14 @@ import HttpTabs from '@/components/common/HttpTabs.vue'
 import BodyKvRows from './BodyKvRows.vue'
 import VarInput from './VarInput.vue'
 import VarTextArea from './VarTextArea.vue'
+import CodeExpandDialog from '../common/CodeExpandDialog.vue'
 import InlineErrorHint from '../common/InlineErrorHint.vue'
 import { copyToClipboard } from '@/utils/clipboard'
 import { prettyJsonLossless } from '@/utils/jsonPretty'
 import {
-  BODY_FORMATS, RAW_TYPES, contentTypeOfFormat, countHeaderKeys, queryDictFromRows,
-  queryPairsFromUrl, queryRowsFromCtx, rowToWire, serializeUrlencoded, setContentTypeHeader,
+  BODY_FORMATS, RAW_TYPES, contentTypeOfFormat, countHeaderKeys, headerRowsFromText,
+  headersTextFromRows, queryDictFromRows, queryPairsFromUrl, queryRowsFromCtx,
+  rowToWire, serializeUrlencoded, setContentTypeHeader,
   type BodyFormat, type BodyFormRow, type RawType,
 } from '@/utils/httpBodyFormat'
 import {
@@ -327,6 +345,8 @@ const props = defineProps<{
   projectId?: string
   /** 所属接口 id：变量名册 / 接口级预览要读接口作用域；缺省只读项目级 */
   apiId?: string | null
+  /** 当前接口实时捕获的变量名（含未落库的前置步骤捕获）。 */
+  interfaceVars?: string[]
   /**
    * 字段级变量错误（TryRunner 的 resolveCtx 产出）：key 与发送时的
    * flattenItems 同口径（path / headers.<k> / query.<k> / body /
@@ -374,6 +394,9 @@ let lastEmitted = ctxSnapshot(local)
 const queryRows = ref<BodyFormRow[]>(queryRowsFromCtx(props.modelValue))
 /** Headers 页签的 JSON 文本。与 BankOpDialog 的 httpHeadersText 同一种存法。 */
 const headersText = ref(serializeHeaders(props.modelValue.headers))
+/** Headers 编辑视图：默认表格，可一键切换 JSON（双向同步）。 */
+const headersMode = ref<'table' | 'json'>('table')
+const headerRows = ref<BodyFormRow[]>(headerRowsFromText(headersText.value) ?? [])
 /** null = 合法；结构化的 title/detail/location 供字段下方的错误条分层展示 */
 const headersErr = ref<HeadersParseError | null>(null)
 
@@ -407,6 +430,7 @@ function seedFrom(v: RequestCtx) {
   applyCtx(local, v)
   queryRows.value = queryRowsFromCtx(v)
   headersText.value = serializeHeaders(v.headers)
+  headerRows.value = headerRowsFromText(headersText.value) ?? []
   headersErr.value = null
   seedBody(v)
 }
@@ -481,6 +505,7 @@ function syncContentType() {
   const next = setContentTypeHeader(headersText.value, ct)
   if (!next.ok) return
   headersText.value = next.text
+  headerRows.value = headerRowsFromText(next.text) ?? headerRows.value
   const parsed = parseHeadersText(next.text)
   if (parsed.ok) {
     local.headers = parsed.headers
@@ -696,7 +721,33 @@ function onPathInput(v: string) {
 /** Headers 文本：先更新本地 JSON 文本，再走既有解析/上报路径。 */
 function onHeadersTextInput(v: string) {
   headersText.value = v
+  const parsedRows = headerRowsFromText(v)
+  if (parsedRows !== null) {
+    headerRows.value = parsedRows
+  }
   onHeadersInput()
+}
+
+function onHeaderRows(next: BodyFormRow[]) {
+  headerRows.value = next
+  const nextText = headersTextFromRows(next)
+  headersText.value = nextText
+  onHeadersInput()
+}
+
+function switchHeadersMode(mode: 'table' | 'json') {
+  if (headersMode.value === mode) return
+  if (mode === 'table') {
+    const parsedRows = headerRowsFromText(headersText.value)
+    if (parsedRows === null) {
+      ElMessage.warning(t('bodyKvRows.headersJsonInvalidSwitch'))
+      return
+    }
+    headerRows.value = parsedRows
+  } else {
+    headersText.value = headersTextFromRows(headerRows.value)
+  }
+  headersMode.value = mode
 }
 
 /** raw 正文：受控写回 + 上报（VarTextArea 不直接 v-model local.body）。 */
@@ -796,6 +847,10 @@ watch(expandField, (f) => {
     : ''
 })
 
+function onExpandToggle(open: boolean) {
+  if (!open) applyExpand()
+}
+
 function applyExpand() {
   const f = expandField.value
   if (f === 'path') {
@@ -805,8 +860,7 @@ function applyExpand() {
     local.body = expandText.value
     commit()
   } else if (f === 'headers') {
-    headersText.value = expandText.value
-    onHeadersInput()
+    onHeadersTextInput(expandText.value)
   }
   expandField.value = ''
 }
@@ -893,7 +947,17 @@ function applyExpand() {
 .trc-path-field :deep(.el-input__inner) {
   color: var(--code-text);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  padding-right: 64px;
+  padding-right: 96px;
+}
+.trc-path-field :deep(.var-input-plain-wrap.has-var-trigger:hover .el-input__wrapper),
+.trc-path-field :deep(.var-input-plain-wrap.has-var-trigger:focus-within .el-input__wrapper) {
+  padding-right: 11px;
+}
+.trc-hdr-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin-bottom: 2px;
 }
 .trc-path-field :deep(.el-input__inner::placeholder) { color: var(--code-placeholder); }
 .trc-path-acts { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: flex; gap: 2px; }
@@ -1091,12 +1155,6 @@ function applyExpand() {
 .trc-body-raw :deep(.el-textarea__inner:focus) { box-shadow: 0 0 0 1px var(--mp-color-primary, #2563eb) inset; }
 .trc-body-raw :deep(.el-textarea__inner::placeholder) { color: var(--code-placeholder); }
 .trc-pane-note--flat { margin: 0; }
-.trc-pane-note--fixed {
-  flex: none;
-  margin: 0;
-  max-height: 44px;
-  overflow: hidden;
-}
 
 .trc-pane-note { font-size: 11.5px; color: var(--code-text-secondary); margin: 8px 0 0; line-height: 1.6; }
 .trc-pane-note code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }

@@ -302,6 +302,258 @@ struct CreateBankVariableRequest {
     description: Option<String>,
 }
 
+const MAX_BATCH_BANK_VARS: usize = 100;
+const MAX_BANK_VAR_VALUE_BYTES: usize = 65_535;
+
+#[derive(Debug, Deserialize)]
+struct BatchCreateBankVariablesRequest {
+    items: Vec<CreateBankVariableRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct BatchBankVarIssue {
+    index: usize,
+    name: String,
+    field: &'static str,
+    code: &'static str,
+    message_zh: String,
+    message_en: String,
+}
+
+#[derive(Debug)]
+struct PreparedBatchBankVar {
+    index: usize,
+    key: String,
+    name: String,
+    scope: &'static str,
+    api_id: Option<Uuid>,
+    raw_value: Option<String>,
+    is_secret: bool,
+    source: String,
+    description: String,
+}
+
+fn prepare_batch_bank_variables(
+    items: Vec<CreateBankVariableRequest>,
+) -> Result<Vec<PreparedBatchBankVar>, (StatusCode, Value)> {
+    if items.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": {
+                    "code": "validation.failed",
+                    "message": "批量新增变量列表不能为空",
+                    "message_en": "Batch bank variable list must not be empty"
+                },
+                "errors": []
+            }),
+        ));
+    }
+    if items.len() > MAX_BATCH_BANK_VARS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": {
+                    "code": "validation.failed",
+                    "message": format!("单次批量新增最多支持 {MAX_BATCH_BANK_VARS} 条变量"),
+                    "message_en": format!("Batch create supports at most {MAX_BATCH_BANK_VARS} variables per request")
+                },
+                "errors": []
+            }),
+        ));
+    }
+
+    let mut prepared = Vec::with_capacity(items.len());
+    let mut issues: Vec<BatchBankVarIssue> = Vec::new();
+    let mut seen: std::collections::HashSet<(&'static str, Option<Uuid>, String)> =
+        std::collections::HashSet::new();
+
+    for (index, item) in items.into_iter().enumerate() {
+        let trimmed_name = item.name.trim().to_string();
+        let name = match validate_nonempty_name(
+            &trimmed_name,
+            120,
+            "变量名称 name",
+            "Bank variable `name`",
+        ) {
+            Ok(n) => n,
+            Err(err) => {
+                issues.push(BatchBankVarIssue {
+                    index,
+                    name: trimmed_name,
+                    field: "name",
+                    code: "validation.failed",
+                    message_zh: err.message_zh,
+                    message_en: err.message_en,
+                });
+                continue;
+            }
+        };
+
+        let key = match item.key {
+            Some(ref raw) => validate_bank_key(raw, "变量 key", "Bank variable `key`"),
+            None => validate_bank_key(&name, "变量 key", "Bank variable `key`"),
+        };
+        let key = match key {
+            Ok(k) => k,
+            Err(err) => {
+                issues.push(BatchBankVarIssue {
+                    index,
+                    name,
+                    field: "name",
+                    code: "validation.failed",
+                    message_zh: err.message_zh,
+                    message_en: err.message_en,
+                });
+                continue;
+            }
+        };
+
+        let scope = match validate_var_scope(item.scope.as_deref().unwrap_or("global")) {
+            Ok(s) => s,
+            Err(err) => {
+                issues.push(BatchBankVarIssue {
+                    index,
+                    name,
+                    field: "scope",
+                    code: "validation.failed",
+                    message_zh: err.message_zh,
+                    message_en: err.message_en,
+                });
+                continue;
+            }
+        };
+
+        if scope == "global" && item.api_id.is_some() {
+            issues.push(BatchBankVarIssue {
+                index,
+                name,
+                field: "api_id",
+                code: "validation.failed",
+                message_zh: "global 作用域变量不能绑定 api_id".to_string(),
+                message_en: "`global` scope variables must not specify `api_id`".to_string(),
+            });
+            continue;
+        }
+        if scope == "api" && item.api_id.is_none() {
+            issues.push(BatchBankVarIssue {
+                index,
+                name,
+                field: "api_id",
+                code: "validation.failed",
+                message_zh: "api 作用域变量必须指定 api_id".to_string(),
+                message_en: "`api` scope variables require `api_id`".to_string(),
+            });
+            continue;
+        }
+
+        if let Some(ref val) = item.value {
+            let byte_len = val.len();
+            if byte_len > MAX_BANK_VAR_VALUE_BYTES {
+                let char_len = val.chars().count();
+                issues.push(BatchBankVarIssue {
+                    index,
+                    name: name.clone(),
+                    field: "value",
+                    code: "validation.failed",
+                    message_zh: format!(
+                        "变量「{name}」的值超长：值有 {char_len} 个字符、{byte_len} 字节，超过单值上限 {MAX_BANK_VAR_VALUE_BYTES} 字节"
+                    ),
+                    message_en: format!(
+                        "Value for variable `{name}` exceeds {MAX_BANK_VAR_VALUE_BYTES} UTF-8 bytes ({char_len} chars, {byte_len} bytes)"
+                    ),
+                });
+                continue;
+            }
+        }
+
+        let source = item
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("manual")
+            .to_string();
+        if let Err(err) =
+            validate_max_chars(&source, 24, "变量来源 source", "Bank variable `source`")
+        {
+            issues.push(BatchBankVarIssue {
+                index,
+                name,
+                field: "source",
+                code: "validation.failed",
+                message_zh: err.message_zh,
+                message_en: err.message_en,
+            });
+            continue;
+        }
+
+        let description = item.description.unwrap_or_default().trim().to_string();
+        if let Err(err) = validate_max_chars(
+            &description,
+            500,
+            "变量描述 description",
+            "Bank variable `description`",
+        ) {
+            issues.push(BatchBankVarIssue {
+                index,
+                name,
+                field: "description",
+                code: "validation.failed",
+                message_zh: err.message_zh,
+                message_en: err.message_en,
+            });
+            continue;
+        }
+
+        if !seen.insert((scope, item.api_id, name.clone())) {
+            issues.push(BatchBankVarIssue {
+                index,
+                name: name.clone(),
+                field: "name",
+                code: "conflict",
+                message_zh: format!("批次内存在重复变量名「{name}」"),
+                message_en: format!("Duplicate variable name `{name}` within this batch"),
+            });
+            continue;
+        }
+
+        prepared.push(PreparedBatchBankVar {
+            index,
+            key,
+            name,
+            scope,
+            api_id: item.api_id,
+            raw_value: item.value,
+            is_secret: item.is_secret.unwrap_or(false),
+            source,
+            description,
+        });
+    }
+
+    if !issues.is_empty() {
+        let has_conflict = issues.iter().any(|i| i.code == "conflict");
+        let status = if has_conflict && issues.iter().all(|i| i.code == "conflict") {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return Err((
+            status,
+            json!({
+                "error": {
+                    "code": if status == StatusCode::CONFLICT { "conflict" } else { "validation.failed" },
+                    "message": format!("有 {} 行变量校验未通过，请修正后重试", issues.len()),
+                    "message_en": format!("{} variable row(s) failed validation; please fix and retry", issues.len())
+                },
+                "errors": issues
+            }),
+        ));
+    }
+
+    Ok(prepared)
+}
+
 #[derive(Debug, Deserialize)]
 struct PatchBankVariableRequest {
     #[serde(default)]
@@ -1876,6 +2128,172 @@ pub async fn create_bank_variable(
     ))
 }
 
+/// `POST /api/projects/{project_ref}/bank-variables/batch` — atomically creates up to 100 variables (`Member+`).
+pub async fn batch_create_bank_variables(
+    ctx: &RequestContext,
+    project_ref: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
+
+    let body: BatchCreateBankVariablesRequest = ctx.parse_json()?;
+    let prepared = match prepare_batch_bank_variables(body.items) {
+        Ok(rows) => rows,
+        Err((status, payload)) => return Ok(json_response(status, &payload)),
+    };
+
+    let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
+
+    let mut validated_apis: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    for item in &prepared {
+        if item.scope == "api" {
+            if let Some(aid) = item.api_id {
+                if validated_apis.insert(aid) {
+                    validate_var_scope_refs(&mut tx, project.id, "api", Some(aid)).await?;
+                }
+            }
+        }
+    }
+
+    let mut conflict_issues: Vec<BatchBankVarIssue> = Vec::new();
+    for item in &prepared {
+        let exists: Option<Uuid> = if item.scope == "global" {
+            sqlx::query_scalar(
+                r#"
+                SELECT id FROM simmock_bank_variables
+                WHERE project_id = $1 AND scope = 'global' AND api_id IS NULL AND name = $2
+                LIMIT 1
+                "#,
+            )
+            .bind(project.id)
+            .bind(&item.name)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            sqlx::query_scalar(
+                r#"
+                SELECT id FROM simmock_bank_variables
+                WHERE project_id = $1 AND scope = 'api' AND api_id = $2 AND name = $3
+                LIMIT 1
+                "#,
+            )
+            .bind(project.id)
+            .bind(item.api_id)
+            .bind(&item.name)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
+        if exists.is_some() {
+            conflict_issues.push(BatchBankVarIssue {
+                index: item.index,
+                name: item.name.clone(),
+                field: "name",
+                code: "conflict",
+                message_zh: format!("同作用域下已存在同名变量「{}」", item.name),
+                message_en: format!("Variable `{}` already exists in this scope", item.name),
+            });
+        }
+    }
+
+    if !conflict_issues.is_empty() {
+        return Ok(json_response(
+            StatusCode::CONFLICT,
+            &json!({
+                "error": {
+                    "code": "conflict",
+                    "message": format!("有 {} 行变量与已有记录重名，整批已取消保存", conflict_issues.len()),
+                    "message_en": format!("{} variable row(s) conflict with existing records; batch was rolled back", conflict_issues.len())
+                },
+                "errors": conflict_issues
+            }),
+        ));
+    }
+
+    let mut created = Vec::with_capacity(prepared.len());
+    for item in prepared {
+        let var_id = Uuid::new_v4();
+        let (db_value, secrets_ciphertext) = if item.is_secret {
+            let ct = match item.raw_value {
+                Some(ref secret_val) if !secret_val.is_empty() => Some(encrypt_bank_secret(
+                    &ctx.state.config.master_key,
+                    &bank_variable_aad(project.id, var_id),
+                    secret_val,
+                )?),
+                _ => None,
+            };
+            (None, ct)
+        } else {
+            (item.raw_value, None)
+        };
+
+        let row = sqlx::query_as::<_, BankVariableRow>(
+            r#"
+            INSERT INTO simmock_bank_variables (
+                id, project_id, key, name, scope, api_id,
+                value, secrets_ciphertext, is_secret, source, description
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            RETURNING
+                id, project_id, key, name, scope, api_id,
+                value, secrets_ciphertext, is_secret, source, description,
+                created_at, updated_at
+            "#,
+        )
+        .bind(var_id)
+        .bind(project.id)
+        .bind(&item.key)
+        .bind(&item.name)
+        .bind(item.scope)
+        .bind(item.api_id)
+        .bind(&db_value)
+        .bind(&secrets_ciphertext)
+        .bind(item.is_secret)
+        .bind(&item.source)
+        .bind(&item.description)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| {
+            if unique_violation_constraint(&err).is_some() {
+                ServerError::conflict(
+                    "同作用域下已存在相同名称的数据银行变量",
+                    "Bank variable with the same name already exists in this scope",
+                )
+            } else {
+                ServerError::from(err)
+            }
+        })?;
+        created.push(BankVariableDto::from(row));
+    }
+
+    let names: Vec<&str> = created.iter().map(|v| v.name.as_str()).collect();
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry::from_principal(&principal, "bank_variable.batch_create", "bank_variable")
+            .with_project_id(Some(project.id))
+            .with_detail(json!({
+                "count": created.len(),
+                "names": names
+            }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
+    tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
+
+    Ok(json_response(
+        StatusCode::CREATED,
+        &json!({
+            "variables": created,
+            "count": created.len()
+        }),
+    ))
+}
+
 /// `PATCH /api/projects/{project_ref}/bank-variables/{var_id}` — `Member+`.
 pub async fn patch_bank_variable(
     ctx: &RequestContext,
@@ -2988,7 +3406,16 @@ async fn run_bank_operation_core(
         }
     }
     root.insert("vars".to_string(), Value::Object(vars_map));
-    let template_ctx = Value::Object(root);
+    let raw_template_ctx = Value::Object(root);
+    let template_ctx = {
+        let mut expand_engine = simmock_template::TemplateEngine::new();
+        expand_engine
+            .expand_context_vars(&raw_template_ctx, simmock_template::VarExpandOptions::default())
+            .map_err(|err| {
+                let mapped = map_core_error(err, None);
+                scrub_secret_list_from_error(mapped, &secret_plaintexts)
+            })?
+    };
     let explicit_params = input.params.map(|p| p.to_vec()).unwrap_or_default();
     let capture_rules: Vec<_> = parse_capture_rules(input.capture_rules_json)?
         .into_iter()
@@ -3516,4 +3943,64 @@ pub async fn preview_bank_operation(
     .await?;
 
     Ok(json_response(StatusCode::OK, &payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_req(name: &str, value: Option<&str>) -> CreateBankVariableRequest {
+        CreateBankVariableRequest {
+            key: None,
+            name: name.to_string(),
+            scope: Some("global".to_string()),
+            api_id: None,
+            value: value.map(str::to_string),
+            is_secret: Some(false),
+            source: Some("manual".to_string()),
+            description: Some(String::new()),
+        }
+    }
+
+    #[test]
+    fn prepare_batch_bank_variables_rejects_empty_and_over_limit() {
+        let (status, _) = prepare_batch_bank_variables(vec![]).expect_err("empty must fail");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let too_many: Vec<_> = (0..=MAX_BATCH_BANK_VARS)
+            .map(|i| mk_req(&format!("v_{i}"), Some("ok")))
+            .collect();
+        let (status, _) = prepare_batch_bank_variables(too_many).expect_err("over limit must fail");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn prepare_batch_bank_variables_detects_duplicates_and_oversized_values() {
+        let (status, payload) = prepare_batch_bank_variables(vec![
+            mk_req("alpha", Some("1")),
+            mk_req("alpha", Some("2")),
+        ])
+        .expect_err("duplicate in batch must fail");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(payload["errors"][0]["index"], 1);
+        assert_eq!(payload["errors"][0]["code"], "conflict");
+
+        let oversized = "中".repeat(22_000); // 66,000 UTF-8 bytes > 65,535
+        let (status2, payload2) =
+            prepare_batch_bank_variables(vec![mk_req("big_val", Some(&oversized))])
+                .expect_err("oversized utf-8 value must fail");
+        assert_eq!(status2, StatusCode::BAD_REQUEST);
+        assert_eq!(payload2["errors"][0]["field"], "value");
+    }
+
+    #[test]
+    fn prepare_batch_bank_variables_accepts_valid_rows_with_templates() {
+        let rows = prepare_batch_bank_variables(vec![
+            mk_req("host", Some("https://api.example.com")),
+            mk_req("trace_id", Some("${faker.uuid()}")),
+        ])
+        .expect("valid batch passes");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].key, "trace_id");
+    }
 }
