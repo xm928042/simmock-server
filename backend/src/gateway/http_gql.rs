@@ -548,6 +548,7 @@ async fn execute_http_stub(
 
     let safe_rendered = scrub_text_with_secret_values(&rendered, &data.secret_values);
     scrub_headers_map(&mut resp_headers, &data.secret_values);
+    resp_headers.retain(|k, _| !k.eq_ignore_ascii_case("content-encoding"));
 
     if !resp_headers.contains_key("content-type") {
         let fmt = stub.response_format.trim();
@@ -906,6 +907,7 @@ async fn handle_graphql(
     )
     .await;
     scrub_headers_map(&mut resp_headers, &data.secret_values);
+    resp_headers.retain(|k, _| !k.eq_ignore_ascii_case("content-encoding"));
     if !resp_headers.contains_key("content-type") {
         resp_headers.insert(
             "content-type".to_owned(),

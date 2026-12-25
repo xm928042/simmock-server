@@ -3088,6 +3088,72 @@ body .monaco-editor .suggest-details code {
   max-width: min(320px, calc(100vw - 24px));
 }
 
+/* 全局深/浅主题平滑过渡（首屏不挂此类，仅在真实切换期间短暂启用） */
+:root.mp-theme-transitioning,
+:root.mp-theme-transitioning *:not([data-mp-motion-preserve]),
+:root.mp-theme-transitioning *:not([data-mp-motion-preserve])::before,
+:root.mp-theme-transitioning *:not([data-mp-motion-preserve])::after {
+  transition-property:
+    background-color,
+    border-color,
+    color,
+    fill,
+    stroke,
+    box-shadow,
+    outline-color !important;
+  transition-duration: 280ms !important;
+  transition-timing-function: var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) !important;
+}
+
+/* 共享双层图标切换动画（主题 Sunny ↔ Moon 等） */
+.mp-icon-swap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1em;
+  height: 1em;
+  vertical-align: middle;
+}
+.mp-icon-swap__layer {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 0;
+}
+.mp-icon-swap--theme .mp-icon-swap__layer {
+  transition:
+    transform 280ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    opacity 220ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.mp-icon-swap__layer--sun {
+  transform: rotate(-90deg) scale(0.55);
+}
+.mp-icon-swap__layer--moon {
+  transform: rotate(90deg) scale(0.55);
+}
+.mp-icon-swap__layer.is-visible {
+  opacity: 1;
+  transform: rotate(0deg) scale(1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root.mp-theme-transitioning,
+  :root.mp-theme-transitioning *:not([data-mp-motion-preserve]),
+  :root.mp-theme-transitioning *:not([data-mp-motion-preserve])::before,
+  :root.mp-theme-transitioning *:not([data-mp-motion-preserve])::after {
+    transition-property: opacity, color, background-color, border-color !important;
+    transition-duration: 120ms !important;
+  }
+  .mp-icon-swap--theme .mp-icon-swap__layer {
+    transform: none !important;
+    transition: opacity 120ms ease !important;
+  }
+}
+
 /* 高对比度 / 强制色模式键盘焦点兜底 */
 @media (prefers-contrast: more) {
   :focus-visible {

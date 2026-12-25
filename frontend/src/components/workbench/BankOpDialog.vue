@@ -166,7 +166,12 @@
               <!-- 代码区 light/dark：只切外观，只读态也允许 -->
               <el-tooltip :content="codeThemeStore.theme === 'dark' ? t('common.action.codeThemeToLight') : t('common.action.codeThemeToDark')" placement="top">
                 <el-button size="small" link class="cc-btn" :aria-label="codeThemeStore.theme === 'dark' ? t('common.action.codeThemeToLight') : t('common.action.codeThemeToDark')" @click="codeThemeStore.toggle()">
-                  <el-icon><Sunny v-if="codeThemeStore.theme === 'light'" /><Moon v-else /></el-icon>
+                  <el-icon>
+                    <span class="mp-icon-swap mp-icon-swap--theme" aria-hidden="true">
+                      <span class="mp-icon-swap__layer mp-icon-swap__layer--sun" :class="{ 'is-visible': codeThemeStore.theme === 'light' }" data-mp-motion-preserve><Sunny /></span>
+                      <span class="mp-icon-swap__layer mp-icon-swap__layer--moon" :class="{ 'is-visible': codeThemeStore.theme === 'dark' }" data-mp-motion-preserve><Moon /></span>
+                    </span>
+                  </el-icon>
                 </el-button>
               </el-tooltip>
               <span class="cc-sep" />

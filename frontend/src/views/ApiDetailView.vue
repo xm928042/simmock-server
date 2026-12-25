@@ -2226,7 +2226,12 @@ watch(apiId, load, { immediate: true })
    */
   background: var(--mp-color-bg-card);
   overflow: hidden;
-  transition: max-width 220ms ease, opacity 180ms ease, visibility 0s 220ms;
+  transform: none;
+  transition:
+    max-width 200ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    opacity 150ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 200ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    visibility 0s 200ms;
 }
 /* 浮层模式（容器 < 1120，含打开 AI 助手）：模板列表浮在编辑器上，
    不再挤压编辑区。必须排在 .stub-list--collapsed 之前——两者同时存在时
@@ -2257,18 +2262,25 @@ watch(apiId, load, { immediate: true })
   box-shadow: 8px 0 24px rgba(15, 23, 42, 0.16);
 }
 .stub-list:not(.stub-list--collapsed) {
-  transition: max-width 220ms ease, opacity 180ms ease, visibility 0s 0s;
+  transition:
+    max-width 240ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    opacity 200ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 240ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    visibility 0s 0s;
 }
 .stub-list--collapsed {
   max-width: 0;
   opacity: 0;
+  transform: translateX(-10px);
   border-right-width: 0;
   visibility: hidden;
   pointer-events: none;
 }
 @media (prefers-reduced-motion: reduce) {
-  .stub-list {
-    transition: none;
+  .stub-list,
+  .stub-list:not(.stub-list--collapsed) {
+    transform: none !important;
+    transition: opacity 120ms ease !important;
   }
 }
 /* 高度与右栏 .ee-meta（名称/状态码行）共用 --ad-top-row-h：两栏第一条横线

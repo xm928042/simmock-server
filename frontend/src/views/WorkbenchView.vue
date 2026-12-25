@@ -160,7 +160,9 @@
 
       <!-- 浮层遮罩：点一下收起两侧面板（与 Esc 同一出口）。
            全屏路由（日志/变量/资源/统计）没有两侧面板，遮罩不能跟过去。 -->
-      <div v-if="isOverlay && anyPaneOpen && !isFullWidthRoute" class="wb-overlay-mask" @click="closeAllPanes" />
+      <Transition name="mp-overlay-fade">
+        <div v-if="isOverlay && anyPaneOpen && !isFullWidthRoute" class="wb-overlay-mask" @click="closeAllPanes" />
+      </Transition>
     </div>
 
     <!-- 变量/操作增删改后失效模板补全的变量名册缓存：否则回接口页打
@@ -1065,6 +1067,16 @@ useAssistantOverlay(() => importDialogVisible.value, 'import-wizard')
   z-index: 33;
   background: rgba(15, 23, 42, 0.22);
 }
+.mp-overlay-fade-enter-active {
+  transition: opacity 180ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.mp-overlay-fade-leave-active {
+  transition: opacity 140ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.mp-overlay-fade-enter-from,
+.mp-overlay-fade-leave-to {
+  opacity: 0;
+}
 
 .wb-side {
   flex: 0 0 auto;
@@ -1075,8 +1087,13 @@ useAssistantOverlay(() => importDialogVisible.value, 'import-wizard')
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  transition: max-width 220ms ease, opacity 180ms ease, margin 220ms ease,
-    visibility 0s 220ms;
+  transform: none;
+  transition:
+    max-width 200ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    opacity 150ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 200ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    margin 200ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    visibility 0s 200ms;
   max-width: 640px;
 }
 /* 展开态 visibility 立刻恢复 */
@@ -1094,21 +1111,32 @@ useAssistantOverlay(() => importDialogVisible.value, 'import-wizard')
   box-shadow: 8px 0 24px rgba(15, 23, 42, 0.16);
 }
 .wb-side:not(.wb-side--collapsed) {
-  transition: max-width 220ms ease, opacity 180ms ease, margin 220ms ease,
+  transition:
+    max-width 240ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    opacity 200ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 240ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    margin 240ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
     visibility 0s 0s;
 }
 /* 嵌入式收起：收拢到 0，内容区被占位条+面板残余挤压，无浮层 */
 .wb-side--collapsed {
   max-width: 0;
   opacity: 0;
+  transform: translateX(-10px);
   margin: 0 -8px;
   border-width: 0;
   visibility: hidden;
   pointer-events: none;
 }
 @media (prefers-reduced-motion: reduce) {
-  .wb-side {
-    transition: none;
+  .wb-side,
+  .wb-side:not(.wb-side--collapsed) {
+    transform: none !important;
+    transition: opacity 120ms ease !important;
+  }
+  .mp-overlay-fade-enter-active,
+  .mp-overlay-fade-leave-active {
+    transition: opacity 100ms ease !important;
   }
 }
 

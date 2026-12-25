@@ -306,10 +306,12 @@ pub async fn handle_upstream_proxy(
         }
     };
 
+    let drop_content_encoding = upstream_resp.decompressed_from.is_some();
     let mut clean_resp_headers = BTreeMap::new();
     for (k, v) in &upstream_resp.headers {
         if !is_hop_by_hop_header(k)
             && !k.eq_ignore_ascii_case("content-length")
+            && !(drop_content_encoding && k.eq_ignore_ascii_case("content-encoding"))
             && !k.eq_ignore_ascii_case("x-mock-fallback")
             && !k.eq_ignore_ascii_case("x-mock-truncated")
         {

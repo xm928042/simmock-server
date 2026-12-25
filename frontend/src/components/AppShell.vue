@@ -188,31 +188,31 @@
       <div class="rail-collapse">
         <!-- 底部只有悬停开关一个语义：展开态是整行形态，收起窄栏态是小图标形态 -->
         <el-tooltip :content="railHoverPeek ? t('shell.rail.hoverOn') : t('shell.rail.hoverOff')" placement="right" :show-after="150">
-        <!-- ⚠️ 判据用 railNarrow 而不是 collapsed：窄栏**外观**由 railNarrow 驱动
-             （.app-shell 的 is-collapsed 类绑的是它，含 isRailForcedNarrow —— 视口
-             <960 时强制窄），而按钮形态原先看 collapsed。用户手动设过「悬停：关」
-             后 collapsed 恒为 false，窄视口下就会出现「外观已是 64px 窄栏、按钮还是
-             整行形态」——「悬停：开/关」几个字塞进 64px 栏里被裁成一团。
-             两边用同一个标志，形态才跟得上一致。 -->
-        <button
-          v-if="!railNarrow"
-          class="collapse-btn"
-          :aria-label="t('shell.rail.hoverToggleAria')"
-          :aria-expanded="true"
-          @click="toggleRailHoverPeek"
-        >
-          <el-icon><Fold /></el-icon>
-          <span>{{ t('shell.rail.hoverRow', { state: railHoverPeek ? t('shell.rail.hoverStateOn') : t('shell.rail.hoverStateOff') }) }}</span>
-        </button>
-        <button
-          v-else
-          class="mp-pane-toggle"
-          :class="{ 'is-on': railHoverPeek }"
-          :aria-label="t('shell.rail.hoverToggleAria')"
-          @click="toggleRailHoverPeek"
-        >
-          <el-icon><Expand /></el-icon>
-        </button>
+          <Transition name="mp-rail-collapse-ctrl" mode="out-in">
+            <button
+              v-if="!railNarrow"
+              key="expanded"
+              class="collapse-btn"
+              data-mp-motion-preserve
+              :aria-label="t('shell.rail.hoverToggleAria')"
+              :aria-expanded="true"
+              @click="toggleRailHoverPeek"
+            >
+              <el-icon><Fold /></el-icon>
+              <span>{{ t('shell.rail.hoverRow', { state: railHoverPeek ? t('shell.rail.hoverStateOn') : t('shell.rail.hoverStateOff') }) }}</span>
+            </button>
+            <button
+              v-else
+              key="collapsed"
+              class="mp-pane-toggle"
+              :class="{ 'is-on': railHoverPeek }"
+              data-mp-motion-preserve
+              :aria-label="t('shell.rail.hoverToggleAria')"
+              @click="toggleRailHoverPeek"
+            >
+              <el-icon><Expand /></el-icon>
+            </button>
+          </Transition>
         </el-tooltip>
       </div>
 
@@ -768,6 +768,7 @@ async function onPwdSaved() {
   /* 左边距 = 侧栏**常驻**宽度（展开 232 / 窄栏 64）。rail 用 fixed 脱离文档流，
      主内容位置只跟这个值走；悬停预览不改它 → 内容区不参与逐帧重排。 */
   padding-left: 232px;
+  transition: padding-left 220ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1));
 }
 .app-shell.is-rail-layout-narrow {
   padding-left: 64px;
@@ -793,8 +794,8 @@ async function onPwdSaved() {
   height: 100vh;
   overflow: hidden;
   transition:
-    width 180ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
-    box-shadow 180ms ease;
+    width 220ms var(--mp-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    box-shadow 220ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 .app-shell.is-collapsed .app-rail {
   width: 64px;
@@ -1232,10 +1233,30 @@ button.nav-item {
   width: auto;
   padding: 8px;
 }
+.mp-rail-collapse-ctrl-enter-active {
+  transition:
+    opacity 160ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 160ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.mp-rail-collapse-ctrl-leave-active {
+  transition:
+    opacity 110ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 110ms var(--mp-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.mp-rail-collapse-ctrl-enter-from,
+.mp-rail-collapse-ctrl-leave-to {
+  opacity: 0;
+  transform: scale(0.92);
+}
 @media (prefers-reduced-motion: reduce) {
   .app-rail,
   .app-shell {
     transition: none;
+  }
+  .mp-rail-collapse-ctrl-enter-active,
+  .mp-rail-collapse-ctrl-leave-active {
+    transform: none !important;
+    transition: opacity 100ms ease !important;
   }
 }
 

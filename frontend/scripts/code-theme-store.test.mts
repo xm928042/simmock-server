@@ -336,5 +336,43 @@ function stripCssComments(src: string): string {
   }
 }
 
+/* ============ 9) 全局主题过渡、双层图标与侧栏动效守卫 ============ */
+{
+  yes(/export const THEME_TRANSITION_CLASS\s*=\s*'mp-theme-transitioning'/.test(src),
+    'codeTheme.ts 导出 THEME_TRANSITION_CLASS')
+  yes(/export function clearThemeTransitionTimer/.test(src),
+    'codeTheme.ts 导出 clearThemeTransitionTimer')
+
+  const themeCss = readFileSync(`${root}src/styles/theme.css`, 'utf8')
+  yes(/:root\.mp-theme-transitioning/.test(themeCss), 'theme.css 定义 :root.mp-theme-transitioning')
+  yes(/:not\(\[data-mp-motion-preserve\]\)/.test(themeCss), 'theme.css 排除 [data-mp-motion-preserve]')
+  yes(/\.mp-icon-swap--theme/.test(themeCss), 'theme.css 定义 .mp-icon-swap--theme 双层图标动画')
+  yes(
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?:root\.mp-theme-transitioning[\s\S]*?\.mp-icon-swap--theme/.test(themeCss),
+    'theme.css 在 prefers-reduced-motion 下收敛主题与图标过渡',
+  )
+
+  for (const [label, rel] of [
+    ['ExampleEditor', 'src/components/workbench/ExampleEditor.vue'],
+    ['BankOpDialog', 'src/components/workbench/BankOpDialog.vue'],
+    ['TryRunner', 'src/components/workbench/TryRunner.vue'],
+  ] as const) {
+    const sfc = readFileSync(`${root}${rel}`, 'utf8')
+    yes(/mp-icon-swap--theme/.test(sfc) && /data-mp-motion-preserve/.test(sfc),
+      `${label} 使用双层平滑主题图标动画`)
+  }
+
+  const shellSrc = readFileSync(`${root}src/components/AppShell.vue`, 'utf8')
+  yes(/mp-rail-collapse-ctrl/.test(shellSrc), 'AppShell 底部收起控件具备平滑切换动画')
+  yes(/transition:\s*padding-left\s+220ms/.test(shellSrc), 'AppShell 主区左内距与侧栏宽度同步过渡')
+
+  const wbSrc = readFileSync(`${root}src/views/WorkbenchView.vue`, 'utf8')
+  yes(/mp-overlay-fade/.test(wbSrc) && /--mp-ease-drawer/.test(wbSrc),
+    'WorkbenchView 目录侧栏与浮层遮罩具备平滑过渡')
+
+  const adSrc = readFileSync(`${root}src/views/ApiDetailView.vue`, 'utf8')
+  yes(/--mp-ease-drawer/.test(adSrc), 'ApiDetailView Stub 侧栏使用统一抽屉缓动曲线')
+}
+
 console.log(`\n${pass + fails} 条断言：${pass} 通过 / ${fails} 失败`)
 process.exit(fails === 0 ? 0 : 1)

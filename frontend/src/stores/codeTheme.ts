@@ -24,6 +24,17 @@ export type CodeTheme = 'light' | 'dark'
 export const CODE_THEME_STORAGE_KEY = 'mp.codeTheme'
 /* <html data-theme="...">：CSS 变量覆盖的唯一挂载点 */
 export const CODE_THEME_DATASET_ATTR = 'theme'
+export const THEME_TRANSITION_CLASS = 'mp-theme-transitioning'
+export const THEME_TRANSITION_CLEANUP_MS = 320
+
+let themeTransitionTimer: ReturnType<typeof setTimeout> | null = null
+
+export function clearThemeTransitionTimer(): void {
+  if (themeTransitionTimer !== null) {
+    clearTimeout(themeTransitionTimer)
+    themeTransitionTimer = null
+  }
+}
 
 /**
  * 归一化持久化值：只认精确的 'dark'，其余（含 null / 空串 / 大小写不符 /
@@ -64,8 +75,30 @@ export const useCodeThemeStore = defineStore('codeTheme', () => {
 
   watch(theme, (v) => {
     writeStored(v)
-    if (typeof document !== 'undefined') {
-      document.documentElement.dataset.theme = v
+    if (typeof document !== 'undefined' && document.documentElement) {
+      const root = document.documentElement
+      if (root.dataset.theme !== v) {
+        clearThemeTransitionTimer()
+        root.classList.add(THEME_TRANSITION_CLASS)
+        void root.offsetHeight
+        document.documentElement.dataset.theme = v
+        const timer = setTimeout(() => {
+          themeTransitionTimer = null
+          root.classList.remove(THEME_TRANSITION_CLASS)
+        }, THEME_TRANSITION_CLEANUP_MS)
+        const timerHandle: unknown = timer
+        if (
+          typeof timerHandle === 'object' &&
+          timerHandle !== null &&
+          'unref' in timerHandle &&
+          typeof (timerHandle as { unref?: () => void }).unref === 'function'
+        ) {
+          ;(timerHandle as { unref: () => void }).unref()
+        }
+        themeTransitionTimer = timer
+      } else {
+        document.documentElement.dataset.theme = v
+      }
     }
   })
 
