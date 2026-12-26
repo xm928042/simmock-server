@@ -198,6 +198,36 @@ impl ServerError {
     }
 
     #[must_use]
+    pub fn user_token_invalid() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "server.user_token_invalid",
+            "用户令牌无效、已过期或已吊销",
+            "User token is invalid, expired, or revoked",
+        )
+    }
+
+    #[must_use]
+    pub fn desktop_auth_code_invalid() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "server.desktop_auth_code_invalid",
+            "桌面端授权码无效、已过期、已使用或 PKCE 校验失败",
+            "Desktop authorization code is invalid, expired, already consumed, or failed PKCE verification",
+        )
+    }
+
+    #[must_use]
+    pub fn password_change_required() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "auth.password_change_required",
+            "当前账号需先修改初始密码后再授权或连接桌面端",
+            "Password change is required before authorizing or signing in from desktop",
+        )
+    }
+
+    #[must_use]
     pub fn user_disabled() -> Self {
         Self::new(
             StatusCode::FORBIDDEN,

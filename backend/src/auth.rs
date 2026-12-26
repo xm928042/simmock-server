@@ -11,7 +11,7 @@ use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use crate::crypto::{self, PROJECT_TOKEN_PREFIX};
+use crate::crypto::{self, PROJECT_TOKEN_PREFIX, USER_TOKEN_PREFIX};
 use crate::error::ServerError;
 
 /// System-reserved project codes that conflict with platform API or gateway namespaces.
@@ -153,10 +153,23 @@ pub struct AuthenticatedProjectToken {
     pub scope: TokenScope,
 }
 
-/// Dual-track authenticated caller principal (JWT user or `smp_` project token).
+/// Authenticated revocable user token (`smu_`) resolved via SHA-256 lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuthenticatedUserToken {
+    pub token_id: Uuid,
+    pub name: String,
+    pub token_prefix: String,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Three-track authenticated caller principal (JWT user session, revocable `smu_` user token, or `smp_` project token).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthPrincipal {
-    User(AuthenticatedUser),
+    UserJwt(AuthenticatedUser),
+    UserToken {
+        user: AuthenticatedUser,
+        token: AuthenticatedUserToken,
+    },
     ProjectToken(AuthenticatedProjectToken),
 }
 
@@ -164,7 +177,7 @@ impl AuthPrincipal {
     #[must_use]
     pub const fn is_super_admin(&self) -> bool {
         match self {
-            Self::User(u) => u.is_super_admin,
+            Self::UserJwt(u) | Self::UserToken { user: u, .. } => u.is_super_admin,
             Self::ProjectToken(_) => false,
         }
     }
@@ -172,32 +185,55 @@ impl AuthPrincipal {
     #[must_use]
     pub const fn as_user(&self) -> Option<&AuthenticatedUser> {
         match self {
-            Self::User(u) => Some(u),
+            Self::UserJwt(u) | Self::UserToken { user: u, .. } => Some(u),
             Self::ProjectToken(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_user_jwt(&self) -> Option<&AuthenticatedUser> {
+        match self {
+            Self::UserJwt(u) => Some(u),
+            Self::UserToken { .. } | Self::ProjectToken(_) => None,
         }
     }
 
     #[must_use]
     pub const fn as_project_token(&self) -> Option<&AuthenticatedProjectToken> {
         match self {
-            Self::User(_) => None,
+            Self::UserJwt(_) | Self::UserToken { .. } => None,
             Self::ProjectToken(t) => Some(t),
         }
     }
 
-    /// Ensures the caller authenticated as a human user (rejects `smp_` service tokens with 403).
-    pub fn require_user(&self) -> Result<&AuthenticatedUser, ServerError> {
+    /// Ensures the caller authenticated as a human user (JWT or `smu_`; rejects `smp_` service tokens with 403).
+    pub fn require_user_auth(&self) -> Result<&AuthenticatedUser, ServerError> {
         self.as_user().ok_or_else(|| {
             ServerError::forbidden(
-                "此接口仅允许用户会话访问，不支持项目令牌",
-                "This endpoint requires a user session and does not accept project tokens",
+                "此接口仅允许用户登录会话或用户令牌 (smu_) 访问，不支持项目令牌 (smp_)",
+                "This endpoint requires a user session or user token (smu_) and does not accept project tokens (smp_)",
             )
         })
     }
 
-    /// Ensures the caller is a platform `super_admin` user.
+    /// Ensures the caller authenticated as a human user (alias for [`Self::require_user_auth`]).
+    pub fn require_user(&self) -> Result<&AuthenticatedUser, ServerError> {
+        self.require_user_auth()
+    }
+
+    /// Ensures the caller authenticated via an interactive browser JWT session (rejects `smu_` and `smp_` with 403).
+    pub fn require_user_jwt(&self) -> Result<&AuthenticatedUser, ServerError> {
+        self.as_user_jwt().ok_or_else(|| {
+            ServerError::forbidden(
+                "此接口仅允许浏览器登录会话 (JWT) 访问，不支持令牌访问",
+                "This endpoint requires an interactive JWT session and does not accept bearer tokens",
+            )
+        })
+    }
+
+    /// Ensures the caller is a platform `super_admin` authenticated via interactive JWT session.
     pub fn require_super_admin(&self) -> Result<&AuthenticatedUser, ServerError> {
-        let user = self.require_user()?;
+        let user = self.require_user_jwt()?;
         if !user.is_super_admin {
             return Err(ServerError::forbidden(
                 "需要超级管理员权限",
@@ -210,7 +246,7 @@ impl AuthPrincipal {
     #[must_use]
     pub const fn actor_id(&self) -> Uuid {
         match self {
-            Self::User(u) => u.user_id,
+            Self::UserJwt(u) | Self::UserToken { user: u, .. } => u.user_id,
             Self::ProjectToken(t) => t.token_id,
         }
     }
@@ -218,7 +254,8 @@ impl AuthPrincipal {
     #[must_use]
     pub fn actor_label(&self) -> String {
         match self {
-            Self::User(u) => u.username.clone(),
+            Self::UserJwt(u) => u.username.clone(),
+            Self::UserToken { user, token } => format!("{} ({})", user.username, token.token_prefix),
             Self::ProjectToken(t) => format!("token:{}", t.token_prefix),
         }
     }
@@ -278,6 +315,23 @@ struct TokenAuthRow {
     expires_at: Option<DateTime<Utc>>,
     revoked_at: Option<DateTime<Utc>>,
     project_is_disabled: bool,
+}
+
+#[derive(Debug, FromRow)]
+struct UserTokenAuthRow {
+    token_id: Uuid,
+    token_name: String,
+    token_prefix: String,
+    expires_at: Option<DateTime<Utc>>,
+    last_used_at: Option<DateTime<Utc>>,
+    revoked_at: Option<DateTime<Utc>>,
+    user_id: Uuid,
+    username: String,
+    display_name: Option<String>,
+    is_super_admin: bool,
+    is_disabled: bool,
+    must_change_password: bool,
+    token_version: i32,
 }
 
 /// Extracts a Bearer credential from `Authorization` header (case-insensitive `Bearer ` scheme).
@@ -365,6 +419,86 @@ pub async fn authenticate_request(
         }));
     }
 
+    if credential.starts_with(USER_TOKEN_PREFIX) {
+        let token_hash = crypto::hash_token_sha256(credential);
+        let row = sqlx::query_as::<_, UserTokenAuthRow>(
+            r#"
+            SELECT
+                t.id AS token_id,
+                t.name AS token_name,
+                t.token_prefix,
+                t.expires_at,
+                t.last_used_at,
+                t.revoked_at,
+                u.id AS user_id,
+                u.username,
+                u.display_name,
+                u.is_super_admin,
+                u.is_disabled,
+                u.must_change_password,
+                u.token_version
+            FROM simmock_user_tokens t
+            JOIN simmock_users u ON u.id = t.user_id
+            WHERE t.token_hash = $1
+            "#,
+        )
+        .bind(&token_hash)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(ServerError::user_token_invalid)?;
+
+        let now = Utc::now();
+        if row.revoked_at.is_some()
+            || row.expires_at.is_some_and(|exp| exp <= now)
+            || row.is_disabled
+            || row.must_change_password
+        {
+            return Err(ServerError::user_token_invalid());
+        }
+
+        // Throttled best-effort `last_used_at` update so minor writes never fail valid reads.
+        let should_touch = row
+            .last_used_at
+            .is_none_or(|ts| now - ts >= chrono::Duration::seconds(60));
+        if should_touch {
+            if let Err(err) = sqlx::query(
+                r#"
+                UPDATE simmock_user_tokens
+                SET last_used_at = NOW()
+                WHERE id = $1
+                  AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL '60 seconds')
+                "#,
+            )
+            .bind(row.token_id)
+            .execute(pool)
+            .await
+            {
+                tracing::warn!(
+                    token_id = %row.token_id,
+                    "Failed to update smu_ token last_used_at: {}",
+                    err
+                );
+            }
+        }
+
+        return Ok(AuthPrincipal::UserToken {
+            user: AuthenticatedUser {
+                user_id: row.user_id,
+                username: row.username,
+                display_name: row.display_name,
+                is_super_admin: row.is_super_admin,
+                must_change_password: row.must_change_password,
+                token_version: row.token_version,
+            },
+            token: AuthenticatedUserToken {
+                token_id: row.token_id,
+                name: row.token_name,
+                token_prefix: row.token_prefix,
+                expires_at: row.expires_at,
+            },
+        });
+    }
+
     let claims = crypto::verify_jwt(jwt_secret, credential)?;
     let user = sqlx::query_as::<_, UserAuthRow>(
         r#"
@@ -392,7 +526,7 @@ pub async fn authenticate_request(
         return Err(ServerError::session_revoked());
     }
 
-    Ok(AuthPrincipal::User(AuthenticatedUser {
+    Ok(AuthPrincipal::UserJwt(AuthenticatedUser {
         user_id: user.id,
         username: user.username,
         display_name: user.display_name,
@@ -504,7 +638,7 @@ pub async fn authorize_project_access(
                 via_super_admin: false,
             })
         }
-        AuthPrincipal::User(user) => {
+        AuthPrincipal::UserJwt(user) | AuthPrincipal::UserToken { user, .. } => {
             if user.is_super_admin {
                 return Ok(ProjectAccess {
                     project: project.clone(),

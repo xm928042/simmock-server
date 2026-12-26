@@ -205,3 +205,209 @@ pub async fn revoke_token(
         }),
     ))
 }
+
+#[derive(Debug, Clone, FromRow)]
+struct UserTokenRow {
+    id: Uuid,
+    name: String,
+    token_prefix: String,
+    expires_at: Option<DateTime<Utc>>,
+    last_used_at: Option<DateTime<Utc>>,
+    revoked_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+}
+
+/// Sanitized `smu_` user token metadata (NEVER contains `token_hash` or plaintext `token`).
+#[derive(Debug, Clone, Serialize)]
+struct UserTokenMetadata {
+    id: Uuid,
+    name: String,
+    token_prefix: String,
+    expires_at: Option<DateTime<Utc>>,
+    last_used_at: Option<DateTime<Utc>>,
+    revoked_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    status: &'static str,
+}
+
+impl UserTokenRow {
+    fn into_metadata(self, now: DateTime<Utc>) -> UserTokenMetadata {
+        let status = if self.revoked_at.is_some() {
+            "revoked"
+        } else if self.expires_at.is_some_and(|exp| exp <= now) {
+            "expired"
+        } else {
+            "active"
+        };
+        UserTokenMetadata {
+            id: self.id,
+            name: self.name,
+            token_prefix: self.token_prefix,
+            expires_at: self.expires_at,
+            last_used_at: self.last_used_at,
+            revoked_at: self.revoked_at,
+            created_at: self.created_at,
+            status,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateUserTokenRequest {
+    name: String,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+/// `GET /api/auth/tokens` — `UserJwt` only; lists current user's `smu_` token metadata.
+pub async fn list_user_tokens(
+    ctx: &RequestContext,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let user = principal.require_user_jwt()?;
+
+    let rows = sqlx::query_as::<_, UserTokenRow>(
+        r#"
+        SELECT
+            id, name, token_prefix, expires_at, last_used_at, revoked_at, created_at
+        FROM simmock_user_tokens
+        WHERE user_id = $1
+        ORDER BY created_at DESC, id ASC
+        "#,
+    )
+    .bind(user.user_id)
+    .fetch_all(&ctx.state.pool)
+    .await?;
+
+    let now = Utc::now();
+    let items: Vec<UserTokenMetadata> = rows.into_iter().map(|r| r.into_metadata(now)).collect();
+
+    Ok(json_response(StatusCode::OK, &json!({ "items": items })))
+}
+
+/// `POST /api/auth/tokens` — `UserJwt` only; creates a named `smu_` token and returns plaintext ONCE.
+pub async fn create_user_token(
+    ctx: &RequestContext,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let user = principal.require_user_jwt()?;
+    if user.must_change_password {
+        return Err(ServerError::password_change_required());
+    }
+
+    let body: CreateUserTokenRequest = ctx.parse_json()?;
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(ServerError::validation_failed(
+            "用户令牌名称不能为空",
+            "User token name must not be empty",
+        ));
+    }
+    validate_max_chars(&name, 120, "令牌名称", "name")?;
+
+    let ttl_days = crate::routers::auth::validate_user_token_ttl_days(body.expires_in_days)?;
+    let now = Utc::now();
+    let expires_at = now + chrono::Duration::days(ttl_days);
+    let generated = crypto::generate_user_token();
+
+    let mut tx = ctx.state.pool.begin().await?;
+    let row = sqlx::query_as::<_, UserTokenRow>(
+        r#"
+        INSERT INTO simmock_user_tokens (
+            user_id, name, token_prefix, token_hash, expires_at
+        )
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING
+            id, name, token_prefix, expires_at, last_used_at, revoked_at, created_at
+        "#,
+    )
+    .bind(user.user_id)
+    .bind(&name)
+    .bind(&generated.prefix)
+    .bind(&generated.token_hash)
+    .bind(expires_at)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry::from_principal(&principal, "user_token.create", "user_token")
+            .with_target_id(row.id.to_string())
+            .with_detail(json!({
+                "name": row.name,
+                "token_prefix": row.token_prefix,
+                "expires_at": row.expires_at
+            }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    let item = row.into_metadata(now);
+    Ok(json_response(
+        StatusCode::CREATED,
+        &json!({
+            "token": generated.plaintext,
+            "token_id": item.id,
+            "token_prefix": item.token_prefix,
+            "expires_at": item.expires_at,
+            "item": item
+        }),
+    ))
+}
+
+/// `DELETE /api/auth/tokens/{token_id}` — `UserJwt` only; revokes only the caller's own active `smu_` token.
+pub async fn revoke_user_token(
+    ctx: &RequestContext,
+    raw_token_id: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let user = principal.require_user_jwt()?;
+    let token_id = parse_uuid_param(raw_token_id, "令牌 ID", "token_id")?;
+
+    let mut tx = ctx.state.pool.begin().await?;
+    let revoked = sqlx::query_as::<_, UserTokenRow>(
+        r#"
+        UPDATE simmock_user_tokens
+        SET revoked_at = NOW()
+        WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+        RETURNING
+            id, name, token_prefix, expires_at, last_used_at, revoked_at, created_at
+        "#,
+    )
+    .bind(token_id)
+    .bind(user.user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| {
+        ServerError::not_found(
+            "用户令牌不存在或已吊销",
+            "User token not found or already revoked",
+        )
+    })?;
+
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry::from_principal(&principal, "user_token.revoke", "user_token")
+            .with_target_id(revoked.id.to_string())
+            .with_detail(json!({
+                "token_prefix": revoked.token_prefix,
+                "revoked_at": revoked.revoked_at
+            }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "item": revoked.into_metadata(Utc::now())
+        }),
+    ))
+}

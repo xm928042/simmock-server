@@ -468,6 +468,15 @@ pub async fn patch_user(
         .await?
     };
 
+    if bump_token_version || new_is_disabled {
+        sqlx::query(
+            "UPDATE simmock_user_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(existing.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     record_audit_log(
         &mut *tx,
         AuditLogEntry::from_principal(&principal, "user.update", "user")

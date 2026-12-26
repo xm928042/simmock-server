@@ -488,7 +488,7 @@ pub async fn authorize_datasource_execution_conn(
         }
 
         match principal {
-            AuthPrincipal::User(user) => {
+            AuthPrincipal::UserJwt(user) | AuthPrincipal::UserToken { user, .. } => {
                 if !user.is_super_admin {
                     let role_str: Option<String> = sqlx::query_scalar(
                         r#"

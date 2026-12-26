@@ -336,7 +336,7 @@ async fn precheck_jwt_upload(
 ) -> Result<(), ServerError> {
     let principal =
         crate::auth::authenticate_request(&state.pool, &state.config.jwt_secret, headers).await?;
-    let _user = principal.require_user()?;
+    let _user = principal.require_user_jwt()?;
     Ok(())
 }
 
@@ -837,6 +837,27 @@ async fn route_request(
         ["api", "auth", "change-password"] => match *method {
             Method::POST => auth::change_password(ctx).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "auth", "desktop", "authorize"] => match *method {
+            Method::POST => auth::desktop_authorize(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "auth", "desktop", "exchange"] => match *method {
+            Method::POST => auth::desktop_exchange(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "auth", "desktop", "login"] => match *method {
+            Method::POST => auth::desktop_login(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
+        },
+        ["api", "auth", "tokens"] => match *method {
+            Method::GET => tokens::list_user_tokens(ctx).await,
+            Method::POST => tokens::create_user_token(ctx).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "auth", "tokens", token_id] => match *method {
+            Method::DELETE => tokens::revoke_user_token(ctx, token_id).await,
+            _ => return method_not_allowed_response(method, "DELETE", &ctx.request_id),
         },
         ["api", "search"] => match *method {
             Method::GET => search::global_search(ctx).await,

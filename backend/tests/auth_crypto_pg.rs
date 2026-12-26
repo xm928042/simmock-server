@@ -354,7 +354,7 @@ async fn crypto_primitives_and_pg_auth_rbac_constraints() {
             authenticate_request(&pool, TEST_JWT_SECRET, &bearer_headers(&member_jwt))
                 .await
                 .expect("authenticate member");
-        assert!(matches!(member_principal, AuthPrincipal::User(_)));
+        assert!(matches!(member_principal, AuthPrincipal::UserJwt(_)));
 
         sqlx::query("UPDATE simmock_users SET token_version = token_version + 1 WHERE id = $1")
             .bind(member_id)

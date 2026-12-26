@@ -1,12 +1,15 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderName, HeaderValue, Response, StatusCode};
 use http_body_util::Full;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::FromRow;
+use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::ai::{sha256_hex, sniff_safe_raster_image_mime};
@@ -18,6 +21,11 @@ use crate::routers::{
     deserialize_double_option, parse_uuid_param, validate_max_chars, validate_password,
     validate_username, RequestContext, UserPublic,
 };
+
+const DEFAULT_USER_TOKEN_TTL_DAYS: i64 = 90;
+const MAX_USER_TOKEN_TTL_DAYS: i64 = 365;
+const DESKTOP_AUTH_CODE_TTL_MINUTES: i64 = 5;
+const DEFAULT_DESKTOP_TOKEN_NAME: &str = "MengDeck Desktop";
 
 static X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
 const MAX_AVATAR_BYTES: usize = 2_097_152;
@@ -300,12 +308,20 @@ pub async fn login(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Server
     let snap = ctx.state.settings_snapshot();
     let mut user = UserPublic::from(user_row);
     if snap.single_session {
+        let mut tx = ctx.state.pool.begin().await?;
         let bumped: i32 = sqlx::query_scalar(
             "UPDATE simmock_users SET token_version = token_version + 1, updated_at = NOW() WHERE id = $1 RETURNING token_version",
         )
         .bind(user.id)
-        .fetch_one(&ctx.state.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE simmock_user_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         user.token_version = bumped;
     }
 
@@ -352,14 +368,20 @@ pub async fn login(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Server
     ))
 }
 
-/// `POST /api/auth/logout` — increments `token_version` to revoke all active JWTs for the user.
+/// `POST /api/auth/logout` — increments `token_version` and revokes active `smu_` tokens for the user.
 pub async fn logout(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = principal.require_user()?;
+    let user = principal.require_user_jwt()?;
 
     let mut tx = ctx.state.pool.begin().await?;
     sqlx::query(
         "UPDATE simmock_users SET token_version = token_version + 1, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(user.user_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE simmock_user_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1 AND revoked_at IS NULL",
     )
     .bind(user.user_id)
     .execute(&mut *tx)
@@ -378,10 +400,10 @@ pub async fn logout(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serve
     Ok(json_response(StatusCode::OK, &json!({ "ok": true })))
 }
 
-/// `GET /api/auth/me` — returns sanitized profile and permission summary for the authenticated JWT user.
+/// `GET /api/auth/me` — returns sanitized profile for the authenticated JWT or `smu_` user.
 pub async fn me(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = principal.require_user()?;
+    let user = principal.require_user_auth()?;
 
     let profile = sqlx::query_as::<_, UserPublic>(
         r#"
@@ -401,10 +423,10 @@ pub async fn me(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerErr
     Ok(json_response(StatusCode::OK, &json!({ "user": profile })))
 }
 
-/// `POST /api/auth/change-password` — verifies old password, updates hash, clears `must_change_password`, and bumps `token_version`.
+/// `POST /api/auth/change-password` — verifies old password, updates hash, clears `must_change_password`, bumps `token_version`, and revokes active `smu_` tokens.
 pub async fn change_password(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = principal.require_user()?;
+    let user = principal.require_user_jwt()?;
 
     let body: ChangePasswordRequest = ctx.parse_json()?;
     if body.old_password.is_empty() {
@@ -445,6 +467,13 @@ pub async fn change_password(ctx: &RequestContext) -> Result<Response<Full<Bytes
     .bind(&new_hash)
     .bind(user.user_id)
     .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE simmock_user_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user.user_id)
+    .execute(&mut *tx)
     .await?;
 
     record_audit_log(
@@ -493,7 +522,7 @@ struct PatchMeRequest {
 /// `PATCH /api/auth/me` — updates the authenticated JWT user's own profile (`display_name`, `email`, `locale`).
 pub async fn patch_me(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = principal.require_user()?;
+    let user = principal.require_user_jwt()?;
     let body: PatchMeRequest = ctx.parse_json()?;
 
     let mut tx = ctx.state.pool.begin().await?;
@@ -596,7 +625,7 @@ pub async fn patch_me(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Ser
 /// `POST /api/auth/me/avatar` — uploads raw raster image bytes (<= 2 MiB) as current user's avatar.
 pub async fn upload_my_avatar(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = principal.require_user()?;
+    let user = principal.require_user_jwt()?;
 
     if ctx.body.len() > MAX_AVATAR_BYTES {
         return Err(ServerError::payload_too_large(MAX_AVATAR_BYTES));
@@ -716,4 +745,524 @@ pub async fn get_user_avatar(
         resp.headers_mut().insert(CONTENT_LENGTH, len_hv);
     }
     Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct DesktopAuthorizeRequest {
+    redirect_uri: String,
+    code_challenge: String,
+    code_challenge_method: String,
+    state: String,
+    #[serde(default)]
+    token_name: Option<String>,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DesktopExchangeRequest {
+    code: String,
+    code_verifier: String,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DesktopLoginRequest {
+    username: String,
+    password: String,
+    #[serde(default)]
+    token_name: Option<String>,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+#[derive(Debug, FromRow)]
+struct DesktopExchangeRow {
+    id: Uuid,
+    user_id: Uuid,
+    code_challenge: String,
+    code_challenge_method: String,
+    redirect_uri: String,
+    token_name: String,
+    expires_at: DateTime<Utc>,
+    consumed_at: Option<DateTime<Utc>>,
+    username: String,
+    display_name: Option<String>,
+    email: Option<String>,
+    avatar_object_id: Option<Uuid>,
+    locale: Option<String>,
+    is_super_admin: bool,
+    is_disabled: bool,
+    must_change_password: bool,
+    token_version: i32,
+    user_created_at: DateTime<Utc>,
+    user_updated_at: DateTime<Utc>,
+}
+
+pub(crate) fn validate_user_token_ttl_days(opt: Option<i64>) -> Result<i64, ServerError> {
+    let days = opt.unwrap_or(DEFAULT_USER_TOKEN_TTL_DAYS);
+    if !(1..=MAX_USER_TOKEN_TTL_DAYS).contains(&days) {
+        return Err(ServerError::validation_failed(
+            "令牌有效期 expires_in_days 必须在 1 到 365 天之间",
+            "Token TTL `expires_in_days` must be between 1 and 365 days",
+        ));
+    }
+    Ok(days)
+}
+
+fn validate_desktop_token_name(opt: Option<&str>) -> Result<String, ServerError> {
+    let raw = opt.unwrap_or(DEFAULT_DESKTOP_TOKEN_NAME).trim();
+    if raw.is_empty() {
+        return Err(ServerError::validation_failed(
+            "令牌名称不能为空",
+            "Token name must not be empty",
+        ));
+    }
+    validate_max_chars(raw, 120, "令牌名称", "token_name")?;
+    Ok(raw.to_string())
+}
+
+fn validate_desktop_redirect_uri(raw: &str) -> Result<Url, &'static str> {
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw != raw.trim()
+        || raw.chars().any(char::is_control)
+        || raw.contains('\\')
+    {
+        return Err("invalid_url");
+    }
+
+    let parsed = Url::parse(raw).map_err(|_| "invalid_url")?;
+    if parsed.scheme() != "http" {
+        return Err("invalid_scheme");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("userinfo_not_allowed");
+    }
+    let is_loopback = matches!(parsed.host(), Some(Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST)
+        || matches!(parsed.host(), Some(Host::Ipv6(ip)) if ip == Ipv6Addr::LOCALHOST);
+    if !is_loopback || !matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]")) {
+        return Err("non_loopback_host");
+    }
+    if !parsed.port().is_some_and(|p| p > 0) {
+        return Err("missing_or_invalid_port");
+    }
+    if parsed.path() != "/callback" {
+        return Err("invalid_path");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("query_or_fragment_not_allowed");
+    }
+    Ok(parsed)
+}
+
+fn is_valid_pkce_challenge(raw: &str) -> bool {
+    (43..=128).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_pkce_verifier(raw: &str) -> bool {
+    (43..=128).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+/// `POST /api/auth/desktop/authorize` — `UserJwt` only; issues a 5-minute single-use PKCE auth code.
+pub async fn desktop_authorize(
+    ctx: &RequestContext,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let user = principal.require_user_jwt()?;
+    if user.must_change_password {
+        return Err(ServerError::password_change_required());
+    }
+
+    let body: DesktopAuthorizeRequest = ctx.parse_json()?;
+    let redirect_url_base = match validate_desktop_redirect_uri(&body.redirect_uri) {
+        Ok(url) => url,
+        Err(reason) => {
+            record_audit_log(
+                &ctx.state.pool,
+                AuditLogEntry::from_principal(&principal, "auth.desktop_authorize", "desktop_auth_code")
+                    .with_detail(json!({
+                        "outcome": "failed",
+                        "reason": reason
+                    }))
+                    .with_request_id(Some(ctx.request_id.clone()))
+                    .with_client_ip(ctx.client_ip.clone()),
+            )
+            .await?;
+            return Err(ServerError::validation_failed(
+                "回调地址 redirect_uri 必须为 http://127.0.0.1:<port>/callback 或 http://[::1]:<port>/callback，且不得包含用户信息、查询参数或片段",
+                "Invalid `redirect_uri`: must be exact http://127.0.0.1:<port>/callback or http://[::1]:<port>/callback without userinfo, query, or fragment",
+            ));
+        }
+    };
+
+    if body.code_challenge_method != "S256" {
+        return Err(ServerError::validation_failed(
+            "PKCE code_challenge_method 仅支持 S256",
+            "PKCE `code_challenge_method` must be `S256`",
+        ));
+    }
+    if !is_valid_pkce_challenge(&body.code_challenge) {
+        return Err(ServerError::validation_failed(
+            "PKCE code_challenge 格式无效（需为 43~128 位 base64url 字符）",
+            "Invalid PKCE `code_challenge` (must be 43..=128 base64url characters)",
+        ));
+    }
+
+    let state = body.state.trim();
+    if state.is_empty() || state.len() > 256 || state.chars().any(char::is_control) {
+        return Err(ServerError::validation_failed(
+            "授权 state 参数无效（不能为空且长度不超过 256 字符）",
+            "Invalid `state` parameter (must be non-empty, <= 256 chars, no control characters)",
+        ));
+    }
+
+    let token_name = validate_desktop_token_name(body.token_name.as_deref())?;
+    let ttl_days = validate_user_token_ttl_days(body.expires_in_days)?;
+    let canonical_redirect_uri = redirect_url_base.as_str().to_string();
+    let generated = crypto::generate_desktop_auth_code();
+    let expires_at = Utc::now() + chrono::Duration::minutes(DESKTOP_AUTH_CODE_TTL_MINUTES);
+
+    let mut tx = ctx.state.pool.begin().await?;
+    let code_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO simmock_desktop_auth_codes (
+            user_id, code_hash, code_challenge, code_challenge_method,
+            redirect_uri, token_name, expires_at
+        )
+        VALUES ($1, $2, $3, 'S256', $4, $5, $6)
+        RETURNING id
+        "#,
+    )
+    .bind(user.user_id)
+    .bind(&generated.code_hash)
+    .bind(&body.code_challenge)
+    .bind(&canonical_redirect_uri)
+    .bind(&token_name)
+    .bind(expires_at)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry::from_principal(&principal, "auth.desktop_authorize", "desktop_auth_code")
+            .with_target_id(code_id.to_string())
+            .with_detail(json!({
+                "outcome": "succeeded",
+                "redirect_uri": canonical_redirect_uri,
+                "token_name": token_name,
+                "expires_in_days": ttl_days
+            }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    let mut redirect_url = redirect_url_base;
+    redirect_url
+        .query_pairs_mut()
+        .append_pair("code", &generated.plaintext)
+        .append_pair("state", state);
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "code": generated.plaintext,
+            "redirect_url": redirect_url.as_str(),
+            "expires_at": expires_at
+        }),
+    ))
+}
+
+/// `POST /api/auth/desktop/exchange` — anonymous single-use PKCE exchange issuing an `smu_` token.
+pub async fn desktop_exchange(
+    ctx: &RequestContext,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let body: DesktopExchangeRequest = ctx.parse_json()?;
+    let ttl_days = validate_user_token_ttl_days(body.expires_in_days)?;
+
+    let raw_code = body.code.trim();
+    if raw_code.is_empty() || raw_code.len() > 256 {
+        return Err(ServerError::desktop_auth_code_invalid());
+    }
+    if !is_valid_pkce_verifier(&body.code_verifier) {
+        return Err(ServerError::desktop_auth_code_invalid());
+    }
+
+    let code_hash = crypto::hash_token_sha256(raw_code);
+    let mut tx = ctx.state.pool.begin().await?;
+    let row = sqlx::query_as::<_, DesktopExchangeRow>(
+        r#"
+        SELECT
+            c.id,
+            c.user_id,
+            c.code_challenge,
+            c.code_challenge_method,
+            c.redirect_uri,
+            c.token_name,
+            c.expires_at,
+            c.consumed_at,
+            u.username,
+            u.display_name,
+            u.email,
+            u.avatar_object_id,
+            u.locale,
+            u.is_super_admin,
+            u.is_disabled,
+            u.must_change_password,
+            u.token_version,
+            u.created_at AS user_created_at,
+            u.updated_at AS user_updated_at
+        FROM simmock_desktop_auth_codes c
+        JOIN simmock_users u ON u.id = c.user_id
+        WHERE c.code_hash = $1
+        FOR UPDATE OF c
+        "#,
+    )
+    .bind(&code_hash)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ServerError::desktop_auth_code_invalid)?;
+
+    let now = Utc::now();
+    if row.consumed_at.is_some()
+        || row.expires_at <= now
+        || row.code_challenge_method != "S256"
+    {
+        return Err(ServerError::desktop_auth_code_invalid());
+    }
+    if let Some(ref supplied_uri) = body.redirect_uri {
+        if !crypto::constant_time_eq_str(supplied_uri.trim(), &row.redirect_uri) {
+            return Err(ServerError::desktop_auth_code_invalid());
+        }
+    }
+    if !crypto::verify_pkce_s256(&body.code_verifier, &row.code_challenge) {
+        return Err(ServerError::desktop_auth_code_invalid());
+    }
+    if row.is_disabled {
+        return Err(ServerError::user_disabled());
+    }
+    if row.must_change_password {
+        return Err(ServerError::password_change_required());
+    }
+
+    let consumed = sqlx::query(
+        r#"
+        UPDATE simmock_desktop_auth_codes
+        SET consumed_at = NOW()
+        WHERE id = $1 AND consumed_at IS NULL
+        "#,
+    )
+    .bind(row.id)
+    .execute(&mut *tx)
+    .await?;
+    if consumed.rows_affected() != 1 {
+        return Err(ServerError::desktop_auth_code_invalid());
+    }
+
+    let generated = crypto::generate_user_token();
+    let token_expires_at = now + chrono::Duration::days(ttl_days);
+    let token_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO simmock_user_tokens (
+            user_id, name, token_prefix, token_hash, expires_at
+        )
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING id
+        "#,
+    )
+    .bind(row.user_id)
+    .bind(&row.token_name)
+    .bind(&generated.prefix)
+    .bind(&generated.token_hash)
+    .bind(token_expires_at)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let user = UserPublic {
+        id: row.user_id,
+        username: row.username,
+        display_name: row.display_name,
+        email: row.email,
+        avatar_object_id: row.avatar_object_id,
+        locale: row.locale,
+        is_super_admin: row.is_super_admin,
+        is_disabled: row.is_disabled,
+        must_change_password: row.must_change_password,
+        token_version: row.token_version,
+        created_at: row.user_created_at,
+        updated_at: row.user_updated_at,
+    };
+
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry {
+            project_id: None,
+            actor_type: crate::audit::AuditActorType::User,
+            actor_id: Some(user.id),
+            actor_label: user.username.clone(),
+            action: "auth.desktop_exchange".to_string(),
+            target_type: "user_token".to_string(),
+            target_id: Some(token_id.to_string()),
+            detail: json!({
+                "auth_code_id": row.id,
+                "token_prefix": generated.prefix,
+                "name": row.token_name,
+                "expires_at": token_expires_at
+            }),
+            request_id: Some(ctx.request_id.clone()),
+            client_ip: ctx.client_ip.clone(),
+            snapshot_before: None,
+            snapshot_after: None,
+            snapshot_master_key: None,
+        },
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "token": generated.plaintext,
+            "token_id": token_id,
+            "token_prefix": generated.prefix,
+            "expires_at": token_expires_at,
+            "user": user
+        }),
+    ))
+}
+
+/// `POST /api/auth/desktop/login` — anonymous username/password login returning an `smu_` token without bumping `token_version`.
+pub async fn desktop_login(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    let body: DesktopLoginRequest = ctx.parse_json()?;
+    if let Err(retry_after) = ctx
+        .state
+        .settings_runtime
+        .check_login_rate_limit(ctx.client_ip.as_deref())
+    {
+        let err = ServerError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "server.login_rate_limited",
+            format!("登录尝试过于频繁，请在 {retry_after} 秒后重试"),
+            format!("Too many login attempts, please retry after {retry_after} seconds"),
+        )
+        .with_request_id(&ctx.request_id);
+        let mut resp = err.into_http_response();
+        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(http::header::RETRY_AFTER, v);
+        }
+        return Ok(resp);
+    }
+
+    let username = body.username.trim();
+    if username.is_empty() || body.password.is_empty() {
+        return Err(ServerError::invalid_credentials());
+    }
+    let token_name = validate_desktop_token_name(body.token_name.as_deref())?;
+    let ttl_days = validate_user_token_ttl_days(body.expires_in_days)?;
+
+    let user_opt = sqlx::query_as::<_, LoginUserRow>(
+        r#"
+        SELECT
+            id, username, password_hash, display_name, email, avatar_object_id,
+            locale, is_super_admin, is_disabled, must_change_password, token_version,
+            created_at, updated_at
+        FROM simmock_users
+        WHERE LOWER(username) = LOWER($1)
+        "#,
+    )
+    .bind(username)
+    .fetch_optional(&ctx.state.pool)
+    .await?;
+
+    let Some(user_row) = user_opt else {
+        return Err(ServerError::invalid_credentials());
+    };
+
+    // Verify password BEFORE status checks to prevent account state enumeration.
+    let valid_pw = crypto::verify_password(&body.password, &user_row.password_hash)
+        .map_err(|_| ServerError::invalid_credentials())?;
+    if !valid_pw {
+        return Err(ServerError::invalid_credentials());
+    }
+    if user_row.is_disabled {
+        return Err(ServerError::user_disabled());
+    }
+    if user_row.must_change_password {
+        return Err(ServerError::password_change_required());
+    }
+
+    let user = UserPublic::from(user_row);
+    let generated = crypto::generate_user_token();
+    let expires_at = Utc::now() + chrono::Duration::days(ttl_days);
+
+    // Intentionally do NOT increment `simmock_users.token_version` so browser JWTs survive
+    // even when `single_session = true`.
+    let mut tx = ctx.state.pool.begin().await?;
+    let token_id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO simmock_user_tokens (
+            user_id, name, token_prefix, token_hash, expires_at
+        )
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING id
+        "#,
+    )
+    .bind(user.id)
+    .bind(&token_name)
+    .bind(&generated.prefix)
+    .bind(&generated.token_hash)
+    .bind(expires_at)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry {
+            project_id: None,
+            actor_type: crate::audit::AuditActorType::User,
+            actor_id: Some(user.id),
+            actor_label: user.username.clone(),
+            action: "auth.desktop_login".to_string(),
+            target_type: "user_token".to_string(),
+            target_id: Some(token_id.to_string()),
+            detail: json!({
+                "username": user.username,
+                "token_prefix": generated.prefix,
+                "name": token_name,
+                "expires_at": expires_at
+            }),
+            request_id: Some(ctx.request_id.clone()),
+            client_ip: ctx.client_ip.clone(),
+            snapshot_before: None,
+            snapshot_after: None,
+            snapshot_master_key: None,
+        },
+    )
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "token": generated.plaintext,
+            "token_id": token_id,
+            "token_prefix": generated.prefix,
+            "expires_at": expires_at,
+            "user": user
+        }),
+    ))
 }

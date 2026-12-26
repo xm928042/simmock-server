@@ -1083,7 +1083,7 @@ async fn verify_mock_write_step_authorization(
             }
             Ok(())
         }
-        AuthPrincipal::User(_) => {
+        AuthPrincipal::UserJwt(_) | AuthPrincipal::UserToken { .. } => {
             let project = resolve_project(&state.pool, &project_id.to_string())
                 .await
                 .map_err(|_| {

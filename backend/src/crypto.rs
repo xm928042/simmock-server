@@ -26,6 +26,9 @@ pub const SMENC_PREFIX: &str = "smenc:";
 /// Prefix for SimMock project service tokens.
 pub const PROJECT_TOKEN_PREFIX: &str = "smp_";
 
+/// Prefix for revocable SimMock user tokens (`smu_`).
+pub const USER_TOKEN_PREFIX: &str = "smu_";
+
 const HKDF_SALT: &[u8] = b"simmock-server-hkdf";
 const DEFAULT_ARGON2_MEMORY_KIB: u32 = 19_456;
 const DEFAULT_ARGON2_TIME_COST: u32 = 2;
@@ -1088,6 +1091,96 @@ pub fn generate_project_token() -> GeneratedProjectToken {
     }
 }
 
+/// Newly generated revocable `smu_` user token along with its storage prefix and SHA-256 hash.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GeneratedUserToken {
+    pub plaintext: String,
+    pub prefix: String,
+    pub token_hash: String,
+}
+
+impl fmt::Debug for GeneratedUserToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeneratedUserToken")
+            .field("plaintext", &"[REDACTED]")
+            .field("prefix", &self.prefix)
+            .field("token_hash", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Generates a high-entropy 32-byte `smu_` user token, its 12-char display prefix, and SHA-256 hash.
+#[must_use]
+pub fn generate_user_token() -> GeneratedUserToken {
+    let mut entropy = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *entropy);
+    let body = URL_SAFE_NO_PAD.encode(*entropy);
+    let plaintext = format!("{USER_TOKEN_PREFIX}{body}");
+    let prefix: String = plaintext.chars().take(12).collect();
+    let token_hash = hash_token_sha256(&plaintext);
+
+    GeneratedUserToken {
+        plaintext,
+        prefix,
+        token_hash,
+    }
+}
+
+/// Newly generated single-use PKCE desktop authorization code and its SHA-256 hash.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GeneratedDesktopAuthCode {
+    pub plaintext: String,
+    pub code_hash: String,
+}
+
+impl fmt::Debug for GeneratedDesktopAuthCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeneratedDesktopAuthCode")
+            .field("plaintext", &"[REDACTED]")
+            .field("code_hash", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Generates a high-entropy 32-byte single-use desktop authorization code and its SHA-256 hash.
+#[must_use]
+pub fn generate_desktop_auth_code() -> GeneratedDesktopAuthCode {
+    let mut entropy = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *entropy);
+    let plaintext = URL_SAFE_NO_PAD.encode(*entropy);
+    let code_hash = hash_token_sha256(&plaintext);
+
+    GeneratedDesktopAuthCode {
+        plaintext,
+        code_hash,
+    }
+}
+
+/// Computes the RFC 7636 S256 PKCE code challenge (unpadded base64url of SHA-256 digest).
+#[must_use]
+pub fn pkce_s256_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// Verifies a PKCE `code_verifier` against a stored `S256` challenge in constant time.
+#[must_use]
+pub fn verify_pkce_s256(verifier: &str, expected_challenge: &str) -> bool {
+    let computed = pkce_s256_challenge(verifier);
+    constant_time_eq_str(&computed, expected_challenge)
+}
+
+/// Constant-time UTF-8 string equality check using `subtle::ConstantTimeEq`.
+#[must_use]
+pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+fn smu_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bsmu_[A-Za-z0-9_-]{12,}").ok())
+        .as_ref()
+}
+
 fn bearer_regex() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+").ok())
@@ -1127,6 +1220,9 @@ pub fn scrub_secrets(input: &str) -> String {
     }
     if let Some(re) = smp_regex() {
         out = re.replace_all(&out, "smp_[REDACTED]").into_owned();
+    }
+    if let Some(re) = smu_regex() {
+        out = re.replace_all(&out, "smu_[REDACTED]").into_owned();
     }
     if let Some(re) = smenc_regex() {
         out = re.replace_all(&out, "smenc:[REDACTED]").into_owned();
@@ -1192,6 +1288,8 @@ fn is_sensitive_json_key(key: &str) -> bool {
         || lower == "authorization"
         || lower == "credential"
         || lower == "credentials"
+        || lower.contains("code_verifier")
+        || lower == "auth_code"
 }
 
 /// Recursively redacts sensitive keys and embedded secret patterns inside a JSON value.

@@ -68,7 +68,7 @@ impl AuditLogEntry {
         target_type: impl Into<String>,
     ) -> Self {
         let actor_type = match principal {
-            AuthPrincipal::User(_) => AuditActorType::User,
+            AuthPrincipal::UserJwt(_) | AuthPrincipal::UserToken { .. } => AuditActorType::User,
             AuthPrincipal::ProjectToken(_) => AuditActorType::ProjectToken,
         };
         Self {
