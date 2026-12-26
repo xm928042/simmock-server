@@ -9,9 +9,11 @@ use simmock_server::db::run_migrations;
 const DEFAULT_TEST_DB_URL: &str =
     "postgres://simmock:simmock_test_pass@127.0.0.1:15432/simmock_test";
 
-const EXPECTED_TABLES: [&str; 42] = [
-    // Domain 1: Identity, RBAC, Audit & System Settings (6)
+const EXPECTED_TABLES: [&str; 49] = [
+    // Domain 1: Identity, RBAC, Audit & System Settings (8)
     "simmock_users",
+    "simmock_user_tokens",
+    "simmock_desktop_auth_codes",
     "simmock_projects",
     "simmock_project_members",
     "simmock_project_tokens",
@@ -25,15 +27,20 @@ const EXPECTED_TABLES: [&str; 42] = [
     "simmock_example_versions",
     "simmock_storage_objects",
     "simmock_assets",
-    // Domain 3: Data Bank (6)
+    // Domain 3: Data Bank (7)
     "simmock_datasource_presets",
     "simmock_datasource_preset_grants",
     "simmock_data_sources",
     "simmock_datasource_user_grants",
+    "simmock_bank_variable_sets",
     "simmock_bank_variables",
     "simmock_bank_operations",
-    // Domain 4: Sync (1)
+    // Domain 4: Sync & Personal Space (5)
     "simmock_sync_revisions",
+    "simmock_personal_requests",
+    "simmock_personal_environments",
+    "simmock_personal_data_sources",
+    "simmock_personal_sync_revisions",
     // Domain 5: Request Logs (1)
     "simmock_request_logs",
     // Domain 6: AI Workflow Engine (19)
@@ -359,18 +366,18 @@ async fn migration_and_root_schema_sql_are_100_percent_identical() {
             .await
             .expect("execute root simmock_schema.sql on temp db");
 
-        // 1. Compare all 42 logical table names
+        // 1. Compare all 49 logical table names
         let mut expected_sorted: Vec<String> =
             EXPECTED_TABLES.iter().map(|s| (*s).to_string()).collect();
         expected_sorted.sort();
-        assert_eq!(expected_sorted.len(), 42);
+        assert_eq!(expected_sorted.len(), 49);
 
         let tables_mig = fetch_logical_tables(&pool_mig).await;
         let tables_ddl = fetch_logical_tables(&pool_ddl).await;
         assert_eq!(tables_mig, tables_ddl, "logical table lists diverged");
         assert_eq!(
             tables_mig, expected_sorted,
-            "logical table list does not match expected 42 tables"
+            "logical table list does not match expected 49 tables"
         );
 
         // 2. Compare all columns, types, nullability, defaults
@@ -411,8 +418,8 @@ async fn migration_and_root_schema_sql_are_100_percent_identical() {
         }
 
         for partial_idx in [
-            "uq_simmock_bank_variables_global",
-            "uq_simmock_bank_variables_api",
+            "uq_simmock_bank_variable_sets_project_slug",
+            "uq_simmock_bank_variable_sets_owner_slug",
         ] {
             let found = idx_mig
                 .iter()
@@ -425,7 +432,23 @@ async fn migration_and_root_schema_sql_are_100_percent_identical() {
             );
         }
 
-        // Verify simmock_bank_variables CASCADE foreign keys
+        for gin_idx in [
+            "ix_simmock_personal_requests_payload_gin",
+            "ix_simmock_personal_environments_variables_gin",
+            "ix_simmock_bank_operations_http_config_gin",
+        ] {
+            let found = idx_mig
+                .iter()
+                .find(|i| i.indexname == gin_idx)
+                .unwrap_or_else(|| panic!("missing GIN index {gin_idx}"));
+            assert!(
+                found.indexdef.contains("USING gin"),
+                "index {gin_idx} must use GIN: {}",
+                found.indexdef
+            );
+        }
+
+        // Verify simmock_bank_variables CASCADE foreign keys (project, set) and UNIQUE (set_id, name)
         let bank_var_fks: Vec<&ConstraintMeta> = con_mig
             .iter()
             .filter(|c| c.table_name == "simmock_bank_variables" && c.contype == "f")
@@ -433,7 +456,7 @@ async fn migration_and_root_schema_sql_are_100_percent_identical() {
         assert_eq!(
             bank_var_fks.len(),
             2,
-            "simmock_bank_variables must have 2 FKs (project, api)"
+            "simmock_bank_variables must have 2 FKs (project, set)"
         );
         for fk in bank_var_fks {
             assert!(
@@ -443,6 +466,47 @@ async fn migration_and_root_schema_sql_are_100_percent_identical() {
                 fk.definition
             );
         }
+        assert!(
+            con_mig.iter().any(|c| {
+                c.table_name == "simmock_bank_variables"
+                    && c.contype == "u"
+                    && c.definition == "UNIQUE (set_id, name)"
+            }),
+            "simmock_bank_variables must have UNIQUE (set_id, name)"
+        );
+        assert!(
+            !cols_mig
+                .iter()
+                .any(|c| c.table_name == "simmock_bank_variables"
+                    && matches!(c.column_name.as_str(), "scope" | "api_id")),
+            "simmock_bank_variables must not retain scope or api_id columns"
+        );
+
+        // Verify personal environments & datasources carry no secret columns
+        assert!(
+            !cols_mig
+                .iter()
+                .any(|c| c.table_name == "simmock_personal_environments"
+                    && (c.column_name.contains("secret")
+                        || c.column_name.contains("password")
+                        || c.column_name.contains("ciphertext"))),
+            "simmock_personal_environments must not store secret columns"
+        );
+        assert!(
+            cols_mig
+                .iter()
+                .any(|c| c.table_name == "simmock_personal_data_sources"
+                    && c.column_name == "secret_ref"),
+            "simmock_personal_data_sources must include secret_ref"
+        );
+        assert!(
+            !cols_mig
+                .iter()
+                .any(|c| c.table_name == "simmock_personal_data_sources"
+                    && (c.column_name.contains("ciphertext")
+                        || c.column_name.contains("password"))),
+            "simmock_personal_data_sources must not store ciphertext or password columns"
+        );
 
         // Verify partition function definition parity
         let fn_mig = fetch_partition_function_def(&pool_mig).await;
@@ -464,6 +528,325 @@ async fn migration_and_root_schema_sql_are_100_percent_identical() {
         .execute(&admin_pool)
         .await;
     let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{db_ddl}\" WITH (FORCE)"))
+        .execute(&admin_pool)
+        .await;
+    admin_pool.close().await;
+
+    if let Err(join_err) = test_result {
+        std::panic::resume_unwind(join_err.into_panic());
+    }
+}
+
+#[tokio::test]
+async fn migration_0006_resolves_bank_var_collisions_and_splits_sync_revisions() {
+    let base_url_str = std::env::var("SIMMOCK_TEST_DB_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_TEST_DB_URL.to_string());
+    let base_url = validate_postgres_url(&base_url_str).expect("valid PostgreSQL test URL");
+
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&base_url_str)
+        .await
+        .expect("connect to base PostgreSQL test database");
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let db_name = format!("simmock_mig0006_{}", &suffix[..12]);
+    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
+        .execute(&admin_pool)
+        .await
+        .expect("create temp migration 0006 database");
+
+    let db_url = replace_db_name(&base_url, &db_name);
+
+    let test_handle = tokio::spawn(async move {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&db_url)
+            .await
+            .expect("connect to temp db");
+
+        // Apply only migrations 0001..=0005 first
+        let mut migrator = sqlx::migrate!("./migrations");
+        migrator.migrations.to_mut().retain(|m| m.version <= 5);
+        migrator
+            .run(&pool)
+            .await
+            .expect("run baseline migrations 0001..=0005");
+
+        // Seed user, project, and two APIs
+        let user_id = Uuid::new_v4();
+        let project_id = Uuid::new_v4();
+        let api_1_id = Uuid::new_v4();
+        let api_2_id = Uuid::new_v4();
+
+        sqlx::query(
+            "INSERT INTO simmock_users (id, username, password_hash) VALUES ($1, 'mig_user', 'hash')",
+        )
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("seed user");
+
+        sqlx::query(
+            "INSERT INTO simmock_projects (id, code, name, owner_id) VALUES ($1, 'mig_proj', 'Mig Proj', $2)",
+        )
+        .bind(project_id)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("seed project");
+
+        sqlx::query(
+            "INSERT INTO simmock_apis (id, project_id, protocol, method, path, name) VALUES ($1, $2, 'http', 'GET', '/one', 'One'), ($3, $2, 'http', 'GET', '/two', 'Two')",
+        )
+        .bind(api_1_id)
+        .bind(project_id)
+        .bind(api_2_id)
+        .execute(&pool)
+        .await
+        .expect("seed apis");
+
+        // Seed colliding bank variables: global + chained suffix + two colliding api rows + max-length collision
+        let long_name = "a".repeat(120);
+        let var_global_id = Uuid::new_v4();
+        let var_chained_id = Uuid::new_v4();
+        let var_api1_id = Uuid::new_v4();
+        let var_api2_id = Uuid::new_v4();
+        let var_long_global_id = Uuid::new_v4();
+        let var_long_api_id = Uuid::new_v4();
+
+        sqlx::query(
+            r#"
+            INSERT INTO simmock_bank_variables
+                (id, project_id, key, name, scope, api_id, value, is_secret, created_at)
+            VALUES
+                ($1, $7, 'k_global', 'token', 'global', NULL, 'global-val', FALSE, '2026-01-01T00:00:01Z'),
+                ($2, $7, 'k_chained', 'token_api_2', 'global', NULL, 'chained-val', FALSE, '2026-01-01T00:00:02Z'),
+                ($3, $7, 'k_api1', 'token', 'api', $8, 'api1-val', FALSE, '2026-01-01T00:00:03Z'),
+                ($4, $7, 'k_api2', 'token', 'api', $9, 'api2-val', FALSE, '2026-01-01T00:00:04Z'),
+                ($5, $7, 'k_long_g', $10, 'global', NULL, 'long-global-val', FALSE, '2026-01-01T00:00:05Z'),
+                ($6, $7, 'k_long_a', $10, 'api', $8, 'long-api-val', FALSE, '2026-01-01T00:00:06Z')
+            "#,
+        )
+        .bind(var_global_id)
+        .bind(var_chained_id)
+        .bind(var_api1_id)
+        .bind(var_api2_id)
+        .bind(var_long_global_id)
+        .bind(var_long_api_id)
+        .bind(project_id)
+        .bind(api_1_id)
+        .bind(api_2_id)
+        .bind(&long_name)
+        .execute(&pool)
+        .await
+        .expect("seed colliding bank variables");
+
+        // Seed legacy bank operation (http_call)
+        let op_id = Uuid::new_v4();
+        let http_cfg = serde_json::json!({
+            "method": "GET",
+            "url": "https://example.com/health"
+        });
+        sqlx::query(
+            r#"
+            INSERT INTO simmock_bank_operations
+                (id, project_id, key, name, op_type, http_config)
+            VALUES ($1, $2, 'op_health', 'Health Check', 'http_call', $3)
+            "#,
+        )
+        .bind(op_id)
+        .bind(project_id)
+        .bind(&http_cfg)
+        .execute(&pool)
+        .await
+        .expect("seed legacy bank operation");
+
+        // Seed legacy sync revisions ('bank' and 'api')
+        sqlx::query(
+            r#"
+            INSERT INTO simmock_sync_revisions (project_id, entity_kind, entity_key, canonical_hash)
+            VALUES
+                ($1, 'bank', 'bank', repeat('a', 64)),
+                ($1, 'api', 'api:http:GET:/one', repeat('b', 64))
+            "#,
+        )
+        .bind(project_id)
+        .execute(&pool)
+        .await
+        .expect("seed legacy sync revisions");
+
+        // Execute full migrations (applies 0006)
+        run_migrations(&pool)
+            .await
+            .expect("apply full migrations including 0006");
+
+        // 1. Project has exactly 1 built-in global set
+        let sets = sqlx::query(
+            "SELECT id, slug, is_builtin, owner_user_id FROM simmock_bank_variable_sets WHERE project_id = $1",
+        )
+        .bind(project_id)
+        .fetch_all(&pool)
+        .await
+        .expect("query backfilled sets");
+        assert_eq!(sets.len(), 1, "project must have exactly one backfilled global set");
+        let global_set_id: Uuid = sets[0].get("id");
+        let slug: String = sets[0].get("slug");
+        let is_builtin: bool = sets[0].get("is_builtin");
+        let owner_user_id: Option<Uuid> = sets[0].get("owner_user_id");
+        assert_eq!(slug, "global");
+        assert!(is_builtin);
+        assert!(owner_user_id.is_none());
+
+        // 2. All 6 bank variables survive in global set with deterministic disambiguated names
+        let vars = sqlx::query(
+            "SELECT id, set_id, name, value FROM simmock_bank_variables WHERE project_id = $1 ORDER BY created_at",
+        )
+        .bind(project_id)
+        .fetch_all(&pool)
+        .await
+        .expect("query migrated bank variables");
+        assert_eq!(vars.len(), 6, "no bank variables may be dropped");
+        let by_id: std::collections::HashMap<Uuid, (Uuid, String, String)> = vars
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get("id"),
+                    (r.get("set_id"), r.get("name"), r.get("value")),
+                )
+            })
+            .collect();
+
+        for (id, (set_id, name, _val)) in &by_id {
+            assert_eq!(*set_id, global_set_id, "var {id} must belong to global set");
+            assert!(name.chars().count() <= 120, "name {name} exceeded 120 chars");
+        }
+        assert_eq!(by_id[&var_global_id].1, "token");
+        assert_eq!(by_id[&var_global_id].2, "global-val");
+        assert_eq!(by_id[&var_chained_id].1, "token_api_2");
+        assert_eq!(by_id[&var_api1_id].1, "token_api_3");
+        assert_eq!(by_id[&var_api1_id].2, "api1-val");
+        assert_eq!(by_id[&var_api2_id].1, "token_api_4");
+        assert_eq!(by_id[&var_api2_id].2, "api2-val");
+        assert_eq!(by_id[&var_long_global_id].1, long_name);
+        assert_ne!(by_id[&var_long_api_id].1, long_name);
+        assert_eq!(by_id[&var_long_api_id].2, "long-api-val");
+
+        // 3. Legacy bank operation is attached to global set with http_config intact
+        let op_row = sqlx::query(
+            "SELECT set_id, op_type, http_config FROM simmock_bank_operations WHERE id = $1",
+        )
+        .bind(op_id)
+        .fetch_one(&pool)
+        .await
+        .expect("query migrated bank operation");
+        assert_eq!(op_row.get::<Uuid, _>("set_id"), global_set_id);
+        assert_eq!(op_row.get::<String, _>("op_type"), "http_call");
+        assert_eq!(op_row.get::<serde_json::Value, _>("http_config"), http_cfg);
+
+        // 4. Sync revisions: legacy 'bank' removed, 'api' preserved, CHECK enforces split kinds
+        let rev_kinds: Vec<String> = sqlx::query_scalar(
+            "SELECT entity_kind FROM simmock_sync_revisions WHERE project_id = $1 ORDER BY entity_kind",
+        )
+        .bind(project_id)
+        .fetch_all(&pool)
+        .await
+        .expect("query sync revision kinds");
+        assert_eq!(rev_kinds, vec!["api".to_string()]);
+
+        let bank_insert = sqlx::query(
+            "INSERT INTO simmock_sync_revisions (project_id, entity_kind, entity_key, canonical_hash) VALUES ($1, 'bank', 'bank', repeat('c', 64))",
+        )
+        .bind(project_id)
+        .execute(&pool)
+        .await;
+        assert!(bank_insert.is_err(), "legacy entity_kind='bank' must be rejected");
+
+        for valid_kind in ["bank_ds", "bank_set"] {
+            sqlx::query(
+                "INSERT INTO simmock_sync_revisions (project_id, entity_kind, entity_key, canonical_hash) VALUES ($1, $2, $3, repeat('d', 64))",
+            )
+            .bind(project_id)
+            .bind(valid_kind)
+            .bind(format!("{valid_kind}:item"))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("entity_kind='{valid_kind}' must be accepted: {e}"));
+        }
+
+        // 5. Set invariants: owner XOR, builtin global, slug regex & reserved words
+        for (label, sql) in [
+            (
+                "both project_id and owner_user_id",
+                "INSERT INTO simmock_bank_variable_sets (project_id, owner_user_id, slug, name) VALUES ($1, $2, 'x1', 'X1')",
+            ),
+            (
+                "neither project_id nor owner_user_id",
+                "INSERT INTO simmock_bank_variable_sets (project_id, owner_user_id, slug, name) VALUES (NULL, NULL, 'x2', 'X2')",
+            ),
+            (
+                "global with is_builtin=false",
+                "INSERT INTO simmock_bank_variable_sets (project_id, slug, name, is_builtin) VALUES ($1, 'global', 'Dup', FALSE)",
+            ),
+            (
+                "non-global with is_builtin=true",
+                "INSERT INTO simmock_bank_variable_sets (project_id, slug, name, is_builtin) VALUES ($1, 'custom', 'Bad', TRUE)",
+            ),
+            (
+                "invalid slug format",
+                "INSERT INTO simmock_bank_variable_sets (project_id, slug, name) VALUES ($1, 'Bad-Slug', 'Bad')",
+            ),
+            (
+                "reserved slug env",
+                "INSERT INTO simmock_bank_variable_sets (project_id, slug, name) VALUES ($1, 'env', 'Env')",
+            ),
+            (
+                "reserved slug interface",
+                "INSERT INTO simmock_bank_variable_sets (project_id, slug, name) VALUES ($1, 'interface', 'If')",
+            ),
+        ] {
+            let mut q = sqlx::query(sql);
+            if sql.contains("$1") {
+                q = q.bind(project_id);
+            }
+            if sql.contains("$2") {
+                q = q.bind(user_id);
+            }
+            assert!(q.execute(&pool).await.is_err(), "set invariant failed: {label}");
+        }
+
+        // 6. Personal environment scope CHECK and personal datasource secret_ref
+        sqlx::query(
+            "INSERT INTO simmock_personal_environments (owner_user_id, slug, name, scope) VALUES ($1, 'dev', 'Dev', 'local'), ($1, 'prod', 'Prod', 'server')",
+        )
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("insert local/server personal environments");
+
+        let bad_scope = sqlx::query(
+            "INSERT INTO simmock_personal_environments (owner_user_id, slug, name, scope) VALUES ($1, 'bad', 'Bad', 'shared')",
+        )
+        .bind(user_id)
+        .execute(&pool)
+        .await;
+        assert!(bad_scope.is_err(), "personal env scope CHECK must reject 'shared'");
+
+        sqlx::query(
+            "INSERT INTO simmock_personal_data_sources (owner_user_id, key, name, secret_ref) VALUES ($1, 'ds1', 'DS1', 'keychain://bank-ds/ds1')",
+        )
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("insert personal datasource with secret_ref");
+
+        pool.close().await;
+    });
+
+    let test_result = test_handle.await;
+    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"))
         .execute(&admin_pool)
         .await;
     admin_pool.close().await;

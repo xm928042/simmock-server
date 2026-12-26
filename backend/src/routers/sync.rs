@@ -11,7 +11,7 @@ use simmock_matcher::{MatchMode, MatchType};
 use simmock_protocol::{
     canonical_sha256, compute_project_sync_plan, validate_project_json_secrets,
     validate_project_secrets, ApiSpec, AssetKind, AssetManifestEntry, BankOperationSpec,
-    BankOperationType, BankSpec, BankVariableScope, BankVariableSpec, DataSourceSpec,
+    BankOperationType, BankSpec, BankVariableSetSpec, BankVariableSpec, DataSourceSpec,
     EnvironmentScope, EnvironmentSpec, ExampleStub, GrpcMethodSpec, ProjectMeta, ProtocolKind,
     SimMockProjectEnvelope, SyncEntityKind, SyncPlan, UpstreamProxySpec, PROJECT_FORMAT,
 };
@@ -78,8 +78,7 @@ struct SyncBankVarRow {
     id: Uuid,
     key: String,
     name: String,
-    scope: String,
-    api_id: Option<Uuid>,
+    set_id: Uuid,
     value: Option<String>,
     secrets_ciphertext: Option<String>,
     is_secret: bool,
@@ -264,8 +263,9 @@ fn sync_entity_kind_str(kind: SyncEntityKind) -> Option<&'static str> {
         SyncEntityKind::Directory => Some("directory"),
         SyncEntityKind::Api => Some("api"),
         SyncEntityKind::Environment => Some("environment"),
-        SyncEntityKind::Bank => Some("bank"),
-        SyncEntityKind::Scenario | SyncEntityKind::LoadPlan => None,
+        SyncEntityKind::BankDatasource => Some("bank_ds"),
+        SyncEntityKind::BankSet => Some("bank_set"),
+        SyncEntityKind::Scenario | SyncEntityKind::LoadPlan | SyncEntityKind::Request => None,
         SyncEntityKind::Asset => Some("asset"),
     }
 }
@@ -490,7 +490,6 @@ async fn load_project_envelope_from_db(
     }
 
     let mut apis = Vec::with_capacity(api_rows.len());
-    let mut api_id_to_sync_key = HashMap::with_capacity(api_rows.len());
     for row in api_rows {
         let protocol = match row.protocol.trim().to_ascii_lowercase().as_str() {
             "graphql" => ProtocolKind::Graphql,
@@ -513,8 +512,6 @@ async fn load_project_envelope_from_db(
         let grpc: Option<GrpcMethodSpec> =
             row.grpc_spec.and_then(|v| serde_json::from_value(v).ok());
         let examples = examples_by_api.remove(&row.id).unwrap_or_default();
-        let sync_key = format!("{}:{}:{}", protocol_str(protocol), row.method, row.path);
-        api_id_to_sync_key.insert(row.id, sync_key);
 
         apis.push(ApiSpec {
             protocol,
@@ -592,9 +589,11 @@ async fn load_project_envelope_from_db(
         }
     }
 
+    // Temporary Task 1 compile-compatibility shim: expose project variables/ops under built-in `global` set;
+    // Task 3 replaces this with full multi-set split sync.
     let bank_var_rows = sqlx::query_as::<_, SyncBankVarRow>(
         r#"
-        SELECT id, key, name, scope, api_id, value, secrets_ciphertext, is_secret, source
+        SELECT id, key, name, set_id, value, secrets_ciphertext, is_secret, source
         FROM simmock_bank_variables
         WHERE project_id = $1
         ORDER BY created_at ASC, key ASC, name ASC
@@ -606,19 +605,10 @@ async fn load_project_envelope_from_db(
 
     let mut bank_variables = Vec::with_capacity(bank_var_rows.len());
     for row in bank_var_rows {
-        let (scope, api_key) = match row.scope.as_str() {
-            "api" => (
-                BankVariableScope::Api,
-                row.api_id.and_then(|id| api_id_to_sync_key.get(&id).cloned()),
-            ),
-            _ => (BankVariableScope::Global, None),
-        };
         let value = if row.is_secret { None } else { row.value };
         bank_variables.push(BankVariableSpec {
             key: row.key,
             name: row.name,
-            scope,
-            api_key,
             value,
             is_secret: row.is_secret,
             source: row.source,
@@ -658,6 +648,7 @@ async fn load_project_envelope_from_db(
             sql_text: row.sql_text,
             redis_command: row.redis_command,
             redis_args: row.redis_args.and_then(|v| serde_json::from_value(v).ok()),
+            http_config: None,
             timeout_ms: u64::try_from(row.timeout_ms.max(0)).unwrap_or(5000),
             max_rows: u32::try_from(row.max_rows.max(1)).ok(),
             is_write: row.is_write,
@@ -712,8 +703,14 @@ async fn load_project_envelope_from_db(
         apis,
         bank: BankSpec {
             datasources,
-            variables: bank_variables,
-            operations: bank_operations,
+            sets: vec![BankVariableSetSpec {
+                slug: "global".to_string(),
+                name: "Global".to_string(),
+                description: String::new(),
+                is_builtin: true,
+                variables: bank_variables,
+                operations: bank_operations,
+            }],
         },
         scenarios: Vec::new(),
         load_plans: Vec::new(),
@@ -963,31 +960,27 @@ fn normalize_incoming_envelope(incoming: &mut SimMockProjectEnvelope) -> Result<
         ds.username = ds.username.trim().to_string();
     }
 
-    for bv in &mut incoming.bank.variables {
-        bv.key = bv.key.trim().to_string();
-        bv.name = bv.name.trim().to_string();
-        if let Some(ref mut ak) = bv.api_key {
-            *ak = ak.trim().to_string();
+    for set in &mut incoming.bank.sets {
+        set.slug = set.slug.trim().to_string();
+        set.name = set.name.trim().to_string();
+        for bv in &mut set.variables {
+            bv.key = bv.key.trim().to_string();
+            bv.name = bv.name.trim().to_string();
+            bv.source = bv.source.trim().to_string();
         }
-        bv.source = bv.source.trim().to_string();
+        for op in &mut set.operations {
+            op.key = op.key.trim().to_string();
+            op.name = op.name.trim().to_string();
+            op.datasource_key = op.datasource_key.trim().to_string();
+            if let Some(ref mut cmd) = op.redis_command {
+                *cmd = cmd.trim().to_string();
+            }
+        }
     }
 
-    for op in &mut incoming.bank.operations {
-        op.key = op.key.trim().to_string();
-        op.name = op.name.trim().to_string();
-        op.datasource_key = op.datasource_key.trim().to_string();
-        if let Some(ref mut cmd) = op.redis_command {
-            *cmd = cmd.trim().to_string();
-        }
-    }
-
-    // Server has decommissioned scenarios, load plans, and scenario-scoped variables.
+    // Server has decommissioned scenarios and load plans.
     incoming.scenarios.clear();
     incoming.load_plans.clear();
-    incoming
-        .bank
-        .variables
-        .retain(|v| !matches!(v.scope, BankVariableScope::Scenario));
 
     for asset in &mut incoming.assets_manifest {
         asset.asset_key = asset.asset_key.trim().to_string();
@@ -1162,55 +1155,53 @@ fn validate_incoming_envelope(incoming: &SimMockProjectEnvelope) -> Result<(), S
 
     let mut seen_var_keys = BTreeSet::new();
     let mut seen_var_slots = BTreeSet::new();
-    for var in &incoming.bank.variables {
-        let key = validate_bank_key(&var.key, "变量 key", "Bank variable `key`")?;
-        if !seen_var_keys.insert(key.clone()) {
-            return Err(ServerError::validation_failed(
-                format!("重复的数据银行变量 key `{key}`"),
-                format!("Duplicate bank variable key `{key}`"),
-            ));
-        }
-        let name = var.name.trim();
-        if name.is_empty() {
-            return Err(ServerError::validation_failed(
-                "数据银行变量名称不能为空",
-                "Bank variable name must not be empty",
-            ));
-        }
-        validate_max_chars(name, 120, "数据银行变量名称", "Bank variable name")?;
-        let scope_tag = match var.scope {
-            BankVariableScope::Global => "global",
-            BankVariableScope::Api => "api",
-            BankVariableScope::Scenario => continue,
-        };
-        let target_ref = var.api_key.as_deref().map(str::trim).unwrap_or("");
-        if !seen_var_slots.insert((scope_tag, target_ref.to_string(), name.to_string())) {
-            return Err(ServerError::validation_failed(
-                format!("同一作用域下存在重复的数据银行变量 `{name}`"),
-                format!("Duplicate bank variable `(scope, api_key, name)` for `{name}` in `{scope_tag}`"),
-            ));
-        }
-    }
-
     let mut seen_op_keys = BTreeSet::new();
-    for op in &incoming.bank.operations {
-        let key = validate_bank_key(&op.key, "操作 key", "Bank operation `key`")?;
-        if !seen_op_keys.insert(key.clone()) {
-            return Err(ServerError::validation_failed(
-                format!("重复的数据银行操作 key `{key}`"),
-                format!("Duplicate bank operation key `{key}`"),
-            ));
+    for set in &incoming.bank.sets {
+        for var in &set.variables {
+            let key = validate_bank_key(&var.key, "变量 key", "Bank variable `key`")?;
+            if !seen_var_keys.insert((set.slug.clone(), key.clone())) {
+                return Err(ServerError::validation_failed(
+                    format!("重复的数据银行变量 key `{key}`"),
+                    format!("Duplicate bank variable key `{key}`"),
+                ));
+            }
+            let name = var.name.trim();
+            if name.is_empty() {
+                return Err(ServerError::validation_failed(
+                    "数据银行变量名称不能为空",
+                    "Bank variable name must not be empty",
+                ));
+            }
+            validate_max_chars(name, 120, "数据银行变量名称", "Bank variable name")?;
+            if !seen_var_slots.insert((set.slug.clone(), name.to_string())) {
+                return Err(ServerError::validation_failed(
+                    format!("同一变量集合下存在重复的数据银行变量 `{name}`"),
+                    format!(
+                        "Duplicate bank variable `(set_slug, name)` for `{name}` in `{}`",
+                        set.slug
+                    ),
+                ));
+            }
         }
-        let name = op.name.trim();
-        if name.is_empty() {
-            return Err(ServerError::validation_failed(
-                "数据银行操作名称不能为空",
-                "Bank operation name must not be empty",
-            ));
-        }
-        validate_max_chars(name, 120, "数据银行操作名称", "Bank operation name")?;
-        if let Some(ref cmd) = op.redis_command {
-            validate_max_chars(cmd.trim(), 64, "Redis 命令 redis_command", "Bank operation `redis_command`")?;
+        for op in &set.operations {
+            let key = validate_bank_key(&op.key, "操作 key", "Bank operation `key`")?;
+            if !seen_op_keys.insert(key.clone()) {
+                return Err(ServerError::validation_failed(
+                    format!("重复的数据银行操作 key `{key}`"),
+                    format!("Duplicate bank operation key `{key}`"),
+                ));
+            }
+            let name = op.name.trim();
+            if name.is_empty() {
+                return Err(ServerError::validation_failed(
+                    "数据银行操作名称不能为空",
+                    "Bank operation name must not be empty",
+                ));
+            }
+            validate_max_chars(name, 120, "数据银行操作名称", "Bank operation name")?;
+            if let Some(ref cmd) = op.redis_command {
+                validate_max_chars(cmd.trim(), 64, "Redis 命令 redis_command", "Bank operation `redis_command`")?;
+            }
         }
     }
 
@@ -2469,10 +2460,30 @@ async fn sync_push_tx(
         }
     }
 
-    // 6. Sync bank variables (preserving existing `secrets_ciphertext` for secret variables).
+    // 6. Sync bank variables via built-in `global` set shim (Task 3 implements full multi-set split sync).
+    sqlx::query(
+        r#"
+        INSERT INTO simmock_bank_variable_sets (
+            project_id, owner_user_id, slug, name, description, is_builtin, sort_order
+        )
+        VALUES ($1, NULL, 'global', 'Global', 'Built-in global variable set', TRUE, 0)
+        ON CONFLICT (project_id, slug) WHERE project_id IS NOT NULL DO NOTHING
+        "#,
+    )
+    .bind(project.id)
+    .execute(&mut **tx)
+    .await?;
+
+    let global_set_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM simmock_bank_variable_sets WHERE project_id = $1 AND slug = 'global'",
+    )
+    .bind(project.id)
+    .fetch_one(&mut **tx)
+    .await?;
+
     let existing_bank_vars = sqlx::query_as::<_, SyncBankVarRow>(
         r#"
-        SELECT id, key, name, scope, api_id, value, secrets_ciphertext, is_secret, source
+        SELECT id, key, name, set_id, value, secrets_ciphertext, is_secret, source
         FROM simmock_bank_variables
         WHERE project_id = $1
         FOR UPDATE
@@ -2482,22 +2493,23 @@ async fn sync_push_tx(
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut existing_bv_by_slot: HashMap<(String, Option<Uuid>, String), SyncBankVarRow> =
-        HashMap::new();
+    let mut existing_bv_by_slot: HashMap<(Uuid, String), SyncBankVarRow> = HashMap::new();
     let mut existing_bv_by_key: HashMap<String, SyncBankVarRow> = HashMap::new();
     for bv in existing_bank_vars {
-        let slot = (bv.scope.clone(), bv.api_id, bv.name.clone());
-        existing_bv_by_key.insert(bv.key.clone(), SyncBankVarRow {
-            id: bv.id,
-            key: bv.key.clone(),
-            name: bv.name.clone(),
-            scope: bv.scope.clone(),
-            api_id: bv.api_id,
-            value: bv.value.clone(),
-            secrets_ciphertext: bv.secrets_ciphertext.clone(),
-            is_secret: bv.is_secret,
-            source: bv.source.clone(),
-        });
+        let slot = (bv.set_id, bv.name.clone());
+        existing_bv_by_key.insert(
+            bv.key.clone(),
+            SyncBankVarRow {
+                id: bv.id,
+                key: bv.key.clone(),
+                name: bv.name.clone(),
+                set_id: bv.set_id,
+                value: bv.value.clone(),
+                secrets_ciphertext: bv.secrets_ciphertext.clone(),
+                is_secret: bv.is_secret,
+                source: bv.source.clone(),
+            },
+        );
         existing_bv_by_slot.insert(slot, bv);
     }
 
@@ -2505,34 +2517,25 @@ async fn sync_push_tx(
         spec: &'a BankVariableSpec,
         key: String,
         name: String,
-        scope_str: &'static str,
-        api_id: Option<Uuid>,
+        set_id: Uuid,
         target_row_id: Uuid,
         is_existing_slot: bool,
         preserved_ct: Option<String>,
     }
 
-    let mut resolved_vars = Vec::with_capacity(incoming_project.bank.variables.len());
+    let global_vars: Vec<&BankVariableSpec> = incoming_project
+        .bank
+        .sets
+        .iter()
+        .filter(|s| s.slug == "global")
+        .flat_map(|s| s.variables.iter())
+        .collect();
+    let mut resolved_vars = Vec::with_capacity(global_vars.len());
     let mut kept_bv_ids = BTreeSet::new();
-    for bv in &incoming_project.bank.variables {
+    for bv in global_vars {
         let key = validate_bank_key(&bv.key, "变量 key", "Bank variable `key`")?;
         let name = bv.name.trim().to_string();
-        let (scope_str, api_id) = match bv.scope {
-            BankVariableScope::Global => ("global", None),
-            BankVariableScope::Api => {
-                let target_key = bv.api_key.as_deref().map(str::trim).unwrap_or("");
-                let aid = api_key_to_id.get(target_key).copied().ok_or_else(|| {
-                    ServerError::validation_failed(
-                        format!("数据银行变量 `{key}` 引用的 API `{target_key}` 不存在"),
-                        format!("Bank variable `{key}` references unknown API `{target_key}`"),
-                    )
-                })?;
-                ("api", Some(aid))
-            }
-            BankVariableScope::Scenario => continue,
-        };
-
-        let slot = (scope_str.to_string(), api_id, name.clone());
+        let slot = (global_set_id, name.clone());
         let existing_slot_row = existing_bv_by_slot.get(&slot);
         let matched = existing_slot_row.or_else(|| existing_bv_by_key.get(&key));
         let (target_row_id, is_existing_slot) = match existing_slot_row {
@@ -2569,8 +2572,7 @@ async fn sync_push_tx(
             spec: bv,
             key,
             name,
-            scope_str,
-            api_id,
+            set_id: global_set_id,
             target_row_id,
             is_existing_slot,
             preserved_ct,
@@ -2622,28 +2624,27 @@ async fn sync_push_tx(
             sqlx::query(
                 r#"
                 INSERT INTO simmock_bank_variables (
-                    id, project_id, key, name, scope, api_id,
-                    value, secrets_ciphertext, is_secret, source, description
+                    id, project_id, key, name,
+                    value, secrets_ciphertext, is_secret, source, description, set_id
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '')
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '', $9)
                 "#,
             )
             .bind(rv.target_row_id)
             .bind(project.id)
             .bind(&rv.key)
             .bind(&rv.name)
-            .bind(rv.scope_str)
-            .bind(rv.api_id)
             .bind(&value)
             .bind(&rv.preserved_ct)
             .bind(rv.spec.is_secret)
             .bind(&source)
+            .bind(rv.set_id)
             .execute(&mut **tx)
             .await?;
         }
     }
 
-    // 8. Sync bank operations (`db_query` / `redis_cmd`).
+    // 8. Sync bank operations (`db_query` / `redis_cmd`) via built-in `global` set shim.
     let existing_op_rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, key FROM simmock_bank_operations WHERE project_id = $1 AND op_type IN ('db_query', 'redis_cmd') FOR UPDATE",
     )
@@ -2653,11 +2654,18 @@ async fn sync_push_tx(
     let mut existing_ops_by_key: HashMap<String, Uuid> =
         existing_op_rows.into_iter().map(|(id, k)| (k, id)).collect();
 
-    for op in &incoming_project.bank.operations {
+    let global_ops = incoming_project
+        .bank
+        .sets
+        .iter()
+        .filter(|s| s.slug == "global")
+        .flat_map(|s| s.operations.iter());
+    for op in global_ops {
         let key = validate_bank_key(&op.key, "操作 key", "Bank operation `key`")?;
         let op_type_str = match op.op_type {
             BankOperationType::DbQuery => "db_query",
             BankOperationType::RedisCmd => "redis_cmd",
+            BankOperationType::HttpCall => "http_call",
         };
         let ds_key_trimmed = op.datasource_key.trim();
         if op.is_write && server_managed_keys.contains(ds_key_trimmed) {
@@ -2673,6 +2681,12 @@ async fn sync_push_tx(
         };
         let redis_args_json = op
             .redis_args
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| ServerError::internal_error())?;
+        let http_config_json = op
+            .http_config
             .as_ref()
             .map(serde_json::to_value)
             .transpose()
@@ -2697,12 +2711,13 @@ async fn sync_push_tx(
                     sql_text = $4,
                     redis_command = $5,
                     redis_args = $6,
-                    capture_rules = $7,
-                    timeout_ms = $8,
-                    max_rows = $9,
-                    is_write = $10,
+                    http_config = $7,
+                    capture_rules = $8,
+                    timeout_ms = $9,
+                    max_rows = $10,
+                    is_write = $11,
                     updated_at = NOW()
-                WHERE id = $11
+                WHERE id = $12
                 "#,
             )
             .bind(op.name.trim())
@@ -2711,6 +2726,7 @@ async fn sync_push_tx(
             .bind(&op.sql_text)
             .bind(&op.redis_command)
             .bind(&redis_args_json)
+            .bind(&http_config_json)
             .bind(&capture_rules_json)
             .bind(timeout_ms)
             .bind(max_rows)
@@ -2724,9 +2740,9 @@ async fn sync_push_tx(
                 INSERT INTO simmock_bank_operations (
                     project_id, key, name, op_type, datasource_id, sql_text,
                     redis_command, redis_args, http_config, capture_rules,
-                    timeout_ms, max_rows, is_write, description
+                    timeout_ms, max_rows, is_write, description, set_id
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10, $11, $12, '')
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', $14)
                 "#,
             )
             .bind(project.id)
@@ -2737,10 +2753,12 @@ async fn sync_push_tx(
             .bind(&op.sql_text)
             .bind(&op.redis_command)
             .bind(&redis_args_json)
+            .bind(&http_config_json)
             .bind(&capture_rules_json)
             .bind(timeout_ms)
             .bind(max_rows)
             .bind(op.is_write)
+            .bind(global_set_id)
             .execute(&mut **tx)
             .await?;
         }

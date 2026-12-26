@@ -7,8 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use simmock_matcher::{MatchMode, MatchType};
 use simmock_protocol::{
-    import_openapi as core_import_openapi, validate_project_secrets, BankVariableScope,
-    ImportOptions, ProtocolKind,
+    import_openapi as core_import_openapi, validate_project_secrets, ImportOptions, ProtocolKind,
 };
 use uuid::Uuid;
 
@@ -123,11 +122,6 @@ pub async fn import_openapi(
     // Normalize decommissioned scenario runtime fields before validating secrets (P2-9).
     report.project.scenarios.clear();
     report.project.load_plans.clear();
-    report
-        .project
-        .bank
-        .variables
-        .retain(|v| !matches!(v.scope, BankVariableScope::Scenario));
     validate_project_secrets(&report.project)
         .map_err(|e| ServerError::validation_failed(e.zh, e.en))?;
 

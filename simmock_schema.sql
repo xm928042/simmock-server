@@ -6,7 +6,7 @@
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 -- ============================================================================
--- Domain 1: Identity, RBAC, Audit & System Settings (6 tables)
+-- Domain 1: Identity, RBAC, Audit & System Settings (8 tables)
 -- ============================================================================
 
 CREATE TABLE simmock_users (
@@ -35,6 +35,39 @@ CREATE INDEX ix_simmock_users_username_trgm
     ON simmock_users USING GIN (username gin_trgm_ops);
 CREATE INDEX ix_simmock_users_display_name_trgm
     ON simmock_users USING GIN (display_name gin_trgm_ops);
+
+CREATE TABLE simmock_user_tokens (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES simmock_users(id) ON DELETE CASCADE,
+    name VARCHAR(120) NOT NULL,
+    token_prefix VARCHAR(24) NOT NULL,
+    token_hash CHAR(64) NOT NULL UNIQUE,
+    expires_at TIMESTAMPTZ NULL,
+    last_used_at TIMESTAMPTZ NULL,
+    revoked_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX ix_simmock_user_tokens_user_id
+    ON simmock_user_tokens (user_id);
+
+CREATE TABLE simmock_desktop_auth_codes (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES simmock_users(id) ON DELETE CASCADE,
+    code_hash CHAR(64) NOT NULL UNIQUE,
+    code_challenge VARCHAR(128) NOT NULL,
+    code_challenge_method VARCHAR(16) NOT NULL CHECK (code_challenge_method = 'S256'),
+    redirect_uri TEXT NOT NULL,
+    token_name VARCHAR(120) NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX ix_simmock_desktop_auth_codes_user_id
+    ON simmock_desktop_auth_codes (user_id);
+CREATE INDEX ix_simmock_desktop_auth_codes_expires_at
+    ON simmock_desktop_auth_codes (expires_at);
 
 CREATE TABLE simmock_projects (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -411,13 +444,49 @@ CREATE INDEX ix_simmock_datasource_user_grants_project_id
 CREATE INDEX ix_simmock_datasource_user_grants_user_id
     ON simmock_datasource_user_grants (user_id);
 
+CREATE TABLE simmock_bank_variable_sets (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_id UUID NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
+    owner_user_id UUID NULL REFERENCES simmock_users(id) ON DELETE CASCADE,
+    slug VARCHAR(80) NOT NULL,
+    name VARCHAR(120) NOT NULL,
+    description VARCHAR(500) NOT NULL DEFAULT '',
+    is_builtin BOOLEAN NOT NULL DEFAULT FALSE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_simmock_bank_variable_sets_owner_xor CHECK (
+        (project_id IS NOT NULL) <> (owner_user_id IS NOT NULL)
+    ),
+    CONSTRAINT ck_simmock_bank_variable_sets_slug_format CHECK (
+        slug ~ '^[a-z_][a-z0-9_]*$'
+    ),
+    CONSTRAINT ck_simmock_bank_variable_sets_slug_reserved CHECK (
+        slug NOT IN ('env', 'scenario', 'interface', 'api', 'mock', 'auth', 'request', 'req')
+    ),
+    CONSTRAINT ck_simmock_bank_variable_sets_builtin_global CHECK (
+        (slug = 'global') = is_builtin
+    )
+);
+
+CREATE UNIQUE INDEX uq_simmock_bank_variable_sets_project_slug
+    ON simmock_bank_variable_sets (project_id, slug)
+    WHERE project_id IS NOT NULL;
+CREATE UNIQUE INDEX uq_simmock_bank_variable_sets_owner_slug
+    ON simmock_bank_variable_sets (owner_user_id, slug)
+    WHERE owner_user_id IS NOT NULL;
+CREATE INDEX ix_simmock_bank_variable_sets_project_sort
+    ON simmock_bank_variable_sets (project_id, sort_order, slug)
+    WHERE project_id IS NOT NULL;
+CREATE INDEX ix_simmock_bank_variable_sets_owner_sort
+    ON simmock_bank_variable_sets (owner_user_id, sort_order, slug)
+    WHERE owner_user_id IS NOT NULL;
+
 CREATE TABLE simmock_bank_variables (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    project_id UUID NOT NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
+    project_id UUID NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
     key VARCHAR(128) NOT NULL,
     name VARCHAR(120) NOT NULL,
-    scope VARCHAR(16) NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'api')),
-    api_id UUID NULL REFERENCES simmock_apis(id) ON DELETE CASCADE,
     value TEXT NULL,
     secrets_ciphertext TEXT NULL,
     is_secret BOOLEAN NOT NULL DEFAULT FALSE,
@@ -425,28 +494,20 @@ CREATE TABLE simmock_bank_variables (
     description VARCHAR(500) NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT ck_simmock_bank_variables_scope_refs CHECK (
-        (scope = 'global' AND api_id IS NULL)
-        OR (scope = 'api' AND api_id IS NOT NULL)
-    ),
+    set_id UUID NOT NULL REFERENCES simmock_bank_variable_sets(id) ON DELETE CASCADE,
     CONSTRAINT ck_simmock_bank_variables_secret_slot CHECK (
         (is_secret = FALSE AND secrets_ciphertext IS NULL)
         OR (is_secret = TRUE AND value IS NULL)
-    )
+    ),
+    CONSTRAINT uq_simmock_bank_variables_set_name UNIQUE (set_id, name)
 );
 
-CREATE UNIQUE INDEX uq_simmock_bank_variables_global
-    ON simmock_bank_variables (project_id, name)
-    WHERE scope = 'global' AND api_id IS NULL;
-CREATE UNIQUE INDEX uq_simmock_bank_variables_api
-    ON simmock_bank_variables (project_id, api_id, name)
-    WHERE scope = 'api' AND api_id IS NOT NULL;
-CREATE INDEX ix_simmock_bank_variables_api_id
-    ON simmock_bank_variables (api_id);
+CREATE INDEX ix_simmock_bank_variables_project_id
+    ON simmock_bank_variables (project_id);
 
 CREATE TABLE simmock_bank_operations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    project_id UUID NOT NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
+    project_id UUID NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
     key VARCHAR(128) NOT NULL,
     name VARCHAR(120) NOT NULL,
     op_type VARCHAR(24) NOT NULL CHECK (op_type IN ('db_query', 'redis_cmd', 'http_call')),
@@ -462,6 +523,7 @@ CREATE TABLE simmock_bank_operations (
     description VARCHAR(500) NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    set_id UUID NOT NULL REFERENCES simmock_bank_variable_sets(id) ON DELETE CASCADE,
     CONSTRAINT uq_simmock_bank_operations_project_key UNIQUE (project_id, key)
 );
 
@@ -471,15 +533,17 @@ CREATE INDEX ix_simmock_bank_operations_capture_rules_gin
     ON simmock_bank_operations USING GIN (capture_rules);
 CREATE INDEX ix_simmock_bank_operations_http_config_gin
     ON simmock_bank_operations USING GIN (http_config);
+CREATE UNIQUE INDEX uq_simmock_bank_operations_set_key
+    ON simmock_bank_operations (set_id, key);
 
 -- ============================================================================
--- Domain 4: Sync (1 table)
+-- Domain 4: Sync & Personal Space (5 tables)
 -- ============================================================================
 
 CREATE TABLE simmock_sync_revisions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     project_id UUID NOT NULL REFERENCES simmock_projects(id) ON DELETE CASCADE,
-    entity_kind VARCHAR(24) NOT NULL CHECK (entity_kind IN ('directory', 'api', 'environment', 'bank', 'asset')),
+    entity_kind VARCHAR(24) NOT NULL CHECK (entity_kind IN ('directory', 'api', 'environment', 'bank_ds', 'bank_set', 'asset')),
     entity_key TEXT NOT NULL,
     canonical_hash CHAR(64) NOT NULL,
     revision_no BIGINT NOT NULL DEFAULT 1 CHECK (revision_no >= 1),
@@ -490,6 +554,77 @@ CREATE TABLE simmock_sync_revisions (
 
 CREATE INDEX ix_simmock_sync_revisions_project_updated
     ON simmock_sync_revisions (project_id, updated_at DESC);
+
+CREATE TABLE simmock_personal_requests (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_user_id UUID NOT NULL REFERENCES simmock_users(id) ON DELETE CASCADE,
+    request_key VARCHAR(255) NOT NULL,
+    directory_path VARCHAR(512) NOT NULL DEFAULT '',
+    protocol VARCHAR(16) NOT NULL DEFAULT 'http' CHECK (protocol IN ('http', 'graphql', 'sse', 'websocket', 'grpc')),
+    method VARCHAR(16) NOT NULL DEFAULT 'GET',
+    path VARCHAR(512) NOT NULL DEFAULT '',
+    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    canonical_hash CHAR(64) NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_simmock_personal_requests_owner_key UNIQUE (owner_user_id, request_key)
+);
+
+CREATE INDEX ix_simmock_personal_requests_owner_dir
+    ON simmock_personal_requests (owner_user_id, directory_path);
+CREATE INDEX ix_simmock_personal_requests_payload_gin
+    ON simmock_personal_requests USING GIN (payload_json);
+
+CREATE TABLE simmock_personal_environments (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_user_id UUID NOT NULL REFERENCES simmock_users(id) ON DELETE CASCADE,
+    slug VARCHAR(64) NOT NULL,
+    name VARCHAR(120) NOT NULL,
+    scope VARCHAR(16) NOT NULL DEFAULT 'local' CHECK (scope IN ('local', 'server')),
+    is_default BOOLEAN NOT NULL DEFAULT FALSE,
+    variables_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    canonical_hash CHAR(64) NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_simmock_personal_environments_owner_slug UNIQUE (owner_user_id, slug)
+);
+
+CREATE INDEX ix_simmock_personal_environments_variables_gin
+    ON simmock_personal_environments USING GIN (variables_json);
+
+CREATE TABLE simmock_personal_data_sources (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_user_id UUID NOT NULL REFERENCES simmock_users(id) ON DELETE CASCADE,
+    key VARCHAR(128) NOT NULL,
+    name VARCHAR(120) NOT NULL,
+    scope VARCHAR(16) NOT NULL DEFAULT 'local' CHECK (scope IN ('local', 'server')),
+    managed_by_server BOOLEAN NOT NULL DEFAULT FALSE,
+    db_type VARCHAR(16) NOT NULL DEFAULT 'postgres' CHECK (db_type IN ('mysql', 'postgres', 'sqlite', 'redis')),
+    host VARCHAR(255) NOT NULL DEFAULT '',
+    port INTEGER NULL CHECK (port IS NULL OR port BETWEEN 1 AND 65535),
+    database_name VARCHAR(120) NOT NULL DEFAULT '',
+    username VARCHAR(120) NOT NULL DEFAULT '',
+    secret_ref VARCHAR(512) NULL,
+    description VARCHAR(500) NOT NULL DEFAULT '',
+    is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_simmock_personal_data_sources_owner_key UNIQUE (owner_user_id, key)
+);
+
+CREATE TABLE simmock_personal_sync_revisions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_user_id UUID NOT NULL REFERENCES simmock_users(id) ON DELETE CASCADE,
+    entity_kind VARCHAR(24) NOT NULL CHECK (entity_kind IN ('directory', 'request', 'environment', 'bank_ds', 'bank_set', 'asset')),
+    entity_key TEXT NOT NULL,
+    canonical_hash CHAR(64) NOT NULL,
+    revision_no BIGINT NOT NULL DEFAULT 1 CHECK (revision_no >= 1),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_simmock_personal_sync_revisions_entity UNIQUE (owner_user_id, entity_kind, entity_key)
+);
+
+CREATE INDEX ix_simmock_personal_sync_revisions_owner_updated
+    ON simmock_personal_sync_revisions (owner_user_id, updated_at DESC);
 
 -- ============================================================================
 -- Domain 5: Request Logs (1 partitioned table + partition maintenance function)

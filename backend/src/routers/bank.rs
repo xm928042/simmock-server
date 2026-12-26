@@ -3480,6 +3480,7 @@ async fn run_bank_operation_core(
                 sql_text: input.sql_text.map(str::to_owned),
                 redis_command: input.redis_command.map(str::to_owned),
                 redis_args,
+                http_config: None,
                 timeout_ms: u64::try_from(input.timeout_ms).unwrap_or(5_000),
                 max_rows: u32::try_from(input.max_rows).ok(),
                 is_write: input.is_write,

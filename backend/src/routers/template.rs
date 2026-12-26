@@ -359,6 +359,7 @@ fn build_ctx_value_with_protocol(
         raw_body,
         form,
         client_ip,
+        env: serde_json::Map::new(),
         vars: vars.clone(),
     });
     if let Value::Object(ref mut obj) = ctx_val {

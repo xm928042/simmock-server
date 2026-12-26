@@ -285,6 +285,7 @@ async fn execute_http_stub(
         raw_body: Some(request_text.clone()),
         form: form.clone(),
         client_ip: client_ip.clone(),
+        env: serde_json::Map::new(),
         vars: vars.clone(),
     });
 
@@ -374,6 +375,7 @@ async fn execute_http_stub(
         raw_body: Some(request_text.clone()),
         form,
         client_ip: client_ip.clone(),
+        env: serde_json::Map::new(),
         vars: vars.clone(),
     });
 

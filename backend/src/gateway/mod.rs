@@ -1385,6 +1385,7 @@ pub async fn execute_pre_steps(
                             sql_text: op.sql_text.clone(),
                             redis_command: op.redis_command.clone(),
                             redis_args,
+                            http_config: None,
                             timeout_ms: u64::try_from(op.timeout_ms).unwrap_or(5_000),
                             max_rows: u32::try_from(op.max_rows).ok(),
                             is_write: op.is_write,

@@ -1050,6 +1050,8 @@ pub fn parse_capture_rules(raw: &Value) -> Result<Vec<CaptureRuleSpec>, ServerEr
         out.push(CaptureRuleSpec {
             var: var.to_owned(),
             path: path.to_owned(),
+            regex: regex.map(str::to_owned),
+            target_set_slug: None,
         });
     }
     Ok(out)
