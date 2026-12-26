@@ -145,11 +145,40 @@ struct PersonalBankVarRow {
     value: Option<String>,
     is_secret: bool,
     source: String,
+    updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, FromRow)]
 struct PersonalBankOpRow {
     set_id: Uuid,
+    key: String,
+    name: String,
+    op_type: String,
+    personal_datasource_id: Option<Uuid>,
+    sql_text: Option<String>,
+    redis_command: Option<String>,
+    redis_args: Option<Value>,
+    http_config: Option<Value>,
+    capture_rules: Value,
+    timeout_ms: i32,
+    max_rows: i32,
+    is_write: bool,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, FromRow)]
+struct ExistingPersonalBankVarRow {
+    id: Uuid,
+    key: String,
+    name: String,
+    value: Option<String>,
+    is_secret: bool,
+    source: String,
+}
+
+#[derive(Debug, FromRow)]
+struct ExistingPersonalBankOpRow {
+    id: Uuid,
     key: String,
     name: String,
     op_type: String,
@@ -276,6 +305,15 @@ fn advisory_lock_key_for_user(user_id: Uuid) -> i64 {
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
     i64::from_be_bytes(bytes)
+}
+
+fn builtin_set_immutable_error() -> ServerError {
+    ServerError::new(
+        StatusCode::CONFLICT,
+        "bank.builtin_set_immutable",
+        "内置 global 变量集不允许删除、重命名或修改 slug",
+        "Built-in `global` variable set cannot be deleted, renamed, or have its slug changed",
+    )
 }
 
 fn forbidden_plaintext_err(label_zh: &str, label_en: &str) -> ServerError {
@@ -678,20 +716,15 @@ fn validate_personal_space(
         if let Some(ref sr) = ds.secret_ref {
             validate_max_chars(sr, 512, "数据源 secret_ref", "Datasource `secret_ref`")?;
         }
-        if !ds.managed_by_server {
-            validate_port_opt(ds.port.map(i32::from), ds.db_type)?;
-            validate_and_normalize_connection_target(ds.db_type, &ds.host, &ds.database_name)?;
-            validate_max_chars(ds.username.trim(), 120, "数据源用户名", "Datasource `username`")?;
-        } else {
-            validate_max_chars(&ds.host, 255, "数据源 host", "Datasource `host`")?;
-            validate_max_chars(
-                &ds.database_name,
-                120,
-                "数据库名称 database_name",
-                "Datasource `database_name`",
-            )?;
-            validate_max_chars(ds.username.trim(), 120, "数据源用户名", "Datasource `username`")?;
+        if ds.managed_by_server {
+            return Err(ServerError::validation_failed(
+                format!("个人数据源 `{key}` 不允许设置 managed_by_server=true"),
+                format!("Personal datasource `{key}` must not set `managed_by_server=true`"),
+            ));
         }
+        validate_port_opt(ds.port.map(i32::from), ds.db_type)?;
+        validate_and_normalize_connection_target(ds.db_type, &ds.host, &ds.database_name)?;
+        validate_max_chars(ds.username.trim(), 120, "数据源用户名", "Datasource `username`")?;
     }
 
     let mut seen_set_slugs = BTreeSet::new();
@@ -1012,7 +1045,7 @@ async fn load_personal_space_from_db(
 
     let var_rows = sqlx::query_as::<_, PersonalBankVarRow>(
         r#"
-        SELECT v.id, v.set_id, v.key, v.name, v.value, v.is_secret, v.source
+        SELECT v.id, v.set_id, v.key, v.name, v.value, v.is_secret, v.source, v.updated_at
         FROM simmock_bank_variables v
         INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
         WHERE s.owner_user_id = $1 AND s.project_id IS NULL AND v.project_id IS NULL
@@ -1026,6 +1059,7 @@ async fn load_personal_space_from_db(
     let mut vars_by_set: HashMap<Uuid, Vec<BankVariableSpec>> = HashMap::new();
     for row in var_rows {
         let _ = row.id;
+        track_ts(row.updated_at);
         vars_by_set
             .entry(row.set_id)
             .or_default()
@@ -1043,7 +1077,7 @@ async fn load_personal_space_from_db(
         SELECT
             o.set_id, o.key, o.name, o.op_type, o.personal_datasource_id,
             o.sql_text, o.redis_command, o.redis_args, o.http_config,
-            o.capture_rules, o.timeout_ms, o.max_rows, o.is_write
+            o.capture_rules, o.timeout_ms, o.max_rows, o.is_write, o.updated_at
         FROM simmock_bank_operations o
         INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
         WHERE s.owner_user_id = $1 AND s.project_id IS NULL AND o.project_id IS NULL
@@ -1057,6 +1091,7 @@ async fn load_personal_space_from_db(
 
     let mut ops_by_set: HashMap<Uuid, Vec<BankOperationSpec>> = HashMap::new();
     for row in op_rows {
+        track_ts(row.updated_at);
         let op_type = match row.op_type.as_str() {
             "redis_cmd" => BankOperationType::RedisCmd,
             "http_call" => BankOperationType::HttpCall,
@@ -1361,12 +1396,18 @@ async fn persist_personal_space_tx(
     let mut kept_ds_keys = BTreeSet::new();
 
     for ds in &merged.bank.datasources {
+        if ds.managed_by_server {
+            return Err(PersonalSyncTxError::Server(ServerError::validation_failed(
+                format!("个人数据源 `{}` 不允许设置 managed_by_server=true", ds.key),
+                format!(
+                    "Personal datasource `{}` must not set `managed_by_server=true`",
+                    ds.key
+                ),
+            )));
+        }
         let port_opt = validate_port_opt(ds.port.map(i32::from), ds.db_type)?;
-        let (host, database_name) = if ds.managed_by_server {
-            (ds.host.trim().to_string(), ds.database_name.trim().to_string())
-        } else {
-            validate_and_normalize_connection_target(ds.db_type, &ds.host, &ds.database_name)?
-        };
+        let (host, database_name) =
+            validate_and_normalize_connection_target(ds.db_type, &ds.host, &ds.database_name)?;
         let scope_s = env_scope_str(ds.scope);
         let db_type_s = db_type_str(ds.db_type);
         let username = ds.username.trim();
@@ -1378,21 +1419,20 @@ async fn persist_personal_space_tx(
                 UPDATE simmock_personal_data_sources
                 SET name = $1,
                     scope = $2,
-                    managed_by_server = $3,
-                    db_type = $4,
-                    host = $5,
-                    port = $6,
-                    database_name = $7,
-                    username = $8,
-                    secret_ref = $9,
-                    is_enabled = $10,
+                    managed_by_server = FALSE,
+                    db_type = $3,
+                    host = $4,
+                    port = $5,
+                    database_name = $6,
+                    username = $7,
+                    secret_ref = $8,
+                    is_enabled = $9,
                     updated_at = NOW()
-                WHERE id = $11 AND owner_user_id = $12
+                WHERE id = $10 AND owner_user_id = $11
                 "#,
             )
             .bind(ds.name.trim())
             .bind(scope_s)
-            .bind(ds.managed_by_server)
             .bind(db_type_s)
             .bind(&host)
             .bind(port_opt)
@@ -1412,14 +1452,13 @@ async fn persist_personal_space_tx(
                     db_type, host, port, database_name, username,
                     secret_ref, description, is_enabled
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, '', $12)
+                VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7, $8, $9, $10, '', $11)
                 "#,
             )
             .bind(owner_user_id)
             .bind(&ds.key)
             .bind(ds.name.trim())
             .bind(scope_s)
-            .bind(ds.managed_by_server)
             .bind(db_type_s)
             .bind(&host)
             .bind(port_opt)
@@ -1453,10 +1492,30 @@ async fn persist_personal_space_tx(
 
     let mut incoming_set_ids: Vec<(Uuid, &BankVariableSetSpec)> =
         Vec::with_capacity(merged.bank.sets.len());
+    let mut mutated_set_ids: BTreeSet<Uuid> = BTreeSet::new();
     for (idx, set_spec) in merged.bank.sets.iter().enumerate() {
         let sort_order = i32::try_from(idx).unwrap_or(0);
         let set_id = if let Some(existing_set) = existing_sets_by_slug.remove(&set_spec.slug) {
-            if !existing_set.is_builtin {
+            if existing_set.is_builtin {
+                if set_spec.name.trim() != existing_set.name {
+                    return Err(PersonalSyncTxError::Server(builtin_set_immutable_error()));
+                }
+                if set_spec.description.trim() != existing_set.description {
+                    sqlx::query(
+                        r#"
+                        UPDATE simmock_bank_variable_sets
+                        SET description = $1,
+                            updated_at = NOW()
+                        WHERE id = $2 AND owner_user_id = $3 AND project_id IS NULL
+                        "#,
+                    )
+                    .bind(set_spec.description.trim())
+                    .bind(existing_set.id)
+                    .bind(owner_user_id)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+            } else {
                 sqlx::query(
                     r#"
                     UPDATE simmock_bank_variable_sets
@@ -1501,26 +1560,34 @@ async fn persist_personal_space_tx(
 
     // 3. Sync personal bank variables (NEVER store plaintext secrets or ciphertext).
     for (set_id, set_spec) in &incoming_set_ids {
-        let existing_vars: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT id, name FROM simmock_bank_variables WHERE set_id = $1 AND project_id IS NULL FOR UPDATE",
+        let existing_vars = sqlx::query_as::<_, ExistingPersonalBankVarRow>(
+            r#"
+            SELECT id, key, name, value, is_secret, source
+            FROM simmock_bank_variables
+            WHERE set_id = $1 AND project_id IS NULL
+            FOR UPDATE
+            "#,
         )
         .bind(*set_id)
         .fetch_all(&mut **tx)
         .await?;
-        let mut existing_by_name: HashMap<String, Uuid> =
-            existing_vars.into_iter().map(|(id, name)| (name, id)).collect();
+        let mut existing_by_name: HashMap<String, ExistingPersonalBankVarRow> = existing_vars
+            .into_iter()
+            .map(|row| (row.name.clone(), row))
+            .collect();
         let incoming_names: BTreeSet<&str> =
             set_spec.variables.iter().map(|v| v.name.trim()).collect();
 
-        for (existing_name, existing_id) in &existing_by_name {
+        for (existing_name, existing_row) in &existing_by_name {
             if !incoming_names.contains(existing_name.as_str()) {
                 sqlx::query(
                     "DELETE FROM simmock_bank_variables WHERE id = $1 AND set_id = $2 AND project_id IS NULL",
                 )
-                .bind(*existing_id)
+                .bind(existing_row.id)
                 .bind(*set_id)
                 .execute(&mut **tx)
                 .await?;
+                mutated_set_ids.insert(*set_id);
             }
         }
 
@@ -1532,27 +1599,34 @@ async fn persist_personal_space_tx(
                 var.source.trim().chars().take(24).collect()
             };
             let value = if var.is_secret { None } else { var.value.clone() };
-            if let Some(existing_id) = existing_by_name.remove(name) {
-                sqlx::query(
-                    r#"
-                    UPDATE simmock_bank_variables
-                    SET key = $1,
-                        value = $2,
-                        secrets_ciphertext = NULL,
-                        is_secret = $3,
-                        source = $4,
-                        updated_at = NOW()
-                    WHERE id = $5 AND set_id = $6 AND project_id IS NULL
-                    "#,
-                )
-                .bind(&var.key)
-                .bind(&value)
-                .bind(var.is_secret)
-                .bind(&source)
-                .bind(existing_id)
-                .bind(*set_id)
-                .execute(&mut **tx)
-                .await?;
+            if let Some(existing_row) = existing_by_name.remove(name) {
+                let changed = existing_row.key != var.key
+                    || existing_row.value != value
+                    || existing_row.is_secret != var.is_secret
+                    || existing_row.source != source;
+                if changed {
+                    sqlx::query(
+                        r#"
+                        UPDATE simmock_bank_variables
+                        SET key = $1,
+                            value = $2,
+                            secrets_ciphertext = NULL,
+                            is_secret = $3,
+                            source = $4,
+                            updated_at = NOW()
+                        WHERE id = $5 AND set_id = $6 AND project_id IS NULL
+                        "#,
+                    )
+                    .bind(&var.key)
+                    .bind(&value)
+                    .bind(var.is_secret)
+                    .bind(&source)
+                    .bind(existing_row.id)
+                    .bind(*set_id)
+                    .execute(&mut **tx)
+                    .await?;
+                    mutated_set_ids.insert(*set_id);
+                }
             } else {
                 sqlx::query(
                     r#"
@@ -1571,32 +1645,44 @@ async fn persist_personal_space_tx(
                 .bind(&source)
                 .execute(&mut **tx)
                 .await?;
+                mutated_set_ids.insert(*set_id);
             }
         }
     }
 
     // 4. Sync personal bank operations, strictly binding personal_datasource_id owned by `owner_user_id`.
     for (set_id, set_spec) in &incoming_set_ids {
-        let existing_ops: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT id, key FROM simmock_bank_operations WHERE set_id = $1 AND project_id IS NULL FOR UPDATE",
+        let existing_ops = sqlx::query_as::<_, ExistingPersonalBankOpRow>(
+            r#"
+            SELECT
+                id, key, name, op_type, personal_datasource_id, sql_text,
+                redis_command, redis_args, http_config, capture_rules,
+                timeout_ms, max_rows, is_write
+            FROM simmock_bank_operations
+            WHERE set_id = $1 AND project_id IS NULL
+            FOR UPDATE
+            "#,
         )
         .bind(*set_id)
         .fetch_all(&mut **tx)
         .await?;
-        let mut existing_by_key: HashMap<String, Uuid> =
-            existing_ops.into_iter().map(|(id, key)| (key, id)).collect();
+        let mut existing_by_key: HashMap<String, ExistingPersonalBankOpRow> = existing_ops
+            .into_iter()
+            .map(|row| (row.key.clone(), row))
+            .collect();
         let incoming_keys: BTreeSet<&str> =
             set_spec.operations.iter().map(|o| o.key.trim()).collect();
 
-        for (op_key, op_id) in &existing_by_key {
+        for (op_key, existing_op) in &existing_by_key {
             if !incoming_keys.contains(op_key.as_str()) {
                 sqlx::query(
                     "DELETE FROM simmock_bank_operations WHERE id = $1 AND set_id = $2 AND project_id IS NULL",
                 )
-                .bind(*op_id)
+                .bind(existing_op.id)
                 .bind(*set_id)
                 .execute(&mut **tx)
                 .await?;
+                mutated_set_ids.insert(*set_id);
             }
         }
 
@@ -1656,41 +1742,55 @@ async fn persist_personal_space_tx(
             let max_rows = i32::try_from(op.max_rows.unwrap_or(100).max(1).min(i32::MAX as u32))
                 .unwrap_or(100);
 
-            if let Some(existing_id) = existing_by_key.remove(&op.key) {
-                sqlx::query(
-                    r#"
-                    UPDATE simmock_bank_operations
-                    SET name = $1,
-                        op_type = $2,
-                        datasource_id = NULL,
-                        personal_datasource_id = $3,
-                        sql_text = $4,
-                        redis_command = $5,
-                        redis_args = $6,
-                        http_config = $7,
-                        capture_rules = $8,
-                        timeout_ms = $9,
-                        max_rows = $10,
-                        is_write = $11,
-                        updated_at = NOW()
-                    WHERE id = $12 AND set_id = $13 AND project_id IS NULL
-                    "#,
-                )
-                .bind(op.name.trim())
-                .bind(op_type_s)
-                .bind(personal_ds_id)
-                .bind(&sql_text)
-                .bind(&redis_command)
-                .bind(&redis_args_json)
-                .bind(&http_config_json)
-                .bind(&capture_rules_json)
-                .bind(timeout_ms)
-                .bind(max_rows)
-                .bind(op.is_write)
-                .bind(existing_id)
-                .bind(*set_id)
-                .execute(&mut **tx)
-                .await?;
+            if let Some(existing_op) = existing_by_key.remove(&op.key) {
+                let changed = existing_op.name != op.name.trim()
+                    || existing_op.op_type != op_type_s
+                    || existing_op.personal_datasource_id != personal_ds_id
+                    || existing_op.sql_text != sql_text
+                    || existing_op.redis_command != redis_command
+                    || existing_op.redis_args != redis_args_json
+                    || existing_op.http_config != http_config_json
+                    || existing_op.capture_rules != capture_rules_json
+                    || existing_op.timeout_ms != timeout_ms
+                    || existing_op.max_rows != max_rows
+                    || existing_op.is_write != op.is_write;
+                if changed {
+                    sqlx::query(
+                        r#"
+                        UPDATE simmock_bank_operations
+                        SET name = $1,
+                            op_type = $2,
+                            datasource_id = NULL,
+                            personal_datasource_id = $3,
+                            sql_text = $4,
+                            redis_command = $5,
+                            redis_args = $6,
+                            http_config = $7,
+                            capture_rules = $8,
+                            timeout_ms = $9,
+                            max_rows = $10,
+                            is_write = $11,
+                            updated_at = NOW()
+                        WHERE id = $12 AND set_id = $13 AND project_id IS NULL
+                        "#,
+                    )
+                    .bind(op.name.trim())
+                    .bind(op_type_s)
+                    .bind(personal_ds_id)
+                    .bind(&sql_text)
+                    .bind(&redis_command)
+                    .bind(&redis_args_json)
+                    .bind(&http_config_json)
+                    .bind(&capture_rules_json)
+                    .bind(timeout_ms)
+                    .bind(max_rows)
+                    .bind(op.is_write)
+                    .bind(existing_op.id)
+                    .bind(*set_id)
+                    .execute(&mut **tx)
+                    .await?;
+                    mutated_set_ids.insert(*set_id);
+                }
             } else {
                 sqlx::query(
                     r#"
@@ -1717,8 +1817,23 @@ async fn persist_personal_space_tx(
                 .bind(op.is_write)
                 .execute(&mut **tx)
                 .await?;
+                mutated_set_ids.insert(*set_id);
             }
         }
+    }
+
+    for mutated_set_id in mutated_set_ids {
+        sqlx::query(
+            r#"
+            UPDATE simmock_bank_variable_sets
+            SET updated_at = NOW()
+            WHERE id = $1 AND owner_user_id = $2 AND project_id IS NULL
+            "#,
+        )
+        .bind(mutated_set_id)
+        .bind(owner_user_id)
+        .execute(&mut **tx)
+        .await?;
     }
 
     // 5. Delete omitted non-builtin sets (NEVER delete built-in `global`).
@@ -2077,6 +2192,10 @@ pub async fn personal_sync_pull(
     let owner_user_id = user.user_id;
 
     let mut tx = ctx.state.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(advisory_lock_key_for_user(owner_user_id))
+        .execute(&mut *tx)
+        .await?;
     let space = load_personal_space_from_db(&mut tx, owner_user_id).await?;
     tx.commit().await?;
 

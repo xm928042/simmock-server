@@ -1248,3 +1248,612 @@ async fn personal_sync_three_way_conflicts_resolutions_and_concurrency() {
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn personal_sync_revision_forged_plan_global_immutability_and_forbidden_inputs() {
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+    let users = seed_users_and_tokens(&state).await;
+
+    let (st, init) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "init pull failed: {init}");
+    let init_rev = init["revision"].as_str().unwrap().to_string();
+    let init_base = init["base_hashes"].clone();
+
+    // 1. expected_revision mismatch -> 409 sync.revision_mismatch; matching -> 200
+    let (st, rev_err) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [sample_request("rev-r1", "Rev Test", "https://example.com/rev")],
+                "environments": [],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
+            "base_hashes": init_base,
+            "expected_revision": "0000000000000000000000000000000000000000000000000000000000000000"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected revision mismatch 409: {rev_err}");
+    assert_eq!(rev_err["error"]["code"].as_str(), Some("sync.revision_mismatch"));
+
+    let (st, rev_ok) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [sample_request("rev-r1", "Rev Test", "https://example.com/rev")],
+                "environments": [],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
+            "base_hashes": init_base,
+            "expected_revision": init_rev
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "expected matching revision 200: {rev_ok}");
+
+    // 2. Forged client `plan` claiming unchanged / zero conflicts is ignored; server recomputes -> 409
+    let forged_plan = json!({
+        "items": [{
+            "kind": "request",
+            "entity_key": "request:rev-r1",
+            "status": "unchanged",
+            "action": "skip",
+            "base_hash": init_base.get("request:rev-r1").cloned().unwrap_or(Value::Null),
+            "local_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "remote_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "readonly_server_managed": false
+        }],
+        "unchanged_count": 1,
+        "push_count": 0,
+        "pull_count": 0,
+        "converged_count": 0,
+        "conflict_count": 0,
+        "skipped_local_envs": []
+    });
+    let (st, forged_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [sample_request("rev-r1", "Forged Overwrite", "https://example.com/rev")],
+                "environments": [],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
+            "plan": forged_plan
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "forged plan must be ignored and return 409: {forged_res}");
+    assert_eq!(forged_res["error"]["code"].as_str(), Some("server.sync_conflict"));
+
+    // 3. managed_by_server=true personal datasource, non-:memory: SQLite, and inline user:pass@ secret_ref -> 400
+    let latest_base = rev_ok["base_hashes"].clone();
+    for bad_ds in [
+        json!({
+            "key": "preset_spoof",
+            "name": "Spoof Preset",
+            "scope": "server",
+            "managed_by_server": true,
+            "db_type": "postgres",
+            "host": "<server-managed>",
+            "port": 5432,
+            "database_name": "<server-managed>",
+            "username": "",
+            "secret_ref": "server-preset://spoof",
+            "is_enabled": true
+        }),
+        json!({
+            "key": "sqlite_file",
+            "name": "Local SQLite File",
+            "scope": "local",
+            "managed_by_server": false,
+            "db_type": "sqlite",
+            "host": "",
+            "port": null,
+            "database_name": "/tmp/evil.db",
+            "username": "",
+            "is_enabled": true
+        }),
+        json!({
+            "key": "inline_uri_cred",
+            "name": "Inline Cred DS",
+            "scope": "local",
+            "managed_by_server": false,
+            "db_type": "postgres",
+            "host": "db.internal",
+            "port": 5432,
+            "database_name": "app",
+            "username": "u",
+            "secret_ref": "keychain://alice:s3cr3t@db.internal/app",
+            "is_enabled": true
+        }),
+    ] {
+        let (st, res) = api_call(
+            &state,
+            Method::POST,
+            "/api/personal/sync/push",
+            Some(&users.alice_jwt),
+            Some(json!({
+                "space": {
+                    "requests": [sample_request("rev-r1", "Rev Test", "https://example.com/rev")],
+                    "environments": [],
+                    "bank": { "datasources": [bad_ds], "sets": [] },
+                    "updated_at": ""
+                },
+                "base_hashes": latest_base
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for bad datasource: {res}");
+    }
+
+    // 4. Forbidden extra JSON keys across env, env var, bank var, and request auth -> 400
+    let mut bad_auth_extra = sample_request("rev-r1", "Rev Test", "https://example.com/rev");
+    bad_auth_extra["auth"] = json!({
+        "kind": "bearer",
+        "token": "${env.API_TOKEN}",
+        "secrets_ciphertext": "enc:bad"
+    });
+    for bad_space in [
+        json!({
+            "requests": [sample_request("rev-r1", "Rev Test", "https://example.com/rev")],
+            "environments": [{
+                "slug": "env-bad-1",
+                "name": "Bad Env",
+                "scope": "local",
+                "is_default": false,
+                "secret_values": { "TOKEN": "leaked" },
+                "variables": []
+            }],
+            "bank": { "datasources": [], "sets": [] },
+            "updated_at": ""
+        }),
+        json!({
+            "requests": [sample_request("rev-r1", "Rev Test", "https://example.com/rev")],
+            "environments": [{
+                "slug": "env-bad-2",
+                "name": "Bad Env Var",
+                "scope": "local",
+                "is_default": false,
+                "variables": [{ "key": "K", "value": "leaked", "is_secret": false }]
+            }],
+            "bank": { "datasources": [], "sets": [] },
+            "updated_at": ""
+        }),
+        json!({
+            "requests": [sample_request("rev-r1", "Rev Test", "https://example.com/rev")],
+            "environments": [],
+            "bank": {
+                "datasources": [],
+                "sets": [{
+                    "slug": "custom_bad",
+                    "name": "Custom",
+                    "description": "",
+                    "is_builtin": false,
+                    "variables": [{ "key": "v1", "name": "v1", "password": "leaked", "is_secret": false, "source": "manual" }],
+                    "operations": []
+                }]
+            },
+            "updated_at": ""
+        }),
+        json!({
+            "requests": [bad_auth_extra],
+            "environments": [],
+            "bank": { "datasources": [], "sets": [] },
+            "updated_at": ""
+        }),
+    ] {
+        let (st, res) = api_call(
+            &state,
+            Method::POST,
+            "/api/personal/sync/push",
+            Some(&users.alice_jwt),
+            Some(json!({ "space": bad_space, "base_hashes": latest_base })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for forbidden JSON key: {res}");
+    }
+
+    // 5. Attempting to rename built-in `global` returns 409 bank.builtin_set_immutable
+    let (st, rename_err) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [sample_request("rev-r1", "Rev Test", "https://example.com/rev")],
+                "environments": [],
+                "bank": {
+                    "datasources": [],
+                    "sets": [{
+                        "slug": "global",
+                        "name": "Renamed Global",
+                        "description": "Built-in global variable set",
+                        "is_builtin": true,
+                        "variables": [],
+                        "operations": []
+                    }]
+                },
+                "updated_at": ""
+            },
+            "base_hashes": latest_base
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "renaming global must return 409: {rename_err}");
+    assert_eq!(rename_err["error"]["code"].as_str(), Some("bank.builtin_set_immutable"));
+
+    // 6. Modifying & deleting variables inside `global` advances `space.updated_at`
+    let ts_before = chrono::DateTime::parse_from_rfc3339(rev_ok["space"]["updated_at"].as_str().unwrap())
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let (st, added_global_var) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [sample_request("rev-r1", "Rev Test", "https://example.com/rev")],
+                "environments": [],
+                "bank": {
+                    "datasources": [],
+                    "sets": [{
+                        "slug": "global",
+                        "name": "Global",
+                        "description": "Built-in global variable set",
+                        "is_builtin": true,
+                        "variables": [{ "key": "gk", "name": "gk", "value": "v1", "is_secret": false, "source": "manual" }],
+                        "operations": []
+                    }]
+                },
+                "updated_at": ""
+            },
+            "base_hashes": latest_base
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "add global var failed: {added_global_var}");
+    let ts_after_add =
+        chrono::DateTime::parse_from_rfc3339(added_global_var["space"]["updated_at"].as_str().unwrap())
+            .unwrap();
+    assert!(ts_after_add > ts_before, "expected updated_at to advance after adding global var");
+
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    let (st, del_global_var) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [sample_request("rev-r1", "Rev Test", "https://example.com/rev")],
+                "environments": [],
+                "bank": {
+                    "datasources": [],
+                    "sets": [{
+                        "slug": "global",
+                        "name": "Global",
+                        "description": "Built-in global variable set",
+                        "is_builtin": true,
+                        "variables": [],
+                        "operations": []
+                    }]
+                },
+                "updated_at": ""
+            },
+            "base_hashes": added_global_var["base_hashes"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "delete global var failed: {del_global_var}");
+    let ts_after_del =
+        chrono::DateTime::parse_from_rfc3339(del_global_var["space"]["updated_at"].as_str().unwrap())
+            .unwrap();
+    assert!(ts_after_del > ts_after_add, "expected updated_at to advance after deleting global var");
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn personal_sync_entity_merges_remote_modified_dangling_ds_and_redis_move() {
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+    let users = seed_users_and_tokens(&state).await;
+
+    let (_, init) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+
+    let seed = json!({
+        "requests": [],
+        "environments": [
+            {
+                "slug": "dev",
+                "name": "Dev Original",
+                "scope": "local",
+                "is_default": true,
+                "variables": [{ "key": "HOST", "default_value": "http://127.0.0.1:8080", "is_secret": false, "description": "" }]
+            },
+            {
+                "slug": "mirror",
+                "name": "Mirror Server",
+                "scope": "server",
+                "is_default": true,
+                "variables": [{ "key": "HOST", "default_value": "https://mirror.example.com", "is_secret": false, "description": "" }]
+            }
+        ],
+        "bank": {
+            "datasources": [
+                {
+                    "key": "pg_main",
+                    "name": "PG Original",
+                    "scope": "local",
+                    "managed_by_server": false,
+                    "db_type": "postgres",
+                    "host": "pg.internal",
+                    "port": 5432,
+                    "database_name": "app",
+                    "username": "alice",
+                    "secret_ref": "keychain://pg_main",
+                    "is_enabled": true
+                },
+                {
+                    "key": "redis_main",
+                    "name": "Redis Main",
+                    "scope": "local",
+                    "managed_by_server": false,
+                    "db_type": "redis",
+                    "host": "redis.internal",
+                    "port": 6379,
+                    "database_name": "0",
+                    "username": "",
+                    "secret_ref": "keychain://redis_main",
+                    "is_enabled": true
+                }
+            ],
+            "sets": [
+                {
+                    "slug": "alpha",
+                    "name": "Alpha Original",
+                    "description": "",
+                    "is_builtin": false,
+                    "variables": [{ "key": "k", "name": "k", "value": "orig", "is_secret": false, "source": "manual" }],
+                    "operations": [
+                        {
+                            "key": "read_pg",
+                            "name": "Read PG",
+                            "op_type": "db_query",
+                            "datasource_key": "pg_main",
+                            "sql_text": "SELECT 1",
+                            "timeout_ms": 2000,
+                            "max_rows": 10,
+                            "is_write": false,
+                            "capture_rules": []
+                        },
+                        {
+                            "key": "cache_get",
+                            "name": "Cache Get",
+                            "op_type": "redis_cmd",
+                            "datasource_key": "redis_main",
+                            "redis_command": "GET",
+                            "redis_args": ["user:1"],
+                            "timeout_ms": 1500,
+                            "max_rows": 1,
+                            "is_write": false,
+                            "capture_rules": []
+                        }
+                    ]
+                }
+            ]
+        },
+        "updated_at": ""
+    });
+
+    let (st, s0) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({ "space": seed, "base_hashes": init["base_hashes"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "seed failed: {s0}");
+
+    // 1. Move `cache_get` redis_cmd op from `alpha` to `beta`
+    let mut moved = seed.clone();
+    moved["bank"]["sets"][0]["operations"] = json!([moved["bank"]["sets"][0]["operations"][0]]);
+    moved["bank"]["sets"].as_array_mut().unwrap().push(json!({
+        "slug": "beta",
+        "name": "Beta Set",
+        "description": "",
+        "is_builtin": false,
+        "variables": [],
+        "operations": [{
+            "key": "cache_get",
+            "name": "Cache Get Moved",
+            "op_type": "redis_cmd",
+            "datasource_key": "redis_main",
+            "redis_command": "GET",
+            "redis_args": ["user:2"],
+            "timeout_ms": 1500,
+            "max_rows": 1,
+            "is_write": false,
+            "capture_rules": []
+        }]
+    }));
+    let (st, s1) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({ "space": moved, "base_hashes": s0["base_hashes"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "move redis_cmd across sets failed: {s1}");
+    let beta_set = s1["space"]["bank"]["sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slug"] == "beta")
+        .unwrap();
+    assert_eq!(beta_set["operations"][0]["key"].as_str(), Some("cache_get"));
+    assert_eq!(beta_set["operations"][0]["op_type"].as_str(), Some("redis_cmd"));
+    assert_eq!(beta_set["operations"][0]["redis_args"], json!(["user:2"]));
+
+    // 2. RemoteModified: Device 1 adds `new-from-dev1`; Device 2 omits it against stale base -> 409
+    let base1 = s1["base_hashes"].clone();
+    let mut dev1 = moved.clone();
+    dev1["requests"] = json!([sample_request("new-from-dev1", "Dev1 New", "https://example.com/dev1")]);
+    dev1["environments"][0]["name"] = json!("Dev Remote Edit");
+    dev1["bank"]["datasources"][0]["name"] = json!("PG Remote Edit");
+    dev1["bank"]["sets"][0]["name"] = json!("Alpha Remote Edit");
+    let (st, d1_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({ "space": dev1, "base_hashes": base1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "dev1 update failed: {d1_res}");
+
+    let mut dev2 = moved.clone();
+    dev2["environments"][0]["name"] = json!("Dev Local Edit");
+    dev2["bank"]["datasources"][0]["name"] = json!("PG Local Edit");
+    dev2["bank"]["sets"][0]["name"] = json!("Alpha Local Edit");
+    let (st, rm_conflict) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({ "space": dev2, "base_hashes": base1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected 409 on RemoteModified + conflicts: {rm_conflict}");
+    assert_eq!(rm_conflict["pull_count"].as_u64(), Some(1));
+    assert_eq!(rm_conflict["conflict_count"].as_u64(), Some(3));
+
+    // 3. Per-entity resolutions across env, bank_ds, bank_set, and RemoteModified request
+    let (st, merged_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": dev2,
+            "base_hashes": base1,
+            "resolutions": {
+                "request:new-from-dev1": "prefer_remote",
+                "env:dev": "prefer_remote",
+                "bank_ds:pg_main": "prefer_local",
+                "bank_set:alpha": "prefer_remote"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "multi-entity resolution failed: {merged_res}");
+    let envs = merged_res["space"]["environments"].as_array().unwrap();
+    let env_dev = envs.iter().find(|e| e["slug"] == "dev").unwrap();
+    let env_mirror = envs.iter().find(|e| e["slug"] == "mirror").unwrap();
+    assert_eq!(env_dev["name"].as_str(), Some("Dev Remote Edit"));
+    assert_eq!(env_dev["scope"].as_str(), Some("local"));
+    assert_eq!(env_mirror["scope"].as_str(), Some("server"));
+    let ds_pg = merged_res["space"]["bank"]["datasources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["key"] == "pg_main")
+        .unwrap();
+    assert_eq!(ds_pg["name"].as_str(), Some("PG Local Edit"));
+    let set_alpha = merged_res["space"]["bank"]["sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slug"] == "alpha")
+        .unwrap();
+    assert_eq!(set_alpha["name"].as_str(), Some("Alpha Remote Edit"));
+    assert_eq!(merged_res["space"]["requests"][0]["id"].as_str(), Some("new-from-dev1"));
+
+    // 4. Partial merge creating a dangling datasource reference -> 400
+    let base2 = merged_res["base_hashes"].clone();
+    let mut remote_keeps_pg_ref = merged_res["space"].clone();
+    if let Some(alpha) = remote_keeps_pg_ref["bank"]["sets"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["slug"] == "alpha")
+    {
+        alpha["name"] = json!("Alpha Remote Still Uses PG");
+    }
+    let (st, r_keep) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({ "space": remote_keeps_pg_ref, "base_hashes": base2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "remote_keeps_pg_ref push failed: {r_keep}");
+
+    let mut local_deletes_pg = merged_res["space"].clone();
+    local_deletes_pg["bank"]["datasources"] = json!([
+        local_deletes_pg["bank"]["datasources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["key"] == "redis_main")
+            .unwrap()
+            .clone()
+    ]);
+    if let Some(alpha) = local_deletes_pg["bank"]["sets"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["slug"] == "alpha")
+    {
+        alpha["operations"] = json!([]);
+    }
+    let (st, dangling_err) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": local_deletes_pg,
+            "base_hashes": base2,
+            "resolutions": {
+                "bank_set:alpha": "prefer_remote"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for dangling datasource ref after merge: {dangling_err}");
+
+    db.cleanup().await;
+}
