@@ -16,11 +16,12 @@ use crate::audit::{record_audit_log, AuditLogEntry};
 use crate::auth::{authorize_project_access, resolve_project, ProjectRole};
 use crate::bank::{
     authorize_datasource_execution, authorize_datasource_execution_conn, bank_variable_aad,
-    datasource_aad, db_type_str, decrypt_bank_secret, encrypt_bank_secret, execute_http_bank_call,
-    map_core_error, parse_capture_rules, scrub_json_with_secret_values,
-    scrub_text_with_secret_values, validate_and_normalize_connection_target, validate_bank_key,
-    validate_db_type, validate_env_scope, validate_http_config, validate_port_opt, DataSourceRow,
-    SERVER_MANAGED_SENTINEL,
+    datasource_aad, db_type_str, decrypt_bank_secret, encrypt_bank_secret,
+    ensure_project_global_set, execute_http_bank_call, map_core_error, parse_capture_rules,
+    scrub_json_with_secret_values, scrub_text_with_secret_values,
+    validate_and_normalize_connection_target, validate_bank_key, validate_custom_bank_set_slug,
+    validate_db_type, validate_env_scope, validate_http_config, validate_lookup_bank_set_slug,
+    validate_port_opt, DataSourceRow, SERVER_MANAGED_SENTINEL,
 };
 use crate::error::ServerError;
 use crate::http_app::json_response;
@@ -206,14 +207,51 @@ struct AddUserGrantRequest {
     username: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct BankVariableSetDto {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub is_builtin: bool,
+    pub sort_order: i32,
+    pub variable_count: i64,
+    pub operation_count: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateBankSetRequest {
+    slug: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    sort_order: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchBankSetRequest {
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    sort_order: Option<i32>,
+}
+
 #[derive(Debug, Clone, FromRow)]
 struct BankVariableRow {
     id: Uuid,
     project_id: Uuid,
+    set_id: Uuid,
+    set_slug: String,
     key: String,
     name: String,
-    scope: String,
-    api_id: Option<Uuid>,
     value: Option<String>,
     secrets_ciphertext: Option<String>,
     is_secret: bool,
@@ -228,10 +266,10 @@ struct BankVariableRow {
 pub struct BankVariableDto {
     pub id: Uuid,
     pub project_id: Uuid,
+    pub set_id: Uuid,
+    pub set_slug: String,
     pub key: String,
     pub name: String,
-    pub scope: String,
-    pub api_id: Option<Uuid>,
     pub value: Option<String>,
     pub is_secret: bool,
     pub has_secret: bool,
@@ -251,10 +289,10 @@ impl From<BankVariableRow> for BankVariableDto {
             Self {
                 id: row.id,
                 project_id: row.project_id,
+                set_id: row.set_id,
+                set_slug: row.set_slug,
                 key: row.key,
                 name: row.name,
-                scope: row.scope,
-                api_id: row.api_id,
                 value: None,
                 is_secret: true,
                 has_secret,
@@ -267,10 +305,10 @@ impl From<BankVariableRow> for BankVariableDto {
             Self {
                 id: row.id,
                 project_id: row.project_id,
+                set_id: row.set_id,
+                set_slug: row.set_slug,
                 key: row.key,
                 name: row.name,
-                scope: row.scope,
-                api_id: row.api_id,
                 value: row.value,
                 is_secret: false,
                 has_secret: false,
@@ -288,6 +326,10 @@ struct CreateBankVariableRequest {
     #[serde(default)]
     key: Option<String>,
     name: String,
+    #[serde(default)]
+    set_id: Option<Uuid>,
+    #[serde(default)]
+    set_slug: Option<String>,
     #[serde(default)]
     scope: Option<String>,
     #[serde(default)]
@@ -307,6 +349,10 @@ const MAX_BANK_VAR_VALUE_BYTES: usize = 65_535;
 
 #[derive(Debug, Deserialize)]
 struct BatchCreateBankVariablesRequest {
+    #[serde(default)]
+    set_id: Option<Uuid>,
+    #[serde(default)]
+    set_slug: Option<String>,
     items: Vec<CreateBankVariableRequest>,
 }
 
@@ -325,15 +371,38 @@ struct PreparedBatchBankVar {
     index: usize,
     key: String,
     name: String,
-    scope: &'static str,
-    api_id: Option<Uuid>,
+    set_id: Option<Uuid>,
+    set_slug: Option<String>,
     raw_value: Option<String>,
     is_secret: bool,
     source: String,
     description: String,
 }
 
+fn reject_legacy_var_scope(
+    scope: Option<&str>,
+    api_id: Option<Uuid>,
+) -> Result<(), ServerError> {
+    if api_id.is_some() {
+        return Err(ServerError::validation_failed(
+            "变量不再支持绑定 api_id，请改用变量集 set_id / set_slug",
+            "Bank variables no longer support `api_id`; use variable set `set_id` / `set_slug`",
+        ));
+    }
+    if let Some(raw) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+        if !raw.eq_ignore_ascii_case("global") {
+            return Err(ServerError::validation_failed(
+                format!("变量作用域 scope `{raw}` 已废弃，请改用变量集 set_id / set_slug"),
+                format!("Legacy variable scope `{raw}` is no longer supported; use `set_id` / `set_slug`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn prepare_batch_bank_variables(
+    default_set_id: Option<Uuid>,
+    default_set_slug: Option<String>,
     items: Vec<CreateBankVariableRequest>,
 ) -> Result<Vec<PreparedBatchBankVar>, (StatusCode, Value)> {
     if items.is_empty() {
@@ -365,7 +434,7 @@ fn prepare_batch_bank_variables(
 
     let mut prepared = Vec::with_capacity(items.len());
     let mut issues: Vec<BatchBankVarIssue> = Vec::new();
-    let mut seen: std::collections::HashSet<(&'static str, Option<Uuid>, String)> =
+    let mut seen: std::collections::HashSet<(Option<Uuid>, Option<String>, String)> =
         std::collections::HashSet::new();
 
     for (index, item) in items.into_iter().enumerate() {
@@ -409,43 +478,42 @@ fn prepare_batch_bank_variables(
             }
         };
 
-        let scope = match validate_var_scope(item.scope.as_deref().unwrap_or("global")) {
-            Ok(s) => s,
-            Err(err) => {
-                issues.push(BatchBankVarIssue {
-                    index,
-                    name,
-                    field: "scope",
-                    code: "validation.failed",
-                    message_zh: err.message_zh,
-                    message_en: err.message_en,
-                });
-                continue;
-            }
-        };
+        if let Err(err) = reject_legacy_var_scope(item.scope.as_deref(), item.api_id) {
+            issues.push(BatchBankVarIssue {
+                index,
+                name,
+                field: if item.api_id.is_some() { "api_id" } else { "scope" },
+                code: "validation.failed",
+                message_zh: err.message_zh,
+                message_en: err.message_en,
+            });
+            continue;
+        }
 
-        if scope == "global" && item.api_id.is_some() {
-            issues.push(BatchBankVarIssue {
-                index,
-                name,
-                field: "api_id",
-                code: "validation.failed",
-                message_zh: "global 作用域变量不能绑定 api_id".to_string(),
-                message_en: "`global` scope variables must not specify `api_id`".to_string(),
-            });
-            continue;
-        }
-        if scope == "api" && item.api_id.is_none() {
-            issues.push(BatchBankVarIssue {
-                index,
-                name,
-                field: "api_id",
-                code: "validation.failed",
-                message_zh: "api 作用域变量必须指定 api_id".to_string(),
-                message_en: "`api` scope variables require `api_id`".to_string(),
-            });
-            continue;
-        }
+        let item_set_id = item.set_id.or(default_set_id);
+        let item_set_slug = match item
+            .set_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| default_set_slug.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        {
+            Some(raw) => match validate_lookup_bank_set_slug(raw) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    issues.push(BatchBankVarIssue {
+                        index,
+                        name,
+                        field: "set_slug",
+                        code: "validation.failed",
+                        message_zh: err.message_zh,
+                        message_en: err.message_en,
+                    });
+                    continue;
+                }
+            },
+            None => None,
+        };
 
         if let Some(ref val) = item.value {
             let byte_len = val.len();
@@ -506,7 +574,12 @@ fn prepare_batch_bank_variables(
             continue;
         }
 
-        if !seen.insert((scope, item.api_id, name.clone())) {
+        let dedup_key = (
+            item_set_id,
+            item_set_slug.clone().or_else(|| if item_set_id.is_none() { Some("global".to_string()) } else { None }),
+            name.clone(),
+        );
+        if !seen.insert(dedup_key) {
             issues.push(BatchBankVarIssue {
                 index,
                 name: name.clone(),
@@ -522,8 +595,8 @@ fn prepare_batch_bank_variables(
             index,
             key,
             name,
-            scope,
-            api_id: item.api_id,
+            set_id: item_set_id,
+            set_slug: item_set_slug,
             raw_value: item.value,
             is_secret: item.is_secret.unwrap_or(false),
             source,
@@ -561,6 +634,10 @@ struct PatchBankVariableRequest {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
+    set_id: Option<Uuid>,
+    #[serde(default)]
+    set_slug: Option<String>,
+    #[serde(default)]
     scope: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     api_id: Option<Option<Uuid>>,
@@ -580,6 +657,8 @@ struct PatchBankVariableRequest {
 pub struct BankOperationDto {
     pub id: Uuid,
     pub project_id: Uuid,
+    pub set_id: Uuid,
+    pub set_slug: String,
     pub key: String,
     pub name: String,
     pub op_type: String,
@@ -599,6 +678,10 @@ pub struct BankOperationDto {
 
 #[derive(Debug, Deserialize)]
 struct CreateBankOperationRequest {
+    #[serde(default)]
+    set_id: Option<Uuid>,
+    #[serde(default)]
+    set_slug: Option<String>,
     key: String,
     name: String,
     op_type: String,
@@ -626,6 +709,10 @@ struct CreateBankOperationRequest {
 
 #[derive(Debug, Deserialize)]
 struct PatchBankOperationRequest {
+    #[serde(default)]
+    set_id: Option<Uuid>,
+    #[serde(default)]
+    set_slug: Option<String>,
     #[serde(default)]
     key: Option<String>,
     #[serde(default)]
@@ -660,18 +747,15 @@ struct ExecuteBankOperationRequest {
     variables: Option<Map<String, Value>>,
     #[serde(default)]
     params: Option<Vec<Value>>,
-    /// 把 scope=global 的捕获写回全局变量（行内「立即写入」显式传 true）。
+    /// Persist captured variables back into their target variable sets (explicitly true on writeback).
     #[serde(default)]
     write_project_vars: bool,
-    /// 调用方带来的接口上下文：带了才写接口级变量，且必须属于本项目。
-    #[serde(default)]
-    api_id: Option<Uuid>,
-    /// 只写这一行变量（行内「立即写入」）；不传 = 按勾选批量写（兼容旧调用）。
+    /// Only write this single captured variable name when provided.
     #[serde(default)]
     target_var: Option<String>,
-    /// 目标变量的作用域（global / interface），与 target_var 配套。
+    /// Optional target variable set slug override (defaults to rule's `target_set_slug` or operation's set).
     #[serde(default)]
-    target_scope: Option<String>,
+    target_set_slug: Option<String>,
 }
 
 /// 单个写回值的落库上限（按 UTF-8 字节；与前端/旧 Python 后端同口径）。
@@ -684,13 +768,11 @@ struct RawCaptureRule {
     var: String,
     path: String,
     regex: Option<String>,
-    /// 归一后的作用域：`global` 或 `interface`（落库时 interface → 表的 `api`）。
-    scope: &'static str,
+    /// Target variable set slug (`None` defaults to owning operation's set slug).
+    target_set_slug: Option<String>,
 }
 
-/// 从操作保存的原始 capture_rules JSON 解析写回所需字段。
-/// 与 core 的 CaptureRuleSpec（只有 var/path）不同：前端规则还带 regex/scope，
-/// 且 path 可留空（只填正则）。这里宽松解析，供写回求值使用。
+/// Parses capture rules JSON for writeback evaluation (supports JSONPath, regex-only, and `target_set_slug`).
 fn parse_raw_capture_rules(raw: &Value) -> Vec<RawCaptureRule> {
     let Some(arr) = raw.as_array() else {
         return Vec::new();
@@ -723,15 +805,17 @@ fn parse_raw_capture_rules(raw: &Value) -> Vec<RawCaptureRule> {
         if path.is_empty() && regex.is_none() {
             continue;
         }
-        let scope = match obj.get("scope").and_then(Value::as_str) {
-            Some("global") => "global",
-            _ => "interface",
-        };
+        let target_set_slug = obj
+            .get("target_set_slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         out.push(RawCaptureRule {
             var: var.to_string(),
             path,
             regex,
-            scope,
+            target_set_slug,
         });
     }
     out
@@ -859,93 +943,70 @@ fn auto_write_var_key(name: &str) -> String {
     key
 }
 
-type VarWriteSkipped = (Map<String, Value>, Vec<Value>, Map<String, Value>, Vec<Value>);
-
-/// 把选定的捕获写回 simmock_bank_variables（global → scope='global'，
-/// interface → scope='api' 且带 api_id）。返回 (全局已写, 全局跳过, 接口已写, 接口跳过)。
+/// Persists selected captured variables into their target variable sets (skipping secret and oversized values).
 async fn write_captured_vars_to_bank(
     pool: &PgPool,
     project_id: Uuid,
-    api_id: Option<Uuid>,
-    writes: &[(String, String, &'static str)],
-) -> Result<VarWriteSkipped, ServerError> {
-    let mut global_written = Map::new();
-    let mut global_skipped: Vec<Value> = Vec::new();
-    let mut interface_written = Map::new();
-    let mut interface_skipped: Vec<Value> = Vec::new();
+    writes: &[(String, String, String)],
+) -> Result<(Map<String, Value>, Vec<Value>), ServerError> {
+    let mut written = Map::new();
+    let mut skipped: Vec<Value> = Vec::new();
     if writes.is_empty() {
-        return Ok((global_written, global_skipped, interface_written, interface_skipped));
+        return Ok((written, skipped));
     }
     let mut tx = pool.begin().await?;
     crate::routers::lock_project_for_update(&mut *tx, project_id).await?;
-    for (name, value, scope) in writes {
-        let push_skipped = |entry: Value,
-                            scope: &str,
-                            global_skipped: &mut Vec<Value>,
-                            interface_skipped: &mut Vec<Value>| {
-            if scope == "global" {
-                global_skipped.push(entry);
-            } else {
-                interface_skipped.push(entry);
-            }
-        };
+    let mut set_cache: std::collections::HashMap<String, Uuid> = std::collections::HashMap::new();
+    for (name, value, target_set_slug) in writes {
         let bytes = value.len();
         if bytes > MAX_CAPTURE_VALUE_BYTES {
-            push_skipped(
-                json!({
-                    "name": name,
-                    "reason": format!("变量「{name}」因值过大未写回：值 {bytes} 字节，超过单值上限 {MAX_CAPTURE_VALUE_BYTES} 字节")
-                }),
-                scope,
-                &mut global_skipped,
-                &mut interface_skipped,
-            );
+            skipped.push(json!({
+                "name": name,
+                "set_slug": target_set_slug,
+                "reason": format!("变量「{name}」因值过大未写回：值 {bytes} 字节，超过单值上限 {MAX_CAPTURE_VALUE_BYTES} 字节")
+            }));
             continue;
         }
-        let existing: Option<(Uuid, bool)> = if *scope == "global" {
-            sqlx::query_as::<_, (Uuid, bool)>(
-                "SELECT id, is_secret FROM simmock_bank_variables \
-                 WHERE project_id = $1 AND scope = 'global' AND api_id IS NULL AND name = $2 \
-                 ORDER BY id LIMIT 1",
+        let set_id = if let Some(cached) = set_cache.get(target_set_slug) {
+            *cached
+        } else {
+            let sid: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM simmock_bank_variable_sets WHERE project_id = $1 AND owner_user_id IS NULL AND slug = $2 FOR SHARE",
             )
             .bind(project_id)
-            .bind(name)
+            .bind(target_set_slug)
             .fetch_optional(&mut *tx)
-            .await?
-        } else {
-            let Some(aid) = api_id else {
-                // 没有接口上下文不写接口级变量（调用方已过滤，这里兜底）。
+            .await?;
+            let Some(sid) = sid else {
+                skipped.push(json!({
+                    "name": name,
+                    "set_slug": target_set_slug,
+                    "reason": format!("目标变量集「{target_set_slug}」不存在，未写回")
+                }));
                 continue;
             };
-            sqlx::query_as::<_, (Uuid, bool)>(
-                "SELECT id, is_secret FROM simmock_bank_variables \
-                 WHERE project_id = $1 AND scope = 'api' AND api_id = $2 AND name = $3 \
-                 ORDER BY id LIMIT 1",
-            )
-            .bind(project_id)
-            .bind(aid)
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await?
+            set_cache.insert(target_set_slug.clone(), sid);
+            sid
         };
+        let existing: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT id, is_secret FROM simmock_bank_variables WHERE set_id = $1 AND name = $2 LIMIT 1",
+        )
+        .bind(set_id)
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
         match existing {
             Some((_, true)) => {
-                push_skipped(
-                    json!({
-                        "name": name,
-                        "reason": format!("变量「{name}」是密钥变量，未覆盖同名的密钥值")
-                    }),
-                    scope,
-                    &mut global_skipped,
-                    &mut interface_skipped,
-                );
+                skipped.push(json!({
+                    "name": name,
+                    "set_slug": target_set_slug,
+                    "reason": format!("变量「{name}」是密钥变量，未覆盖同名的密钥值")
+                }));
                 continue;
             }
             Some((id, false)) => {
                 sqlx::query(
-                    "UPDATE simmock_bank_variables \
-                     SET value = $1, source = $2, updated_at = NOW() \
-                     WHERE id = $3 AND project_id = $4",
+                    "UPDATE simmock_bank_variables SET value = $1, source = $2, updated_at = NOW() WHERE id = $3 AND project_id = $4",
                 )
                 .bind(value)
                 .bind(AUTO_WRITE_SOURCE)
@@ -956,33 +1017,24 @@ async fn write_captured_vars_to_bank(
             }
             None => {
                 let var_id = Uuid::new_v4();
-                let db_scope = if *scope == "global" { "global" } else { "api" };
-                let db_api_id = if *scope == "global" { None } else { api_id };
                 sqlx::query(
-                    "INSERT INTO simmock_bank_variables \
-                     (id, project_id, key, name, scope, api_id, value, secrets_ciphertext, is_secret, source, description) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, FALSE, $8, '')",
+                    "INSERT INTO simmock_bank_variables (id, project_id, set_id, key, name, value, secrets_ciphertext, is_secret, source, description) VALUES ($1, $2, $3, $4, $5, $6, NULL, FALSE, $7, '')",
                 )
                 .bind(var_id)
                 .bind(project_id)
+                .bind(set_id)
                 .bind(auto_write_var_key(name))
                 .bind(name)
-                .bind(db_scope)
-                .bind(db_api_id)
                 .bind(value)
                 .bind(AUTO_WRITE_SOURCE)
                 .execute(&mut *tx)
                 .await?;
             }
         }
-        if *scope == "global" {
-            global_written.insert(name.clone(), Value::String(value.clone()));
-        } else {
-            interface_written.insert(name.clone(), Value::String(value.clone()));
-        }
+        written.insert(name.clone(), Value::String(value.clone()));
     }
     tx.commit().await?;
-    Ok((global_written, global_skipped, interface_written, interface_skipped))
+    Ok((written, skipped))
 }
 
 fn preset_datasource_readonly_error() -> ServerError {
@@ -1898,56 +1950,373 @@ pub async fn delete_user_grant(
 // Bank Variables
 // ============================================================================
 
-fn validate_var_scope(raw: &str) -> Result<&'static str, ServerError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "global" => Ok("global"),
-        "api" => Ok("api"),
-        _ => Err(ServerError::validation_failed(
-            "无效的变量作用域 scope（仅支持 global、api）",
-            "Invalid variable scope (must be one of global, api)",
-        )),
-    }
+fn builtin_set_immutable_error() -> ServerError {
+    ServerError::new(
+        StatusCode::CONFLICT,
+        "bank.builtin_set_immutable",
+        "内置 global 变量集不允许删除、重命名或修改 slug",
+        "Built-in `global` variable set cannot be deleted, renamed, or have its slug changed",
+    )
 }
 
-async fn validate_var_scope_refs(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+async fn resolve_project_bank_set(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
     project_id: Uuid,
-    scope: &str,
-    api_id: Option<Uuid>,
-) -> Result<(), ServerError> {
-    match scope {
-        "global" => {
-            if api_id.is_some() {
-                return Err(ServerError::validation_failed(
-                    "global 作用域变量不能绑定 api_id",
-                    "`global` scope variables must not specify `api_id`",
-                ));
-            }
-        }
-        "api" => {
-            let Some(aid) = api_id else {
-                return Err(ServerError::validation_failed(
-                    "api 作用域变量必须指定 api_id",
-                    "`api` scope variables require `api_id`",
-                ));
-            };
-            let exists: Option<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM simmock_apis WHERE id = $1 AND project_id = $2 FOR SHARE",
+    set_id: Option<Uuid>,
+    set_slug: Option<&str>,
+) -> Result<(Uuid, String), ServerError> {
+    let clean_slug = match set_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_lookup_bank_set_slug(raw)?),
+        None => None,
+    };
+
+    match (set_id, clean_slug) {
+        (Some(sid), Some(slug)) => {
+            let row: Option<(Uuid, String)> = sqlx::query_as(
+                "SELECT id, slug FROM simmock_bank_variable_sets WHERE id = $1 AND project_id = $2 AND owner_user_id IS NULL FOR SHARE",
             )
-            .bind(aid)
+            .bind(sid)
             .bind(project_id)
             .fetch_optional(&mut **tx)
             .await?;
-            if exists.is_none() {
+            let Some((id, actual_slug)) = row else {
                 return Err(ServerError::not_found(
-                    "绑定的接口 api_id 不存在或不属于当前项目",
-                    "Referenced `api_id` does not exist in this project",
+                    "指定的变量集不存在或不属于当前项目",
+                    "Referenced `set_id` does not exist in this project",
+                ));
+            };
+            if actual_slug != slug {
+                return Err(ServerError::validation_failed(
+                    "指定的 set_id 与 set_slug 不匹配",
+                    "`set_id` and `set_slug` refer to different variable sets",
                 ));
             }
+            Ok((id, actual_slug))
         }
-        _ => unreachable!(),
+        (Some(sid), None) => {
+            let row: Option<(Uuid, String)> = sqlx::query_as(
+                "SELECT id, slug FROM simmock_bank_variable_sets WHERE id = $1 AND project_id = $2 AND owner_user_id IS NULL FOR SHARE",
+            )
+            .bind(sid)
+            .bind(project_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            row.ok_or_else(|| {
+                ServerError::not_found(
+                    "指定的变量集不存在或不属于当前项目",
+                    "Referenced `set_id` does not exist in this project",
+                )
+            })
+        }
+        (None, Some(slug)) => {
+            if slug == "global" {
+                let id = ensure_project_global_set(tx, project_id).await?;
+                return Ok((id, "global".to_string()));
+            }
+            let row: Option<(Uuid, String)> = sqlx::query_as(
+                "SELECT id, slug FROM simmock_bank_variable_sets WHERE project_id = $1 AND owner_user_id IS NULL AND slug = $2 FOR SHARE",
+            )
+            .bind(project_id)
+            .bind(&slug)
+            .fetch_optional(&mut **tx)
+            .await?;
+            row.ok_or_else(|| {
+                ServerError::not_found(
+                    format!("变量集 `{slug}` 不存在或不属于当前项目"),
+                    format!("Variable set `{slug}` does not exist in this project"),
+                )
+            })
+        }
+        (None, None) => {
+            let id = ensure_project_global_set(tx, project_id).await?;
+            Ok((id, "global".to_string()))
+        }
     }
-    Ok(())
+}
+
+/// `GET /api/projects/{project_ref}/bank/sets` — `Viewer+`.
+pub async fn list_bank_sets(
+    ctx: &RequestContext,
+    project_ref: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
+
+    let items = sqlx::query_as::<_, BankVariableSetDto>(
+        r#"
+        SELECT
+            s.id, s.project_id, s.slug, s.name, s.description, s.is_builtin, s.sort_order,
+            (SELECT COUNT(*) FROM simmock_bank_variables v WHERE v.set_id = s.id) AS variable_count,
+            (SELECT COUNT(*) FROM simmock_bank_operations o WHERE o.set_id = s.id) AS operation_count,
+            s.created_at, s.updated_at
+        FROM simmock_bank_variable_sets s
+        WHERE s.project_id = $1 AND s.owner_user_id IS NULL
+        ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC
+        "#,
+    )
+    .bind(project.id)
+    .fetch_all(&ctx.state.pool)
+    .await?;
+
+    Ok(json_response(StatusCode::OK, &json!({ "items": items })))
+}
+
+/// `POST /api/projects/{project_ref}/bank/sets` — `Member+`.
+pub async fn create_bank_set(
+    ctx: &RequestContext,
+    project_ref: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
+
+    let body: CreateBankSetRequest = ctx.parse_json()?;
+    let slug = validate_custom_bank_set_slug(&body.slug)?;
+    let name = validate_nonempty_name(&body.name, 120, "变量集名称 name", "Bank set `name`")?;
+    let description = body.description.unwrap_or_default().trim().to_string();
+    validate_max_chars(&description, 500, "变量集描述 description", "Bank set `description`")?;
+    let sort_order = body.sort_order.unwrap_or(0);
+
+    let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
+
+    let insert_res = sqlx::query_as::<_, BankVariableSetDto>(
+        r#"
+        INSERT INTO simmock_bank_variable_sets (
+            project_id, owner_user_id, slug, name, description, is_builtin, sort_order
+        )
+        VALUES ($1, NULL, $2, $3, $4, FALSE, $5)
+        RETURNING
+            id, project_id, slug, name, description, is_builtin, sort_order,
+            0::BIGINT AS variable_count, 0::BIGINT AS operation_count,
+            created_at, updated_at
+        "#,
+    )
+    .bind(project.id)
+    .bind(&slug)
+    .bind(&name)
+    .bind(&description)
+    .bind(sort_order)
+    .fetch_one(&mut *tx)
+    .await;
+
+    let created = match insert_res {
+        Ok(r) => r,
+        Err(err) => {
+            if unique_violation_constraint(&err).is_some() {
+                return Err(ServerError::conflict(
+                    format!("项目内已存在 slug 为 `{slug}` 的变量集"),
+                    format!("Bank variable set with slug `{slug}` already exists in this project"),
+                ));
+            }
+            return Err(ServerError::from(err));
+        }
+    };
+
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry::from_principal(&principal, "bank_set.create", "bank_set")
+            .with_project_id(Some(project.id))
+            .with_target_id(created.id.to_string())
+            .with_detail(json!({ "slug": created.slug, "name": created.name }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
+    tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
+
+    Ok(json_response(StatusCode::CREATED, &json!({ "set": created })))
+}
+
+/// `PATCH /api/projects/{project_ref}/bank/sets/{set_id}` — `Member+`.
+pub async fn patch_bank_set(
+    ctx: &RequestContext,
+    project_ref: &str,
+    raw_set_id: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
+    let set_id = parse_uuid_param(raw_set_id, "变量集 ID", "set_id")?;
+
+    let body: PatchBankSetRequest = ctx.parse_json()?;
+
+    let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
+
+    #[derive(FromRow)]
+    struct SetLockRow {
+        slug: String,
+        name: String,
+        description: String,
+        is_builtin: bool,
+        sort_order: i32,
+    }
+    let existing = sqlx::query_as::<_, SetLockRow>(
+        r#"
+        SELECT slug, name, description, is_builtin, sort_order
+        FROM simmock_bank_variable_sets
+        WHERE id = $1 AND project_id = $2 AND owner_user_id IS NULL
+        FOR UPDATE
+        "#,
+    )
+    .bind(set_id)
+    .bind(project.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ServerError::not_found("变量集不存在", "Bank variable set not found"))?;
+
+    if existing.is_builtin {
+        if let Some(ref raw_slug) = body.slug {
+            if raw_slug.trim() != existing.slug {
+                return Err(builtin_set_immutable_error());
+            }
+        }
+        if let Some(ref raw_name) = body.name {
+            if raw_name.trim() != existing.name {
+                return Err(builtin_set_immutable_error());
+            }
+        }
+    }
+
+    let next_slug = if existing.is_builtin {
+        existing.slug.clone()
+    } else if let Some(ref raw_slug) = body.slug {
+        validate_custom_bank_set_slug(raw_slug)?
+    } else {
+        existing.slug.clone()
+    };
+    let next_name = if existing.is_builtin {
+        existing.name.clone()
+    } else if let Some(ref raw_name) = body.name {
+        validate_nonempty_name(raw_name, 120, "变量集名称 name", "Bank set `name`")?
+    } else {
+        existing.name.clone()
+    };
+    let next_desc = match body.description {
+        Some(d) => {
+            let trimmed = d.trim().to_string();
+            validate_max_chars(&trimmed, 500, "变量集描述 description", "Bank set `description`")?;
+            trimmed
+        }
+        None => existing.description.clone(),
+    };
+    let next_sort = body.sort_order.unwrap_or(existing.sort_order);
+
+    let update_res = sqlx::query_as::<_, BankVariableSetDto>(
+        r#"
+        UPDATE simmock_bank_variable_sets s
+        SET slug = $1,
+            name = $2,
+            description = $3,
+            sort_order = $4,
+            updated_at = NOW()
+        WHERE s.id = $5 AND s.project_id = $6 AND s.owner_user_id IS NULL
+        RETURNING
+            s.id, s.project_id, s.slug, s.name, s.description, s.is_builtin, s.sort_order,
+            (SELECT COUNT(*) FROM simmock_bank_variables v WHERE v.set_id = s.id) AS variable_count,
+            (SELECT COUNT(*) FROM simmock_bank_operations o WHERE o.set_id = s.id) AS operation_count,
+            s.created_at, s.updated_at
+        "#,
+    )
+    .bind(&next_slug)
+    .bind(&next_name)
+    .bind(&next_desc)
+    .bind(next_sort)
+    .bind(set_id)
+    .bind(project.id)
+    .fetch_one(&mut *tx)
+    .await;
+
+    let updated = match update_res {
+        Ok(r) => r,
+        Err(err) => {
+            if unique_violation_constraint(&err).is_some() {
+                return Err(ServerError::conflict(
+                    format!("项目内已存在 slug 为 `{next_slug}` 的变量集"),
+                    format!("Bank variable set with slug `{next_slug}` already exists in this project"),
+                ));
+            }
+            return Err(ServerError::from(err));
+        }
+    };
+
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry::from_principal(&principal, "bank_set.update", "bank_set")
+            .with_project_id(Some(project.id))
+            .with_target_id(updated.id.to_string())
+            .with_detail(json!({ "slug": updated.slug, "name": updated.name }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
+    tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
+
+    Ok(json_response(StatusCode::OK, &json!({ "set": updated })))
+}
+
+/// `DELETE /api/projects/{project_ref}/bank/sets/{set_id}` — `Member+`.
+pub async fn delete_bank_set(
+    ctx: &RequestContext,
+    project_ref: &str,
+    raw_set_id: &str,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let project = resolve_project(&ctx.state.pool, project_ref).await?;
+    let _access =
+        authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
+    let set_id = parse_uuid_param(raw_set_id, "变量集 ID", "set_id")?;
+
+    let mut tx = ctx.state.pool.begin().await?;
+    crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
+
+    let existing: Option<(String, bool)> = sqlx::query_as(
+        "SELECT slug, is_builtin FROM simmock_bank_variable_sets WHERE id = $1 AND project_id = $2 AND owner_user_id IS NULL FOR UPDATE",
+    )
+    .bind(set_id)
+    .bind(project.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((slug, is_builtin)) = existing else {
+        return Err(ServerError::not_found("变量集不存在", "Bank variable set not found"));
+    };
+    if is_builtin || slug == "global" {
+        return Err(builtin_set_immutable_error());
+    }
+
+    sqlx::query("DELETE FROM simmock_bank_variable_sets WHERE id = $1 AND project_id = $2 AND owner_user_id IS NULL")
+        .bind(set_id)
+        .bind(project.id)
+        .execute(&mut *tx)
+        .await?;
+
+    record_audit_log(
+        &mut *tx,
+        AuditLogEntry::from_principal(&principal, "bank_set.delete", "bank_set")
+            .with_project_id(Some(project.id))
+            .with_target_id(set_id.to_string())
+            .with_detail(json!({ "deleted_set_id": set_id, "slug": slug }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
+    tx.commit().await?;
+    ctx.state.invalidate_gateway_cache(project.id).await;
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({ "ok": true, "deleted_set_id": set_id }),
+    ))
 }
 
 /// `GET /api/projects/{project_ref}/bank-variables` — `Viewer+`.
@@ -1960,43 +2329,39 @@ pub async fn list_bank_variables(
     let _access =
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
 
-    let scope_filter = match ctx.query_param("scope") {
-        Some(raw) if !raw.trim().is_empty() => Some(validate_var_scope(&raw)?),
+    if let Some(raw_scope) = ctx.query_param("scope") {
+        reject_legacy_var_scope(Some(&raw_scope), None)?;
+    }
+
+    let set_id_filter = match ctx.query_param("set_id") {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_uuid_param(raw.trim(), "变量集 ID", "set_id")?),
+        _ => None,
+    };
+    let set_slug_filter = match ctx.query_param("set_slug") {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_lookup_bank_set_slug(&raw)?),
         _ => None,
     };
 
-    let rows = if let Some(scope) = scope_filter {
-        sqlx::query_as::<_, BankVariableRow>(
-            r#"
-            SELECT
-                id, project_id, key, name, scope, api_id,
-                value, secrets_ciphertext, is_secret, source, description,
-                created_at, updated_at
-            FROM simmock_bank_variables
-            WHERE project_id = $1 AND scope = $2
-            ORDER BY created_at ASC, name ASC
-            "#,
-        )
-        .bind(project.id)
-        .bind(scope)
-        .fetch_all(&ctx.state.pool)
-        .await?
-    } else {
-        sqlx::query_as::<_, BankVariableRow>(
-            r#"
-            SELECT
-                id, project_id, key, name, scope, api_id,
-                value, secrets_ciphertext, is_secret, source, description,
-                created_at, updated_at
-            FROM simmock_bank_variables
-            WHERE project_id = $1
-            ORDER BY scope ASC, created_at ASC, name ASC
-            "#,
-        )
-        .bind(project.id)
-        .fetch_all(&ctx.state.pool)
-        .await?
-    };
+    let rows = sqlx::query_as::<_, BankVariableRow>(
+        r#"
+        SELECT
+            v.id, v.project_id, v.set_id, s.slug AS set_slug, v.key, v.name,
+            v.value, v.secrets_ciphertext, v.is_secret, v.source, v.description,
+            v.created_at, v.updated_at
+        FROM simmock_bank_variables v
+        INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
+        WHERE v.project_id = $1
+          AND s.owner_user_id IS NULL
+          AND ($2::uuid IS NULL OR v.set_id = $2)
+          AND ($3::text IS NULL OR s.slug = $3)
+        ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC, v.created_at ASC, v.name ASC
+        "#,
+    )
+    .bind(project.id)
+    .bind(set_id_filter)
+    .bind(set_slug_filter)
+    .fetch_all(&ctx.state.pool)
+    .await?;
 
     let items: Vec<BankVariableDto> = rows.into_iter().map(BankVariableDto::from).collect();
     Ok(json_response(StatusCode::OK, &json!({ "items": items })))
@@ -2013,12 +2378,12 @@ pub async fn create_bank_variable(
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
 
     let body: CreateBankVariableRequest = ctx.parse_json()?;
+    reject_legacy_var_scope(body.scope.as_deref(), body.api_id)?;
     let name = validate_nonempty_name(&body.name, 120, "变量名称 name", "Bank variable `name`")?;
     let key = match body.key {
         Some(ref raw) => validate_bank_key(raw, "变量 key", "Bank variable `key`")?,
         None => validate_bank_key(&name, "变量 key", "Bank variable `key`")?,
     };
-    let scope = validate_var_scope(body.scope.as_deref().unwrap_or("global"))?;
     let is_secret = body.is_secret.unwrap_or(false);
     let source = body
         .source
@@ -2054,32 +2419,33 @@ pub async fn create_bank_variable(
 
     let mut tx = ctx.state.pool.begin().await?;
     crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
-    validate_var_scope_refs(&mut tx, project.id, scope, body.api_id).await?;
+    let (set_id, set_slug) =
+        resolve_project_bank_set(&mut tx, project.id, body.set_id, body.set_slug.as_deref()).await?;
 
     let insert_res = sqlx::query_as::<_, BankVariableRow>(
         r#"
         INSERT INTO simmock_bank_variables (
-            id, project_id, key, name, scope, api_id,
+            id, project_id, set_id, key, name,
             value, secrets_ciphertext, is_secret, source, description
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         RETURNING
-            id, project_id, key, name, scope, api_id,
+            id, project_id, set_id, $11::text AS set_slug, key, name,
             value, secrets_ciphertext, is_secret, source, description,
             created_at, updated_at
         "#,
     )
     .bind(var_id)
     .bind(project.id)
+    .bind(set_id)
     .bind(&key)
     .bind(&name)
-    .bind(scope)
-    .bind(body.api_id)
     .bind(&db_value)
     .bind(&secrets_ciphertext)
     .bind(is_secret)
     .bind(&source)
     .bind(&description)
+    .bind(&set_slug)
     .fetch_one(&mut *tx)
     .await;
 
@@ -2088,14 +2454,14 @@ pub async fn create_bank_variable(
         Err(err) => {
             if unique_violation_constraint(&err).is_some() {
                 return Err(ServerError::conflict(
-                    "同作用域下已存在相同名称的数据银行变量",
-                    "Bank variable with the same name already exists in this scope",
+                    "同变量集下已存在相同名称的数据银行变量",
+                    "Bank variable with the same name already exists in this variable set",
                 ));
             }
             if is_foreign_key_violation(&err) {
                 return Err(ServerError::not_found(
-                    "关联的项目或接口不存在",
-                    "Referenced project or API not found",
+                    "关联的项目或变量集不存在",
+                    "Referenced project or variable set not found",
                 ));
             }
             return Err(ServerError::from(err));
@@ -2110,7 +2476,7 @@ pub async fn create_bank_variable(
             .with_detail(json!({
                 "key": row.key,
                 "name": row.name,
-                "scope": row.scope,
+                "set_slug": row.set_slug,
                 "is_secret": row.is_secret
             }))
             .with_request_id(Some(ctx.request_id.clone()))
@@ -2139,7 +2505,7 @@ pub async fn batch_create_bank_variables(
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Member).await?;
 
     let body: BatchCreateBankVariablesRequest = ctx.parse_json()?;
-    let prepared = match prepare_batch_bank_variables(body.items) {
+    let prepared = match prepare_batch_bank_variables(body.set_id, body.set_slug, body.items) {
         Ok(rows) => rows,
         Err((status, payload)) => return Ok(json_response(status, &payload)),
     };
@@ -2147,55 +2513,43 @@ pub async fn batch_create_bank_variables(
     let mut tx = ctx.state.pool.begin().await?;
     crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
 
-    let mut validated_apis: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    for item in &prepared {
-        if item.scope == "api" {
-            if let Some(aid) = item.api_id {
-                if validated_apis.insert(aid) {
-                    validate_var_scope_refs(&mut tx, project.id, "api", Some(aid)).await?;
-                }
-            }
-        }
-    }
-
+    let mut resolved_items = Vec::with_capacity(prepared.len());
+    let mut seen_slots: std::collections::HashSet<(Uuid, String)> = std::collections::HashSet::new();
     let mut conflict_issues: Vec<BatchBankVarIssue> = Vec::new();
-    for item in &prepared {
-        let exists: Option<Uuid> = if item.scope == "global" {
-            sqlx::query_scalar(
-                r#"
-                SELECT id FROM simmock_bank_variables
-                WHERE project_id = $1 AND scope = 'global' AND api_id IS NULL AND name = $2
-                LIMIT 1
-                "#,
-            )
-            .bind(project.id)
-            .bind(&item.name)
-            .fetch_optional(&mut *tx)
-            .await?
-        } else {
-            sqlx::query_scalar(
-                r#"
-                SELECT id FROM simmock_bank_variables
-                WHERE project_id = $1 AND scope = 'api' AND api_id = $2 AND name = $3
-                LIMIT 1
-                "#,
-            )
-            .bind(project.id)
-            .bind(item.api_id)
-            .bind(&item.name)
-            .fetch_optional(&mut *tx)
-            .await?
-        };
+    for item in prepared {
+        let (set_id, set_slug) =
+            resolve_project_bank_set(&mut tx, project.id, item.set_id, item.set_slug.as_deref())
+                .await?;
+        if !seen_slots.insert((set_id, item.name.clone())) {
+            conflict_issues.push(BatchBankVarIssue {
+                index: item.index,
+                name: item.name.clone(),
+                field: "name",
+                code: "conflict",
+                message_zh: format!("批次内存在重复变量名「{}」", item.name),
+                message_en: format!("Duplicate variable name `{}` within this batch", item.name),
+            });
+            continue;
+        }
+        let exists: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM simmock_bank_variables WHERE set_id = $1 AND name = $2 LIMIT 1",
+        )
+        .bind(set_id)
+        .bind(&item.name)
+        .fetch_optional(&mut *tx)
+        .await?;
         if exists.is_some() {
             conflict_issues.push(BatchBankVarIssue {
                 index: item.index,
                 name: item.name.clone(),
                 field: "name",
                 code: "conflict",
-                message_zh: format!("同作用域下已存在同名变量「{}」", item.name),
-                message_en: format!("Variable `{}` already exists in this scope", item.name),
+                message_zh: format!("变量集「{set_slug}」下已存在同名变量「{}」", item.name),
+                message_en: format!("Variable `{}` already exists in set `{set_slug}`", item.name),
             });
+            continue;
         }
+        resolved_items.push((item, set_id, set_slug));
     }
 
     if !conflict_issues.is_empty() {
@@ -2212,8 +2566,8 @@ pub async fn batch_create_bank_variables(
         ));
     }
 
-    let mut created = Vec::with_capacity(prepared.len());
-    for item in prepared {
+    let mut created = Vec::with_capacity(resolved_items.len());
+    for (item, set_id, set_slug) in resolved_items {
         let var_id = Uuid::new_v4();
         let (db_value, secrets_ciphertext) = if item.is_secret {
             let ct = match item.raw_value {
@@ -2232,34 +2586,34 @@ pub async fn batch_create_bank_variables(
         let row = sqlx::query_as::<_, BankVariableRow>(
             r#"
             INSERT INTO simmock_bank_variables (
-                id, project_id, key, name, scope, api_id,
+                id, project_id, set_id, key, name,
                 value, secrets_ciphertext, is_secret, source, description
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             RETURNING
-                id, project_id, key, name, scope, api_id,
+                id, project_id, set_id, $11::text AS set_slug, key, name,
                 value, secrets_ciphertext, is_secret, source, description,
                 created_at, updated_at
             "#,
         )
         .bind(var_id)
         .bind(project.id)
+        .bind(set_id)
         .bind(&item.key)
         .bind(&item.name)
-        .bind(item.scope)
-        .bind(item.api_id)
         .bind(&db_value)
         .bind(&secrets_ciphertext)
         .bind(item.is_secret)
         .bind(&item.source)
         .bind(&item.description)
+        .bind(&set_slug)
         .fetch_one(&mut *tx)
         .await
         .map_err(|err| {
             if unique_violation_constraint(&err).is_some() {
                 ServerError::conflict(
-                    "同作用域下已存在相同名称的数据银行变量",
-                    "Bank variable with the same name already exists in this scope",
+                    "同变量集下已存在相同名称的数据银行变量",
+                    "Bank variable with the same name already exists in this variable set",
                 )
             } else {
                 ServerError::from(err)
@@ -2307,48 +2661,41 @@ pub async fn patch_bank_variable(
     let var_id = parse_uuid_param(raw_var_id, "变量 ID", "var_id")?;
 
     let body: PatchBankVariableRequest = ctx.parse_json()?;
+    reject_legacy_var_scope(body.scope.as_deref(), body.api_id.flatten())?;
 
     let mut tx = ctx.state.pool.begin().await?;
     crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
 
-    // Peek existing scope references unlocked so parent lock (`simmock_apis`)
-    // is acquired BEFORE `simmock_bank_variables FOR UPDATE`, matching `delete_api`.
-    let peek_refs: Option<(String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT scope, api_id FROM simmock_bank_variables WHERE id = $1 AND project_id = $2",
+    let peek_set_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT set_id FROM simmock_bank_variables WHERE id = $1 AND project_id = $2",
     )
     .bind(var_id)
     .bind(project.id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((peek_scope_str, peek_api_id)) = peek_refs else {
+    let Some(current_set_id) = peek_set_id else {
         return Err(ServerError::not_found(
             "数据银行变量不存在",
             "Bank variable not found",
         ));
     };
-    let pre_scope = match body.scope {
-        Some(ref s) => validate_var_scope(s)?,
-        None => validate_var_scope(&peek_scope_str)?,
+
+    let (target_set_id, target_set_slug) = if body.set_id.is_some() || body.set_slug.is_some() {
+        resolve_project_bank_set(&mut tx, project.id, body.set_id, body.set_slug.as_deref()).await?
+    } else {
+        resolve_project_bank_set(&mut tx, project.id, Some(current_set_id), None).await?
     };
-    let pre_api_id = match pre_scope {
-        "global" => body.api_id.unwrap_or_default(),
-        "api" => match body.api_id {
-            Some(v) => v,
-            None => peek_api_id,
-        },
-        _ => unreachable!(),
-    };
-    validate_var_scope_refs(&mut tx, project.id, pre_scope, pre_api_id).await?;
 
     let existing = sqlx::query_as::<_, BankVariableRow>(
         r#"
         SELECT
-            id, project_id, key, name, scope, api_id,
-            value, secrets_ciphertext, is_secret, source, description,
-            created_at, updated_at
-        FROM simmock_bank_variables
-        WHERE id = $1 AND project_id = $2
-        FOR UPDATE
+            v.id, v.project_id, v.set_id, s.slug AS set_slug, v.key, v.name,
+            v.value, v.secrets_ciphertext, v.is_secret, v.source, v.description,
+            v.created_at, v.updated_at
+        FROM simmock_bank_variables v
+        INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
+        WHERE v.id = $1 AND v.project_id = $2
+        FOR UPDATE OF v
         "#,
     )
     .bind(var_id)
@@ -2365,26 +2712,6 @@ pub async fn patch_bank_variable(
         Some(ref n) => validate_nonempty_name(n, 120, "变量名称 name", "Bank variable `name`")?,
         None => existing.name.clone(),
     };
-    let scope = match body.scope {
-        Some(ref s) => validate_var_scope(s)?,
-        None => validate_var_scope(&existing.scope)?,
-    };
-
-    let api_id = match scope {
-        "global" => body.api_id.unwrap_or_default(),
-        "api" => match body.api_id {
-            Some(v) => v,
-            None => existing.api_id,
-        },
-        _ => unreachable!(),
-    };
-    if scope != pre_scope || api_id != pre_api_id {
-        return Err(ServerError::conflict(
-            "变量作用域发生并发变更，请重试",
-            "Bank variable scope changed concurrently; please retry",
-        ));
-    }
-
     let source = match body.source {
         Some(s) => {
             let trimmed = s.trim().to_string();
@@ -2453,27 +2780,25 @@ pub async fn patch_bank_variable(
         r#"
         UPDATE simmock_bank_variables
         SET
-            key = $1,
-            name = $2,
-            scope = $3,
-            api_id = $4,
-            value = $5,
-            secrets_ciphertext = $6,
-            is_secret = $7,
-            source = $8,
-            description = $9,
+            set_id = $1,
+            key = $2,
+            name = $3,
+            value = $4,
+            secrets_ciphertext = $5,
+            is_secret = $6,
+            source = $7,
+            description = $8,
             updated_at = NOW()
-        WHERE id = $10 AND project_id = $11
+        WHERE id = $9 AND project_id = $10
         RETURNING
-            id, project_id, key, name, scope, api_id,
+            id, project_id, set_id, $11::text AS set_slug, key, name,
             value, secrets_ciphertext, is_secret, source, description,
             created_at, updated_at
         "#,
     )
+    .bind(target_set_id)
     .bind(&key)
     .bind(&name)
-    .bind(scope)
-    .bind(api_id)
     .bind(&db_value)
     .bind(&secrets_ciphertext)
     .bind(target_is_secret)
@@ -2481,6 +2806,7 @@ pub async fn patch_bank_variable(
     .bind(&description)
     .bind(var_id)
     .bind(project.id)
+    .bind(&target_set_slug)
     .fetch_one(&mut *tx)
     .await;
 
@@ -2489,14 +2815,14 @@ pub async fn patch_bank_variable(
         Err(err) => {
             if unique_violation_constraint(&err).is_some() {
                 return Err(ServerError::conflict(
-                    "同作用域下已存在相同名称的数据银行变量",
-                    "Bank variable with the same name already exists in this scope",
+                    "同变量集下已存在相同名称的数据银行变量",
+                    "Bank variable with the same name already exists in this variable set",
                 ));
             }
             if is_foreign_key_violation(&err) {
                 return Err(ServerError::not_found(
-                    "关联的项目或接口不存在",
-                    "Referenced project or API not found",
+                    "关联的项目或变量集不存在",
+                    "Referenced project or variable set not found",
                 ));
             }
             return Err(ServerError::from(err));
@@ -2511,7 +2837,7 @@ pub async fn patch_bank_variable(
             .with_detail(json!({
                 "key": updated.key,
                 "name": updated.name,
-                "scope": updated.scope,
+                "set_slug": updated.set_slug,
                 "is_secret": updated.is_secret
             }))
             .with_request_id(Some(ctx.request_id.clone()))
@@ -2801,18 +3127,33 @@ pub async fn list_bank_operations(
     let _access =
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
 
+    let set_id_filter = match ctx.query_param("set_id") {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_uuid_param(raw.trim(), "变量集 ID", "set_id")?),
+        _ => None,
+    };
+    let set_slug_filter = match ctx.query_param("set_slug") {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_lookup_bank_set_slug(&raw)?),
+        _ => None,
+    };
+
     let items = sqlx::query_as::<_, BankOperationDto>(
         r#"
         SELECT
-            id, project_id, key, name, op_type, datasource_id,
-            sql_text, redis_command, redis_args, http_config, capture_rules,
-            timeout_ms, max_rows, is_write, description, created_at, updated_at
-        FROM simmock_bank_operations
-        WHERE project_id = $1
-        ORDER BY created_at ASC, key ASC
+            o.id, o.project_id, o.set_id, s.slug AS set_slug, o.key, o.name, o.op_type, o.datasource_id,
+            o.sql_text, o.redis_command, o.redis_args, o.http_config, o.capture_rules,
+            o.timeout_ms, o.max_rows, o.is_write, o.description, o.created_at, o.updated_at
+        FROM simmock_bank_operations o
+        INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+        WHERE o.project_id = $1
+          AND s.owner_user_id IS NULL
+          AND ($2::uuid IS NULL OR o.set_id = $2)
+          AND ($3::text IS NULL OR s.slug = $3)
+        ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC, o.created_at ASC, o.key ASC
         "#,
     )
     .bind(project.id)
+    .bind(set_id_filter)
+    .bind(set_slug_filter)
     .fetch_all(&ctx.state.pool)
     .await?;
 
@@ -2848,6 +3189,8 @@ pub async fn create_bank_operation(
 
     let mut tx = ctx.state.pool.begin().await?;
     crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
+    let (set_id, set_slug) =
+        resolve_project_bank_set(&mut tx, project.id, body.set_id, body.set_slug.as_deref()).await?;
     let validated = validate_operation_fields(
         &mut tx,
         project.id,
@@ -2872,18 +3215,19 @@ pub async fn create_bank_operation(
     let insert_res = sqlx::query_as::<_, BankOperationDto>(
         r#"
         INSERT INTO simmock_bank_operations (
-            project_id, key, name, op_type, datasource_id,
+            project_id, set_id, key, name, op_type, datasource_id,
             sql_text, redis_command, redis_args, http_config, capture_rules,
             timeout_ms, max_rows, is_write, description
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
         RETURNING
-            id, project_id, key, name, op_type, datasource_id,
+            id, project_id, set_id, $16::text AS set_slug, key, name, op_type, datasource_id,
             sql_text, redis_command, redis_args, http_config, capture_rules,
             timeout_ms, max_rows, is_write, description, created_at, updated_at
         "#,
     )
     .bind(project.id)
+    .bind(set_id)
     .bind(&key)
     .bind(&name)
     .bind(validated.op_type)
@@ -2897,6 +3241,7 @@ pub async fn create_bank_operation(
     .bind(validated.max_rows)
     .bind(is_write)
     .bind(&description)
+    .bind(&set_slug)
     .fetch_one(&mut *tx)
     .await;
 
@@ -2911,8 +3256,8 @@ pub async fn create_bank_operation(
             }
             if is_foreign_key_violation(&err) {
                 return Err(ServerError::not_found(
-                    "关联的 datasource_id 不存在",
-                    "Referenced `datasource_id` not found",
+                    "关联的 datasource_id 或变量集不存在",
+                    "Referenced `datasource_id` or variable set not found",
                 ));
             }
             return Err(ServerError::from(err));
@@ -2927,6 +3272,7 @@ pub async fn create_bank_operation(
             .with_detail(json!({
                 "key": created.key,
                 "name": created.name,
+                "set_slug": created.set_slug,
                 "op_type": created.op_type,
                 "is_write": created.is_write
             }))
@@ -2959,11 +3305,12 @@ pub async fn get_bank_operation(
     let op = sqlx::query_as::<_, BankOperationDto>(
         r#"
         SELECT
-            id, project_id, key, name, op_type, datasource_id,
-            sql_text, redis_command, redis_args, http_config, capture_rules,
-            timeout_ms, max_rows, is_write, description, created_at, updated_at
-        FROM simmock_bank_operations
-        WHERE id = $1 AND project_id = $2
+            o.id, o.project_id, o.set_id, s.slug AS set_slug, o.key, o.name, o.op_type, o.datasource_id,
+            o.sql_text, o.redis_command, o.redis_args, o.http_config, o.capture_rules,
+            o.timeout_ms, o.max_rows, o.is_write, o.description, o.created_at, o.updated_at
+        FROM simmock_bank_operations o
+        INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+        WHERE o.id = $1 AND o.project_id = $2 AND s.owner_user_id IS NULL
         "#,
     )
     .bind(op_id)
@@ -2992,20 +3339,25 @@ pub async fn patch_bank_operation(
     let mut tx = ctx.state.pool.begin().await?;
     crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
 
-    // Peek `datasource_id` unlocked so `simmock_data_sources FOR SHARE` is acquired BEFORE
-    // `simmock_bank_operations FOR UPDATE` (matching `delete_datasource` / `revoke_preset_grant`).
-    let peek_op: Option<(String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT op_type, datasource_id FROM simmock_bank_operations WHERE id = $1 AND project_id = $2",
+    // Peek `set_id` & `datasource_id` unlocked so parent locks are acquired BEFORE
+    // `simmock_bank_operations FOR UPDATE`.
+    let peek_op: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT set_id, op_type, datasource_id FROM simmock_bank_operations WHERE id = $1 AND project_id = $2",
     )
     .bind(op_id)
     .bind(project.id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((peek_op_type, peek_ds_id)) = peek_op else {
+    let Some((peek_set_id, peek_op_type, peek_ds_id)) = peek_op else {
         return Err(ServerError::not_found(
             "数据银行操作不存在",
             "Bank operation not found",
         ));
+    };
+    let (target_set_id, target_set_slug) = if body.set_id.is_some() || body.set_slug.is_some() {
+        resolve_project_bank_set(&mut tx, project.id, body.set_id, body.set_slug.as_deref()).await?
+    } else {
+        resolve_project_bank_set(&mut tx, project.id, Some(peek_set_id), None).await?
     };
     let pre_op_type = match body.op_type {
         Some(ref ot) => validate_op_type(ot)?,
@@ -3036,12 +3388,13 @@ pub async fn patch_bank_operation(
     let existing = sqlx::query_as::<_, BankOperationDto>(
         r#"
         SELECT
-            id, project_id, key, name, op_type, datasource_id,
-            sql_text, redis_command, redis_args, http_config, capture_rules,
-            timeout_ms, max_rows, is_write, description, created_at, updated_at
-        FROM simmock_bank_operations
-        WHERE id = $1 AND project_id = $2
-        FOR UPDATE
+            o.id, o.project_id, o.set_id, s.slug AS set_slug, o.key, o.name, o.op_type, o.datasource_id,
+            o.sql_text, o.redis_command, o.redis_args, o.http_config, o.capture_rules,
+            o.timeout_ms, o.max_rows, o.is_write, o.description, o.created_at, o.updated_at
+        FROM simmock_bank_operations o
+        INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+        WHERE o.id = $1 AND o.project_id = $2 AND s.owner_user_id IS NULL
+        FOR UPDATE OF o
         "#,
     )
     .bind(op_id)
@@ -3132,27 +3485,29 @@ pub async fn patch_bank_operation(
         r#"
         UPDATE simmock_bank_operations
         SET
-            key = $1,
-            name = $2,
-            op_type = $3,
-            datasource_id = $4,
-            sql_text = $5,
-            redis_command = $6,
-            redis_args = $7,
-            http_config = $8,
-            capture_rules = $9,
-            timeout_ms = $10,
-            max_rows = $11,
-            is_write = $12,
-            description = $13,
+            set_id = $1,
+            key = $2,
+            name = $3,
+            op_type = $4,
+            datasource_id = $5,
+            sql_text = $6,
+            redis_command = $7,
+            redis_args = $8,
+            http_config = $9,
+            capture_rules = $10,
+            timeout_ms = $11,
+            max_rows = $12,
+            is_write = $13,
+            description = $14,
             updated_at = NOW()
-        WHERE id = $14 AND project_id = $15
+        WHERE id = $15 AND project_id = $16
         RETURNING
-            id, project_id, key, name, op_type, datasource_id,
+            id, project_id, set_id, $17::text AS set_slug, key, name, op_type, datasource_id,
             sql_text, redis_command, redis_args, http_config, capture_rules,
             timeout_ms, max_rows, is_write, description, created_at, updated_at
         "#,
     )
+    .bind(target_set_id)
     .bind(&key)
     .bind(&name)
     .bind(validated.op_type)
@@ -3168,6 +3523,7 @@ pub async fn patch_bank_operation(
     .bind(&description)
     .bind(op_id)
     .bind(project.id)
+    .bind(&target_set_slug)
     .fetch_one(&mut *tx)
     .await;
 
@@ -3182,8 +3538,8 @@ pub async fn patch_bank_operation(
             }
             if is_foreign_key_violation(&err) {
                 return Err(ServerError::not_found(
-                    "关联的 datasource_id 不存在",
-                    "Referenced `datasource_id` not found",
+                    "关联的 datasource_id 或变量集不存在",
+                    "Referenced `datasource_id` or variable set not found",
                 ));
             }
             return Err(ServerError::from(err));
@@ -3198,6 +3554,7 @@ pub async fn patch_bank_operation(
             .with_detail(json!({
                 "key": updated.key,
                 "name": updated.name,
+                "set_slug": updated.set_slug,
                 "op_type": updated.op_type,
                 "is_write": updated.is_write
             }))
@@ -3325,7 +3682,6 @@ struct BankOpExecInput<'a> {
     op_name: &'a str,
     op_type: &'a str,
     datasource_id: Option<Uuid>,
-    api_id: Option<Uuid>,
     sql_text: Option<&'a str>,
     redis_command: Option<&'a str>,
     redis_args: Option<&'a Value>,
@@ -3344,29 +3700,42 @@ async fn run_bank_operation_core(
     project: &crate::auth::ProjectRecord,
     input: BankOpExecInput<'_>,
 ) -> Result<Value, ServerError> {
-    // Load project global bank variables (plus api-scoped secrets when api_id is present)
-    // into memory-only template context / redaction set (never returned or logged).
+    // Load project variable sets & variables into memory-only template context / redaction set.
+    let set_slugs: Vec<String> = sqlx::query_scalar(
+        "SELECT slug FROM simmock_bank_variable_sets WHERE project_id = $1 AND owner_user_id IS NULL",
+    )
+    .bind(project.id)
+    .fetch_all(&ctx.state.pool)
+    .await?;
+    let set_slug_set: std::collections::HashSet<String> = set_slugs.iter().cloned().collect();
+
     let var_rows = sqlx::query_as::<_, BankVariableRow>(
         r#"
         SELECT
-            id, project_id, key, name, scope, api_id,
-            value, secrets_ciphertext, is_secret, source, description,
-            created_at, updated_at
-        FROM simmock_bank_variables
-        WHERE project_id = $1
-          AND (scope = 'global' OR ($2::uuid IS NOT NULL AND scope = 'api' AND api_id = $2))
-        ORDER BY created_at ASC, name ASC
+            v.id, v.project_id, v.set_id, s.slug AS set_slug, v.key, v.name,
+            v.value, v.secrets_ciphertext, v.is_secret, v.source, v.description,
+            v.created_at, v.updated_at
+        FROM simmock_bank_variables v
+        INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
+        WHERE v.project_id = $1 AND s.owner_user_id IS NULL
+        ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC, v.created_at ASC, v.name ASC
         "#,
     )
     .bind(project.id)
-    .bind(input.api_id)
     .fetch_all(&ctx.state.pool)
     .await?;
 
-    let mut resolved_vars: Vec<(String, String, Value)> = Vec::with_capacity(var_rows.len());
+    let mut vars_map = Map::new();
+    for slug in &set_slugs {
+        vars_map.insert(slug.clone(), Value::Object(Map::new()));
+    }
+    vars_map
+        .entry("global".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+
     let mut secret_plaintexts = Vec::new();
     for var in var_rows {
-        if var.is_secret {
+        let resolved_val = if var.is_secret {
             if let Some(ct) = var.secrets_ciphertext.as_deref().filter(|s| !s.is_empty()) {
                 let pt = decrypt_bank_secret(
                     &ctx.state.config.master_key,
@@ -3374,23 +3743,28 @@ async fn run_bank_operation_core(
                     ct,
                 )?;
                 secret_plaintexts.push(pt.clone());
-                if var.scope == "global" {
-                    resolved_vars.push((var.key, var.name, Value::String(pt)));
-                }
+                Some(Value::String(pt))
+            } else {
+                None
             }
-        } else if var.scope == "global" {
-            if let Some(val) = var.value {
-                resolved_vars.push((var.key, var.name, Value::String(val)));
+        } else {
+            var.value.map(Value::String)
+        };
+        let Some(val) = resolved_val else {
+            continue;
+        };
+        if let Some(Value::Object(set_obj)) = vars_map.get_mut(&var.set_slug) {
+            set_obj.insert(var.name.clone(), val.clone());
+            set_obj.insert(var.key.clone(), val.clone());
+        }
+        if var.set_slug == "global" {
+            if !set_slug_set.contains(&var.name) {
+                vars_map.insert(var.name.clone(), val.clone());
+            }
+            if !set_slug_set.contains(&var.key) {
+                vars_map.insert(var.key.clone(), val);
             }
         }
-    }
-
-    let mut vars_map = Map::new();
-    for (_, name, val) in &resolved_vars {
-        vars_map.insert(name.clone(), val.clone());
-    }
-    for (key, _, val) in &resolved_vars {
-        vars_map.insert(key.clone(), val.clone());
     }
 
     if let Some(override_vars) = input.variables {
@@ -3399,12 +3773,31 @@ async fn run_bank_operation_core(
         }
     }
 
+    let env_json_opt: Option<Value> = sqlx::query_scalar(
+        r#"
+        SELECT variables_json
+        FROM simmock_environments
+        WHERE project_id = $1
+        ORDER BY is_default DESC, CASE WHEN scope = 'server' THEN 0 ELSE 1 END ASC, created_at ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(project.id)
+    .fetch_optional(&ctx.state.pool)
+    .await?;
+    let mut env_btree = std::collections::BTreeMap::new();
+    if let Some(ref env_raw) = env_json_opt {
+        crate::gateway::extract_non_secret_env_vars(env_raw, &mut env_btree);
+    }
+    let env_map: Map<String, Value> = env_btree.into_iter().collect();
+
     let mut root = Map::new();
     for (k, v) in &vars_map {
-        if k != "vars" {
+        if k != "vars" && k != "env" {
             root.insert(k.clone(), v.clone());
         }
     }
+    root.insert("env".to_string(), Value::Object(env_map));
     root.insert("vars".to_string(), Value::Object(vars_map));
     let raw_template_ctx = Value::Object(root);
     let template_ctx = {
@@ -3542,42 +3935,25 @@ pub async fn execute_bank_operation(
     } else {
         ctx.parse_json()?
     };
-    if let Some(api_id) = body.api_id {
-        let exists: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM simmock_apis WHERE id = $1 AND project_id = $2",
-        )
-        .bind(api_id)
-        .bind(project.id)
-        .fetch_optional(&ctx.state.pool)
-        .await?;
-        if exists.is_none() {
-            return Err(ServerError::not_found(
-                "绑定的接口 api_id 不存在或不属于当前项目",
-                "Referenced `api_id` does not exist in this project",
-            ));
-        }
-    }
-
-    let target_scope = match body.target_scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let override_set_slug = match body
+        .target_set_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_lookup_bank_set_slug(raw)?),
         None => None,
-        Some("global") => Some("global"),
-        Some("interface") | Some("api") => Some("interface"),
-        Some(other) => {
-            return Err(ServerError::validation_failed(
-                format!("无效的 target_scope：`{other}`（仅允许 global / interface / api）"),
-                format!("Invalid `target_scope`: `{other}` (expected global / interface / api)"),
-            ));
-        }
     };
 
     let op = sqlx::query_as::<_, BankOperationDto>(
         r#"
         SELECT
-            id, project_id, key, name, op_type, datasource_id,
-            sql_text, redis_command, redis_args, http_config, capture_rules,
-            timeout_ms, max_rows, is_write, description, created_at, updated_at
-        FROM simmock_bank_operations
-        WHERE id = $1 AND project_id = $2
+            o.id, o.project_id, o.set_id, s.slug AS set_slug, o.key, o.name, o.op_type, o.datasource_id,
+            o.sql_text, o.redis_command, o.redis_args, o.http_config, o.capture_rules,
+            o.timeout_ms, o.max_rows, o.is_write, o.description, o.created_at, o.updated_at
+        FROM simmock_bank_operations o
+        INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+        WHERE o.id = $1 AND o.project_id = $2 AND s.owner_user_id IS NULL
         "#,
     )
     .bind(op_id)
@@ -3598,7 +3974,6 @@ pub async fn execute_bank_operation(
             op_name: &op.name,
             op_type: &op.op_type,
             datasource_id: op.datasource_id,
-            api_id: body.api_id,
             sql_text: op.sql_text.as_deref(),
             redis_command: op.redis_command.as_deref(),
             redis_args: op.redis_args.as_ref(),
@@ -3613,11 +3988,8 @@ pub async fn execute_bank_operation(
     )
     .await?;
 
-    // 写回变量：行内「立即写入」用 target_var + target_scope 只写一行；
-    // 不传 target_* 时保持旧语义（write_project_vars 写全局，带 api_id 写接口级）。
-    let mut written_global_keys: Vec<String> = Vec::new();
-    let mut written_iface_keys: Vec<String> = Vec::new();
-    let write_requested = body.write_project_vars || body.api_id.is_some() || body.target_var.is_some();
+    let mut written_keys: Vec<String> = Vec::new();
+    let write_requested = body.write_project_vars || body.target_var.is_some();
     if write_requested {
         let result_json = response_payload
             .get("result_json")
@@ -3629,41 +4001,28 @@ pub async fn execute_bank_operation(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let raw_rules = parse_raw_capture_rules(&op.capture_rules);
-        let mut writes: Vec<(String, String, &'static str)> = Vec::new();
-        let mut pre_global_skipped: Vec<Value> = Vec::new();
-        let mut pre_iface_skipped: Vec<Value> = Vec::new();
+        let mut writes: Vec<(String, String, String)> = Vec::new();
+        let mut pre_skipped: Vec<Value> = Vec::new();
         for rule in &raw_rules {
             if let Some(tv) = target_var {
                 if rule.var != tv {
                     continue;
                 }
             }
-            if let Some(ts) = target_scope {
-                if rule.scope != ts {
-                    continue;
-                }
-            }
-            let eligible = if rule.scope == "global" {
-                body.write_project_vars
-            } else {
-                body.api_id.is_some()
-            };
-            if !eligible {
-                continue;
-            }
+            let dest_slug = override_set_slug
+                .as_deref()
+                .or(rule.target_set_slug.as_deref())
+                .unwrap_or(&op.set_slug)
+                .to_string();
             let value = match evaluate_capture_rule(rule, &result_json) {
                 Ok(Some(v)) => v,
                 Ok(None) => continue,
                 Err(err) => {
-                    let entry = json!({
+                    pre_skipped.push(json!({
                         "name": rule.var,
+                        "set_slug": dest_slug,
                         "reason": format!("捕获规则执行失败：{}", err.message_zh),
-                    });
-                    if rule.scope == "global" {
-                        pre_global_skipped.push(entry);
-                    } else {
-                        pre_iface_skipped.push(entry);
-                    }
+                    }));
                     continue;
                 }
             };
@@ -3672,31 +4031,21 @@ pub async fn execute_bank_operation(
             };
             if let Some(pos) = writes
                 .iter()
-                .position(|(name, _, scope)| name == &rule.var && *scope == rule.scope)
+                .position(|(name, _, slug)| name == &rule.var && slug == &dest_slug)
             {
-                writes[pos] = (rule.var.clone(), serialized, rule.scope);
+                writes[pos] = (rule.var.clone(), serialized, dest_slug);
             } else {
-                writes.push((rule.var.clone(), serialized, rule.scope));
+                writes.push((rule.var.clone(), serialized, dest_slug));
             }
         }
-        let (global_written, mut global_skipped, interface_written, mut interface_skipped) =
-            write_captured_vars_to_bank(&ctx.state.pool, project.id, body.api_id, &writes).await?;
-        global_skipped.extend(pre_global_skipped);
-        interface_skipped.extend(pre_iface_skipped);
-        written_global_keys = global_written.keys().cloned().collect();
-        written_iface_keys = interface_written.keys().cloned().collect();
-        let wrote_any = !global_written.is_empty() || !interface_written.is_empty();
+        let (written_map, mut skipped_list) =
+            write_captured_vars_to_bank(&ctx.state.pool, project.id, &writes).await?;
+        skipped_list.extend(pre_skipped);
+        written_keys = written_map.keys().cloned().collect();
+        let wrote_any = !written_map.is_empty();
         if let Some(obj) = response_payload.as_object_mut() {
-            obj.insert("written_vars".to_string(), Value::Object(global_written));
-            obj.insert("skipped_vars".to_string(), Value::Array(global_skipped));
-            obj.insert(
-                "interface_written_vars".to_string(),
-                Value::Object(interface_written),
-            );
-            obj.insert(
-                "interface_skipped_vars".to_string(),
-                Value::Array(interface_skipped),
-            );
+            obj.insert("written_vars".to_string(), Value::Object(written_map));
+            obj.insert("skipped_vars".to_string(), Value::Array(skipped_list));
         }
         if wrote_any {
             ctx.state.invalidate_gateway_cache(project.id).await;
@@ -3710,12 +4059,11 @@ pub async fn execute_bank_operation(
             .with_target_id(op.id.to_string())
             .with_detail(json!({
                 "key": op.key,
+                "set_slug": op.set_slug,
                 "op_type": op.op_type,
                 "datasource_id": op.datasource_id,
-                "api_id": body.api_id,
                 "is_write": op.is_write,
-                "written_vars": written_global_keys,
-                "interface_written_vars": written_iface_keys
+                "written_vars": written_keys
             }))
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
@@ -3913,7 +4261,6 @@ pub async fn preview_bank_operation(
             op_name,
             op_type,
             datasource_id: body.datasource_id,
-            api_id: None,
             sql_text: body.sql_text.as_deref(),
             redis_command: body.redis_command.as_deref(),
             redis_args: body.redis_args.as_ref(),
@@ -3954,6 +4301,8 @@ mod tests {
         CreateBankVariableRequest {
             key: None,
             name: name.to_string(),
+            set_id: None,
+            set_slug: None,
             scope: Some("global".to_string()),
             api_id: None,
             value: value.map(str::to_string),
@@ -3965,22 +4314,23 @@ mod tests {
 
     #[test]
     fn prepare_batch_bank_variables_rejects_empty_and_over_limit() {
-        let (status, _) = prepare_batch_bank_variables(vec![]).expect_err("empty must fail");
+        let (status, _) = prepare_batch_bank_variables(None, None, vec![]).expect_err("empty must fail");
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let too_many: Vec<_> = (0..=MAX_BATCH_BANK_VARS)
             .map(|i| mk_req(&format!("v_{i}"), Some("ok")))
             .collect();
-        let (status, _) = prepare_batch_bank_variables(too_many).expect_err("over limit must fail");
+        let (status, _) = prepare_batch_bank_variables(None, None, too_many).expect_err("over limit must fail");
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[test]
     fn prepare_batch_bank_variables_detects_duplicates_and_oversized_values() {
-        let (status, payload) = prepare_batch_bank_variables(vec![
-            mk_req("alpha", Some("1")),
-            mk_req("alpha", Some("2")),
-        ])
+        let (status, payload) = prepare_batch_bank_variables(
+            None,
+            None,
+            vec![mk_req("alpha", Some("1")), mk_req("alpha", Some("2"))],
+        )
         .expect_err("duplicate in batch must fail");
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(payload["errors"][0]["index"], 1);
@@ -3988,7 +4338,7 @@ mod tests {
 
         let oversized = "中".repeat(22_000); // 66,000 UTF-8 bytes > 65,535
         let (status2, payload2) =
-            prepare_batch_bank_variables(vec![mk_req("big_val", Some(&oversized))])
+            prepare_batch_bank_variables(None, None, vec![mk_req("big_val", Some(&oversized))])
                 .expect_err("oversized utf-8 value must fail");
         assert_eq!(status2, StatusCode::BAD_REQUEST);
         assert_eq!(payload2["errors"][0]["field"], "value");
@@ -3996,10 +4346,14 @@ mod tests {
 
     #[test]
     fn prepare_batch_bank_variables_accepts_valid_rows_with_templates() {
-        let rows = prepare_batch_bank_variables(vec![
-            mk_req("host", Some("https://api.example.com")),
-            mk_req("trace_id", Some("${faker.uuid()}")),
-        ])
+        let rows = prepare_batch_bank_variables(
+            None,
+            None,
+            vec![
+                mk_req("host", Some("https://api.example.com")),
+                mk_req("trace_id", Some("${faker.uuid()}")),
+            ],
+        )
         .expect("valid batch passes");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].key, "trace_id");

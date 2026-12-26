@@ -200,9 +200,9 @@ struct OverviewApiRow {
 #[derive(FromRow)]
 struct OverviewVariableRow {
     id: Uuid,
+    set_id: Uuid,
+    set_slug: String,
     name: String,
-    scope: String,
-    api_id: Option<Uuid>,
     is_secret: bool,
     description: String,
     plain_value: Option<String>,
@@ -248,11 +248,12 @@ pub async fn get_project_overview(
 
     let variables = sqlx::query_as::<_, OverviewVariableRow>(
         r#"
-        SELECT id, name, scope, api_id, is_secret, description,
-               CASE WHEN is_secret THEN NULL ELSE value END AS plain_value
-        FROM simmock_bank_variables
-        WHERE project_id = $1
-        ORDER BY created_at ASC, name ASC
+        SELECT v.id, v.set_id, s.slug AS set_slug, v.name, v.is_secret, v.description,
+               CASE WHEN v.is_secret THEN NULL ELSE v.value END AS plain_value
+        FROM simmock_bank_variables v
+        INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
+        WHERE v.project_id = $1 AND s.owner_user_id IS NULL
+        ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC, v.created_at ASC, v.name ASC
         LIMIT 200
         "#,
     )
@@ -298,9 +299,9 @@ pub async fn get_project_overview(
         })).collect::<Vec<_>>(),
         "variables": variables.into_iter().map(|v| json!({
             "id": v.id,
+            "set_id": v.set_id,
+            "set_slug": v.set_slug,
             "name": v.name,
-            "scope": v.scope,
-            "api_id": v.api_id,
             "is_secret": v.is_secret,
             "description": v.description,
             "value": if v.is_secret { None } else { v.plain_value }

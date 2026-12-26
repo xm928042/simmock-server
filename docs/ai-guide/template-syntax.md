@@ -11,7 +11,7 @@
    - **`default(val, fallback)` 必须严格传 2 个参数**（第 2 个参数为默认值，如 `${default(request.query.id, '1001')}`、`${default(request.body, {})}`），**严禁**只传 1 个参数（如 `${default(x)}`）。
    - **严禁**裸写 `${req.body.xxx}`、`${request.body.xxx}` 或 `${default(request.body.xxx, '默认值')}`（`request.body` 为 `null` 时对 `null` 取属性会直接触发未定义报错）。
    - 取 `query` / `path_params` / `headers` / `form` 字段**必须**使用 `default(...)`：如 `${default(request.query.doc_no, 'LL-20261214')}`、`${default(request.path_params.id, '1001')}`、`${default(request.headers['X-Trace-Id'], '')}`。
-   - 取变量建议使用 `${default(vars.global.变量名, '默认值')}` / `${default(vars.interface.变量名, '默认值')}`；嵌套自定义命名空间写 `${default(vars.ns, {}).get('k', '默认值')}`。
+   - 取环境变量使用 `${default(env.变量名, '默认值')}`（公开 Mock 网关仅注入非敏感环境变量，密钥环境变量永不暴露）；取数据银行变量集建议使用 `${default(vars.global.变量名, '默认值')}` 或 `${default(vars.<set_slug>.变量名, '默认值')}`；可能缺省的自定义变量集先兜底容器：`${default(vars.ns, {}).get('k', '默认值')}`。
 
 3. **官方内置函数白名单（严禁臆造 `${datetime.now}` / `${Date.now()}`）**
    - **时间**：`now()`、`now_ms()`、`now_iso()`、`date_format(now(), '%Y-%m-%d %H:%M:%S')`、`date_parse(str, fmt)`、`date_add(ts, delta_secs)`
@@ -34,11 +34,11 @@
    - 数组重复：`["${repeat(3)}", {"id": "${loop.index1}", "name": "${faker.name()}"}]`（循环内固定用 `loop.index0` / `loop.index1` / `loop.first` / `loop.last` / `loop.length`，严禁直接裸写 `index`，除非写 `repeat(3, index='i')`）。
 
 6. **标准 `pre_steps` / `post_steps` 契约（`ScenarioStepSpec`）**
-   - 每步必须包含 `id` 与 `kind`（`set_var` / `bank_op` / `delay`）；其中 `set_var` 必填 `var_name` 与 `value`，执行后写入 `${vars.interface.<var_name>}`（同作用域也可通过 `${vars.<var_name>}` 访问，不可当成无前缀顶层变量直接裸写）。
+   - 每步必须包含 `id` 与 `kind`（`set_var` / `bank_op` / `delay`）；其中 `set_var` 必填 `var_name` 与 `value`，执行后写入当前请求变量 `${vars.<var_name>}`（不可当成无前缀顶层变量直接裸写）。
    - **严禁**输出 `{"type": "script", ...}` 或 JS 回调代码块。
 
 7. **按场景的能力可用边界**
-   - **匹配条件**：支持 `${vars.global.*}` / `${vars.interface.*}`、当前入站请求 `${request.*}`（可做跨字段签名比对，如 `${md5(request.body.id + vars.global.secret)}`）及确定性内置函数；不支持随机函数、`faker.*` 与 `http_*`。
+   - **匹配条件**：支持 `${env.*}`（仅非敏感项）、`${vars.global.*}` / `${vars.<set_slug>.*}`、当前入站请求 `${request.*}`（可做跨字段签名比对，如 `${md5(request.body.id + vars.global.secret)}`）及确定性内置函数；不支持随机函数、`faker.*` 与 `http_*`。
    - **主动发请求 / 试一试**：无入站 `request.*` 上下文（仅支持 `vars.*`、内置函数、`faker.*` 与 `http_*`）。
    - **接口前后置步骤**：支持 `request.*`、变量、函数与 `faker.*`，不支持 `http_*`。
    - **独立数据银行变量/步骤与压测主循环**：不支持 `request.*` 与 `http_*`。

@@ -1198,6 +1198,16 @@ async fn route_request(
                 _ => return method_not_allowed_response(method, "DELETE", &ctx.request_id),
             }
         }
+        ["api", "projects", project_ref, "bank", "sets"] => match *method {
+            Method::GET => bank::list_bank_sets(ctx, project_ref).await,
+            Method::POST => bank::create_bank_set(ctx, project_ref).await,
+            _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
+        },
+        ["api", "projects", project_ref, "bank", "sets", set_id] => match *method {
+            Method::PATCH => bank::patch_bank_set(ctx, project_ref, set_id).await,
+            Method::DELETE => bank::delete_bank_set(ctx, project_ref, set_id).await,
+            _ => return method_not_allowed_response(method, "PATCH, DELETE", &ctx.request_id),
+        },
         ["api", "projects", project_ref, "bank-variables"] => match *method {
             Method::GET => bank::list_bank_variables(ctx, project_ref).await,
             Method::POST => bank::create_bank_variable(ctx, project_ref).await,

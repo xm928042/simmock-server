@@ -633,81 +633,91 @@ async fn crypto_primitives_and_pg_auth_rbac_constraints() {
             .contains(&tok_read.plaintext));
 
         // ====================================================================
-        // 7. `simmock_bank_variables`: 3 partial unique indexes + ON DELETE CASCADE
+        // 7. `simmock_bank_variable_sets` & `simmock_bank_variables`: UNIQUE (set_id, name) + ON DELETE CASCADE
         // ====================================================================
-        let api_1_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO simmock_apis (project_id, protocol, method, path, name) VALUES ($1, 'http', 'GET', '/users', 'Get Users') RETURNING id",
+        let global_set_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_bank_variable_sets (project_id, slug, name, is_builtin) VALUES ($1, 'global', 'Global', TRUE) RETURNING id",
         )
         .bind(proj_a_id)
         .fetch_one(&pool)
         .await
-        .expect("insert api_1");
+        .expect("insert global set");
 
-        let api_2_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO simmock_apis (project_id, protocol, method, path, name) VALUES ($1, 'http', 'POST', '/users', 'Create User') RETURNING id",
+        let set_1_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_bank_variable_sets (project_id, slug, name, is_builtin) VALUES ($1, 'set_one', 'Set One', FALSE) RETURNING id",
         )
         .bind(proj_a_id)
         .fetch_one(&pool)
         .await
-        .expect("insert api_2");
+        .expect("insert set_one");
 
-        // Same name 'shared_var' across global, api_1, api_2 must all succeed!
+        let set_2_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_bank_variable_sets (project_id, slug, name, is_builtin) VALUES ($1, 'set_two', 'Set Two', FALSE) RETURNING id",
+        )
+        .bind(proj_a_id)
+        .fetch_one(&pool)
+        .await
+        .expect("insert set_two");
+
+        // Same name 'shared_var' across global, set_one, set_two must all succeed!
         sqlx::query(
-            "INSERT INTO simmock_bank_variables (project_id, key, name, scope, value) VALUES ($1, 'k_global', 'shared_var', 'global', 'v0')",
+            "INSERT INTO simmock_bank_variables (project_id, set_id, key, name, value) VALUES ($1, $2, 'k_global', 'shared_var', 'v0')",
         )
         .bind(proj_a_id)
+        .bind(global_set_id)
         .execute(&pool)
         .await
         .expect("insert global bank var");
 
-        // Duplicate global name in same project must fail (uq_simmock_bank_variables_global)
+        // Duplicate name in same set must fail (uq_simmock_bank_variables_set_name)
         assert!(
             sqlx::query(
-                "INSERT INTO simmock_bank_variables (project_id, key, name, scope, value) VALUES ($1, 'k_global_2', 'shared_var', 'global', 'v_dup')",
+                "INSERT INTO simmock_bank_variables (project_id, set_id, key, name, value) VALUES ($1, $2, 'k_global_2', 'shared_var', 'v_dup')",
             )
             .bind(proj_a_id)
+            .bind(global_set_id)
             .execute(&pool)
             .await
             .is_err()
         );
 
-        for (key, api_id) in [("k_api_1", api_1_id), ("k_api_2", api_2_id)] {
+        for (key, set_id) in [("k_set_1", set_1_id), ("k_set_2", set_2_id)] {
             sqlx::query(
-                "INSERT INTO simmock_bank_variables (project_id, key, name, scope, api_id, value) VALUES ($1, $2, 'shared_var', 'api', $3, 'v_api')",
+                "INSERT INTO simmock_bank_variables (project_id, set_id, key, name, value) VALUES ($1, $2, $3, 'shared_var', 'v_set')",
             )
             .bind(proj_a_id)
+            .bind(set_id)
             .bind(key)
-            .bind(api_id)
             .execute(&pool)
             .await
-            .expect("insert api bank var");
+            .expect("insert set bank var");
         }
 
-        // Duplicate api name under same api_1 must fail (uq_simmock_bank_variables_api)
+        // Duplicate name under same set_1 must fail (uq_simmock_bank_variables_set_name)
         assert!(
             sqlx::query(
-                "INSERT INTO simmock_bank_variables (project_id, key, name, scope, api_id, value) VALUES ($1, 'k_api_dup', 'shared_var', 'api', $2, 'v_dup')",
+                "INSERT INTO simmock_bank_variables (project_id, set_id, key, name, value) VALUES ($1, $2, 'k_set_dup', 'shared_var', 'v_dup')",
             )
             .bind(proj_a_id)
-            .bind(api_1_id)
+            .bind(set_1_id)
             .execute(&pool)
             .await
             .is_err()
         );
 
-        // Verify ON DELETE CASCADE for api_1 -> removes only api_1 variable (3 -> 2)
-        sqlx::query("DELETE FROM simmock_apis WHERE id = $1")
-            .bind(api_1_id)
+        // Verify ON DELETE CASCADE for set_1 -> removes only set_1 variable (3 -> 2)
+        sqlx::query("DELETE FROM simmock_bank_variable_sets WHERE id = $1")
+            .bind(set_1_id)
             .execute(&pool)
             .await
-            .expect("delete api_1");
-        let after_api_del: i64 =
+            .expect("delete set_1");
+        let after_set_del: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM simmock_bank_variables WHERE project_id = $1")
                 .bind(proj_a_id)
                 .fetch_one(&pool)
                 .await
-                .expect("count after api delete");
-        assert_eq!(after_api_del, 2);
+                .expect("count after set delete");
+        assert_eq!(after_set_del, 2);
 
         // Verify ON DELETE CASCADE for project -> removes all remaining bank variables (2 -> 0)
         sqlx::query("DELETE FROM simmock_projects WHERE id = $1")

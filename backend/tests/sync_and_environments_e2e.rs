@@ -493,7 +493,7 @@ async fn environments_blobs_and_bidirectional_sync_e2e() {
                 "name": "default",
                 "is_default": true,
                 "status_code": 200,
-                "response_body": "{\"base\":\"${vars.BASE_URL}\",\"secret\":\"${vars.API_KEY | default('')}\"}"
+                "response_body": "{\"base\":\"${env.BASE_URL}\",\"secret\":\"${default(env.API_KEY, '')}\"}"
             })),
         )
         .await;
@@ -1418,7 +1418,7 @@ async fn environments_blobs_and_bidirectional_sync_e2e() {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(beta_dl.len(), 2 * 1024 * 1024);
 
-        // 9d. P1: Re-encrypt `is_secret=true` bank variable when renamed & moved to `api` scope in `sync_push`
+        // 9d. P1: Re-encrypt `is_secret=true` bank variable when renamed inside its set in `sync_push`
         let (st, _, pull_before_rename) = send_req(
             &state,
             Method::GET,
@@ -1430,15 +1430,22 @@ async fn environments_blobs_and_bidirectional_sync_e2e() {
         .await;
         assert_eq!(st, StatusCode::OK);
         let mut rename_bv_proj = pull_before_rename["project"].clone();
-        rename_bv_proj["bank"]["variables"] = json!([
+        rename_bv_proj["bank"]["sets"] = json!([
             {
-                "key": "bank_api_token",
-                "name": "renamed_bank_token",
-                "scope": "api",
-                "api_key": "http:GET:/env-probe",
-                "value": null,
-                "is_secret": true,
-                "source": "manual"
+                "slug": "global",
+                "name": "Global",
+                "description": "",
+                "is_builtin": true,
+                "variables": [
+                    {
+                        "key": "bank_api_token",
+                        "name": "renamed_bank_token",
+                        "value": null,
+                        "is_secret": true,
+                        "source": "manual"
+                    }
+                ],
+                "operations": []
             }
         ]);
         let (st, _, _) = send_req(
@@ -1569,11 +1576,20 @@ async fn environments_blobs_and_bidirectional_sync_e2e() {
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
-        // Duplicate bank variable `(scope, api_key, name)`
+        // Duplicate bank variable `(set_slug, name)`
         let mut dup_bv_proj = pull_for_norm["project"].clone();
-        dup_bv_proj["bank"]["variables"] = json!([
-            { "key": "k1", "name": "same_name", "scope": "global", "value": "1", "is_secret": false, "source": "manual" },
-            { "key": "k2", "name": "same_name", "scope": "global", "value": "2", "is_secret": false, "source": "manual" }
+        dup_bv_proj["bank"]["sets"] = json!([
+            {
+                "slug": "global",
+                "name": "Global",
+                "description": "",
+                "is_builtin": true,
+                "variables": [
+                    { "key": "k1", "name": "same_name", "value": "1", "is_secret": false, "source": "manual" },
+                    { "key": "k2", "name": "same_name", "value": "2", "is_secret": false, "source": "manual" }
+                ],
+                "operations": []
+            }
         ]);
         let (st, _, _) = send_req(
             &state,
@@ -1588,8 +1604,17 @@ async fn environments_blobs_and_bidirectional_sync_e2e() {
 
         // `redis_command` > 64 chars
         let mut long_redis_proj = pull_for_norm["project"].clone();
-        long_redis_proj["bank"]["operations"] = json!([
-            { "key": "op_long", "name": "Long Redis", "op_type": "redis_cmd", "datasource_key": "custom-redis", "redis_command": "X".repeat(65), "redis_args": [], "timeout_ms": 1000, "is_write": false, "capture_rules": [] }
+        long_redis_proj["bank"]["sets"] = json!([
+            {
+                "slug": "global",
+                "name": "Global",
+                "description": "",
+                "is_builtin": true,
+                "variables": [],
+                "operations": [
+                    { "key": "op_long", "name": "Long Redis", "op_type": "redis_cmd", "datasource_key": "custom-redis", "redis_command": "X".repeat(65), "redis_args": [], "timeout_ms": 1000, "is_write": false, "capture_rules": [] }
+                ]
+            }
         ]);
         let (st, _, _) = send_req(
             &state,

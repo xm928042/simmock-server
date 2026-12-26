@@ -1238,7 +1238,6 @@ service HiddenSvc { rpc Dump (Ping) returns (Ping); }
 
     #[test]
     fn reflection_enabled_scope_collects_only_enabled_methods_and_falls_back_to_path() {
-        use std::collections::HashMap;
         use chrono::Utc;
         use serde_json::json;
         use simmock_matcher::MatchType;
@@ -1316,9 +1315,8 @@ service HiddenSvc { rpc Dump (Ping) returns (Ping); }
             grpc_apis: vec![0, 1, 2],
             normalized_base_path: String::new(),
             global_headers: BTreeMap::new(),
+            env_vars: serde_json::Map::new(),
             vars: BTreeMap::new(),
-            global_vars: BTreeMap::new(),
-            api_vars: HashMap::new(),
             secret_values: Vec::new(),
             proto_sources: BTreeMap::new(),
             environments: Vec::new(),

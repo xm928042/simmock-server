@@ -591,7 +591,7 @@ fn build_planner_guide_intent(text: &str, values: &[&Value]) -> GuideIntent {
 
 fn tool_contract_prompt(intent: &GuideIntent) -> String {
     format!(
-        "可用写工具（必须严格使用这些 tool_name）：\n- create_project / update_project / delete_project（create_project 必填 code 与 name）\n- create_directory / update_directory / delete_directory（create_directory 必填非空 path 如 \"/wms\" 与中文 name）\n- create_api / update_api / delete_api（支持 protocol: http/graphql/sse/websocket/grpc，字段含 method/path/match_type/priority/name/description/pre_steps/post_steps/grpc_spec/assertions）\n- create_example / update_example / delete_example（create_example 必填唯一中文 name 与 api_id；字段含 name/api_id/match_headers/match_query/match_body/match_mode/match_path_params/pre_steps/status_code/response_headers/response_body/response_format/asset_refs/response_delay/delay_strategy/delay_min/delay_max/asset_delivery/is_recorded/is_default/sort_order/sse_events/ws_rules）\n- create_bank_operation / update_bank_operation / delete_bank_operation（字段含 operation_id/name/datasource_id/sql_text/timeout_ms/max_rows/description/capture_rules/prefill_mode）\n- upsert_project_variable / delete_project_variable（字段含 variable_id/scope=global|api/name/value/description/api_id）\n- register_asset_url（字段含 asset_key/name/url/filename/delivery/metadata_json；仅登记 http/https 链接）\n- try_send（字段含 api_id/headers/query/body/ws_messages；在进程内调用 Mock 网关试运行接口并写入日志）\n- workflow.manual_checkpoint（人工检查点，字段含 title/instruction/action_kind=configure_datasource|upload_asset|external_setup|manual_verify|other/resume_goal/skippable）\n\n可用只读探查工具：{}。最多进行 {} 轮只读探查，禁止编造探查结果。\n\n## 生效中的开发与协议规范（按需注入）\n{}",
+        "可用写工具（必须严格使用这些 tool_name）：\n- create_project / update_project / delete_project（create_project 必填 code 与 name）\n- create_directory / update_directory / delete_directory（create_directory 必填非空 path 如 \"/wms\" 与中文 name）\n- create_api / update_api / delete_api（支持 protocol: http/graphql/sse/websocket/grpc，字段含 method/path/match_type/priority/name/description/pre_steps/post_steps/grpc_spec/assertions）\n- create_example / update_example / delete_example（create_example 必填唯一中文 name 与 api_id；字段含 name/api_id/match_headers/match_query/match_body/match_mode/match_path_params/pre_steps/status_code/response_headers/response_body/response_format/asset_refs/response_delay/delay_strategy/delay_min/delay_max/asset_delivery/is_recorded/is_default/sort_order/sse_events/ws_rules）\n- create_bank_operation / update_bank_operation / delete_bank_operation（字段含 operation_id/name/datasource_id/sql_text/timeout_ms/max_rows/description/capture_rules/prefill_mode）\n- upsert_project_variable / delete_project_variable（字段含 variable_id/set_slug/name/value/description）\n- register_asset_url（字段含 asset_key/name/url/filename/delivery/metadata_json；仅登记 http/https 链接）\n- try_send（字段含 api_id/headers/query/body/ws_messages；在进程内调用 Mock 网关试运行接口并写入日志）\n- workflow.manual_checkpoint（人工检查点，字段含 title/instruction/action_kind=configure_datasource|upload_asset|external_setup|manual_verify|other/resume_goal/skippable）\n\n可用只读探查工具：{}。最多进行 {} 轮只读探查，禁止编造探查结果。\n\n## 生效中的开发与协议规范（按需注入）\n{}",
         probe::probe_tool_schemas()
             .iter()
             .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
@@ -804,8 +804,8 @@ fn default_step_preview(tool_name: &str, input: &Value) -> String {
         }
         "delete_bank_operation" => "将删除一个数据银行操作（需逐项确认）".to_string(),
         "upsert_project_variable" => {
-            let scope = input.get("scope").and_then(Value::as_str).unwrap_or("global");
-            format!("将保存只读明文项目变量（作用域 {scope}）")
+            let set_slug = input.get("set_slug").and_then(Value::as_str).unwrap_or("global");
+            format!("将保存只读明文项目变量（变量集 {set_slug}）")
         }
         "delete_project_variable" => "将删除一个项目变量（需逐项确认）".to_string(),
         "register_asset_url" => {

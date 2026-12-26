@@ -23,7 +23,7 @@ use super::{
     build_template_context, compute_delay_ms_capped, diagnose_project_route_miss, elapsed_ms_i32,
     execute_pre_steps, extract_string_operator_and_value, gateway_error_headers,
     gateway_error_json, gateway_error_status, looks_like_graphql_payload, match_protocol_table,
-    merge_api_scoped_vars, merge_headers, non_empty_owned, parse_gateway_request_body,
+    merge_headers, non_empty_owned, parse_gateway_request_body, clone_project_vars,
     render_response_headers_async, render_stub_body_async, scrub_bilingual_error,
     scrub_headers_map, select_stub_example_detailed, AiGatewayAttribution,
     BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData, TemplateRequestContext,
@@ -93,7 +93,7 @@ pub async fn handle_http_or_graphql_request(
 
     if let Some((effective_path, route_match)) = http_match {
         let api_entry = &data.apis[route_match.api_index];
-        let mut vars = merge_api_scoped_vars(&data, api_entry.id);
+        let mut vars = clone_project_vars(&data);
         let match_req = MatchRequest {
             method: method.clone(),
             path: effective_path.clone(),
@@ -285,7 +285,7 @@ async fn execute_http_stub(
         raw_body: Some(request_text.clone()),
         form: form.clone(),
         client_ip: client_ip.clone(),
-        env: serde_json::Map::new(),
+        env: data.env_vars.clone(),
         vars: vars.clone(),
     });
 
@@ -375,7 +375,7 @@ async fn execute_http_stub(
         raw_body: Some(request_text.clone()),
         form,
         client_ip: client_ip.clone(),
-        env: serde_json::Map::new(),
+        env: data.env_vars.clone(),
         vars: vars.clone(),
     });
 
@@ -655,7 +655,7 @@ async fn handle_graphql(
 ) -> http::Response<BoxBody> {
     let api_entry = &data.apis[api_index];
     let err_locale = resolve_error_locale_from_headers(&headers);
-    let mut vars = merge_api_scoped_vars(&data, api_entry.id);
+    let mut vars = clone_project_vars(&data);
 
     let gql_req = GraphQlRequest::from_http_parts(
         method.clone(),
@@ -728,6 +728,7 @@ async fn handle_graphql(
         body_json: template_body_json.clone(),
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
+        env: data.env_vars.clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -822,6 +823,7 @@ async fn handle_graphql(
         body_json: template_body_json,
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
+        env: data.env_vars.clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });

@@ -22,7 +22,7 @@ use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
     AiGatewayAttribution, attach_request_id_box, build_template_context, compute_delay_ms_capped, elapsed_ms_i32,
     execute_pre_steps, get_or_compile_proto_registry, gateway_error_status,
-    grpc_api_normalized_path, merge_api_scoped_vars, merge_headers, non_empty_owned,
+    grpc_api_normalized_path, clone_project_vars, merge_headers, non_empty_owned,
     render_json_value_async, render_response_headers_async, scrub_bilingual_error,
     scrub_headers_map, BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData,
     TemplateRequestContext,
@@ -248,7 +248,7 @@ pub async fn handle_grpc_request(
 
     let stub = &ex_entry.stub;
     let faker_locale = non_empty_owned(&data.project.faker_locale);
-    let mut vars = merge_api_scoped_vars(&data, api_entry.id);
+    let mut vars = clone_project_vars(&data);
 
     let pre_ctx = build_template_context(&TemplateRequestContext {
         method: method.clone(),
@@ -258,6 +258,7 @@ pub async fn handle_grpc_request(
         metadata: headers.clone(),
         body_json: request_body_json.clone(),
         client_ip: client_ip.clone(),
+        env: data.env_vars.clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -321,6 +322,7 @@ pub async fn handle_grpc_request(
             client_ip.as_deref(),
             &decoded_frames,
             request_body_json.as_ref(),
+            &data.env_vars,
             &vars,
         ),
         faker_locale.clone(),
@@ -358,6 +360,7 @@ pub async fn handle_grpc_request(
             client_ip.as_deref(),
             &decoded_frames,
             request_body_json.as_ref(),
+            &data.env_vars,
             &vars,
             faker_locale,
             Arc::clone(&state.outbound_policy),
@@ -476,6 +479,7 @@ pub async fn handle_grpc_request(
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_grpc_template_ctx(
     method: &str,
     path: &str,
@@ -483,6 +487,7 @@ fn build_grpc_template_ctx(
     client_ip: Option<&str>,
     decoded_frames: &[Value],
     request_body_json: Option<&Value>,
+    env_vars: &serde_json::Map<String, Value>,
     vars: &BTreeMap<String, Value>,
 ) -> Value {
     let mut ctx = build_template_context(&TemplateRequestContext {
@@ -492,6 +497,7 @@ fn build_grpc_template_ctx(
         metadata: metadata.clone(),
         body_json: request_body_json.cloned(),
         client_ip: client_ip.map(str::to_owned),
+        env: env_vars.clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -516,6 +522,7 @@ pub(crate) async fn render_grpc_response_messages(
     client_ip: Option<&str>,
     decoded_frames: &[Value],
     request_body_json: Option<&Value>,
+    env_vars: &serde_json::Map<String, Value>,
     vars: &BTreeMap<String, Value>,
     faker_locale: Option<String>,
     outbound_policy: Arc<dyn OutboundPolicy>,
@@ -576,6 +583,7 @@ pub(crate) async fn render_grpc_response_messages(
         metadata: metadata.clone(),
         body_json: request_body_json.cloned(),
         client_ip: client_ip.map(str::to_owned),
+        env: env_vars.clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });

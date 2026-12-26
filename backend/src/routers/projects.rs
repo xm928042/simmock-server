@@ -528,6 +528,8 @@ pub async fn create_project(ctx: &RequestContext) -> Result<Response<Full<Bytes>
     .execute(&mut *tx)
     .await?;
 
+    crate::bank::ensure_project_global_set(&mut tx, project.id).await?;
+
     record_audit_log(
         &mut *tx,
         AuditLogEntry::from_principal(&principal, "project.create", "project")

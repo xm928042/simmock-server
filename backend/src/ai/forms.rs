@@ -1421,28 +1421,16 @@ pub async fn build_step_form_with_locale(
             ));
         }
         "upsert_project_variable" => {
-            let scope = input_or(input, "scope", Value::String("global".to_string()));
+            let set_slug = input_or(input, "set_slug", Value::String("global".to_string()));
             let name = input_or(input, "name", Value::String(String::new()));
             let value = input_or(input, "value", Value::String(String::new()));
             let description = input_or(input, "description", Value::String(String::new()));
-            let api_value = input
-                .get("api_id")
-                .cloned()
-                .filter(|v| !v.is_null())
-                .unwrap_or(Value::Null);
-            let api_display = lookup_api_display(
-                pool,
-                pid,
-                api_value.as_str().and_then(|s| Uuid::parse_str(s).ok()),
-            )
-            .await;
-            fields.push(select_field(
-                "scope",
-                "aiAssistant.form.variable.scope",
-                true,
-                vec![json!("global"), json!("api")],
-                scope,
+            fields.push(text_field(
+                "set_slug",
+                "aiAssistant.form.variable.setSlug",
                 false,
+                false,
+                set_slug,
             ));
             fields.push(text_field(
                 "name",
@@ -1463,25 +1451,11 @@ pub async fn build_step_form_with_locale(
                 description,
                 false,
             ));
-            fields.push(text_field(
-                "api_id",
-                "aiAssistant.form.variable.apiId",
-                false,
-                false,
-                api_value.clone(),
-            ));
             if !name.as_str().unwrap_or("").trim().is_empty() {
                 key_values.push(key_value(
                     "name",
                     "aiAssistant.form.variable.name",
                     name,
-                ));
-            }
-            if let Some(display) = api_display {
-                key_values.push(key_value(
-                    "api_id",
-                    "aiAssistant.form.variable.apiId",
-                    json!(display),
                 ));
             }
         }
@@ -2001,27 +1975,24 @@ pub async fn compute_step_impact(
             };
             let mut summary = serde_json::Map::new();
             if step.tool_name == "delete_api" {
-                let counts: Option<(i64, i64, i64)> = sqlx::query_as(
+                let counts: Option<(i64, i64)> = sqlx::query_as(
                     r#"
                     SELECT
                         (SELECT COUNT(*) FROM simmock_api_examples WHERE api_id = $1),
                         (SELECT COUNT(*) FROM simmock_example_versions v
                           JOIN simmock_api_examples e ON e.id = v.example_id
-                          WHERE e.api_id = $1),
-                        (SELECT COUNT(*) FROM simmock_bank_variables
-                          WHERE project_id = $2 AND api_id = $1)
+                          WHERE e.api_id = $1)
                     "#,
                 )
                 .bind(api_id)
-                .bind(pid)
                 .fetch_optional(pool)
                 .await
                 .ok()
                 .flatten();
-                if let Some((examples, versions, variables)) = counts {
+                if let Some((examples, versions)) = counts {
                     summary.insert("example_count".to_string(), json!(examples));
                     summary.insert("example_version_count".to_string(), json!(versions));
-                    summary.insert("variable_count".to_string(), json!(variables));
+                    summary.insert("variable_count".to_string(), json!(0));
                 }
             }
             let refs = collect_references(
@@ -2154,35 +2125,22 @@ pub async fn compute_step_impact(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())?;
-                let scope = input
-                    .get("scope")
+                let set_slug = input
+                    .get("set_slug")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("global")
-                    .to_ascii_lowercase();
-                if !matches!(scope.as_str(), "global" | "api") {
-                    return None;
-                }
-                let api_id = match input
-                    .get("api_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    None => None,
-                    Some(raw) => Some(Uuid::parse_str(raw).ok()?),
-                };
+                    .unwrap_or("global");
                 sqlx::query_as(
-                    "SELECT id, key, name FROM simmock_bank_variables
-                     WHERE project_id = $1 AND name = $2 AND scope = $3
-                       AND api_id IS NOT DISTINCT FROM $4
+                    "SELECT v.id, v.key, v.name
+                     FROM simmock_bank_variables v
+                     INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
+                     WHERE v.project_id = $1 AND s.owner_user_id IS NULL AND s.slug = $2 AND v.name = $3
                      LIMIT 1",
                 )
                 .bind(pid)
+                .bind(set_slug)
                 .bind(name)
-                .bind(&scope)
-                .bind(api_id)
                 .fetch_optional(pool)
                 .await
                 .ok()

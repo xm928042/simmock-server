@@ -166,9 +166,8 @@ pub struct GatewayProjectData {
     pub grpc_apis: Vec<usize>,
     pub normalized_base_path: String,
     pub global_headers: BTreeMap<String, String>,
+    pub env_vars: serde_json::Map<String, Value>,
     pub vars: BTreeMap<String, Value>,
-    pub global_vars: BTreeMap<String, Value>,
-    pub api_vars: HashMap<Uuid, BTreeMap<String, Value>>,
     pub secret_values: Vec<String>,
     pub proto_sources: BTreeMap<String, String>,
     pub environments: Vec<GatewayEnvRow>,
@@ -184,8 +183,7 @@ pub struct GatewayEnvRow {
 #[derive(Debug, FromRow)]
 struct GatewayBankVarRow {
     id: Uuid,
-    scope: String,
-    api_id: Option<Uuid>,
+    set_slug: String,
     name: String,
     value: Option<String>,
     secrets_ciphertext: Option<String>,
@@ -500,39 +498,39 @@ pub async fn handle_gateway_request_with_attribution(
         return resp;
     }
 
-    if parts.method == Method::POST && is_grpc_headers(&parts.headers) && looks_like_grpc_path(&sub_path) {
-        let data = Arc::clone(&entry.data);
-        let stripped = strip_base_path(&data.normalized_base_path, &sub_path);
-        let mut resp = match stripped {
-            Some(effective_path) if looks_like_grpc_path(&effective_path) => {
-                grpc::handle_grpc_request(
-                    state,
-                    data,
-                    parts.method.as_str().to_string(),
-                    effective_path,
-                    headers_map,
-                    query_map,
-                    body_bytes,
-                    client_ip,
-                    request_id,
-                    started_at,
-                    ai_attribution,
-                )
-                .await
-            }
-            _ => grpc::grpc_error_response(
+    let data = Arc::clone(&entry.data);
+    let stripped_path = strip_base_path(&data.normalized_base_path, &sub_path);
+
+    if parts.method == Method::POST && is_grpc_headers(&parts.headers) {
+        if let Some(effective_path) = stripped_path.as_deref().filter(|p| looks_like_grpc_path(p)) {
+            let mut resp = grpc::handle_grpc_request(
+                state,
+                data,
+                parts.method.as_str().to_string(),
+                effective_path.to_string(),
+                headers_map,
+                query_map,
+                body_bytes,
+                client_ip,
+                request_id,
+                started_at,
+                ai_attribution,
+            )
+            .await;
+            apply_cors_headers(resp.headers_mut(), cors_origin.as_deref());
+            return resp;
+        }
+        if stripped_path.is_none() && looks_like_grpc_path(&sub_path) {
+            let mut resp = grpc::grpc_error_response(
                 5,
                 "gRPC method not found (outside base_path)",
                 &request_id,
-            ),
-        };
-        apply_cors_headers(resp.headers_mut(), cors_origin.as_deref());
-        return resp;
+            );
+            apply_cors_headers(resp.headers_mut(), cors_origin.as_deref());
+            return resp;
+        }
     }
 
-    let data = Arc::clone(&entry.data);
-
-    let stripped_path = strip_base_path(&data.normalized_base_path, &sub_path);
     let method_str = parts.method.as_str().to_string();
 
     let mut resp = if is_ws_upgrade_headers(&parts.headers) {
@@ -722,12 +720,26 @@ pub async fn load_gateway_project_data(
     .fetch_all(&state.pool)
     .await?;
 
+    let set_slugs: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT slug
+        FROM simmock_bank_variable_sets
+        WHERE project_id = $1 AND owner_user_id IS NULL
+        ORDER BY is_builtin DESC, sort_order ASC, slug ASC
+        "#,
+    )
+    .bind(project.id)
+    .fetch_all(&state.pool)
+    .await?;
+    let set_slug_set: std::collections::HashSet<String> = set_slugs.iter().cloned().collect();
+
     let bank_vars = sqlx::query_as::<_, GatewayBankVarRow>(
         r#"
-        SELECT id, scope, api_id, name, value, secrets_ciphertext, is_secret
-        FROM simmock_bank_variables
-        WHERE project_id = $1
-        ORDER BY created_at ASC, name ASC
+        SELECT v.id, s.slug AS set_slug, v.name, v.value, v.secrets_ciphertext, v.is_secret
+        FROM simmock_bank_variables v
+        INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
+        WHERE v.project_id = $1 AND s.owner_user_id IS NULL
+        ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC, v.created_at ASC, v.name ASC
         "#,
     )
     .bind(project.id)
@@ -735,11 +747,16 @@ pub async fn load_gateway_project_data(
     .await?;
 
     let mut vars = BTreeMap::new();
-    let mut global_vars = BTreeMap::new();
-    let mut api_vars: HashMap<Uuid, BTreeMap<String, Value>> = HashMap::new();
+    for slug in &set_slugs {
+        vars.insert(slug.clone(), Value::Object(serde_json::Map::new()));
+    }
+    vars.entry("global".to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+
     let mut secret_values = Vec::new();
 
-    // 1. Populate non-secret global & API-scoped bank variables; collect secret plaintexts ONLY for scrubbing.
+    // 1. Populate non-secret bank variables per named set (`vars.<set_slug>.<name>`);
+    //    decrypt secrets ONLY into `secret_values` for response/log scrubbing.
     for bv in bank_vars {
         if bv.is_secret {
             if let Some(ct) = bv.secrets_ciphertext.as_deref().filter(|s| !s.is_empty()) {
@@ -754,28 +771,23 @@ pub async fn load_gateway_project_data(
             continue;
         }
         if let Some(val) = bv.value {
-            match bv.scope.as_str() {
-                "global" => {
-                    global_vars.insert(bv.name.clone(), Value::String(val.clone()));
-                    if bv.name != "global" && bv.name != "interface" {
-                        vars.insert(bv.name, Value::String(val));
-                    }
-                }
-                "api" => {
-                    if let Some(aid) = bv.api_id {
-                        let map = api_vars.entry(aid).or_default();
-                        map.insert(bv.name, Value::String(val));
-                    }
-                }
-                _ => {}
+            let jval = Value::String(val);
+            if let Some(Value::Object(set_map)) = vars.get_mut(&bv.set_slug) {
+                set_map.insert(bv.name.clone(), jval.clone());
+            }
+            if bv.set_slug == "global" && !set_slug_set.contains(&bv.name) {
+                vars.insert(bv.name, jval);
             }
         }
     }
 
-    // 2. Populate non-secret variables from the default environment.
+    // 2. Populate strictly non-secret variables from the active/default environment
+    //    into the isolated top-level `env` namespace (never mixed into `vars`).
+    let mut env_btree = BTreeMap::new();
     if let Some(default_env) = env_rows.iter().find(|e| e.is_default).or_else(|| env_rows.first()) {
-        extract_non_secret_env_vars(&default_env.variables_json, &mut vars);
+        extract_non_secret_env_vars(&default_env.variables_json, &mut env_btree);
     }
+    let env_vars: serde_json::Map<String, Value> = env_btree.into_iter().collect();
 
     // 3. Load `.proto` sources for gRPC dynamic descriptor compilation.
     let proto_rows = sqlx::query_as::<_, GatewayProtoAssetRow>(
@@ -840,9 +852,8 @@ pub async fn load_gateway_project_data(
         grpc_apis,
         normalized_base_path,
         global_headers,
+        env_vars,
         vars,
-        global_vars,
-        api_vars,
         secret_values,
         proto_sources,
         environments: env_rows,
@@ -1167,10 +1178,7 @@ pub async fn execute_pre_steps(
                     )
                 })??;
 
-                if let Some(Value::Object(iface)) = vars.get_mut("interface") {
-                    iface.insert(var_name.to_string(), rendered.clone());
-                }
-                if var_name != "global" && var_name != "interface" {
+                if !matches!(vars.get(var_name), Some(Value::Object(_))) && var_name != "global" {
                     vars.insert(var_name.to_string(), rendered);
                 }
                 trace.push(json!({
@@ -1209,11 +1217,12 @@ pub async fn execute_pre_steps(
                 let op = sqlx::query_as::<_, BankOperationDto>(
                     r#"
                     SELECT
-                        id, project_id, key, name, op_type, datasource_id,
-                        sql_text, redis_command, redis_args, http_config, capture_rules,
-                        timeout_ms, max_rows, is_write, description, created_at, updated_at
-                    FROM simmock_bank_operations
-                    WHERE project_id = $1 AND key = $2
+                        o.id, o.project_id, o.set_id, s.slug AS set_slug, o.key, o.name, o.op_type, o.datasource_id,
+                        o.sql_text, o.redis_command, o.redis_args, o.http_config, o.capture_rules,
+                        o.timeout_ms, o.max_rows, o.is_write, o.description, o.created_at, o.updated_at
+                    FROM simmock_bank_operations o
+                    INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+                    WHERE o.project_id = $1 AND o.key = $2 AND s.owner_user_id IS NULL
                     "#,
                 )
                 .bind(project_id)
@@ -1249,6 +1258,19 @@ pub async fn execute_pre_steps(
                     map.insert("vars".to_string(), serde_json::to_value(&*vars).unwrap_or_else(|_| json!({})));
                 }
 
+                // Public Mock Gateway strictly runs with allow_persistent_writeback = false (memory-only).
+                let capture_targets: HashMap<String, String> = capture_rules
+                    .iter()
+                    .map(|r| {
+                        let dest = r
+                            .target_set_slug
+                            .as_deref()
+                            .unwrap_or(&op.set_slug)
+                            .to_string();
+                        (r.var.clone(), dest)
+                    })
+                    .collect();
+
                 match op.op_type.as_str() {
                     "http_call" => {
                         let http_cfg = op.http_config.as_ref().ok_or_else(|| {
@@ -1271,12 +1293,11 @@ pub async fn execute_pre_steps(
                         .map_err(|e| BilingualError::new(e.code, e.message_zh, e.message_en))?;
                         if let Some(captured) = res.get("captured_vars").and_then(Value::as_object) {
                             for (k, v) in captured {
-                                if let Some(Value::Object(iface)) = vars.get_mut("interface") {
-                                    iface.insert(k.clone(), v.clone());
-                                }
-                                if k != "global" && k != "interface" {
-                                    vars.insert(k.clone(), v.clone());
-                                }
+                                let dest_slug = capture_targets
+                                    .get(k)
+                                    .map(String::as_str)
+                                    .unwrap_or(&op.set_slug);
+                                insert_captured_var_in_memory(vars, dest_slug, k, v.clone());
                             }
                         }
                     }
@@ -1400,12 +1421,11 @@ pub async fn execute_pre_steps(
                                 BilingualError::new(mapped.code, mapped.message_zh, mapped.message_en)
                             })?;
                         for (k, v) in res.captured_vars {
-                            if let Some(Value::Object(iface)) = vars.get_mut("interface") {
-                                iface.insert(k.clone(), v.clone());
-                            }
-                            if k != "global" && k != "interface" {
-                                vars.insert(k, v);
-                            }
+                            let dest_slug = capture_targets
+                                .get(&k)
+                                .map(String::as_str)
+                                .unwrap_or(&op.set_slug);
+                            insert_captured_var_in_memory(vars, dest_slug, &k, v);
                         }
                     }
                     other => {
@@ -2203,27 +2223,30 @@ pub fn elapsed_ms_i32(started_at: Instant) -> i32 {
     i32::try_from(started_at.elapsed().as_millis()).unwrap_or(i32::MAX)
 }
 
-pub fn merge_api_scoped_vars(
-    data: &GatewayProjectData,
-    api_id: Uuid,
-) -> BTreeMap<String, Value> {
-    let mut vars = data.vars.clone();
-    let mut global_map = serde_json::Map::new();
-    for (k, v) in &data.global_vars {
-        global_map.insert(k.clone(), v.clone());
-    }
-    let mut iface_map = serde_json::Map::new();
-    if let Some(scoped) = data.api_vars.get(&api_id) {
-        for (k, v) in scoped {
-            iface_map.insert(k.clone(), v.clone());
-            if k != "global" && k != "interface" {
-                vars.insert(k.clone(), v.clone());
-            }
+fn insert_captured_var_in_memory(
+    vars: &mut BTreeMap<String, Value>,
+    dest_set_slug: &str,
+    name: &str,
+    value: Value,
+) {
+    if !dest_set_slug.is_empty() {
+        let entry = vars
+            .entry(dest_set_slug.to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Value::Object(set_map) = entry {
+            set_map.insert(name.to_string(), value.clone());
         }
     }
-    vars.insert("global".to_string(), Value::Object(global_map));
-    vars.insert("interface".to_string(), Value::Object(iface_map));
-    vars
+    if dest_set_slug == "global"
+        && name != "global"
+        && !matches!(vars.get(name), Some(Value::Object(_)))
+    {
+        vars.insert(name.to_string(), value);
+    }
+}
+
+pub fn clone_project_vars(data: &GatewayProjectData) -> BTreeMap<String, Value> {
+    data.vars.clone()
 }
 
 #[must_use]
@@ -2328,17 +2351,16 @@ mod tests {
     }
 
     #[test]
-    fn merge_api_scoped_vars_exposes_flat_and_namespaced_chinese_vars() {
+    fn project_vars_and_env_isolate_sets_and_remove_interface_namespace() {
         let now = chrono::Utc::now();
-        let api_id = Uuid::new_v4();
-        let mut flat_vars = BTreeMap::new();
-        flat_vars.insert("阿萨德阿萨德".to_string(), json!("全局中文值"));
-        let mut global_vars = BTreeMap::new();
-        global_vars.insert("阿萨德阿萨德".to_string(), json!("全局中文值"));
-        let mut api_vars = HashMap::new();
-        let mut scoped = BTreeMap::new();
-        scoped.insert("接口中文变量".to_string(), json!("接口中文值"));
-        api_vars.insert(api_id, scoped);
+        let mut vars = BTreeMap::new();
+        vars.insert("阿萨德阿萨德".to_string(), json!("全局中文值"));
+        vars.insert("global".to_string(), json!({ "阿萨德阿萨德": "全局中文值" }));
+        vars.insert("test".to_string(), json!({ "token": "TEST_TOK" }));
+        vars.insert("uat".to_string(), json!({ "token": "UAT_TOK" }));
+
+        let mut env_vars = serde_json::Map::new();
+        env_vars.insert("BASE_URL".to_string(), json!("https://api.example.com"));
 
         let data = GatewayProjectData {
             project: ProjectRecord {
@@ -2369,38 +2391,47 @@ mod tests {
             grpc_apis: Vec::new(),
             normalized_base_path: String::new(),
             global_headers: BTreeMap::new(),
-            vars: flat_vars,
-            global_vars,
-            api_vars,
+            env_vars: env_vars.clone(),
+            vars,
             secret_values: Vec::new(),
             proto_sources: BTreeMap::new(),
             environments: Vec::new(),
         };
 
-        let merged = merge_api_scoped_vars(&data, api_id);
+        let merged = clone_project_vars(&data);
         let ctx = build_template_context(&TemplateRequestContext {
             method: "GET".to_owned(),
             path: "/".to_owned(),
+            env: data.env_vars.clone(),
             vars: merged.clone(),
             ..TemplateRequestContext::default()
         });
         let mut engine = simmock_template::TemplateEngine::new();
+        assert!(!merged.contains_key("interface"));
+        assert!(!ctx["vars"].as_object().unwrap().contains_key("interface"));
+        let absent_iface_expr = format!("${{default(vars.{}, 'ABSENT')}}", "interface");
         let rendered = engine
             .render_json(
                 &json!({
                     "g": "${vars.global.阿萨德阿萨德}",
-                    "i": "${vars.interface.接口中文变量}",
-                    "flat": "${vars.阿萨德阿萨德}"
+                    "test_tok": "${vars.test.token}",
+                    "uat_tok": "${vars.uat.token}",
+                    "flat": "${vars.阿萨德阿萨德}",
+                    "base": "${env.BASE_URL}",
+                    "no_iface": absent_iface_expr
                 }),
                 &ctx,
             )
-            .expect("merged gateway vars must render both namespaced and flat Chinese variables");
+            .expect("gateway vars and env render isolated sets without interface");
         assert_eq!(
             rendered,
             json!({
                 "g": "全局中文值",
-                "i": "接口中文值",
-                "flat": "全局中文值"
+                "test_tok": "TEST_TOK",
+                "uat_tok": "UAT_TOK",
+                "flat": "全局中文值",
+                "base": "https://api.example.com",
+                "no_iface": "ABSENT"
             })
         );
 
@@ -2408,11 +2439,6 @@ mod tests {
             .render_json(&json!({ "ok": "${vars.global}" }), &ctx)
             .expect_err("rendering vars.global namespace directly must fail");
         assert_eq!(ns_json_err.code, "template.namespace_not_renderable");
-
-        let ns_iface_err = engine
-            .render_text("${vars.interface}", &ctx)
-            .expect_err("rendering vars.interface namespace directly must fail");
-        assert_eq!(ns_iface_err.code, "template.namespace_not_renderable");
 
         let ns_root_err = engine
             .render_text("${vars}", &ctx)

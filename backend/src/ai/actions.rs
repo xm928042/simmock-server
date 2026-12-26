@@ -1251,14 +1251,16 @@ pub async fn apply_confirmed_action(
                     .and_then(|s| Uuid::parse_str(s).ok());
                 let raw_key = format!("ai_sql_{}", &Uuid::new_v4().simple().to_string()[..12]);
                 let clean_key = validate_bank_key(&raw_key, "操作 key", "key")?;
+                let global_set_id = crate::bank::ensure_project_global_set(&mut tx, proj_id).await?;
                 let (op_id, op_updated_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
                     "INSERT INTO simmock_bank_operations (
-                        project_id, key, name, op_type, datasource_id, sql_text, is_write
+                        project_id, set_id, key, name, op_type, datasource_id, sql_text, is_write
                     )
-                    VALUES ($1, $2, $3, 'db_query', $4, $5, FALSE)
+                    VALUES ($1, $2, $3, $4, 'db_query', $5, $6, FALSE)
                     RETURNING id, updated_at",
                 )
                 .bind(proj_id)
+                .bind(global_set_id)
                 .bind(&clean_key)
                 .bind(name)
                 .bind(ds_id)

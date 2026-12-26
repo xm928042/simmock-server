@@ -615,21 +615,33 @@ async fn workbench_profile_comments_template_and_search_e2e() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "create global cn var: {bv_cn_global}");
 
-    let (st, bv_cn_api) = send_json(
+    let (st, set_res) = send_json(
+        &state,
+        Method::POST,
+        &format!("/api/projects/{pid}/bank/sets"),
+        Some(&admin_token),
+        Some(json!({
+            "slug": "custom_ns",
+            "name": "Custom Namespace"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create custom_ns set: {set_res}");
+
+    let (st, bv_cn_set) = send_json(
         &state,
         Method::POST,
         &format!("/api/projects/{pid}/bank-variables"),
         Some(&admin_token),
         Some(json!({
-            "key": "var_cn_api",
+            "key": "var_cn_set",
             "name": "接口中文变量",
-            "scope": "api",
-            "api_id": api_id,
+            "set_slug": "custom_ns",
             "value": "接口中文值"
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "create api cn var: {bv_cn_api}");
+    assert_eq!(st, StatusCode::CREATED, "create set cn var: {bv_cn_set}");
 
     let (st, bv_cn_secret) = send_json(
         &state,
@@ -664,7 +676,7 @@ async fn workbench_profile_comments_template_and_search_e2e() {
         "/api/template/preview",
         Some(&admin_token),
         Some(json!({
-            "template": "{\"g\":\"${vars.global.阿萨德阿萨德}\",\"i\":\"${vars.interface.接口中文变量}\"}",
+            "template": "{\"g\":\"${vars.global.阿萨德阿萨德}\",\"i\":\"${vars.custom_ns.接口中文变量}\"}",
             "mode": "json",
             "project_id": pid,
             "api_id": api_id
@@ -682,7 +694,7 @@ async fn workbench_profile_comments_template_and_search_e2e() {
         "/api/template/preview",
         Some(&admin_token),
         Some(json!({
-            "template": "g=${vars.global.阿萨德阿萨德},i=${vars.interface.接口中文变量}",
+            "template": "g=${vars.global.阿萨德阿萨德},i=${vars.custom_ns.接口中文变量}",
             "mode": "text",
             "project_id": pid,
             "api_id": api_id
@@ -765,7 +777,7 @@ async fn workbench_profile_comments_template_and_search_e2e() {
 
     for (tpl, mode) in [
         ("{\"ok\":\"${vars.global}\"}", "json"),
-        ("${vars.interface}", "text"),
+        ("${vars.custom_ns}", "text"),
         ("${vars}", "text"),
     ] {
         let (st, tp_ns) = send_json(
@@ -785,6 +797,24 @@ async fn workbench_profile_comments_template_and_search_e2e() {
         assert_eq!(tp_ns["ok"], false);
         assert_eq!(tp_ns["error"]["code"], "template.namespace_not_renderable");
     }
+
+    // Legacy `vars.interface` namespace is removed and must evaluate as undefined.
+    let (st, tp_no_iface) = send_json(
+        &state,
+        Method::POST,
+        "/api/template/preview",
+        Some(&admin_token),
+        Some(json!({
+            "template": "${vars.interface}",
+            "mode": "text",
+            "project_id": pid,
+            "api_id": api_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "template_preview removed iface: {tp_no_iface}");
+    assert_eq!(tp_no_iface["ok"], false);
+    assert_eq!(tp_no_iface["error"]["code"], "template.undefined_variable");
 
     let (st, tp_top_global) = send_json(
         &state,

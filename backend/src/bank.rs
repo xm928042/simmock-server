@@ -9,13 +9,15 @@ use percent_encoding::{utf8_percent_encode, CONTROLS, NON_ALPHANUMERIC};
 use regex::RegexBuilder;
 use serde_json::{json, Map, Value};
 use simmock_matcher::{compile_linear_regex, eval_jsonpath, JsonPathResult};
-use simmock_protocol::{CaptureRuleSpec, DataSourceSpec, DataSourceType, EnvironmentScope};
+use simmock_protocol::{
+    validate_bank_set_slug, CaptureRuleSpec, DataSourceSpec, DataSourceType, EnvironmentScope,
+};
 use simmock_runner::{
     clamp_bank_timeout_ms, parse_redis_db_index, RunnerHttpClient, RunnerHttpRequest,
     SecretProvider,
 };
 use simmock_template::{BilingualError, OutboundCaller, TemplateEngine};
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool};
 use url::Url;
 use uuid::Uuid;
 
@@ -981,8 +983,71 @@ pub fn map_core_error(
     )
 }
 
+/// Validates a `bank_variable_sets.slug` value for create/rename (rejects reserved namespaces and `"global"`).
+pub fn validate_custom_bank_set_slug(raw: &str) -> Result<String, ServerError> {
+    let slug = raw.trim();
+    validate_bank_set_slug(slug).map_err(|err| {
+        ServerError::new(
+            StatusCode::BAD_REQUEST,
+            "protocol.invalid_bank_set_slug",
+            err.zh,
+            err.en,
+        )
+    })?;
+    if slug == "global" {
+        return Err(ServerError::new(
+            StatusCode::BAD_REQUEST,
+            "protocol.invalid_bank_set_slug",
+            "变量集 slug `global` 为系统内置保留集合，禁止手动创建或覆盖",
+            "Bank variable set slug `global` is built-in and reserved",
+        ));
+    }
+    Ok(slug.to_owned())
+}
+
+/// Validates a `bank_variable_sets.slug` lookup value (permits built-in `"global"`).
+pub fn validate_lookup_bank_set_slug(raw: &str) -> Result<String, ServerError> {
+    let slug = raw.trim();
+    validate_bank_set_slug(slug).map_err(|err| {
+        ServerError::new(
+            StatusCode::BAD_REQUEST,
+            "protocol.invalid_bank_set_slug",
+            err.zh,
+            err.en,
+        )
+    })?;
+    Ok(slug.to_owned())
+}
+
+/// Idempotently ensures a project owns its built-in `global` variable set and returns its ID.
+pub async fn ensure_project_global_set(
+    conn: &mut PgConnection,
+    project_id: Uuid,
+) -> Result<Uuid, ServerError> {
+    sqlx::query(
+        r#"
+        INSERT INTO simmock_bank_variable_sets (
+            project_id, owner_user_id, slug, name, description, is_builtin, sort_order
+        )
+        VALUES ($1, NULL, 'global', 'Global', 'Built-in global variable set', TRUE, 0)
+        ON CONFLICT (project_id, slug) WHERE project_id IS NOT NULL DO NOTHING
+        "#,
+    )
+    .bind(project_id)
+    .execute(&mut *conn)
+    .await?;
+
+    let set_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM simmock_bank_variable_sets WHERE project_id = $1 AND owner_user_id IS NULL AND slug = 'global'",
+    )
+    .bind(project_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(set_id)
+}
+
 /// Validates a `capture_rules` JSON array and parses it into [`CaptureRuleSpec`] entries.
-/// Supports both JSONPath rules and regex-only rules (where `path` may be empty if `regex` is set).
+/// Supports JSONPath rules, regex-only rules, and optional `target_set_slug`.
 pub fn parse_capture_rules(raw: &Value) -> Result<Vec<CaptureRuleSpec>, ServerError> {
     let arr = raw.as_array().ok_or_else(|| {
         ServerError::validation_failed(
@@ -1015,15 +1080,23 @@ pub fn parse_capture_rules(raw: &Value) -> Result<Vec<CaptureRuleSpec>, ServerEr
                 "`var` in `capture_rules` must not exceed 120 characters",
             ));
         }
-        if let Some(scope_val) = obj.get("scope") {
-            let scope = scope_val.as_str().map(str::trim).unwrap_or("");
-            if !scope.is_empty() && !matches!(scope, "global" | "interface" | "api") {
+        let target_set_slug = match obj.get("target_set_slug") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw_slug)) => {
+                let trimmed = raw_slug.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(validate_lookup_bank_set_slug(trimmed)?)
+                }
+            }
+            Some(_) => {
                 return Err(ServerError::validation_failed(
-                    format!("capture_rules 中的 `scope` 无效：`{scope}`（仅允许 global / interface / api）"),
-                    format!("Invalid `scope` in `capture_rules`: `{scope}` (expected global / interface / api)"),
+                    "capture_rules 中的 `target_set_slug` 必须为字符串",
+                    "`target_set_slug` in `capture_rules` must be a string",
                 ));
             }
-        }
+        };
         let path = obj
             .get("path")
             .and_then(Value::as_str)
@@ -1051,7 +1124,7 @@ pub fn parse_capture_rules(raw: &Value) -> Result<Vec<CaptureRuleSpec>, ServerEr
             var: var.to_owned(),
             path: path.to_owned(),
             regex: regex.map(str::to_owned),
-            target_set_slug: None,
+            target_set_slug,
         });
     }
     Ok(out)

@@ -23,7 +23,7 @@ use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
     AiGatewayAttribution, build_full_response, build_streaming_response, build_template_context,
     compute_delay_ms_capped, elapsed_ms_i32, execute_pre_steps, gateway_error_headers,
-    gateway_error_json, gateway_error_status, match_protocol_table, merge_api_scoped_vars, merge_headers,
+    gateway_error_json, gateway_error_status, match_protocol_table, clone_project_vars, merge_headers,
     non_empty_owned, render_response_headers_async, render_text_async, scrub_bilingual_error,
     scrub_headers_map, select_stub_example, BoxBody, GatewayProjectData, MAX_GATEWAY_DELAY_MS,
     TemplateRequestContext,
@@ -71,7 +71,7 @@ pub async fn handle_sse_request(
     let body_json: Option<Value> = serde_json::from_slice(&body_bytes).ok();
 
     let api_entry = &data.apis[route_match.api_index];
-    let mut vars = merge_api_scoped_vars(&data, api_entry.id);
+    let mut vars = clone_project_vars(&data);
 
     let sse_req = SseRequest {
         method: method.clone(),
@@ -163,6 +163,7 @@ pub async fn handle_sse_request(
         body_json: body_json.clone(),
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
+        env: data.env_vars.clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -271,6 +272,7 @@ pub async fn handle_sse_request(
         body_json,
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
+        env: data.env_vars.clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });

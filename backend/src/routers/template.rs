@@ -77,8 +77,8 @@ fn value_to_string_map(val: Option<&Value>) -> BTreeMap<String, String> {
 #[derive(sqlx::FromRow)]
 struct PreviewBankVarRow {
     id: Uuid,
+    set_slug: String,
     name: String,
-    scope: String,
     value: Option<String>,
     secrets_ciphertext: Option<String>,
     is_secret: bool,
@@ -88,44 +88,58 @@ async fn load_vars_context(
     ctx: &RequestContext,
     principal: &AuthPrincipal,
     project_id_opt: Option<Uuid>,
-    api_id_opt: Option<Uuid>,
-) -> Result<(BTreeMap<String, Value>, Vec<String>, Option<String>), ServerError> {
+) -> Result<(Map<String, Value>, BTreeMap<String, Value>, Vec<String>, Option<String>), ServerError> {
+    let mut env_map = Map::new();
     let mut vars: BTreeMap<String, Value> = BTreeMap::new();
     let mut secrets: Vec<String> = Vec::new();
     let mut faker_locale: Option<String> = None;
 
     let Some(pid) = project_id_opt else {
-        return Ok((vars, secrets, faker_locale));
+        return Ok((env_map, vars, secrets, faker_locale));
     };
 
     let project = match resolve_project(&ctx.state.pool, &pid.to_string()).await {
         Ok(p) => p,
-        Err(_) => return Ok((vars, secrets, faker_locale)),
+        Err(_) => return Ok((env_map, vars, secrets, faker_locale)),
     };
     if authorize_project_access(&ctx.state.pool, principal, &project, ProjectRole::Viewer)
         .await
         .is_err()
     {
-        return Ok((vars, secrets, faker_locale));
+        return Ok((env_map, vars, secrets, faker_locale));
     }
     faker_locale = Some(project.faker_locale.clone());
 
-    let rows = sqlx::query_as::<_, PreviewBankVarRow>(
+    let set_slugs: Vec<String> = sqlx::query_scalar(
         r#"
-        SELECT id, name, scope, value, secrets_ciphertext, is_secret
-        FROM simmock_bank_variables
-        WHERE project_id = $1
-          AND (scope = 'global' OR ($2::uuid IS NOT NULL AND scope = 'api' AND api_id = $2))
-        ORDER BY created_at ASC, name ASC
+        SELECT slug
+        FROM simmock_bank_variable_sets
+        WHERE project_id = $1 AND owner_user_id IS NULL
+        ORDER BY is_builtin DESC, sort_order ASC, slug ASC
         "#,
     )
     .bind(project.id)
-    .bind(api_id_opt)
     .fetch_all(&ctx.state.pool)
     .await?;
+    let set_slug_set: HashSet<String> = set_slugs.iter().cloned().collect();
+    for slug in &set_slugs {
+        vars.insert(slug.clone(), Value::Object(Map::new()));
+    }
+    vars.entry("global".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
 
-    let mut global_map = Map::new();
-    let mut iface_map = Map::new();
+    let rows = sqlx::query_as::<_, PreviewBankVarRow>(
+        r#"
+        SELECT v.id, s.slug AS set_slug, v.name, v.value, v.secrets_ciphertext, v.is_secret
+        FROM simmock_bank_variables v
+        INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
+        WHERE v.project_id = $1 AND s.owner_user_id IS NULL
+        ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC, v.created_at ASC, v.name ASC
+        "#,
+    )
+    .bind(project.id)
+    .fetch_all(&ctx.state.pool)
+    .await?;
 
     for row in rows {
         if row.is_secret {
@@ -140,20 +154,33 @@ async fn load_vars_context(
             continue;
         }
         let jval = Value::String(row.value.unwrap_or_default());
-        if row.scope == "api" {
-            iface_map.insert(row.name.clone(), jval.clone());
-        } else {
-            global_map.insert(row.name.clone(), jval.clone());
+        if let Some(Value::Object(set_map)) = vars.get_mut(&row.set_slug) {
+            set_map.insert(row.name.clone(), jval.clone());
         }
-        if row.name != "global" && row.name != "interface" {
+        if row.set_slug == "global" && !set_slug_set.contains(&row.name) {
             vars.insert(row.name, jval);
         }
     }
 
-    vars.insert("global".to_string(), Value::Object(global_map));
-    vars.insert("interface".to_string(), Value::Object(iface_map));
+    let env_json_opt: Option<Value> = sqlx::query_scalar(
+        r#"
+        SELECT variables_json
+        FROM simmock_environments
+        WHERE project_id = $1
+        ORDER BY is_default DESC, CASE WHEN scope = 'server' THEN 0 ELSE 1 END ASC, created_at ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(project.id)
+    .fetch_optional(&ctx.state.pool)
+    .await?;
+    if let Some(ref env_raw) = env_json_opt {
+        let mut env_btree = BTreeMap::new();
+        crate::gateway::extract_non_secret_env_vars(env_raw, &mut env_btree);
+        env_map = env_btree.into_iter().collect();
+    }
 
-    Ok((vars, secrets, faker_locale))
+    Ok((env_map, vars, secrets, faker_locale))
 }
 
 async fn lookup_api_protocol(
@@ -219,6 +246,7 @@ fn should_build_graphql_preview_context(
 
 fn build_ctx_value_with_protocol(
     req_opt: Option<&RequestCtxInput>,
+    env: &Map<String, Value>,
     vars: &BTreeMap<String, Value>,
     protocol_hint: Option<&str>,
 ) -> Value {
@@ -359,12 +387,12 @@ fn build_ctx_value_with_protocol(
         raw_body,
         form,
         client_ip,
-        env: serde_json::Map::new(),
+        env: env.clone(),
         vars: vars.clone(),
     });
     if let Value::Object(ref mut obj) = ctx_val {
         for (k, v) in vars {
-            if k != "global" && k != "interface" && !obj.contains_key(k) {
+            if k != "global" && !matches!(v, Value::Object(_)) && !obj.contains_key(k) {
                 obj.insert(k.clone(), v.clone());
             }
         }
@@ -377,9 +405,10 @@ fn build_ctx_value_with_protocol(
 
 fn build_ctx_value(
     req_opt: Option<&RequestCtxInput>,
+    env: &Map<String, Value>,
     vars: &BTreeMap<String, Value>,
 ) -> Value {
-    build_ctx_value_with_protocol(req_opt, vars, None)
+    build_ctx_value_with_protocol(req_opt, env, vars, None)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1057,13 +1086,14 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
         ));
     }
 
-    let (vars, secrets, project_faker_locale) =
-        load_vars_context(ctx, &principal, project_id, api_id).await?;
+    let (env_vars, vars, secrets, project_faker_locale) =
+        load_vars_context(ctx, &principal, project_id).await?;
     let requested_locale = explicit_faker_locale.or(project_faker_locale);
     let resolved_locale = resolve_locale(requested_locale.as_deref()).locale.code.as_ref();
     let api_protocol = lookup_api_protocol(&ctx.state.pool, project_id, api_id).await;
     let eval_ctx = build_ctx_value_with_protocol(
         body.request.as_ref(),
+        &env_vars,
         &vars,
         api_protocol.as_deref(),
     );
@@ -1230,7 +1260,7 @@ pub async fn validate(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Ser
                 }
                 Ok(spans) => {
                     if !spans.is_empty() {
-                        let dry_ctx = build_ctx_value(None, &BTreeMap::new());
+                        let dry_ctx = build_ctx_value(None, &Map::new(), &BTreeMap::new());
                         let _permit = ctx.state.acquire_template_render_permit().await?;
                         let expr_issues = tokio::task::spawn_blocking(move || {
                             let mut engine = build_template_engine(None, outbound);
@@ -1297,7 +1327,7 @@ pub async fn validate(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Ser
                 }
             }
 
-            let dry_ctx = build_ctx_value(None, &BTreeMap::new());
+            let dry_ctx = build_ctx_value(None, &Map::new(), &BTreeMap::new());
             let _permit = ctx.state.acquire_template_render_permit().await?;
             let eval_res = tokio::task::spawn_blocking(move || {
                 let mut engine = build_template_engine(None, outbound);
@@ -1576,11 +1606,12 @@ pub async fn try_expression(ctx: &RequestContext) -> Result<Response<Full<Bytes>
         None => None,
     };
 
-    let (vars, secrets, faker_locale) =
-        load_vars_context(ctx, &principal, project_id, api_id).await?;
+    let (env_vars, vars, secrets, faker_locale) =
+        load_vars_context(ctx, &principal, project_id).await?;
     let api_protocol = lookup_api_protocol(&ctx.state.pool, project_id, api_id).await;
     let eval_ctx = build_ctx_value_with_protocol(
         body.request.as_ref(),
+        &env_vars,
         &vars,
         api_protocol.as_deref(),
     );
@@ -1675,14 +1706,14 @@ pub async fn resolve_vars(ctx: &RequestContext) -> Result<Response<Full<Bytes>>,
         Some(raw) => Some(parse_uuid_param(raw, "项目 ID", "project_id")?),
         None => None,
     };
-    let api_id = match body.api_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let _api_id = match body.api_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(parse_uuid_param(raw, "接口 ID", "api_id")?),
         None => None,
     };
 
-    let (vars, secrets, faker_locale) =
-        load_vars_context(ctx, &principal, project_id, api_id).await?;
-    let eval_ctx = build_ctx_value(None, &vars);
+    let (env_vars, vars, secrets, faker_locale) =
+        load_vars_context(ctx, &principal, project_id).await?;
+    let eval_ctx = build_ctx_value(None, &env_vars, &vars);
     let outbound = Arc::clone(&ctx.state.outbound_policy);
     let items_input = body.items;
 
@@ -2009,7 +2040,7 @@ mod tests {
             )),
             ..RequestCtxInput::default()
         };
-        let ctx = build_ctx_value(Some(&req), &vars);
+        let ctx = build_ctx_value(Some(&req), &Map::new(), &vars);
         assert_eq!(ctx["graphql"]["operationName"], json!("GetUser"));
         assert_eq!(ctx["graphql"]["operation_name"], json!("GetUser"));
         assert_eq!(ctx["graphql"]["variables"]["id"], json!("42"));
@@ -2025,7 +2056,7 @@ mod tests {
             })),
             ..RequestCtxInput::default()
         };
-        let ctx_get = build_ctx_value(Some(&req_get), &vars);
+        let ctx_get = build_ctx_value(Some(&req_get), &Map::new(), &vars);
         assert_eq!(ctx_get["graphql"]["operationName"], json!("ListOrders"));
         assert!(ctx_get["graphql"]["query"].as_str().unwrap().contains("ListOrders"));
 
@@ -2038,7 +2069,7 @@ mod tests {
             )),
             ..RequestCtxInput::default()
         };
-        let ctx_inferred = build_ctx_value(Some(&req_inferred), &vars);
+        let ctx_inferred = build_ctx_value(Some(&req_inferred), &Map::new(), &vars);
         assert_eq!(ctx_inferred["graphql"]["operationName"], json!("GetUser"));
         assert_eq!(ctx_inferred["graphql"]["variables"]["id"], json!("42"));
 
@@ -2050,7 +2081,7 @@ mod tests {
             query: Some(json!({ "query": "shoes" })),
             ..RequestCtxInput::default()
         };
-        let ctx_http = build_ctx_value(Some(&req_http), &vars);
+        let ctx_http = build_ctx_value(Some(&req_http), &Map::new(), &vars);
         assert!(ctx_http.get("graphql").is_none());
     }
 
@@ -2067,7 +2098,7 @@ mod tests {
             client_ip: Some(" 203.0.113.5 ".to_owned()),
             ..RequestCtxInput::default()
         };
-        let ctx_json = build_ctx_value(Some(&req_json), &vars);
+        let ctx_json = build_ctx_value(Some(&req_json), &Map::new(), &vars);
         assert_eq!(ctx_json["request"]["body"], json!({"sku": "A1", "qty": 3}));
         assert_eq!(ctx_json["request"]["raw_body"], json!(r#"{"sku":"A1","qty":3}"#));
         assert_eq!(ctx_json["request"]["client_ip"], json!("203.0.113.5"));
@@ -2078,7 +2109,7 @@ mod tests {
             body: Some(json!({ "ok": true })),
             ..RequestCtxInput::default()
         };
-        let ctx_obj = build_ctx_value(Some(&req_obj), &vars);
+        let ctx_obj = build_ctx_value(Some(&req_obj), &Map::new(), &vars);
         assert_eq!(ctx_obj["request"]["body"], json!({ "ok": true }));
         assert_eq!(ctx_obj["request"]["raw_body"], json!(r#"{"ok":true}"#));
 
@@ -2087,7 +2118,7 @@ mod tests {
             body: Some(Value::String("<ping/>".to_owned())),
             ..RequestCtxInput::default()
         };
-        let ctx_raw = build_ctx_value(Some(&req_raw), &vars);
+        let ctx_raw = build_ctx_value(Some(&req_raw), &Map::new(), &vars);
         assert_eq!(ctx_raw["request"]["body"], json!("<ping/>"));
         assert_eq!(ctx_raw["request"]["raw_body"], json!("<ping/>"));
         assert_eq!(ctx_raw["request"]["client_ip"], json!(""));
@@ -2109,7 +2140,7 @@ mod tests {
             ]),
             ..RequestCtxInput::default()
         };
-        let ctx_form = build_ctx_value(Some(&req_form), &vars);
+        let ctx_form = build_ctx_value(Some(&req_form), &Map::new(), &vars);
         assert_eq!(ctx_form["request"]["form"], json!({ "user": "alice" }));
         assert_eq!(ctx_form["request"]["raw_body"], json!("user=alice"));
         assert_eq!(ctx_form["request"]["body"], json!("user=alice"));
@@ -2120,7 +2151,7 @@ mod tests {
             body: Some(Value::String(r#"{"stale":1}"#.to_owned())),
             ..RequestCtxInput::default()
         };
-        let ctx_none = build_ctx_value(Some(&req_none), &vars);
+        let ctx_none = build_ctx_value(Some(&req_none), &Map::new(), &vars);
         assert_eq!(ctx_none["request"]["body"], Value::Null);
         assert_eq!(ctx_none["request"]["raw_body"], json!(""));
     }
@@ -2180,7 +2211,7 @@ mod tests {
                     }
                     Ok(spans) => {
                         if !spans.is_empty() {
-                            let dry_ctx = build_ctx_value(None, &BTreeMap::new());
+                            let dry_ctx = build_ctx_value(None, &Map::new(), &BTreeMap::new());
                             let mut engine = build_template_engine(None, outbound);
                             for span in spans {
                                 let wrapped = format!("${{{}}}", span.expr);
@@ -2219,7 +2250,7 @@ mod tests {
                         return (eval_mode, issues);
                     }
                 }
-                let dry_ctx = build_ctx_value(None, &BTreeMap::new());
+                let dry_ctx = build_ctx_value(None, &Map::new(), &BTreeMap::new());
                 let mut engine = build_template_engine(None, outbound);
                 let res = if let Ok(parsed) = serde_json::from_str::<Value>(template) {
                     engine.render_json(&parsed, &dry_ctx).map(|_| ())

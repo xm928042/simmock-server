@@ -37,8 +37,6 @@ pub fn build_ai_preview_context(
 ) -> Value {
     vars.entry("global".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
-    vars.entry("interface".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
     let mut ctx = build_template_context(&TemplateRequestContext {
         method: "GET".to_string(),
         path: "/".to_string(),
@@ -73,7 +71,7 @@ pub fn format_template_repair_hint(err: &BilingualError) -> (String, String) {
     if err.code == "template.var_cycle_detected" {
         return (
             format!(
-                "{}（修复指引：检测到变量自引用或互引用环，请拆解变量依赖，确保 vars.global.* / vars.interface.* 引用为无环且不超过 3 层）",
+                "{}（修复指引：检测到变量自引用或互引用环，请拆解变量依赖，确保 env.* / vars.<set_slug>.* 引用为无环且不超过 3 层）",
                 err.zh
             ),
             format!(
@@ -1500,28 +1498,50 @@ fn validate_project_variable_upsert_step(
     let Some(obj) = input.as_object() else {
         return;
     };
-    let scope = match obj.get("scope") {
-        None | Some(Value::Null) => "global".to_string(),
-        Some(Value::String(raw)) => raw.trim().to_ascii_lowercase(),
-        Some(_) => {
-            push_issue(
-                issues,
-                Some(key),
-                "input.scope",
-                "scope 必须为字符串",
-                "`scope` must be a string",
-            );
-            "global".to_string()
+    if let Some(scope_val) = obj.get("scope") {
+        if let Some(raw) = scope_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if !raw.eq_ignore_ascii_case("global") {
+                push_issue(
+                    issues,
+                    Some(key),
+                    "input.scope",
+                    "旧版 scope 已废弃，请改用变量集 set_slug",
+                    "Legacy `scope` is no longer supported; use `set_slug`",
+                );
+            }
         }
-    };
-    if !matches!(scope.as_str(), "global" | "api") {
+    }
+    if obj
+        .get("api_id")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+    {
         push_issue(
             issues,
             Some(key),
-            "input.scope",
-            "无效的变量作用域 scope（仅支持 global、api）",
-            "Invalid variable scope (must be one of global, api)",
+            "input.api_id",
+            "项目变量不再支持绑定 api_id，请改用变量集 set_slug",
+            "Project variables no longer support `api_id`; use `set_slug`",
         );
+    }
+    if let Some(set_slug_val) = obj.get("set_slug") {
+        match set_slug_val {
+            Value::Null => {}
+            Value::String(raw) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    if let Err(err) = simmock_protocol::validate_bank_set_slug(trimmed) {
+                        push_issue(issues, Some(key), "input.set_slug", err.zh, err.en);
+                    }
+                }
+            }
+            _ => push_issue(
+                issues,
+                Some(key),
+                "input.set_slug",
+                "set_slug 必须为字符串",
+                "`set_slug` must be a string",
+            ),
+        }
     }
     match obj.get("name") {
         Some(Value::String(raw)) if !raw.trim().is_empty() && raw.trim().chars().count() <= 120 => {}
@@ -1556,44 +1576,6 @@ fn validate_project_variable_upsert_step(
                 );
             }
         }
-    }
-    if let Some(api_id) = obj.get("api_id") {
-        if !api_id.is_null() {
-            let ok = api_id
-                .as_str()
-                .is_some_and(|s| s.trim().is_empty() || is_ref_or_uuid(s));
-            if !ok {
-                push_issue(
-                    issues,
-                    Some(key),
-                    "input.api_id",
-                    "api_id 必须为有效 UUID",
-                    "`api_id` must be a valid UUID",
-                );
-            }
-        }
-    }
-    let api_present = obj
-        .get("api_id")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if scope == "global" && api_present {
-        push_issue(
-            issues,
-            Some(key),
-            "input.api_id",
-            "global 作用域变量不能绑定 api_id",
-            "`global` scope variables must not specify `api_id`",
-        );
-    }
-    if scope == "api" && !api_present {
-        push_issue(
-            issues,
-            Some(key),
-            "input.api_id",
-            "api 作用域变量必须指定 api_id",
-            "`api` scope variables require `api_id`",
-        );
     }
     if obj.get("is_secret").and_then(Value::as_bool) == Some(true)
         || obj
@@ -2284,9 +2266,8 @@ fn validate_directory_create_step(key: &str, input: &Value, issues: &mut Vec<Com
 fn collect_plan_vars_and_protocols(
     steps: &[PlannedStepInput],
 ) -> (BTreeMap<String, Value>, HashMap<String, String>) {
-    let mut vars = BTreeMap::new();
-    let mut global_map = Map::new();
-    let mut iface_map = Map::new();
+    let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+    vars.insert("global".to_string(), Value::Object(Map::new()));
     let mut api_protocols = HashMap::new();
 
     for step in steps {
@@ -2304,13 +2285,19 @@ fn collect_plan_vars_and_protocols(
                     .cloned()
                     .filter(|v| !v.is_null())
                     .unwrap_or_else(|| Value::String(String::new()));
-                let scope = obj.get("scope").and_then(Value::as_str).map(str::trim).unwrap_or("global");
-                if scope == "api" {
-                    iface_map.insert(name.to_string(), val.clone());
-                } else {
-                    global_map.insert(name.to_string(), val.clone());
+                let set_slug = obj
+                    .get("set_slug")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("global");
+                let entry = vars
+                    .entry(set_slug.to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Value::Object(set_map) = entry {
+                    set_map.insert(name.to_string(), val.clone());
                 }
-                if name != "global" && name != "interface" {
+                if set_slug == "global" && name != "global" {
                     vars.insert(name.to_string(), val);
                 }
             }
@@ -2335,8 +2322,7 @@ fn collect_plan_vars_and_protocols(
                                 Some(other) if !other.is_null() && !other.is_string() => other,
                                 _ => Value::String(String::new()),
                             };
-                            iface_map.insert(var_name.to_string(), placeholder.clone());
-                            if var_name != "global" && var_name != "interface" {
+                            if var_name != "global" && !matches!(vars.get(var_name), Some(Value::Object(_))) {
                                 vars.insert(var_name.to_string(), placeholder);
                             }
                         }
@@ -2346,8 +2332,6 @@ fn collect_plan_vars_and_protocols(
         }
     }
 
-    vars.insert("global".to_string(), Value::Object(global_map));
-    vars.insert("interface".to_string(), Value::Object(iface_map));
     (vars, api_protocols)
 }
 
@@ -2761,7 +2745,6 @@ mod tests {
                         "$set": { "req_body": "${default(request.body, {})}" },
                         "traceId": "${faker.uuid()}",
                         "picker": "${req_body.get('picker', '张三')}",
-                        "altPicker": "${vars.interface.eff_picker}",
                         "flatPicker": "${vars.eff_picker}",
                         "docNo": "${default(vars.global.doc_prefix, 'MR-')}${default(request.query.doc_no, '001')}",
                         "pickTime": "${date_format(now(), '%Y-%m-%d %H:%M:%S')}",

@@ -666,7 +666,7 @@ async fn execute_websocket(
             "No matching WebSocket mock route found",
         ));
     };
-    let vars = gateway::merge_api_scoped_vars(data, api_entry.id);
+    let vars = gateway::clone_project_vars(data);
     let match_req = MatchRequest {
         method: method.clone(),
         path: effective_path.clone(),
@@ -690,6 +690,7 @@ async fn execute_websocket(
         query: query.clone(),
         path_params: route_match.path_params.clone(),
         metadata: headers.clone(),
+        env: data.env_vars.clone(),
         vars,
         ..TemplateRequestContext::default()
     });
@@ -1031,7 +1032,7 @@ async fn execute_grpc(
 
     let mut response_preview = String::new();
     if let Some(entry) = matched_entry {
-        let vars = gateway::merge_api_scoped_vars(data, api_entry.id);
+        let vars = gateway::clone_project_vars(data);
         let faker_locale = gateway::non_empty_owned(&data.project.faker_locale);
         let rendered_values = gateway::grpc::render_grpc_response_messages(
             &entry.stub,
@@ -1042,6 +1043,7 @@ async fn execute_grpc(
             None,
             &[],
             Some(&request_body_json),
+            &data.env_vars,
             &vars,
             faker_locale,
             Arc::clone(&state.outbound_policy),

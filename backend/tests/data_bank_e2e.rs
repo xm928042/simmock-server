@@ -1366,23 +1366,37 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
         .await;
         assert_eq!(st, StatusCode::OK);
 
-        // Check API-scoped & Scenario-scoped variables
-        let (st, api_res) = send_req(
+        // Check named variable set isolation & legacy `api`/`scenario` scope rejection
+        let (st, set_res) = send_req(
             &test_state,
             Method::POST,
-            "/api/projects/bank-demo/apis",
+            "/api/projects/bank-demo/bank/sets",
             Some(&bob_token),
             Some(json!({
-                "method": "GET",
-                "path": "/v-test",
-                "name": "Var Scope API"
+                "slug": "custom_set",
+                "name": "Custom Set"
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::CREATED);
-        let api_id = api_res["api"]["id"].as_str().unwrap().to_string();
+        assert_eq!(st, StatusCode::CREATED, "create custom_set: {set_res}");
+        let custom_set_id = set_res["set"]["id"].as_str().unwrap().to_string();
 
-        let (st, var_api) = send_req(
+        let (st, var_set) = send_req(
+            &test_state,
+            Method::POST,
+            "/api/projects/bank-demo/bank-variables",
+            Some(&bob_token),
+            Some(json!({
+                "name": "scoped_var",
+                "set_id": custom_set_id,
+                "value": "set-v1"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create set var: {var_set}");
+        assert_eq!(var_set["variable"]["set_slug"], "custom_set");
+
+        let (st, var_api_err) = send_req(
             &test_state,
             Method::POST,
             "/api/projects/bank-demo/bank-variables",
@@ -1390,13 +1404,11 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
             Some(json!({
                 "name": "api_var",
                 "scope": "api",
-                "api_id": api_id,
                 "value": "api-v1"
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::CREATED);
-        assert_eq!(var_api["variable"]["scope"], "api");
+        assert_eq!(st, StatusCode::BAD_REQUEST, "legacy api scope rejected: {var_api_err}");
 
         let (st, var_sc_err) = send_req(
             &test_state,

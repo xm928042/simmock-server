@@ -434,8 +434,8 @@ Each match condition has a checkbox in front of it that switches just that one e
 
 > The match condition value input supports static variable coloring and hover preview. Only known prefixes such as `${function()}`, `vars.global`, `request` get colored,
 > unknown ones show as-is. The edit entry points are the match / response / pre-step tabs.
-> Before matching, `${vars.global.*}` / `${vars.interface.*}` are resolved and **the current value is compared with the configured operator** — not the literal text.
-> An undefined variable makes that condition fail, and the dry run names the variable as "undefined". Match conditions resolve `${vars.global.*}` / `${vars.interface.*}`, the incoming `${request.*}` context (enabling cross-field checks such as `${md5(request.body.id + vars.global.secret)}`), and deterministic built-in functions; unsupported expressions (for example `${http_get('https://example.com')}`) are invalid references: the condition fails and the dry run reports an invalid expression, but it does not block this send or the dry run.
+> Before matching, `${env.*}` / `${vars.global.*}` / `${vars.<set_slug>.*}` are resolved and **the current value is compared with the configured operator** — not the literal text.
+> An undefined variable makes that condition fail, and the dry run names the variable as "undefined". Match conditions resolve `${env.*}` (non-secret only), `${vars.global.*}` / `${vars.<set_slug>.*}`, the incoming `${request.*}` context (enabling cross-field checks such as `${md5(request.body.id + vars.global.secret)}`), and deterministic built-in functions; unsupported expressions (for example `${http_get('https://example.com')}`) are invalid references: the condition fails and the dry run reports an invalid expression, but it does not block this send or the dry run.
 > To output a literal `${...}`, write `$${...}`. Response-header rendering follows different rules: known items are rendered
 > and everything else passes through as-is (see §6.2).
 > "Try It" resolves the variables in its own request fields (path / headers / query / body) before sending; a missing value
@@ -678,7 +678,7 @@ A template's own response header values support `${...}` template expressions, r
 - **Auto-detection**: only known items are rendered. It counts as known only when it **starts with a "known namespace name" or a "function-library name" immediately followed by `.` or `(`**:
   only then is it a known item:
   - Namespaces: `request` / `faker` / `path` / `path_params` / `upstream` (`path.id` and `path_params.id` are equivalent),
-    `vars.interface.` (interface level: this API's variables), `vars.global.` (project level: variables persisted to the bank)
+    `env.` (environment variables: non-secret only on the public Mock gateway), `vars.global.` (built-in global set), `vars.<set_slug>.` (named variable sets)
   - Function-library names: `${random_str(10)}`, `${faker_ar.name()}`, `${faker("en_US").ein()}` all count
   - **A bare name does not count**: `${now}` is not rendered (it needs parentheses or a dot, e.g. `${now()}`)
   Everything else in `${...}` passes through as-is, without evaluation or error. The rule matches editor coloring.
@@ -709,7 +709,7 @@ A template's own response header values support `${...}` template expressions, r
   A key name containing newlines skips the header too.
 - **Random functions are re-evaluated on every request**: results of `random_*`, `uuid_*`, `faker.*` and so on are not fixed. The editor hover preview only shows a sample value;
   the actual response changes every time.
-- **`${vars.interface.*}` requires pre-steps first**: the variables come from the operations captured by the "Pre-steps" tab executed in order; that order is the dependency. See §7.9. `${vars.global.*}` are project-level persisted variables, unrelated to pre-steps, see §7.4.
+- **`${vars.<set_slug>.*}` comes from Data Bank variable sets or pre-steps**: `set_var` and `bank_op` run in order, writing captured values into the in-memory request context under `target_set_slug` (defaulting to the operation's owning set). See §7.9. `${env.*}` comes from the active/default environment (non-secret only on the public Mock gateway).
 - **Write-form differences**: expressions in response headers that start with a "known namespace name" or "function-library name" immediately followed by `.` or `(` are rendered
   (including `faker.name()`, `faker_ar.name()`, `faker("en_US").name()`, `path_params.id`) —
   consistent with the list above. Response body templates support full expression semantics, while headers **only** support these forms (bare expressions, literals and unknown functions are not rendered).
@@ -845,14 +845,15 @@ Key points:
   (`default()` works for "object exists but the field is missing")
 - ✅ **Field names that collide with dict methods (`items` / `keys` / `values` / `get` …)**: both the dot and index forms **read the field value** (`request.body.items` and `request.body['items']` are equivalent). Only keys containing `-`, spaces or other special characters **must** use indexing.
 - ⚠️ **The boundary of `default()`: it covers "field missing", not "the namespace does not exist at all".**
-  The engine only guarantees that the `vars.interface` / `vars.global` namespaces exist; a custom namespace
+  The engine guarantees the built-in `vars.global` and top-level `env` namespaces exist; a custom variable set or namespace
   may be entirely absent. Then `${default(vars.my_ns.k, 'N/A')}` **still throws**
   `variable undefined: vars.my_ns` (the attribute lookup step throws; `default()` is an ordinary function with no chance
   to provide a fallback). To cover that you must cover the namespace itself first:
   `${default(vars.my_ns, {}).get('k', 'N/A')}`.
-- ⚠️ **Two levels, do not mix them up**: `vars.interface` is **interface level** (this API's variables: values captured during this request by
-  pre-/post-steps plus values persisted by this API last time, this request's values win; another API cannot see them);
-  `vars.global` is **project level** (persisted in the data bank, shared across APIs). The two do not affect each other,
+- ⚠️ **Environments and Data Bank variable sets are distinct**: `env.*` comes from the project's active/default environment
+  (the public Mock gateway never injects `is_secret = true` environment variables);
+  `vars.global.*` is the built-in global set, and `vars.<set_slug>.*` are named variable sets (e.g.
+  `vars.test.token` and `vars.uat.token` stay isolated). The two do not affect each other,
   and are not an old/new relationship.
 - When a string contains **only a single** `${...}` the original type is kept (e.g. boolean/number); mixed concatenation always converts to string
 
@@ -872,7 +873,7 @@ Fields that **may not be sent** in a request (query parameters, optional body fi
 **Key points**:
 
 - `default(val, fallback)` requires 2 arguments; wrap every optional field reference in `default(...)`;
-- ⚠️ **Check two things before wrapping `default()`**: ① is the field/function name spelled correctly; ② is the namespace written correctly (`vars.global` and `vars.interface` are two different levels). With a typo or the wrong level, `default()` only hides the problem, it does not fix it.
+- ⚠️ **Check two things before wrapping `default()`**: ① is the field/function name spelled correctly; ② is the namespace written correctly (`env.*`, `vars.global.*`, and `vars.<set_slug>.*` each have distinct roles). With a typo or the wrong level, `default()` only hides the problem, it does not fix it.
 
 ### 7.3 Local variables `$set` (set-vars)
 
@@ -1085,22 +1086,18 @@ Without `$raw`, `${var}` would be evaluated as an expression and might error.
 sub-tabs, "Global variables" and "Interface variables". Datasources live in "Project settings → Datasources"; AI configuration lives in
 "Personal center → AI config" or "System settings → AI config", not in the data bank.
 
-**Variables (`${vars.global.*}` / `${vars.interface.*}`)**
+**Variables (`${env.*}` / `${vars.<set_slug>.*}`)**
 
-- **Project-level variables** (`${vars.global.variableName}`): name + value, persisted to the bank, shared across APIs, referenced directly
+- **Built-in global set variables** (`${vars.global.variableName}`): name + value, persisted to the bank, shared across APIs; the built-in `global` set cannot be deleted, renamed, or have its slug changed
 - Split into two kinds by "source" (the "Source" column on the page distinguishes them):
   - **Manual**: name + value, long-lived, referenceable from every request's template
   - **Captured write-back**: when a pre-/post-step runs a data bank operation, the value is extracted from the response with JSONPath (+regex) and written back
 - Example: variable `env_name = staging`, template `{"env": "${vars.global.env_name}"}`
   → response `{"env": "staging"}`
 - **Bounded variable expansion and dynamic keys**: Data Bank variable values themselves support `${...}` template expressions and references to other variables (expanded up to 3 hops at runtime; self- or mutual-reference cycles fail immediately with the bilingual `template.var_cycle_detected` error). Try-It and pre-/post-step HTTP Headers default to KV table mode (with one-click bidirectional switch to Raw JSON), and both keys and values of Query/Headers support `${...}` autocomplete and dynamic rendering.
-- **Interface-level variables** (`${vars.interface.variableName}`): viewed/created per API in the "API variables" sub-tab
-  (the API dropdown is mandatory — an interface-level variable's identity is the tuple "which API + variable name").
-  When opened from an API editor via "Manage data bank", the dropdown defaults to **that API** and lists
-  its interface variables immediately; from the workbench "More → Data bank" there is no API context,
-  so pick an API first. It has a second source:
-  capture rules in pre-/post-steps write into it (unchecked "Global" means interface level, see "Pre-/post-steps" in this section).
-  Another API cannot see them
+- **Named variable set variables** (`${vars.<set_slug>.variableName}`): create custom variable sets (such as `test`, `uat`) under a project. Slugs must match `^[a-z_][a-z0-9_]*$` and cannot use reserved namespaces (`env`, `scenario`, `interface`, `api`, `mock`, `auth`, `request`, `req`, `global`).
+  The same variable name can exist independently in different sets (e.g. `vars.test.token` and `vars.uat.token` never collide), and operations may specify `capture_rules[*].target_set_slug` (defaulting to the owning set).
+  Environment variables (`${env.*}`) are managed separately from Data Bank sets, and the public Mock gateway never renders `is_secret = true` environment variables.
 - Switching environments only changes variable values; you do not need to edit every template
 - **Single value limit 65535 bytes** (the value is measured in UTF-8 bytes, not characters):
   beyond that the save is rejected, with the message "the value of variable "X" is too long: N characters, M bytes,
@@ -1218,7 +1215,7 @@ Right below it, "Asset library" is the media entry point, storing images/files f
 - Parameterized operations go through the same gate in the drawer's "Test run" and in the pre-/post-step "Test run this step",
   both entries ask for parameters first and then pass the red box (the same input box)
 
-**Variables in operation inputs (`${vars.global.*}` / `${vars.interface.*}`)**
+**Variables in operation inputs (`${env.*}` / `${vars.<set_slug>.*}`)**
 
 - **Data bank operations support the same two levels**: the whole SQL statement, the HTTP URL, header values, the raw body,
   and the value of **enabled text rows** in urlencoded / form-data are resolved before a test run / execution;
@@ -1232,11 +1229,8 @@ Right below it, "Asset library" is the media entry point, storing images/files f
   cast the database reports a type error instead of converting it automatically.
 - `$${...}` is the literal escape: the first `$` is dropped and the rest is emitted as literal text (bound as a literal value in SQL);
   the inner expression is not resolved.
-- **A draft test run or row-count preview needs `api_id` to resolve `${vars.interface.*}`**: opening the operation from the API
-  editor's "Manage data bank" or from a step row supplies it automatically; opening the data bank from the workbench's
-  "More → Data bank" has no API context. Without `api_id` the call returns 400 and tells you to use `${vars.global.*}`
-  or open the operation from the API editor.
-- These inputs resolve only `${vars.global.*}` / `${vars.interface.*}`; any other `${...}` returns 400 as an unresolvable
+- **Capture write-back and target set**: each capture rule may specify `target_set_slug` (defaulting to the operation's owning set) and persists only when write-back is explicitly requested; the public Mock gateway always keeps captures in per-request memory only.
+- These inputs resolve `${env.*}` (non-secret only), `${vars.global.*}`, and `${vars.<set_slug>.*}`; any other `${...}` returns 400 as an unresolvable
   variable reference and is never sent as-is (response headers follow a different rule — known items render, everything else
   passes through as-is; see §6.2).
 - An HTTP raw body is rebuilt structurally only when a **real** variable reference is present; a body with no reference is sent
@@ -1430,14 +1424,15 @@ Everywhere you inspect bodies (live template preview, Data Bank test runs, funct
 
 **Pre-steps and post-steps workflow**:
 
-- **Pre-steps**: attach 1..10 Data Bank operations at the API level to query or compute values before rendering `${vars.interface.*}` or `${vars.global.*}`. Live preview reads persisted rows from the variable table without running database queries.
+- **Pre-steps**: attach 1..10 Data Bank operations at the API level to query or compute values into per-request memory under `target_set_slug` (`${vars.<set_slug>.*}` or `${vars.global.*}`) before rendering. Live preview reads persisted rows from the variable table without running database queries.
 - **Post-steps**: run sequentially after the response renders, reading status code and response body to write back variables for subsequent calls.
 
 **Variable naming quick reference**:
 
 | Form | Meaning | Scope |
 |---|---|---|
-| `${vars.interface.name}` | API-level captured or saved variable | Templates in the same API |
+| `${vars.<set_slug>.name}` | Named variable set entry or per-request capture | Templates in the project (isolated by set) |
+| `${env.name}` | Non-secret environment variable | Templates in the project (secrets never injected on gateway) |
 | `${vars.global.name}` | Project-level global or captured variable | All templates in the project |
 | `:request.query.field` | Request parameter SQL bind placeholder | Data Bank SQL |
 | `:response.body.path` | Post-step response bind placeholder | Post-step SQL |
@@ -1820,7 +1815,7 @@ the full list is in the “Context variables” tab, and the semantics are in **
 
 - `request.*` (method / path / client_ip / headers / query / path_params / body / raw_body / form)
 - `path.x` / `path_params.x` (path parameters)
-- `vars.interface.x` (API-level: variables of this API) / `vars.global.x` (project-level variables) / `vars.<custom>.x` (custom namespace, boundaries in the `default()` note in §7.2)
+- `env.x` (non-secret environment variable) / `vars.global.x` (built-in global set) / `vars.<set_slug>.x` (named variable set, boundaries in the `default()` note in §7.2)
 - `upstream.api[<id>].body.x` / `upstream.example[<id>].body.x` (upstream response snapshot, see §7.9b)
 
 All 15 are **expression type**, written `${...}`, with “Test run” and “Insert” buttons in the card’s top-right corner.

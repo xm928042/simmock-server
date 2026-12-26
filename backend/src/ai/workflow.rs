@@ -800,69 +800,36 @@ pub async fn compute_live_target_snapshot_digest(
             }
         }
         "upsert_project_variable" => {
-            let scope = input_json
-                .get("scope")
+            let set_slug = input_json
+                .get("set_slug")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("global")
-                .to_ascii_lowercase();
+                .unwrap_or("global");
             let name = input_json
                 .get("name")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if scope != "global" && scope != "api" {
+            if name.is_empty() || name.starts_with("$ref:") {
                 json!({
                     "project_id": effective_pid,
-                    "scope": scope,
-                    "name": name,
-                    "proj_ts": proj_ts.map(|t| t.to_rfc3339())
-                })
-            } else if name.is_empty() || name.starts_with("$ref:") {
-                json!({
-                    "project_id": effective_pid,
+                    "set_slug": set_slug,
                     "name": name,
                     "proj_ts": proj_ts.map(|t| t.to_rfc3339())
                 })
             } else {
-                let api_id: Option<Uuid> = match input_json.get("api_id") {
-                    Some(Value::String(raw)) if raw.trim().starts_with("$ref:") => {
-                        return canonical_sha256_hex(&json!({
-                            "project_id": effective_pid,
-                            "scope": scope,
-                            "name": name,
-                            "api_ref": raw.trim(),
-                            "proj_ts": proj_ts.map(|t| t.to_rfc3339())
-                        }));
-                    }
-                    Some(Value::String(raw)) if !raw.trim().is_empty() => Some(
-                        Uuid::parse_str(raw.trim()).map_err(|_| {
-                            ServerError::validation_failed(
-                                "api_id 格式无效",
-                                "Invalid `api_id` UUID",
-                            )
-                        })?,
-                    ),
-                    Some(Value::Null) | None => None,
-                    Some(_) => {
-                        return Err(ServerError::validation_failed(
-                            "api_id 必须为有效 UUID",
-                            "`api_id` must be a valid UUID",
-                        ));
-                    }
-                };
                 let row: Option<(Uuid, String, bool, DateTime<Utc>)> = if let Some(pid) = effective_pid
                 {
                     sqlx::query_as(
-                        "SELECT id, key, is_secret, updated_at FROM simmock_bank_variables
-                         WHERE project_id = $1 AND name = $2 AND scope = $3
-                           AND api_id IS NOT DISTINCT FROM $4",
+                        "SELECT v.id, v.key, v.is_secret, v.updated_at
+                         FROM simmock_bank_variables v
+                         INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
+                         WHERE v.project_id = $1 AND s.owner_user_id IS NULL AND s.slug = $2 AND v.name = $3",
                     )
                     .bind(pid)
+                    .bind(set_slug)
                     .bind(name)
-                    .bind(&scope)
-                    .bind(api_id)
                     .fetch_optional(pool)
                     .await?
                 } else {
@@ -871,9 +838,8 @@ pub async fn compute_live_target_snapshot_digest(
                 match row {
                     Some((id, key, is_secret, updated_at)) => json!({
                         "project_id": effective_pid,
-                        "scope": scope,
+                        "set_slug": set_slug,
                         "name": name,
-                        "api_id": api_id,
                         "existing": {
                             "id": id,
                             "key": key,
@@ -883,9 +849,8 @@ pub async fn compute_live_target_snapshot_digest(
                     }),
                     None => json!({
                         "project_id": effective_pid,
-                        "scope": scope,
+                        "set_slug": set_slug,
                         "name": name,
-                        "api_id": api_id,
                         "existing": Value::Null,
                         "proj_ts": proj_ts.map(|t| t.to_rfc3339())
                     }),
@@ -3769,6 +3734,7 @@ pub async fn execute_workflow_tool_tx_with_locale(
                     after,
                 ));
             }
+            let global_set_id = crate::bank::ensure_project_global_set(tx, pid).await?;
             let key = validate_bank_key(
                 &format!("wf_sql_{}", &Uuid::new_v4().simple().to_string()[..12]),
                 "操作 key",
@@ -3777,14 +3743,15 @@ pub async fn execute_workflow_tool_tx_with_locale(
             let (op_id, op_updated_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
                 r#"
                 INSERT INTO simmock_bank_operations (
-                    project_id, key, name, op_type, datasource_id, sql_text,
+                    project_id, set_id, key, name, op_type, datasource_id, sql_text,
                     capture_rules, timeout_ms, max_rows, is_write, description
                 )
-                VALUES ($1, $2, $3, 'db_query', $4, $5, $6, $7, $8, FALSE, $9)
+                VALUES ($1, $2, $3, $4, 'db_query', $5, $6, $7, $8, $9, FALSE, $10)
                 RETURNING id, updated_at
                 "#,
             )
             .bind(pid)
+            .bind(global_set_id)
             .bind(&key)
             .bind(&fields.name)
             .bind(fields.datasource_id)
@@ -3881,19 +3848,54 @@ pub async fn execute_workflow_tool_tx_with_locale(
                     "AI tools must not set `is_secret=true` or write secret ciphertext",
                 ));
             }
-            let scope = input
+            if let Some(raw_scope) = input
                 .get("scope")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("global")
-                .to_ascii_lowercase();
-            if !matches!(scope.as_str(), "global" | "api") {
+            {
+                if !raw_scope.eq_ignore_ascii_case("global") {
+                    return Err(ServerError::validation_failed(
+                        "旧版变量作用域 scope 已废弃，请改用变量集 set_slug",
+                        "Legacy variable `scope` is no longer supported; use `set_slug`",
+                    ));
+                }
+            }
+            if input
+                .get("api_id")
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+            {
                 return Err(ServerError::validation_failed(
-                    "无效的变量作用域 scope（仅支持 global、api）",
-                    "Invalid variable scope (must be one of global, api)",
+                    "项目变量不再支持绑定 api_id，请改用变量集 set_slug",
+                    "Project variables no longer support `api_id`; use `set_slug`",
                 ));
             }
+            let set_slug = match input
+                .get("set_slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => crate::bank::validate_lookup_bank_set_slug(raw)?,
+                None => "global".to_string(),
+            };
+            let set_id = if set_slug == "global" {
+                crate::bank::ensure_project_global_set(tx, pid).await?
+            } else {
+                sqlx::query_scalar(
+                    "SELECT id FROM simmock_bank_variable_sets WHERE project_id = $1 AND owner_user_id IS NULL AND slug = $2 FOR SHARE",
+                )
+                .bind(pid)
+                .bind(&set_slug)
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or_else(|| {
+                    ServerError::not_found(
+                        format!("变量集 `{set_slug}` 不存在或不属于当前项目"),
+                        format!("Variable set `{set_slug}` does not exist in this project"),
+                    )
+                })?
+            };
             let name = input
                 .get("name")
                 .and_then(Value::as_str)
@@ -3907,45 +3909,6 @@ pub async fn execute_workflow_tool_tx_with_locale(
                 })?
                 .to_string();
             validate_max_chars(&name, 120, "变量名称", "name")?;
-            let api_id = parse_opt_uuid(
-                input,
-                "api_id",
-                "api_id 必须为有效 UUID",
-                "`api_id` must be a valid UUID",
-            )?;
-            let api_id = match scope.as_str() {
-                "global" => {
-                    if api_id.is_some() {
-                        return Err(ServerError::validation_failed(
-                            "global 作用域变量不能绑定 api_id",
-                            "`global` scope variables must not specify `api_id`",
-                        ));
-                    }
-                    None
-                }
-                _ => {
-                    let Some(aid) = api_id else {
-                        return Err(ServerError::validation_failed(
-                            "api 作用域变量必须指定 api_id",
-                            "`api` scope variables require `api_id`",
-                        ));
-                    };
-                    let exists: Option<Uuid> = sqlx::query_scalar(
-                        "SELECT id FROM simmock_apis WHERE id = $1 AND project_id = $2 FOR SHARE",
-                    )
-                    .bind(aid)
-                    .bind(pid)
-                    .fetch_optional(&mut **tx)
-                    .await?;
-                    if exists.is_none() {
-                        return Err(ServerError::not_found(
-                            "绑定的接口 api_id 不存在或不属于当前项目",
-                            "Referenced `api_id` does not exist in this project",
-                        ));
-                    }
-                    Some(aid)
-                }
-            };
             let has_value = input
                 .as_object()
                 .is_some_and(|obj| obj.contains_key("value"));
@@ -3976,14 +3939,12 @@ pub async fn execute_workflow_tool_tx_with_locale(
             };
             let existing: Option<Value> = sqlx::query_scalar(
                 "SELECT row_to_json(v) FROM simmock_bank_variables v
-                 WHERE v.project_id = $1 AND v.name = $2 AND v.scope = $3
-                   AND v.api_id IS NOT DISTINCT FROM $4
+                 WHERE v.project_id = $1 AND v.set_id = $2 AND v.name = $3
                  FOR UPDATE",
             )
             .bind(pid)
+            .bind(set_id)
             .bind(&name)
-            .bind(&scope)
-            .bind(api_id)
             .fetch_optional(&mut **tx)
             .await?;
             if let Some(row) = existing {
@@ -4009,18 +3970,17 @@ pub async fn execute_workflow_tool_tx_with_locale(
                 let updated_at: DateTime<Utc> = sqlx::query_scalar(
                     r#"
                     UPDATE simmock_bank_variables
-                    SET key = $2, name = $3, scope = $4, api_id = $5,
-                        value = $6, secrets_ciphertext = NULL, is_secret = FALSE,
-                        source = $7, description = $8, updated_at = NOW()
-                    WHERE id = $1 AND project_id = $9
+                    SET key = $2, name = $3, set_id = $4,
+                        value = $5, secrets_ciphertext = NULL, is_secret = FALSE,
+                        source = $6, description = $7, updated_at = NOW()
+                    WHERE id = $1 AND project_id = $8
                     RETURNING updated_at
                     "#,
                 )
                 .bind(var_id)
                 .bind(&key)
                 .bind(&name)
-                .bind(&scope)
-                .bind(api_id)
+                .bind(set_id)
                 .bind(&next_value)
                 .bind(&source)
                 .bind(&next_description)
@@ -4036,6 +3996,7 @@ pub async fn execute_workflow_tool_tx_with_locale(
                     "kind": "upsert_project_variable",
                     "variable_id": var_id,
                     "project_id": pid,
+                    "set_id": set_id,
                     "existed": true,
                     "inserted": false,
                     "updated_at": updated_at.to_rfc3339()
@@ -4047,10 +4008,10 @@ pub async fn execute_workflow_tool_tx_with_locale(
                         "variable_id": var_id,
                         "id": var_id,
                         "project_id": pid,
+                        "set_id": set_id,
+                        "set_slug": set_slug,
                         "key": key,
                         "name": name,
-                        "scope": scope,
-                        "api_id": api_id,
                         "is_secret": false,
                         "value": next_value,
                         "created": false,
@@ -4074,19 +4035,18 @@ pub async fn execute_workflow_tool_tx_with_locale(
             let insert_res: Result<(DateTime<Utc>,), sqlx::Error> = sqlx::query_as(
                 r#"
                 INSERT INTO simmock_bank_variables (
-                    id, project_id, key, name, scope, api_id,
+                    id, project_id, set_id, key, name,
                     value, secrets_ciphertext, is_secret, source, description
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, FALSE, 'ai', $8)
+                VALUES ($1, $2, $3, $4, $5, $6, NULL, FALSE, 'ai', $7)
                 RETURNING updated_at
                 "#,
             )
             .bind(var_id)
             .bind(pid)
+            .bind(set_id)
             .bind(&key)
             .bind(&name)
-            .bind(&scope)
-            .bind(api_id)
             .bind(&input_value)
             .bind(&description)
             .fetch_one(&mut **tx)
@@ -4096,13 +4056,13 @@ pub async fn execute_workflow_tool_tx_with_locale(
                 Err(err) => {
                     return Err(if unique_violation_constraint(&err).is_some() {
                         ServerError::conflict(
-                            "同作用域下已存在相同名称的数据银行变量",
-                            "Bank variable with the same name already exists in this scope",
+                            "同变量集下已存在相同名称的数据银行变量",
+                            "Bank variable with the same name already exists in this variable set",
                         )
                     } else if is_foreign_key_violation(&err) {
                         ServerError::not_found(
-                            "关联的项目或接口不存在",
-                            "Referenced project or API not found",
+                            "关联的项目或变量集不存在",
+                            "Referenced project or variable set not found",
                         )
                     } else {
                         ServerError::from(err)
@@ -4116,10 +4076,10 @@ pub async fn execute_workflow_tool_tx_with_locale(
                     "variable_id": var_id,
                     "id": var_id,
                     "project_id": pid,
+                    "set_id": set_id,
+                    "set_slug": set_slug,
                     "key": key,
                     "name": name,
-                    "scope": scope,
-                    "api_id": api_id,
                     "is_secret": false,
                     "value": input_value,
                     "created": true,
@@ -4134,6 +4094,7 @@ pub async fn execute_workflow_tool_tx_with_locale(
                     "kind": "upsert_project_variable",
                     "variable_id": var_id,
                     "project_id": pid,
+                    "set_id": set_id,
                     "existed": true,
                     "inserted": true,
                     "updated_at": updated_at.to_rfc3339()
@@ -5525,6 +5486,10 @@ pub async fn undo_workflow_effect_tx(
             let row = snapshot_before.get("row").unwrap_or(snapshot_before);
             let op_id = snap_uuid(row, "id")?;
             let project_id = snap_uuid(row, "project_id")?;
+            let set_id = match snap_opt_uuid(row, "set_id") {
+                Some(sid) => sid,
+                None => crate::bank::ensure_project_global_set(tx, project_id).await?,
+            };
             let redis_args = row
                 .get("redis_args")
                 .filter(|value| !value.is_null())
@@ -5538,21 +5503,22 @@ pub async fn undo_workflow_effect_tx(
             sqlx::query(
                 r#"
                 INSERT INTO simmock_bank_operations (
-                    id, project_id, key, name, op_type, datasource_id,
+                    id, project_id, set_id, key, name, op_type, datasource_id,
                     sql_text, redis_command, redis_args, http_config,
                     capture_rules, timeout_ms, max_rows, is_write, description,
                     created_at, updated_at
                 )
                 VALUES (
-                    $1, $2, $3, $4, $5, $6,
-                    $7, $8, $9, $10,
-                    $11, $12, $13, $14, $15,
-                    $16, $17
+                    $1, $2, $3, $4, $5, $6, $7,
+                    $8, $9, $10, $11,
+                    $12, $13, $14, $15, $16,
+                    $17, $18
                 )
                 "#,
             )
             .bind(op_id)
             .bind(project_id)
+            .bind(set_id)
             .bind(snap_str(row, "key", "restored_op"))
             .bind(snap_str(row, "name", "Restored Operation"))
             .bind(snap_str(row, "op_type", "db_query"))
@@ -5652,20 +5618,24 @@ pub async fn undo_workflow_effect_tx(
                 let is_secret = snap_bool(snapshot_before, "is_secret", false);
                 let restored_updated_at =
                     snap_datetime(snapshot_before, "updated_at").unwrap_or_else(Utc::now);
+                let project_id = snap_uuid(snapshot_before, "project_id")?;
+                let set_id = match snap_opt_uuid(snapshot_before, "set_id") {
+                    Some(sid) => sid,
+                    None => crate::bank::ensure_project_global_set(tx, project_id).await?,
+                };
                 sqlx::query(
                     r#"
                     UPDATE simmock_bank_variables
-                    SET key = $2, name = $3, scope = $4, api_id = $5,
-                        value = $6, secrets_ciphertext = $7, is_secret = $8,
-                        source = $9, description = $10, updated_at = $11
+                    SET key = $2, name = $3, set_id = $4,
+                        value = $5, secrets_ciphertext = $6, is_secret = $7,
+                        source = $8, description = $9, updated_at = $10
                     WHERE id = $1
                     "#,
                 )
                 .bind(var_id)
                 .bind(snap_str(snapshot_before, "key", "restored_var"))
                 .bind(snap_str(snapshot_before, "name", "Restored Variable"))
-                .bind(snap_str(snapshot_before, "scope", "global"))
-                .bind(snap_opt_uuid(snapshot_before, "api_id"))
+                .bind(set_id)
                 .bind(value)
                 .bind(secrets_ciphertext)
                 .bind(is_secret)
@@ -5699,22 +5669,25 @@ pub async fn undo_workflow_effect_tx(
             let secrets_ciphertext = row.get("secrets_ciphertext").and_then(Value::as_str);
             let created_at = snap_datetime(row, "created_at").unwrap_or_else(Utc::now);
             let updated_at = snap_datetime(row, "updated_at").unwrap_or_else(Utc::now);
+            let set_id = match snap_opt_uuid(row, "set_id") {
+                Some(sid) => sid,
+                None => crate::bank::ensure_project_global_set(tx, project_id).await?,
+            };
             sqlx::query(
                 r#"
                 INSERT INTO simmock_bank_variables (
-                    id, project_id, key, name, scope, api_id,
+                    id, project_id, set_id, key, name,
                     value, secrets_ciphertext, is_secret, source, description,
                     created_at, updated_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                 "#,
             )
             .bind(var_id)
             .bind(project_id)
+            .bind(set_id)
             .bind(snap_str(row, "key", "restored_var"))
             .bind(snap_str(row, "name", "Restored Variable"))
-            .bind(snap_str(row, "scope", "global"))
-            .bind(snap_opt_uuid(row, "api_id"))
             .bind(value)
             .bind(secrets_ciphertext)
             .bind(snap_bool(row, "is_secret", false))
