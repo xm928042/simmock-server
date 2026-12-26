@@ -544,6 +544,7 @@ pub(crate) async fn render_grpc_response_messages(
                 metadata: metadata.clone(),
                 body_json: Some(frame_val.clone()),
                 client_ip: client_ip.map(str::to_owned),
+                env: env_vars.clone(),
                 vars: vars.clone(),
                 ..TemplateRequestContext::default()
             });
@@ -826,4 +827,78 @@ fn sanitize_ascii(input: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii() { c } else { '?' })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simmock_template::ServerStrictPolicy;
+
+    #[tokio::test]
+    async fn bidi_streaming_multiframe_renders_env_and_vars() {
+        let stub = ExampleStub {
+            name: "bidi-env".to_owned(),
+            match_headers: BTreeMap::new(),
+            match_query: BTreeMap::new(),
+            match_body: BTreeMap::new(),
+            match_mode: simmock_matcher::MatchMode::All,
+            match_path_params: BTreeMap::new(),
+            pre_steps: Vec::new(),
+            status_code: 200,
+            response_headers: BTreeMap::new(),
+            response_body: r#"{"base":"${env.BASE_URL}","tok":"${vars.test.token}","name":"${request.body.name}","idx":"${request.frame_index}"}"#.to_owned(),
+            response_format: "json".to_owned(),
+            response_delay: 0,
+            delay_strategy: "fixed".to_owned(),
+            delay_min: 0,
+            delay_max: 0,
+            asset_delivery: "inline".to_owned(),
+            is_recorded: false,
+            sort_order: 0,
+            is_default: true,
+            sse_events: None,
+            ws_rules: None,
+        };
+        let decoded_frames = vec![json!({ "name": "alice" }), json!({ "name": "bob" })];
+        let mut env_vars = serde_json::Map::new();
+        env_vars.insert("BASE_URL".to_owned(), json!("https://api.example.com"));
+        let mut vars = BTreeMap::new();
+        vars.insert("test".to_owned(), json!({ "token": "TEST_TOK_111" }));
+
+        let rendered = render_grpc_response_messages(
+            &stub,
+            GrpcCallType::BidiStreaming,
+            "POST",
+            "/demo.Greeter/Chat",
+            &BTreeMap::new(),
+            None,
+            &decoded_frames,
+            None,
+            &env_vars,
+            &vars,
+            None,
+            Arc::new(ServerStrictPolicy::new()),
+            Arc::new(tokio::sync::Semaphore::new(4)),
+        )
+        .await
+        .expect("bidi multiframe render must succeed");
+
+        assert_eq!(
+            rendered,
+            vec![
+                json!({
+                    "base": "https://api.example.com",
+                    "tok": "TEST_TOK_111",
+                    "name": "alice",
+                    "idx": 0
+                }),
+                json!({
+                    "base": "https://api.example.com",
+                    "tok": "TEST_TOK_111",
+                    "name": "bob",
+                    "idx": 1
+                }),
+            ]
+        );
+    }
 }

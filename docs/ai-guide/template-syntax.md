@@ -38,7 +38,7 @@
    - **严禁**输出 `{"type": "script", ...}` 或 JS 回调代码块。
 
 7. **按场景的能力可用边界**
-   - **匹配条件**：支持 `${env.*}`（仅非敏感项）、`${vars.global.*}` / `${vars.<set_slug>.*}`、当前入站请求 `${request.*}`（可做跨字段签名比对，如 `${md5(request.body.id + vars.global.secret)}`）及确定性内置函数；不支持随机函数、`faker.*` 与 `http_*`。
+   - **匹配条件**：支持 `${vars.global.*}` / `${vars.<set_slug>.*}`、当前入站请求 `${request.*}`（可做跨字段签名比对，如 `${md5(request.body.id + vars.global.secret)}`）及确定性内置函数；`${env.*}` 仅用于模板、响应头与操作输入（不在匹配条件中解析）；不支持随机函数、`faker.*` 与 `http_*`。
    - **主动发请求 / 试一试**：无入站 `request.*` 上下文（仅支持 `vars.*`、内置函数、`faker.*` 与 `http_*`）。
    - **接口前后置步骤**：支持 `request.*`、变量、函数与 `faker.*`，不支持 `http_*`。
    - **独立数据银行变量/步骤与压测主循环**：不支持 `request.*` 与 `http_*`。
