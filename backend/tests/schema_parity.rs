@@ -212,19 +212,57 @@ async fn fetch_constraints(pool: &PgPool, tables: &[String]) -> Vec<ConstraintMe
         .collect()
 }
 
-async fn fetch_partition_function_def(pool: &PgPool) -> String {
+async fn fetch_function_def(pool: &PgPool, fn_name: &str) -> String {
     sqlx::query_scalar(
         r#"
         SELECT pg_get_functiondef(p.oid)::text
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = 'public'
-          AND p.proname = 'simmock_ensure_monthly_partition'
+          AND p.proname = $1
         "#,
     )
+    .bind(fn_name)
     .fetch_one(pool)
     .await
-    .expect("query simmock_ensure_monthly_partition definition")
+    .unwrap_or_else(|e| panic!("query function {fn_name} definition: {e}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TriggerMeta {
+    table_name: String,
+    tgname: String,
+    definition: String,
+}
+
+async fn fetch_triggers(pool: &PgPool, tables: &[String]) -> Vec<TriggerMeta> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            cls.relname::text AS table_name,
+            tg.tgname::text AS tgname,
+            pg_get_triggerdef(tg.oid, true)::text AS definition
+        FROM pg_trigger tg
+        JOIN pg_class cls ON cls.oid = tg.tgrelid
+        JOIN pg_namespace ns ON ns.oid = cls.relnamespace
+        WHERE ns.nspname = 'public'
+          AND cls.relname = ANY($1)
+          AND NOT tg.tgisinternal
+        ORDER BY cls.relname, tg.tgname
+        "#,
+    )
+    .bind(tables)
+    .fetch_all(pool)
+    .await
+    .expect("query triggers");
+
+    rows.into_iter()
+        .map(|r| TriggerMeta {
+            table_name: r.get("table_name"),
+            tgname: r.get("tgname"),
+            definition: r.get("definition"),
+        })
+        .collect()
 }
 
 async fn verify_partition_behavior(pool: &PgPool, label: &str) {
@@ -508,10 +546,41 @@ async fn migration_and_root_schema_sql_are_100_percent_identical() {
             "simmock_personal_data_sources must not store ciphertext or password columns"
         );
 
-        // Verify partition function definition parity
-        let fn_mig = fetch_partition_function_def(&pool_mig).await;
-        let fn_ddl = fetch_partition_function_def(&pool_ddl).await;
-        assert_eq!(fn_mig, fn_ddl, "partition helper function diverged");
+        // Verify function definitions and triggers parity
+        for fn_name in [
+            "simmock_ensure_monthly_partition",
+            "simmock_enforce_bank_set_project_match",
+        ] {
+            let fn_mig = fetch_function_def(&pool_mig, fn_name).await;
+            let fn_ddl = fetch_function_def(&pool_ddl, fn_name).await;
+            assert_eq!(fn_mig, fn_ddl, "function {fn_name} diverged");
+        }
+        let trg_mig = fetch_triggers(&pool_mig, &expected_sorted).await;
+        let trg_ddl = fetch_triggers(&pool_ddl, &expected_sorted).await;
+        assert_eq!(trg_mig, trg_ddl, "trigger definitions diverged");
+        assert!(
+            trg_mig.iter().any(|t| {
+                t.table_name == "simmock_bank_variables"
+                    && t.tgname == "trg_simmock_bank_variables_set_project_match"
+            }),
+            "missing trigger trg_simmock_bank_variables_set_project_match"
+        );
+        assert!(
+            trg_mig.iter().any(|t| {
+                t.table_name == "simmock_bank_operations"
+                    && t.tgname == "trg_simmock_bank_operations_set_project_match"
+            }),
+            "missing trigger trg_simmock_bank_operations_set_project_match"
+        );
+        assert!(
+            con_mig.iter().any(|c| {
+                c.table_name == "simmock_bank_operations"
+                    && c.contype == "f"
+                    && c.conname == "simmock_bank_operations_personal_datasource_id_fkey"
+                    && c.definition.contains("ON DELETE CASCADE")
+            }),
+            "simmock_bank_operations must have personal_datasource_id ON DELETE CASCADE FK"
+        );
 
         // 4. Verify partitioned tables, default partitions, idempotent partition creation & whitelist
         verify_partition_behavior(&pool_mig, "migrations").await;
@@ -834,13 +903,191 @@ async fn migration_0006_resolves_bank_var_collisions_and_splits_sync_revisions()
         .await;
         assert!(bad_scope.is_err(), "personal env scope CHECK must reject 'shared'");
 
-        sqlx::query(
-            "INSERT INTO simmock_personal_data_sources (owner_user_id, key, name, secret_ref) VALUES ($1, 'ds1', 'DS1', 'keychain://bank-ds/ds1')",
+        let personal_ds_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_personal_data_sources (owner_user_id, key, name, secret_ref) VALUES ($1, 'ds1', 'DS1', 'keychain://bank-ds/ds1') RETURNING id",
         )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("insert personal datasource with secret_ref");
+
+        // 7. Ownership trigger on simmock_bank_variables & simmock_bank_operations + personal datasource FK/CHECK
+        let project_b_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO simmock_projects (id, code, name, owner_id) VALUES ($1, 'mig_proj_b', 'Mig Proj B', $2)",
+        )
+        .bind(project_b_id)
         .bind(user_id)
         .execute(&pool)
         .await
-        .expect("insert personal datasource with secret_ref");
+        .expect("seed second project");
+
+        let project_b_set_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_bank_variable_sets (project_id, slug, name, is_builtin) VALUES ($1, 'global', 'Global', TRUE) RETURNING id",
+        )
+        .bind(project_b_id)
+        .fetch_one(&pool)
+        .await
+        .expect("create project B global set");
+
+        let personal_set_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_bank_variable_sets (owner_user_id, slug, name, is_builtin) VALUES ($1, 'global', 'Global', TRUE) RETURNING id",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("create personal global set");
+
+        let project_ds_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_data_sources (project_id, key, name) VALUES ($1, 'pds1', 'Proj DS') RETURNING id",
+        )
+        .bind(project_id)
+        .fetch_one(&pool)
+        .await
+        .expect("create project datasource");
+
+        // All 3 invalid (project_id, set_id) combinations rejected on simmock_bank_variables
+        for (label, pid, sid) in [
+            ("var project_A -> project_B set", Some(project_id), project_b_set_id),
+            ("var project_A -> personal set", Some(project_id), personal_set_id),
+            ("var NULL project -> project set", None, global_set_id),
+        ] {
+            let res = sqlx::query(
+                "INSERT INTO simmock_bank_variables (project_id, set_id, key, name, value) VALUES ($1, $2, 'bad_k', 'bad_n', 'v')",
+            )
+            .bind(pid)
+            .bind(sid)
+            .execute(&pool)
+            .await;
+            assert!(res.is_err(), "trigger must reject: {label}");
+        }
+
+        // All 3 invalid (project_id, set_id) combinations rejected on simmock_bank_operations
+        for (label, pid, sid) in [
+            ("op project_A -> project_B set", Some(project_id), project_b_set_id),
+            ("op project_A -> personal set", Some(project_id), personal_set_id),
+            ("op NULL project -> project set", None, global_set_id),
+        ] {
+            let res = sqlx::query(
+                "INSERT INTO simmock_bank_operations (project_id, set_id, key, name, op_type) VALUES ($1, $2, 'bad_op', 'Bad Op', 'http_call')",
+            )
+            .bind(pid)
+            .bind(sid)
+            .execute(&pool)
+            .await;
+            assert!(res.is_err(), "trigger must reject: {label}");
+        }
+
+        // Valid UPDATE mismatch also rejected on both tables
+        let upd_var = sqlx::query("UPDATE simmock_bank_variables SET set_id = $1 WHERE id = $2")
+            .bind(project_b_set_id)
+            .bind(var_global_id)
+            .execute(&pool)
+            .await;
+        assert!(upd_var.is_err(), "trigger must reject UPDATE set_id mismatch on bank_variables");
+        let upd_op = sqlx::query("UPDATE simmock_bank_operations SET set_id = $1 WHERE id = $2")
+            .bind(personal_set_id)
+            .bind(op_id)
+            .execute(&pool)
+            .await;
+        assert!(upd_op.is_err(), "trigger must reject UPDATE set_id mismatch on bank_operations");
+
+        // Valid personal bank variable & personal bank operations (db_query + http_call) succeed
+        sqlx::query(
+            "INSERT INTO simmock_bank_variables (project_id, set_id, key, name, value) VALUES (NULL, $1, 'p_var_k', 'p_token', 'p_val')",
+        )
+        .bind(personal_set_id)
+        .execute(&pool)
+        .await
+        .expect("insert personal bank variable");
+
+        sqlx::query(
+            "INSERT INTO simmock_bank_operations (project_id, set_id, key, name, op_type, personal_datasource_id) VALUES (NULL, $1, 'p_db_op', 'Personal DB', 'db_query', $2)",
+        )
+        .bind(personal_set_id)
+        .bind(personal_ds_id)
+        .execute(&pool)
+        .await
+        .expect("insert personal db_query bank operation");
+
+        sqlx::query(
+            "INSERT INTO simmock_bank_operations (project_id, set_id, key, name, op_type, http_config) VALUES (NULL, $1, 'p_http_op', 'Personal HTTP', 'http_call', $2)",
+        )
+        .bind(personal_set_id)
+        .bind(&http_cfg)
+        .execute(&pool)
+        .await
+        .expect("insert personal http_call bank operation");
+
+        // uq_simmock_bank_operations_set_key blocks duplicate key in same personal set
+        let dup_personal_op = sqlx::query(
+            "INSERT INTO simmock_bank_operations (project_id, set_id, key, name, op_type) VALUES (NULL, $1, 'p_http_op', 'Dup HTTP', 'http_call')",
+        )
+        .bind(personal_set_id)
+        .execute(&pool)
+        .await;
+        assert!(dup_personal_op.is_err(), "uq_simmock_bank_operations_set_key must block duplicate");
+
+        // Cross-domain datasource/op_type mismatches rejected
+        for (label, pid, sid, op_type, ds_id, pds_id) in [
+            ("http_call with project datasource", Some(project_id), global_set_id, "http_call", Some(project_ds_id), None),
+            ("http_call with personal datasource", None, personal_set_id, "http_call", None, Some(personal_ds_id)),
+            ("project db_query with personal datasource", Some(project_id), global_set_id, "db_query", None, Some(personal_ds_id)),
+            ("project db_query with both datasources", Some(project_id), global_set_id, "db_query", Some(project_ds_id), Some(personal_ds_id)),
+            ("personal db_query with project datasource", None, personal_set_id, "db_query", Some(project_ds_id), None),
+            ("personal db_query with no datasource", None, personal_set_id, "db_query", None, None),
+        ] {
+            let res = sqlx::query(
+                "INSERT INTO simmock_bank_operations (project_id, set_id, key, name, op_type, datasource_id, personal_datasource_id) VALUES ($1, $2, 'x_op', 'Cross Op', $3, $4, $5)",
+            )
+            .bind(pid)
+            .bind(sid)
+            .bind(op_type)
+            .bind(ds_id)
+            .bind(pds_id)
+            .execute(&pool)
+            .await;
+            assert!(res.is_err(), "CHECK must reject: {label}");
+        }
+
+        // Verify project datasource ON DELETE SET NULL still works on project db_query op
+        let proj_op_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_bank_operations (project_id, set_id, key, name, op_type, datasource_id) VALUES ($1, $2, 'proj_db_op', 'Proj DB', 'db_query', $3) RETURNING id",
+        )
+        .bind(project_id)
+        .bind(global_set_id)
+        .bind(project_ds_id)
+        .fetch_one(&pool)
+        .await
+        .expect("insert project db_query op");
+        sqlx::query("DELETE FROM simmock_data_sources WHERE id = $1")
+            .bind(project_ds_id)
+            .execute(&pool)
+            .await
+            .expect("delete project datasource should SET NULL cleanly");
+        let after_ds: Option<Uuid> = sqlx::query_scalar(
+            "SELECT datasource_id FROM simmock_bank_operations WHERE id = $1",
+        )
+        .bind(proj_op_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read project op datasource_id after delete");
+        assert!(after_ds.is_none());
+
+        // Verify personal datasource ON DELETE CASCADE deletes personal db_query op
+        sqlx::query("DELETE FROM simmock_personal_data_sources WHERE id = $1")
+            .bind(personal_ds_id)
+            .execute(&pool)
+            .await
+            .expect("delete personal datasource should cascade");
+        let rem_personal_db_ops: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM simmock_bank_operations WHERE set_id = $1 AND key = 'p_db_op'",
+        )
+        .bind(personal_set_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count personal db ops after cascade");
+        assert_eq!(rem_personal_db_ops, 0);
 
         pool.close().await;
     });

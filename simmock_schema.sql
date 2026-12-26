@@ -524,7 +524,13 @@ CREATE TABLE simmock_bank_operations (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     set_id UUID NOT NULL REFERENCES simmock_bank_variable_sets(id) ON DELETE CASCADE,
-    CONSTRAINT uq_simmock_bank_operations_project_key UNIQUE (project_id, key)
+    personal_datasource_id UUID NULL,
+    CONSTRAINT uq_simmock_bank_operations_project_key UNIQUE (project_id, key),
+    CONSTRAINT ck_simmock_bank_operations_datasource_scope CHECK (
+        (op_type = 'http_call' AND datasource_id IS NULL AND personal_datasource_id IS NULL)
+        OR (op_type IN ('db_query', 'redis_cmd') AND project_id IS NOT NULL AND personal_datasource_id IS NULL)
+        OR (op_type IN ('db_query', 'redis_cmd') AND project_id IS NULL AND datasource_id IS NULL AND personal_datasource_id IS NOT NULL)
+    )
 );
 
 CREATE INDEX ix_simmock_bank_operations_datasource_id
@@ -535,6 +541,48 @@ CREATE INDEX ix_simmock_bank_operations_http_config_gin
     ON simmock_bank_operations USING GIN (http_config);
 CREATE UNIQUE INDEX uq_simmock_bank_operations_set_key
     ON simmock_bank_operations (set_id, key);
+CREATE INDEX ix_simmock_bank_operations_personal_datasource_id
+    ON simmock_bank_operations (personal_datasource_id)
+    WHERE personal_datasource_id IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION simmock_enforce_bank_set_project_match()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_set_project_id UUID;
+BEGIN
+    SELECT s.project_id
+    INTO v_set_project_id
+    FROM simmock_bank_variable_sets s
+    WHERE s.id = NEW.set_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Bank variable set % does not exist', NEW.set_id
+            USING ERRCODE = 'foreign_key_violation';
+    END IF;
+
+    IF NEW.project_id IS DISTINCT FROM v_set_project_id THEN
+        RAISE EXCEPTION 'Bank row project_id (%) must match variable set % project_id (%)',
+            NEW.project_id, NEW.set_id, v_set_project_id
+            USING ERRCODE = 'check_violation';
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_simmock_bank_variables_set_project_match
+    BEFORE INSERT OR UPDATE OF project_id, set_id
+    ON simmock_bank_variables
+    FOR EACH ROW
+    EXECUTE FUNCTION simmock_enforce_bank_set_project_match();
+
+CREATE TRIGGER trg_simmock_bank_operations_set_project_match
+    BEFORE INSERT OR UPDATE OF project_id, set_id
+    ON simmock_bank_operations
+    FOR EACH ROW
+    EXECUTE FUNCTION simmock_enforce_bank_set_project_match();
 
 -- ============================================================================
 -- Domain 4: Sync & Personal Space (5 tables)
@@ -611,6 +659,10 @@ CREATE TABLE simmock_personal_data_sources (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT uq_simmock_personal_data_sources_owner_key UNIQUE (owner_user_id, key)
 );
+
+ALTER TABLE simmock_bank_operations
+    ADD CONSTRAINT simmock_bank_operations_personal_datasource_id_fkey
+        FOREIGN KEY (personal_datasource_id) REFERENCES simmock_personal_data_sources(id) ON DELETE CASCADE;
 
 CREATE TABLE simmock_personal_sync_revisions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
