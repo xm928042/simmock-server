@@ -14,6 +14,7 @@ pub mod examples;
 pub mod health;
 pub mod logs;
 pub mod members;
+pub mod personal_sync;
 pub mod port;
 pub mod presets;
 pub mod projects;

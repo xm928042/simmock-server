@@ -23,8 +23,8 @@ use crate::error::ServerError;
 use crate::gateway::{self, BoxBody};
 use crate::routers::{
     ai_actions, ai_assistant, ai_configs, ai_workflows, apis, assets, audit, auth, bank,
-    comments, directories, environments, examples, health, logs, members, port, presets, projects,
-    search, settings, sync, template, tokens, users, RequestContext,
+    comments, directories, environments, examples, health, logs, members, personal_sync, port,
+    presets, projects, search, settings, sync, template, tokens, users, RequestContext,
 };
 use crate::state::AppState;
 
@@ -858,6 +858,14 @@ async fn route_request(
         ["api", "auth", "tokens", token_id] => match *method {
             Method::DELETE => tokens::revoke_user_token(ctx, token_id).await,
             _ => return method_not_allowed_response(method, "DELETE", &ctx.request_id),
+        },
+        ["api", "personal", "sync"] => match *method {
+            Method::GET => personal_sync::personal_sync_pull(ctx).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "personal", "sync", "push"] => match *method {
+            Method::POST => personal_sync::personal_sync_push(ctx).await,
+            _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "search"] => match *method {
             Method::GET => search::global_search(ctx).await,

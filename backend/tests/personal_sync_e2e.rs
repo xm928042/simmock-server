@@ -1,0 +1,1250 @@
+use bytes::Bytes;
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use serde_json::{json, Value};
+use simmock_server::config::{validate_postgres_url, ServerConfig};
+use simmock_server::db::run_migrations;
+use simmock_server::http_app::SimMockHttpService;
+use simmock_server::state::AppState;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use tower::Service;
+use url::Url;
+use uuid::Uuid;
+
+const DEFAULT_TEST_DB_URL: &str =
+    "postgres://simmock:simmock_test_pass@127.0.0.1:15432/simmock_test";
+const TEST_JWT_SECRET: &str = "personal-sync-e2e-jwt-secret-2026";
+const TEST_MASTER_KEY: &str = "personal-sync-e2e-master-key-2026";
+
+fn replace_db_name(base_url: &Url, db_name: &str) -> String {
+    let mut u = base_url.clone();
+    u.set_path(&format!("/{db_name}"));
+    u.to_string()
+}
+
+struct TempPgDb {
+    admin_pool: PgPool,
+    pool: PgPool,
+    db_url: String,
+    db_name: String,
+}
+
+impl TempPgDb {
+    async fn create() -> Self {
+        let base_url_str = std::env::var("DATABASE_URL")
+            .ok()
+            .or_else(|| std::env::var("SIMMOCK_TEST_DB_URL").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_TEST_DB_URL.to_string());
+        let base_url = validate_postgres_url(&base_url_str).expect("valid PostgreSQL test URL");
+
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&base_url_str)
+            .await
+            .expect("connect to base PostgreSQL test database");
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let db_name = format!("simmock_psync_{}", &suffix[..10]);
+        sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
+            .execute(&admin_pool)
+            .await
+            .expect("create temp E2E database");
+
+        let db_url = replace_db_name(&base_url, &db_name);
+        let pool = match PgPoolOptions::new().max_connections(16).connect(&db_url).await {
+            Ok(pool) => pool,
+            Err(err) => {
+                let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"))
+                    .execute(&admin_pool)
+                    .await;
+                panic!("connect to temp E2E database failed: {err}");
+            }
+        };
+
+        if let Err(err) = run_migrations(&pool).await {
+            pool.close().await;
+            let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"))
+                .execute(&admin_pool)
+                .await;
+            panic!("run migrations on temp E2E database failed: {err}");
+        }
+
+        Self {
+            admin_pool,
+            pool,
+            db_url,
+            db_name,
+        }
+    }
+
+    async fn cleanup(self) {
+        self.pool.close().await;
+        let _ = sqlx::query(&format!(
+            "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
+            self.db_name
+        ))
+        .execute(&self.admin_pool)
+        .await;
+        self.admin_pool.close().await;
+    }
+}
+
+fn build_state(db: &TempPgDb) -> AppState {
+    let cfg = ServerConfig::new(
+        &db.db_url,
+        "127.0.0.1:0",
+        TEST_JWT_SECRET,
+        TEST_MASTER_KEY,
+        3600,
+        16,
+    )
+    .expect("valid test ServerConfig");
+    AppState::new(db.pool.clone(), cfg)
+}
+
+async fn api_call(
+    state: &AppState,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let bytes = if let Some(val) = body {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+        Bytes::from(serde_json::to_vec(&val).expect("serialize body"))
+    } else {
+        Bytes::new()
+    };
+    let req = builder.body(Full::new(bytes)).expect("build req");
+    let mut svc = SimMockHttpService::new(state.clone());
+    let resp = svc.call(req).await.expect("call service");
+    let status = resp.status();
+    let collected = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect resp")
+        .to_bytes();
+    let parsed = if collected.is_empty() {
+        json!(null)
+    } else {
+        serde_json::from_slice(&collected)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&collected) }))
+    };
+    (status, parsed)
+}
+
+struct SeededUsers {
+    alice_id: Uuid,
+    alice_jwt: String,
+    alice_smu: String,
+    bob_id: Uuid,
+    bob_jwt: String,
+    smp_token: String,
+}
+
+async fn seed_users_and_tokens(state: &AppState) -> SeededUsers {
+    let (st, setup) = api_call(
+        state,
+        Method::POST,
+        "/api/auth/setup",
+        None,
+        Some(json!({
+            "username": "alice_admin",
+            "password": "StrongAlicePassword!123",
+            "display_name": "Alice"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "setup alice failed: {setup}");
+    let alice_jwt = setup["access_token"].as_str().unwrap().to_string();
+    let alice_id = Uuid::parse_str(setup["user"]["id"].as_str().unwrap()).unwrap();
+
+    let (st, alice_tok) = api_call(
+        state,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&alice_jwt),
+        Some(json!({ "name": "alice-desktop", "expires_in_days": 30 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create alice smu failed: {alice_tok}");
+    let alice_smu = alice_tok["token"].as_str().unwrap().to_string();
+    assert!(alice_smu.starts_with("smu_"));
+
+    let (st, bob_created) = api_call(
+        state,
+        Method::POST,
+        "/api/users",
+        Some(&alice_jwt),
+        Some(json!({
+            "username": "bob_dev",
+            "password": "StrongBobPassword!123",
+            "display_name": "Bob"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create bob failed: {bob_created}");
+    let bob_id = Uuid::parse_str(bob_created["user"]["id"].as_str().unwrap()).unwrap();
+
+    let (st, bob_login) = api_call(
+        state,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "bob_dev",
+            "password": "StrongBobPassword!123"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "login bob failed: {bob_login}");
+    let bob_jwt = bob_login["access_token"].as_str().unwrap().to_string();
+
+    let (st, proj) = api_call(
+        state,
+        Method::POST,
+        "/api/projects",
+        Some(&alice_jwt),
+        Some(json!({
+            "code": "team-proj",
+            "name": "Team Project"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create project failed: {proj}");
+    let project_id = proj["project"]["id"].as_str().unwrap();
+
+    let (st, smp_res) = api_call(
+        state,
+        Method::POST,
+        &format!("/api/projects/{project_id}/tokens"),
+        Some(&alice_jwt),
+        Some(json!({ "name": "ci-token", "scopes": "write" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create smp failed: {smp_res}");
+    let smp_token = smp_res["plaintext_token"].as_str().unwrap().to_string();
+    assert!(smp_token.starts_with("smp_"));
+
+    SeededUsers {
+        alice_id,
+        alice_jwt,
+        alice_smu,
+        bob_id,
+        bob_jwt,
+        smp_token,
+    }
+}
+
+fn sample_request(id: &str, name: &str, url: &str) -> Value {
+    json!({
+        "id": id,
+        "folder_path": "/orders",
+        "protocol": "http",
+        "method": "GET",
+        "url": url,
+        "name": name,
+        "description": "personal saved request",
+        "headers": { "x-trace": "${env.TRACE_ID}" },
+        "query": { "page": "1" },
+        "body_mode": "none",
+        "auth": {
+            "kind": "bearer",
+            "token": "${env.API_TOKEN}"
+        },
+        "pre_steps": [],
+        "post_steps": [],
+        "assertions": [],
+        "sort_order": 0
+    })
+}
+
+fn empty_space() -> Value {
+    json!({
+        "requests": [],
+        "environments": [],
+        "bank": {
+            "datasources": [],
+            "sets": []
+        },
+        "updated_at": ""
+    })
+}
+
+#[tokio::test]
+async fn personal_sync_auth_and_user_isolation() {
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+    let users = seed_users_and_tokens(&state).await;
+
+    // 1. Unauthenticated requests rejected with 401
+    let (st, _) = api_call(&state, Method::GET, "/api/personal/sync", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        None,
+        Some(json!({ "space": empty_space() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2. Project token (smp_) strictly forbidden with 403
+    let (st, _) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.smp_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.smp_token),
+        Some(json!({ "space": empty_space() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Initial GET via UserJwt initializes built-in `global` personal set idempotently
+    let (st, alice_init) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "alice initial pull failed: {alice_init}");
+    let alice_base = alice_init["base_hashes"].as_object().unwrap();
+    assert!(
+        alice_base.contains_key("bank_set:global"),
+        "expected bank_set:global in base_hashes: {alice_init}"
+    );
+    assert_eq!(
+        alice_init["space"]["bank"]["sets"][0]["slug"].as_str(),
+        Some("global")
+    );
+    assert_eq!(
+        alice_init["space"]["bank"]["sets"][0]["is_builtin"].as_bool(),
+        Some(true)
+    );
+
+    // 4. Alice pushes via smu_ token: request + local/server envs + ds + custom set + db_query + http_call
+    let alice_space = json!({
+        "requests": [
+            sample_request("req-shared", "Alice Shared ID", "https://alice.example.com/v1/items")
+        ],
+        "environments": [
+            {
+                "slug": "local-dev",
+                "name": "Local Dev",
+                "scope": "local",
+                "is_default": true,
+                "variables": [
+                    { "key": "TRACE_ID", "default_value": "local-trace", "is_secret": false, "description": "" },
+                    { "key": "API_TOKEN", "default_value": null, "is_secret": true, "description": "kept on device" }
+                ]
+            },
+            {
+                "slug": "team-mirror",
+                "name": "Team Mirror",
+                "scope": "server",
+                "is_default": true,
+                "variables": [
+                    { "key": "BASE_URL", "default_value": "https://mirror.example.com", "is_secret": false, "description": "" }
+                ]
+            }
+        ],
+        "bank": {
+            "datasources": [
+                {
+                    "key": "alice_pg",
+                    "name": "Alice PG",
+                    "scope": "local",
+                    "managed_by_server": false,
+                    "db_type": "postgres",
+                    "host": "db.alice.internal",
+                    "port": 5432,
+                    "database_name": "alice_db",
+                    "username": "alice_ro",
+                    "secret_ref": "keychain://alice_pg",
+                    "is_enabled": true
+                }
+            ],
+            "sets": [
+                {
+                    "slug": "global",
+                    "name": "Global",
+                    "description": "Built-in global variable set",
+                    "is_builtin": true,
+                    "variables": [
+                        { "key": "global_tag", "name": "global_tag", "value": "alpha", "is_secret": false, "source": "manual" }
+                    ],
+                    "operations": []
+                },
+                {
+                    "slug": "orders",
+                    "name": "Orders",
+                    "description": "Alice personal orders bank set",
+                    "is_builtin": false,
+                    "variables": [
+                        { "key": "order_id", "name": "order_id", "value": "1001", "is_secret": false, "source": "manual" },
+                        { "key": "order_secret", "name": "order_secret", "value": null, "is_secret": true, "source": "manual" }
+                    ],
+                    "operations": [
+                        {
+                            "key": "fetch_order",
+                            "name": "Fetch Order",
+                            "op_type": "db_query",
+                            "datasource_key": "alice_pg",
+                            "sql_text": "SELECT id FROM orders LIMIT 1",
+                            "timeout_ms": 3000,
+                            "max_rows": 10,
+                            "is_write": false,
+                            "capture_rules": [
+                                { "var": "order_id", "path": "$[0].id" }
+                            ]
+                        },
+                        {
+                            "key": "ping_http",
+                            "name": "Ping HTTP",
+                            "op_type": "http_call",
+                            "datasource_key": "",
+                            "http_config": {
+                                "method": "GET",
+                                "url": "https://alice.example.com/ping",
+                                "headers": {},
+                                "follow_redirects": false
+                            },
+                            "timeout_ms": 2000,
+                            "max_rows": 1,
+                            "is_write": false,
+                            "capture_rules": []
+                        }
+                    ]
+                }
+            ]
+        },
+        "updated_at": ""
+    });
+
+    let (st, push_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_smu),
+        Some(json!({
+            "space": alice_space,
+            "base_hashes": alice_init["base_hashes"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "alice push via smu failed: {push_res}");
+    assert_eq!(push_res["ok"].as_bool(), Some(true));
+    assert!(push_res["base_hashes"].get("bank_ds:alice_pg").is_some());
+    assert!(push_res["base_hashes"].get("bank_set:orders").is_some());
+    assert!(push_res["base_hashes"].get("request:req-shared").is_some());
+    assert!(push_res["base_hashes"].get("env:local-dev").is_some());
+    assert!(push_res["base_hashes"].get("env:team-mirror").is_some());
+
+    // Verify DB isolation, scopes, placeholders, `bank_ds` revision kind, and audit log
+    let env_scopes: Vec<(String, String, Value)> = sqlx::query_as(
+        "SELECT slug, scope, variables_json FROM simmock_personal_environments WHERE owner_user_id = $1 ORDER BY slug ASC",
+    )
+    .bind(users.alice_id)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(env_scopes.len(), 2);
+    assert_eq!(env_scopes[0].0, "local-dev");
+    assert_eq!(env_scopes[0].1, "local");
+    assert_eq!(env_scopes[0].2[1]["default_value"], Value::Null);
+    assert_eq!(env_scopes[1].0, "team-mirror");
+    assert_eq!(env_scopes[1].1, "server");
+
+    let secret_bank_row: (Option<String>, Option<String>, Option<Uuid>) = sqlx::query_as(
+        r#"
+        SELECT v.value, v.secrets_ciphertext, v.project_id
+        FROM simmock_bank_variables v
+        INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
+        WHERE s.owner_user_id = $1 AND s.slug = 'orders' AND v.key = 'order_secret'
+        "#,
+    )
+    .bind(users.alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(secret_bank_row, (None, None, None));
+
+    type OpOwnershipRow = (String, Option<Uuid>, Option<Uuid>, Option<Uuid>);
+    let op_rows: Vec<OpOwnershipRow> = sqlx::query_as(
+        r#"
+        SELECT o.key, o.project_id, o.datasource_id, o.personal_datasource_id
+        FROM simmock_bank_operations o
+        INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+        WHERE s.owner_user_id = $1
+        ORDER BY o.key ASC
+        "#,
+    )
+    .bind(users.alice_id)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(op_rows.len(), 2);
+    assert_eq!(op_rows[0].0, "fetch_order");
+    assert_eq!(op_rows[0].1, None);
+    assert_eq!(op_rows[0].2, None);
+    assert!(op_rows[0].3.is_some(), "db_query must bind personal_datasource_id");
+    assert_eq!(op_rows[1].0, "ping_http");
+    assert_eq!(op_rows[1].1, None);
+    assert_eq!(op_rows[1].2, None);
+    assert_eq!(op_rows[1].3, None, "http_call must keep both datasource FKs NULL");
+
+    let rev_kinds: Vec<(String, String)> = sqlx::query_as(
+        "SELECT entity_kind, entity_key FROM simmock_personal_sync_revisions WHERE owner_user_id = $1 ORDER BY entity_kind, entity_key",
+    )
+    .bind(users.alice_id)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert!(rev_kinds.iter().any(|(k, ek)| k == "bank_ds" && ek == "bank_ds:alice_pg"));
+    assert!(!rev_kinds.iter().any(|(k, _)| k == "bank_datasource"));
+    assert!(rev_kinds.iter().any(|(k, ek)| k == "bank_set" && ek == "bank_set:orders"));
+    assert!(rev_kinds.iter().any(|(k, ek)| k == "request" && ek == "request:req-shared"));
+    assert!(rev_kinds.iter().any(|(k, ek)| k == "environment" && ek == "env:local-dev"));
+
+    let audit_row: (Option<Uuid>, String) = sqlx::query_as(
+        "SELECT project_id, action FROM simmock_audit_logs WHERE actor_id = $1 AND action = 'personal_sync.push' LIMIT 1",
+    )
+    .bind(users.alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_row.0, None);
+    assert_eq!(audit_row.1, "personal_sync.push");
+
+    // 5. Bob cannot see Alice's data on GET /api/personal/sync
+    let (st, bob_pull) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.bob_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bob pull failed: {bob_pull}");
+    assert_eq!(bob_pull["space"]["requests"].as_array().unwrap().len(), 0);
+    assert_eq!(bob_pull["space"]["environments"].as_array().unwrap().len(), 0);
+    assert_eq!(bob_pull["space"]["bank"]["datasources"].as_array().unwrap().len(), 0);
+    assert_eq!(bob_pull["space"]["bank"]["sets"].as_array().unwrap().len(), 1);
+    assert_eq!(bob_pull["space"]["bank"]["sets"][0]["slug"].as_str(), Some("global"));
+
+    // 6. Bob cannot reference Alice's personal datasource key `alice_pg`
+    let bob_foreign_ds_op = json!({
+        "requests": [],
+        "environments": [],
+        "bank": {
+            "datasources": [],
+            "sets": [
+                {
+                    "slug": "global",
+                    "name": "Global",
+                    "description": "Built-in global variable set",
+                    "is_builtin": true,
+                    "variables": [],
+                    "operations": [
+                        {
+                            "key": "steal_ds",
+                            "name": "Steal Alice DS",
+                            "op_type": "db_query",
+                            "datasource_key": "alice_pg",
+                            "sql_text": "SELECT 1",
+                            "timeout_ms": 1000,
+                            "max_rows": 1,
+                            "is_write": false,
+                            "capture_rules": []
+                        }
+                    ]
+                }
+            ]
+        },
+        "updated_at": ""
+    });
+    let (st, err_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.bob_jwt),
+        Some(json!({
+            "space": bob_foreign_ds_op,
+            "base_hashes": bob_pull["base_hashes"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for foreign ds ref: {err_res}");
+
+    // 7. Bob pushes his own request with same id `req-shared` and Alice's entity_key in base_hashes/resolutions.
+    // Because Bob's isolated remote has no `req-shared` (`remote_hash` is absent), supplying Alice's base hash
+    // yields a 409 conflict without leaking Alice's hash; resolving as `prefer_local` writes only to Bob's space.
+    let bob_space = json!({
+        "requests": [
+            sample_request("req-shared", "Bob Own Request", "https://bob.example.com/v1/items")
+        ],
+        "environments": [],
+        "bank": { "datasources": [], "sets": [] },
+        "updated_at": ""
+    });
+    let (st, bob_conflict) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.bob_jwt),
+        Some(json!({
+            "space": bob_space,
+            "base_hashes": {
+                "request:req-shared": push_res["base_hashes"]["request:req-shared"],
+                "bank_ds:alice_pg": push_res["base_hashes"]["bank_ds:alice_pg"]
+            },
+            "resolutions": {
+                "bank_ds:alice_pg": "prefer_local"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "bob supplying alice base_hash should conflict against bob's empty remote: {bob_conflict}"
+    );
+    let bob_req_item = bob_conflict["plan"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["entity_key"] == "request:req-shared")
+        .unwrap();
+    assert!(
+        bob_req_item.get("remote_hash").is_none() || bob_req_item["remote_hash"].is_null(),
+        "bob conflict response must not leak alice remote_hash: {bob_req_item}"
+    );
+
+    let (st, bob_push) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.bob_jwt),
+        Some(json!({
+            "space": bob_space,
+            "base_hashes": {
+                "request:req-shared": push_res["base_hashes"]["request:req-shared"],
+                "bank_ds:alice_pg": push_res["base_hashes"]["bank_ds:alice_pg"]
+            },
+            "resolutions": {
+                "request:req-shared": "prefer_local",
+                "bank_ds:alice_pg": "prefer_local"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bob resolved push failed: {bob_push}");
+
+    // Verify Alice's request & datasource are completely intact
+    let (st, alice_after) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        alice_after["space"]["requests"][0]["name"].as_str(),
+        Some("Alice Shared ID")
+    );
+    assert_eq!(
+        alice_after["space"]["bank"]["datasources"][0]["key"].as_str(),
+        Some("alice_pg")
+    );
+    let alice_ops = alice_after["space"]["bank"]["sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slug"] == "orders")
+        .unwrap()["operations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(alice_ops.len(), 2);
+
+    // Ensure Bob's row really belongs to bob_id
+    let bob_req_name: String = sqlx::query_scalar(
+        "SELECT payload_json->>'name' FROM simmock_personal_requests WHERE owner_user_id = $1 AND request_key = 'req-shared'",
+    )
+    .bind(users.bob_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(bob_req_name, "Bob Own Request");
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn personal_sync_secret_hard_gate_sanitization_and_global_survival() {
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+    let users = seed_users_and_tokens(&state).await;
+
+    let (_, init) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    let base_hashes = init["base_hashes"].clone();
+
+    // 1. Plaintext RequestAuthSpec bearer token, basic password, and api_key_value rejected with 400
+    let mut bad_bearer = sample_request("r-bearer", "Bad Bearer", "https://example.com/a");
+    bad_bearer["auth"] = json!({ "kind": "bearer", "token": "sk-live-secret-bearer-value" });
+
+    let mut bad_basic = sample_request("r-basic", "Bad Basic", "https://example.com/b");
+    bad_basic["auth"] = json!({ "kind": "basic", "username": "alice", "password": "plaintext-basic-password" });
+
+    let mut bad_apikey = sample_request("r-apikey", "Bad ApiKey", "https://example.com/c");
+    bad_apikey["auth"] = json!({ "kind": "api_key", "api_key_name": "X-API-Key", "api_key_value": "raw-api-key-value", "api_key_in": "header" });
+
+    for bad_req in [bad_bearer, bad_basic, bad_apikey] {
+        let (st, res) = api_call(
+            &state,
+            Method::POST,
+            "/api/personal/sync/push",
+            Some(&users.alice_jwt),
+            Some(json!({
+                "space": { "requests": [bad_req], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" },
+                "base_hashes": base_hashes
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for plaintext auth: {res}");
+    }
+
+    // 2. Plaintext datasource password field & non-placeholder secret_ref rejected with 400
+    let (st, res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [],
+                "environments": [],
+                "bank": {
+                    "datasources": [{
+                        "key": "ds_bad",
+                        "name": "Bad DS",
+                        "scope": "local",
+                        "managed_by_server": false,
+                        "db_type": "postgres",
+                        "host": "db.local",
+                        "port": 5432,
+                        "database_name": "test",
+                        "username": "u",
+                        "password": "plaintext-ds-password",
+                        "is_enabled": true
+                    }],
+                    "sets": []
+                },
+                "updated_at": ""
+            },
+            "base_hashes": base_hashes
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for ds password field: {res}");
+
+    let (st, res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [],
+                "environments": [],
+                "bank": {
+                    "datasources": [{
+                        "key": "ds_raw_ref",
+                        "name": "Bad Ref DS",
+                        "scope": "local",
+                        "managed_by_server": false,
+                        "db_type": "postgres",
+                        "host": "db.local",
+                        "port": 5432,
+                        "database_name": "test",
+                        "username": "u",
+                        "secret_ref": "raw-unreferenced-password",
+                        "is_enabled": true
+                    }],
+                    "sets": []
+                },
+                "updated_at": ""
+            },
+            "base_hashes": base_hashes
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for raw secret_ref: {res}");
+
+    // 3. Plaintext secret env default_value & secret bank var value rejected with 400
+    let (st, res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [],
+                "environments": [{
+                    "slug": "bad-env",
+                    "name": "Bad Env",
+                    "scope": "local",
+                    "is_default": false,
+                    "variables": [{ "key": "API_KEY", "default_value": "leaked-env-secret", "is_secret": true, "description": "" }]
+                }],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
+            "base_hashes": base_hashes
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for env secret default_value: {res}");
+
+    let (st, res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [],
+                "environments": [],
+                "bank": {
+                    "datasources": [],
+                    "sets": [{
+                        "slug": "billing",
+                        "name": "Billing",
+                        "description": "",
+                        "is_builtin": false,
+                        "variables": [{ "key": "tok", "name": "tok", "value": "leaked-bank-secret", "is_secret": true, "source": "manual" }],
+                        "operations": []
+                    }]
+                },
+                "updated_at": ""
+            },
+            "base_hashes": base_hashes
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for bank secret value: {res}");
+
+    // 4. Invalid/reserved set_slug, builtin misuse, and invalid http_call rejected with 400
+    for bad_set in [
+        json!({ "slug": "env", "name": "Reserved", "description": "", "is_builtin": false, "variables": [], "operations": [] }),
+        json!({ "slug": "Invalid-Slug", "name": "Bad", "description": "", "is_builtin": false, "variables": [], "operations": [] }),
+        json!({ "slug": "global", "name": "Global", "description": "", "is_builtin": false, "variables": [], "operations": [] }),
+        json!({
+            "slug": "http_bad",
+            "name": "Bad HTTP",
+            "description": "",
+            "is_builtin": false,
+            "variables": [],
+            "operations": [{
+                "key": "missing_cfg",
+                "name": "Missing cfg",
+                "op_type": "http_call",
+                "datasource_key": "",
+                "timeout_ms": 1000,
+                "max_rows": 1,
+                "is_write": false,
+                "capture_rules": []
+            }]
+        }),
+    ] {
+        let (st, res) = api_call(
+            &state,
+            Method::POST,
+            "/api/personal/sync/push",
+            Some(&users.alice_jwt),
+            Some(json!({
+                "space": { "requests": [], "environments": [], "bank": { "datasources": [], "sets": [bad_set] }, "updated_at": "" },
+                "base_hashes": base_hashes
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for invalid set/op: {res}");
+    }
+
+    // 5. binary_file_path cleared on push & pull; valid vars ref allowed; global survives omission
+    let mut req_with_bin = sample_request("r-bin", "With Binary Path", "https://example.com/upload");
+    req_with_bin["auth"] = json!({ "kind": "bearer", "token": "${vars.global.tok_ref}" });
+    req_with_bin["body_mode"] = json!("binary");
+    req_with_bin["binary_file_path"] = json!("/Users/alice/private/payload.bin");
+
+    let (st, push1) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [req_with_bin],
+                "environments": [],
+                "bank": {
+                    "datasources": [],
+                    "sets": [{
+                        "slug": "global",
+                        "name": "Global",
+                        "description": "Built-in global variable set",
+                        "is_builtin": true,
+                        "variables": [{ "key": "keep_me", "name": "keep_me", "value": "still-here", "is_secret": false, "source": "manual" }],
+                        "operations": []
+                    }]
+                },
+                "updated_at": ""
+            },
+            "base_hashes": base_hashes
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "push with binary_file_path failed: {push1}");
+
+    let stored_payload: Value = sqlx::query_scalar(
+        "SELECT payload_json FROM simmock_personal_requests WHERE owner_user_id = $1 AND request_key = 'r-bin'",
+    )
+    .bind(users.alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        stored_payload.get("binary_file_path").is_none()
+            || stored_payload["binary_file_path"].is_null(),
+        "binary_file_path must be cleared in DB: {stored_payload}"
+    );
+
+    // Second push omits `global` set completely; `global` and its variable must survive
+    let (st, push2) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [
+                    sample_request("r-bin", "With Binary Path", "https://example.com/upload"),
+                    sample_request("r-two", "Second Request", "https://example.com/two")
+                ],
+                "environments": [],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
+            "base_hashes": push1["base_hashes"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "push omitting global failed: {push2}");
+
+    let (st, pulled) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let r_bin = pulled["space"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "r-bin")
+        .unwrap();
+    assert!(r_bin.get("binary_file_path").is_none() || r_bin["binary_file_path"].is_null());
+    let global_set = pulled["space"]["bank"]["sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slug"] == "global")
+        .expect("global set must survive omission");
+    assert_eq!(global_set["variables"][0]["name"].as_str(), Some("keep_me"));
+    assert_eq!(global_set["variables"][0]["value"].as_str(), Some("still-here"));
+
+    // Verify zero rejected secret strings leaked into audit logs
+    let audit_texts: Vec<String> = sqlx::query_scalar("SELECT detail::text FROM simmock_audit_logs")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    for forbidden in [
+        "sk-live-secret-bearer-value",
+        "plaintext-basic-password",
+        "raw-api-key-value",
+        "plaintext-ds-password",
+        "raw-unreferenced-password",
+        "leaked-env-secret",
+        "leaked-bank-secret",
+    ] {
+        for detail in &audit_texts {
+            assert!(!detail.contains(forbidden), "audit log leaked {forbidden}");
+        }
+    }
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn personal_sync_three_way_conflicts_resolutions_and_concurrency() {
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+    let users = seed_users_and_tokens(&state).await;
+
+    let (_, init) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+
+    // Seed two requests from Device 1
+    let seed_space = json!({
+        "requests": [
+            sample_request("req-1", "Original One", "https://example.com/1"),
+            sample_request("req-2", "Original Two", "https://example.com/2")
+        ],
+        "environments": [],
+        "bank": { "datasources": [], "sets": [] },
+        "updated_at": ""
+    });
+    let (st, seeded) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": seed_space,
+            "base_hashes": init["base_hashes"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "seed push failed: {seeded}");
+    let base0 = seeded["base_hashes"].clone();
+
+    // Device 1 edits req-1 and pushes against base0
+    let dev1_space = json!({
+        "requests": [
+            sample_request("req-1", "From Device 1", "https://example.com/1"),
+            sample_request("req-2", "Original Two", "https://example.com/2")
+        ],
+        "environments": [],
+        "bank": { "datasources": [], "sets": [] },
+        "updated_at": ""
+    });
+    let (st, dev1_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({ "space": dev1_space, "base_hashes": base0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "dev1 push failed: {dev1_res}");
+
+    // Device 2 edits BOTH req-1 (conflict) and req-2 (non-conflicting) against stale base0
+    let dev2_space = json!({
+        "requests": [
+            sample_request("req-1", "From Device 2", "https://example.com/1"),
+            sample_request("req-2", "Edited on Device 2", "https://example.com/2")
+        ],
+        "environments": [],
+        "bank": { "datasources": [], "sets": [] },
+        "updated_at": ""
+    });
+    let (st, conflict_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({ "space": dev2_space, "base_hashes": base0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected 409 conflict: {conflict_res}");
+    assert_eq!(conflict_res["error"]["code"].as_str(), Some("server.sync_conflict"));
+    assert_eq!(conflict_res["conflict_count"].as_u64(), Some(1));
+    let req1_diff = conflict_res["plan"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["entity_key"] == "request:req-1")
+        .unwrap();
+    assert_eq!(req1_diff["status"].as_str(), Some("conflict"));
+
+    // Invalid resolution entity_key prefix rejected with 400
+    let (st, bad_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": dev2_space,
+            "base_hashes": base0,
+            "resolutions": { "api:http:GET:/x": "prefer_local" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for invalid resolution key: {bad_res}");
+
+    // Resolve req-1 with `prefer_remote`: req-1 keeps Device 1, req-2 takes Device 2!
+    let (st, resolved_remote) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": dev2_space,
+            "base_hashes": base0,
+            "resolutions": { "request:req-1": "prefer_remote" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "prefer_remote resolution failed: {resolved_remote}");
+    let reqs = resolved_remote["space"]["requests"].as_array().unwrap();
+    let r1 = reqs.iter().find(|r| r["id"] == "req-1").unwrap();
+    let r2 = reqs.iter().find(|r| r["id"] == "req-2").unwrap();
+    assert_eq!(r1["name"].as_str(), Some("From Device 1"));
+    assert_eq!(r2["name"].as_str(), Some("Edited on Device 2"));
+
+    // Diverge again and resolve with `conflict_strategy: "prefer_local"`
+    let base1 = resolved_remote["base_hashes"].clone();
+    let (st, _) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [
+                    sample_request("req-1", "Round 2 Remote", "https://example.com/1"),
+                    sample_request("req-2", "Edited on Device 2", "https://example.com/2")
+                ],
+                "environments": [],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
+            "base_hashes": base1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, resolved_local) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [
+                    sample_request("req-1", "Round 2 Local Wins", "https://example.com/1"),
+                    sample_request("req-2", "Edited on Device 2", "https://example.com/2")
+                ],
+                "environments": [],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
+            "base_hashes": base1,
+            "conflict_strategy": "prefer_local"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "prefer_local failed: {resolved_local}");
+    let r1_local = resolved_local["space"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "req-1")
+        .unwrap();
+    assert_eq!(r1_local["name"].as_str(), Some("Round 2 Local Wins"));
+
+    // Concurrent pushes against same base_hashes: advisory lock serializes -> 1x 200, 1x 409
+    let base2 = resolved_local["base_hashes"].clone();
+    let s1 = state.clone();
+    let t1 = users.alice_jwt.clone();
+    let b1 = base2.clone();
+    let f1 = tokio::spawn(async move {
+        api_call(
+            &s1,
+            Method::POST,
+            "/api/personal/sync/push",
+            Some(&t1),
+            Some(json!({
+                "space": {
+                    "requests": [
+                        sample_request("req-1", "Concurrent A", "https://example.com/1"),
+                        sample_request("req-2", "Edited on Device 2", "https://example.com/2")
+                    ],
+                    "environments": [],
+                    "bank": { "datasources": [], "sets": [] },
+                    "updated_at": ""
+                },
+                "base_hashes": b1
+            })),
+        )
+        .await
+    });
+    let s2 = state.clone();
+    let t2 = users.alice_smu.clone();
+    let b2 = base2.clone();
+    let f2 = tokio::spawn(async move {
+        api_call(
+            &s2,
+            Method::POST,
+            "/api/personal/sync/push",
+            Some(&t2),
+            Some(json!({
+                "space": {
+                    "requests": [
+                        sample_request("req-1", "Concurrent B", "https://example.com/1"),
+                        sample_request("req-2", "Edited on Device 2", "https://example.com/2")
+                    ],
+                    "environments": [],
+                    "bank": { "datasources": [], "sets": [] },
+                    "updated_at": ""
+                },
+                "base_hashes": b2
+            })),
+        )
+        .await
+    });
+    let (res_a, res_b) = tokio::join!(f1, f2);
+    let statuses = [res_a.unwrap().0, res_b.unwrap().0];
+    let ok_count = statuses.iter().filter(|&&s| s == StatusCode::OK).count();
+    let conflict_count = statuses.iter().filter(|&&s| s == StatusCode::CONFLICT).count();
+    assert_eq!((ok_count, conflict_count), (1, 1), "concurrent statuses: {statuses:?}");
+
+    db.cleanup().await;
+}
