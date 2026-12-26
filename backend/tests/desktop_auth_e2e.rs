@@ -280,9 +280,10 @@ async fn pkce_round_trip_and_principal_boundaries() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "create smp_: {smp_body}");
     let smp_token = smp_body["plaintext_token"].as_str().unwrap().to_string();
+    let smp_token_id = smp_body["token"]["id"].as_str().unwrap().to_string();
     assert!(smp_token.starts_with("smp_"));
 
-    // 1. Valid IPv4 loopback PKCE authorize -> exchange.
+    // 1. Valid IPv4 loopback PKCE authorize (30d TTL) -> exchange (attempting 365d override must be ignored).
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let challenge = s256_challenge(verifier);
     let redirect_uri = "http://127.0.0.1:43123/callback";
@@ -297,7 +298,7 @@ async fn pkce_round_trip_and_principal_boundaries() {
             "code_challenge_method": "S256",
             "state": "opaque-state-123",
             "token_name": "MengDeck MacBook",
-            "expires_in_days": 90
+            "expires_in_days": 30
         })),
     )
     .await;
@@ -325,16 +326,18 @@ async fn pkce_round_trip_and_principal_boundaries() {
         Some("opaque-state-123")
     );
 
-    // Ensure auth_code is stored strictly hashed.
-    let (stored_code_hash,): (String,) =
-        sqlx::query_as("SELECT code_hash FROM simmock_desktop_auth_codes LIMIT 1")
+    // Ensure auth_code is stored strictly hashed and persists token_ttl_days = 30.
+    let (stored_code_hash, stored_ttl_days): (String, i32) =
+        sqlx::query_as("SELECT code_hash, token_ttl_days FROM simmock_desktop_auth_codes LIMIT 1")
             .fetch_one(&db.pool)
             .await
             .expect("fetch stored code_hash");
     assert_ne!(stored_code_hash, auth_code);
     assert_eq!(stored_code_hash, crypto::hash_token_sha256(&auth_code));
+    assert_eq!(stored_ttl_days, 30);
 
-    // Exchange anonymously with PKCE verifier.
+    // Exchange anonymously with PKCE verifier; client-supplied expires_in_days: 365 must NOT override 30d.
+    let before_exchange = Utc::now();
     let (status, ex_body) = send_req(
         &state,
         Method::POST,
@@ -343,7 +346,8 @@ async fn pkce_round_trip_and_principal_boundaries() {
         Some(json!({
             "code": auth_code,
             "code_verifier": verifier,
-            "redirect_uri": redirect_uri
+            "redirect_uri": redirect_uri,
+            "expires_in_days": 365
         })),
     )
     .await;
@@ -353,7 +357,16 @@ async fn pkce_round_trip_and_principal_boundaries() {
     let token_prefix = ex_body["token_prefix"].as_str().unwrap().to_string();
     assert!(smu_token.starts_with("smu_"));
     assert!(smu_token.starts_with(&token_prefix));
-    assert!(ex_body["expires_at"].as_str().is_some());
+    let issued_exp: chrono::DateTime<Utc> = ex_body["expires_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .expect("RFC3339 expires_at");
+    let delta_secs = (issued_exp - before_exchange).num_seconds();
+    assert!(
+        (29 * 86_400..=31 * 86_400).contains(&delta_secs),
+        "expected ~30d TTL from authorize (not 365d override), got {delta_secs}s"
+    );
     assert_eq!(ex_body["user"]["username"], "alice_dev");
 
     // Ensure smu_ token is stored strictly hashed.
@@ -469,22 +482,64 @@ async fn pkce_round_trip_and_principal_boundaries() {
     }
 
     for (method, path, body) in [
-        (Method::GET, "/api/system/settings", None),
+        (Method::GET, "/api/system/settings".to_string(), None),
         (
             Method::PUT,
-            "/api/system/settings/single_session",
+            "/api/system/settings/single_session".to_string(),
             Some(json!({ "value": "true" })),
         ),
-        (Method::GET, "/api/admin/storage-credentials", None),
-        (Method::GET, "/api/users", None),
+        (Method::GET, "/api/admin/storage-credentials".to_string(), None),
+        (Method::GET, "/api/users".to_string(), None),
+        (Method::GET, "/api/ai/providers".to_string(), None),
+        (
+            Method::POST,
+            "/api/ai/providers".to_string(),
+            Some(json!({ "name": "blocked-by-smu" })),
+        ),
+        (Method::GET, "/api/ai/usage?all=true".to_string(), None),
+        (
+            Method::GET,
+            format!("/api/projects/{project_id}/tokens"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{project_id}/tokens"),
+            Some(json!({ "name": "mint-from-smu", "scopes": "write" })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/projects/{project_id}/tokens/{smp_token_id}"),
+            None,
+        ),
     ] {
-        let (st, b) = send_req(&state, method.clone(), path, Some(&admin_smu), body).await;
+        let (st, b) = send_req(&state, method.clone(), &path, Some(&admin_smu), body).await;
         assert_eq!(
             st,
             StatusCode::FORBIDDEN,
             "super_admin smu_ should get 403 on {method} {path}: {b}"
         );
     }
+
+    // Confirm super_admin JWT still succeeds on /api/ai/usage?all=true and project tokens list.
+    let (st, _) = send_req(
+        &state,
+        Method::GET,
+        "/api/ai/usage?all=true",
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_req(
+        &state,
+        Method::GET,
+        &format!("/api/projects/{project_id}/tokens"),
+        Some(&admin_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 
     // 5. `smp_` MUST be blocked (403) on /api/projects list/create and /api/auth/* management.
     for (method, path, body) in [
@@ -529,6 +584,16 @@ async fn pkce_round_trip_and_principal_boundaries() {
         assert_eq!(st, StatusCode::FORBIDDEN, "smp_ should get 403 on {method} {path}: {b}");
     }
 
+    for action in ["auth.desktop_authorize", "auth.desktop_exchange"] {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM simmock_audit_logs WHERE action = $1")
+                .bind(action)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(count > 0, "expected audit log action `{action}`");
+    }
+
     assert_audit_logs_clean(&db.pool, &[&smu_token, &admin_smu, &auth_code, &admin_code, verifier])
         .await;
     db.cleanup().await;
@@ -568,6 +633,8 @@ async fn authorize_rejects_non_loopback_and_malformed_redirect_uris_with_audit()
         "http://localhost:9000/callback",
         "mengdeck://callback",
         "http://user:pass@127.0.0.1:9000/callback",
+        "http://@127.0.0.1:9000/callback",
+        "http://[::ffff:127.0.0.1]:9000/callback",
         "http://127.0.0.1:9000/other",
         "http://127.0.0.1:9000/callback/",
         "http://127.0.0.1/callback",
@@ -978,6 +1045,13 @@ async fn desktop_login_preserves_browser_jwt_under_single_session_and_blocks_mus
 
     // Silence unused var warning if carol_id isn't needed elsewhere.
     assert!(!carol_id.is_empty());
+    let login_audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_audit_logs WHERE action = 'auth.desktop_login'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(login_audit_count > 0, "expected audit log action `auth.desktop_login`");
     assert_audit_logs_clean(&db.pool, &[&smu, "StrongAlicePassword!1", "TempCarolPassword!1"]).await;
     db.cleanup().await;
 }
@@ -1079,7 +1153,7 @@ async fn user_token_crud_and_revocation_on_password_change_reset_and_disable() {
         .unwrap();
     assert_eq!(exp_item["status"], "expired");
 
-    // Password change invalidates existing smu_ AND sets revoked_at in DB.
+    // Password change invalidates existing smu_ AND unconsumed auth codes.
     let (st, c2) = send_req(
         &state,
         Method::POST,
@@ -1091,6 +1165,23 @@ async fn user_token_crud_and_revocation_on_password_change_reset_and_disable() {
     assert_eq!(st, StatusCode::CREATED);
     let tok2 = c2["token"].as_str().unwrap().to_string();
     let tok2_id = Uuid::parse_str(c2["token_id"].as_str().unwrap()).unwrap();
+
+    let verifier_pw = "verifier-before-pw-change-01234567890123456789";
+    let (st, pre_pw_auth) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/desktop/authorize",
+        Some(&member_jwt),
+        Some(json!({
+            "redirect_uri": "http://127.0.0.1:43123/callback",
+            "code_challenge": s256_challenge(verifier_pw),
+            "code_challenge_method": "S256",
+            "state": "pre-pw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pre_pw_code = pre_pw_auth["code"].as_str().unwrap().to_string();
 
     let (st, pw_body) = send_req(
         &state,
@@ -1108,6 +1199,18 @@ async fn user_token_crud_and_revocation_on_password_change_reset_and_disable() {
 
     let (st, _) = send_req(&state, Method::GET, "/api/auth/me", Some(&tok2), None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/desktop/exchange",
+        None,
+        Some(json!({
+            "code": pre_pw_code,
+            "code_verifier": verifier_pw
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "pre-password-change auth code must be invalidated");
     let tok2_revoked: Option<chrono::DateTime<Utc>> =
         sqlx::query_scalar("SELECT revoked_at FROM simmock_user_tokens WHERE id = $1")
             .bind(tok2_id)
@@ -1165,6 +1268,23 @@ async fn user_token_crud_and_revocation_on_password_change_reset_and_disable() {
     assert_eq!(st, StatusCode::CREATED);
     let tok4 = c4["token"].as_str().unwrap().to_string();
 
+    let verifier_dis = "verifier-before-disable-0123456789012345678901";
+    let (st, pre_dis_auth) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/desktop/authorize",
+        Some(&member_jwt),
+        Some(json!({
+            "redirect_uri": "http://127.0.0.1:43123/callback",
+            "code_challenge": s256_challenge(verifier_dis),
+            "code_challenge_method": "S256",
+            "state": "pre-disable"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pre_dis_code = pre_dis_auth["code"].as_str().unwrap().to_string();
+
     let (st, _) = send_req(
         &state,
         Method::PATCH,
@@ -1176,6 +1296,18 @@ async fn user_token_crud_and_revocation_on_password_change_reset_and_disable() {
     assert_eq!(st, StatusCode::OK);
     let (st, _) = send_req(&state, Method::GET, "/api/auth/me", Some(&tok4), None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/desktop/exchange",
+        None,
+        Some(json!({
+            "code": pre_dis_code,
+            "code_verifier": verifier_dis
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "pre-disable auth code must be invalidated");
 
     let (st, _) = send_req(
         &state,
@@ -1189,6 +1321,50 @@ async fn user_token_crud_and_revocation_on_password_change_reset_and_disable() {
     let (st, _) = send_req(&state, Method::GET, "/api/auth/me", Some(&tok4), None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "revoked token must remain revoked after re-enable");
 
-    assert_audit_logs_clean(&db.pool, &[&tok1, &exp_tok, &tok2, &tok3, &tok4]).await;
+    // Direct SQL bump of simmock_users.token_version must immediately reject existing smu_ at read time.
+    let (st, relogin2) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "alice_dev",
+            "password": "AdminResetPassword!3"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let member_jwt2 = relogin2["access_token"].as_str().unwrap();
+    let (st, c5) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(member_jwt2),
+        Some(json!({ "name": "Direct TV Bump" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tok5 = c5["token"].as_str().unwrap().to_string();
+    let (st, _) = send_req(&state, Method::GET, "/api/auth/me", Some(&tok5), None).await;
+    assert_eq!(st, StatusCode::OK);
+    sqlx::query("UPDATE simmock_users SET token_version = token_version + 1 WHERE id = $1")
+        .bind(member_uuid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (st, _) = send_req(&state, Method::GET, "/api/auth/me", Some(&tok5), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "direct token_version bump must invalidate smu_");
+
+    for action in ["user_token.create", "user_token.revoke"] {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM simmock_audit_logs WHERE action = $1")
+                .bind(action)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(count > 0, "expected audit log action `{action}`");
+    }
+
+    assert_audit_logs_clean(&db.pool, &[&tok1, &exp_tok, &tok2, &tok3, &tok4, &tok5, &pre_pw_code, &pre_dis_code]).await;
     db.cleanup().await;
 }

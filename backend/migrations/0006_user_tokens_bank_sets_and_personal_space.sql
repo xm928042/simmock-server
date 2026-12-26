@@ -13,6 +13,7 @@ CREATE TABLE simmock_user_tokens (
     expires_at TIMESTAMPTZ NULL,
     last_used_at TIMESTAMPTZ NULL,
     revoked_at TIMESTAMPTZ NULL,
+    token_version INTEGER NOT NULL DEFAULT 0 CHECK (token_version >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -28,6 +29,7 @@ CREATE TABLE simmock_desktop_auth_codes (
     code_challenge_method VARCHAR(16) NOT NULL CHECK (code_challenge_method = 'S256'),
     redirect_uri TEXT NOT NULL,
     token_name VARCHAR(120) NOT NULL,
+    token_ttl_days INTEGER NOT NULL DEFAULT 90 CHECK (token_ttl_days BETWEEN 1 AND 365),
     expires_at TIMESTAMPTZ NOT NULL,
     consumed_at TIMESTAMPTZ NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

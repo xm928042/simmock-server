@@ -321,6 +321,12 @@ pub async fn login(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Server
         .bind(user.id)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE simmock_desktop_auth_codes SET consumed_at = COALESCE(consumed_at, NOW()) WHERE user_id = $1 AND consumed_at IS NULL",
+        )
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         user.token_version = bumped;
     }
@@ -382,6 +388,12 @@ pub async fn logout(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serve
     .await?;
     sqlx::query(
         "UPDATE simmock_user_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user.user_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE simmock_desktop_auth_codes SET consumed_at = COALESCE(consumed_at, NOW()) WHERE user_id = $1 AND consumed_at IS NULL",
     )
     .bind(user.user_id)
     .execute(&mut *tx)
@@ -471,6 +483,12 @@ pub async fn change_password(ctx: &RequestContext) -> Result<Response<Full<Bytes
 
     sqlx::query(
         "UPDATE simmock_user_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user.user_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE simmock_desktop_auth_codes SET consumed_at = COALESCE(consumed_at, NOW()) WHERE user_id = $1 AND consumed_at IS NULL",
     )
     .bind(user.user_id)
     .execute(&mut *tx)
@@ -765,8 +783,6 @@ struct DesktopExchangeRequest {
     code_verifier: String,
     #[serde(default)]
     redirect_uri: Option<String>,
-    #[serde(default)]
-    expires_in_days: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -787,6 +803,7 @@ struct DesktopExchangeRow {
     code_challenge_method: String,
     redirect_uri: String,
     token_name: String,
+    token_ttl_days: i32,
     expires_at: DateTime<Utc>,
     consumed_at: Option<DateTime<Utc>>,
     username: String,
@@ -831,6 +848,7 @@ fn validate_desktop_redirect_uri(raw: &str) -> Result<Url, &'static str> {
         || raw != raw.trim()
         || raw.chars().any(char::is_control)
         || raw.contains('\\')
+        || raw.contains('@')
     {
         return Err("invalid_url");
     }
@@ -937,9 +955,9 @@ pub async fn desktop_authorize(
         r#"
         INSERT INTO simmock_desktop_auth_codes (
             user_id, code_hash, code_challenge, code_challenge_method,
-            redirect_uri, token_name, expires_at
+            redirect_uri, token_name, token_ttl_days, expires_at
         )
-        VALUES ($1, $2, $3, 'S256', $4, $5, $6)
+        VALUES ($1, $2, $3, 'S256', $4, $5, $6, $7)
         RETURNING id
         "#,
     )
@@ -948,6 +966,7 @@ pub async fn desktop_authorize(
     .bind(&body.code_challenge)
     .bind(&canonical_redirect_uri)
     .bind(&token_name)
+    .bind(ttl_days as i32)
     .bind(expires_at)
     .fetch_one(&mut *tx)
     .await?;
@@ -990,7 +1009,6 @@ pub async fn desktop_exchange(
     ctx: &RequestContext,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let body: DesktopExchangeRequest = ctx.parse_json()?;
-    let ttl_days = validate_user_token_ttl_days(body.expires_in_days)?;
 
     let raw_code = body.code.trim();
     if raw_code.is_empty() || raw_code.len() > 256 {
@@ -1011,6 +1029,7 @@ pub async fn desktop_exchange(
             c.code_challenge_method,
             c.redirect_uri,
             c.token_name,
+            c.token_ttl_days,
             c.expires_at,
             c.consumed_at,
             u.username,
@@ -1072,13 +1091,13 @@ pub async fn desktop_exchange(
     }
 
     let generated = crypto::generate_user_token();
-    let token_expires_at = now + chrono::Duration::days(ttl_days);
+    let token_expires_at = now + chrono::Duration::days(i64::from(row.token_ttl_days));
     let token_id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO simmock_user_tokens (
-            user_id, name, token_prefix, token_hash, expires_at
+            user_id, name, token_prefix, token_hash, expires_at, token_version
         )
-        VALUES ($1, $2, $3, $4, $5)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING id
         "#,
     )
@@ -1087,6 +1106,7 @@ pub async fn desktop_exchange(
     .bind(&generated.prefix)
     .bind(&generated.token_hash)
     .bind(token_expires_at)
+    .bind(row.token_version)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -1214,9 +1234,9 @@ pub async fn desktop_login(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
     let token_id: Uuid = sqlx::query_scalar(
         r#"
         INSERT INTO simmock_user_tokens (
-            user_id, name, token_prefix, token_hash, expires_at
+            user_id, name, token_prefix, token_hash, expires_at, token_version
         )
-        VALUES ($1, $2, $3, $4, $5)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING id
         "#,
     )
@@ -1225,6 +1245,7 @@ pub async fn desktop_login(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
     .bind(&generated.prefix)
     .bind(&generated.token_hash)
     .bind(expires_at)
+    .bind(user.token_version)
     .fetch_one(&mut *tx)
     .await?;
 

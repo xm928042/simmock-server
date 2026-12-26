@@ -475,6 +475,12 @@ pub async fn patch_user(
         .bind(existing.id)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "UPDATE simmock_desktop_auth_codes SET consumed_at = COALESCE(consumed_at, NOW()) WHERE user_id = $1 AND consumed_at IS NULL",
+        )
+        .bind(existing.id)
+        .execute(&mut *tx)
+        .await?;
     }
 
     record_audit_log(

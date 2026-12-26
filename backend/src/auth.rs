@@ -440,6 +440,7 @@ pub async fn authenticate_request(
             FROM simmock_user_tokens t
             JOIN simmock_users u ON u.id = t.user_id
             WHERE t.token_hash = $1
+              AND t.token_version = u.token_version
             "#,
         )
         .bind(&token_hash)

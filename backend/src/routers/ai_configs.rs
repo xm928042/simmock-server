@@ -195,18 +195,6 @@ struct SetGrantedPrefRequest {
     user_enabled: bool,
 }
 
-fn require_super_admin_user(
-    user: &crate::auth::AuthenticatedUser,
-) -> Result<&crate::auth::AuthenticatedUser, ServerError> {
-    if !user.is_super_admin {
-        return Err(ServerError::forbidden(
-            "仅系统超级管理员可执行此 AI 配置操作",
-            "Only system super administrators can perform this AI provider operation",
-        ));
-    }
-    Ok(user)
-}
-
 fn validate_non_negative_price(
     price: Option<f64>,
     field: &str,
@@ -668,8 +656,7 @@ pub async fn list_system_providers(
     ctx: &RequestContext,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    require_super_admin_user(user)?;
+    let _admin = principal.require_super_admin()?;
 
     let sql = format!(
         "SELECT {AI_CONFIG_SELECT_COLS} FROM simmock_ai_configs
@@ -693,8 +680,7 @@ pub async fn create_system_provider(
     ctx: &RequestContext,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    require_super_admin_user(user)?;
+    let _admin = principal.require_super_admin()?;
     create_ai_config_common(ctx, &principal, "system", None).await
 }
 
@@ -704,8 +690,7 @@ pub async fn get_system_provider(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    require_super_admin_user(user)?;
+    let _admin = principal.require_super_admin()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
 
     let sql = format!(
@@ -729,8 +714,7 @@ pub async fn update_system_provider(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    require_super_admin_user(user)?;
+    let _admin = principal.require_super_admin()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
     update_ai_config_common(ctx, &principal, config_id, "system", None).await
 }
@@ -741,8 +725,7 @@ pub async fn delete_system_provider(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    require_super_admin_user(user)?;
+    let _admin = principal.require_super_admin()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
 
     let mut tx = ctx.state.pool.begin().await?;
@@ -802,8 +785,7 @@ pub async fn set_default_system_provider(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    require_super_admin_user(user)?;
+    let _admin = principal.require_super_admin()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
 
     let mut tx = ctx.state.pool.begin().await?;
@@ -846,8 +828,7 @@ pub async fn test_system_provider(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    require_super_admin_user(user)?;
+    let _admin = principal.require_super_admin()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
 
     let body: TestAiConfigRequest = if ctx.body.is_empty() {
@@ -895,8 +876,7 @@ pub async fn list_provider_grant_candidates(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    require_super_admin_user(user)?;
+    let _admin = principal.require_super_admin()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
 
     let exists: Option<Uuid> = sqlx::query_scalar(
@@ -1050,8 +1030,7 @@ pub async fn grant_provider_users(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    require_super_admin_user(user)?;
+    let user = principal.require_super_admin()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
     let body: UserGrantsBody = ctx.parse_json()?;
     if body.user_ids.len() > 200 {
@@ -1145,8 +1124,7 @@ pub async fn revoke_provider_users(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
-    require_super_admin_user(user)?;
+    let _admin = principal.require_super_admin()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
     let body: UserGrantsBody = ctx.parse_json()?;
     if body.user_ids.is_empty() {
@@ -1578,10 +1556,20 @@ pub async fn list_ai_usage(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
         _ => (None, false),
     };
 
-    let scope_all = ctx
+    let wants_all = ctx
         .query_param("all")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        && user.is_super_admin;
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let scope_all = if wants_all && user.is_super_admin {
+        if principal.as_user_jwt().is_none() {
+            return Err(ServerError::forbidden(
+                "查看全局 AI 用量仅允许浏览器登录会话 (JWT) 访问，不支持令牌访问",
+                "Viewing global AI usage requires an interactive JWT session and does not accept bearer tokens",
+            ));
+        }
+        true
+    } else {
+        false
+    };
 
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT id, project_id, user_id, ai_config_id, model,

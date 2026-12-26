@@ -45,6 +45,7 @@ pub async fn list_tokens(
     project_ref: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
+    let _user = principal.require_user_jwt()?;
     let project = resolve_project(&ctx.state.pool, project_ref).await?;
     let _access =
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Admin).await?;
@@ -72,7 +73,7 @@ pub async fn create_token(
     project_ref: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = principal.require_user()?;
+    let user = principal.require_user_jwt()?;
     let project = resolve_project(&ctx.state.pool, project_ref).await?;
     let _access =
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Admin).await?;
@@ -159,6 +160,7 @@ pub async fn revoke_token(
     raw_token_id: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
+    let _user = principal.require_user_jwt()?;
     let project = resolve_project(&ctx.state.pool, project_ref).await?;
     let _access =
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Admin).await?;
@@ -314,9 +316,9 @@ pub async fn create_user_token(
     let row = sqlx::query_as::<_, UserTokenRow>(
         r#"
         INSERT INTO simmock_user_tokens (
-            user_id, name, token_prefix, token_hash, expires_at
+            user_id, name, token_prefix, token_hash, expires_at, token_version
         )
-        VALUES ($1, $2, $3, $4, $5)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING
             id, name, token_prefix, expires_at, last_used_at, revoked_at, created_at
         "#,
@@ -326,6 +328,7 @@ pub async fn create_user_token(
     .bind(&generated.prefix)
     .bind(&generated.token_hash)
     .bind(expires_at)
+    .bind(user.token_version)
     .fetch_one(&mut *tx)
     .await?;
 
