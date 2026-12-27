@@ -177,8 +177,8 @@ function badgeLabel(kind: VarSuggestionKind): string {
       return t('varInput.badgeContext')
     case 'global':
       return t('varInput.badgeGlobal')
-    case 'interface':
-      return t('varInput.badgeInterface')
+    case 'var_set':
+      return t('varInput.badgeVarSet')
     case 'context':
       return t('varInput.badgeContext')
     case 'faker':
@@ -439,7 +439,7 @@ defineExpose({
   color: var(--mp-suggest-badge-global-fg);
 }
 
-.var-suggest-badge.is-interface {
+.var-suggest-badge.is-var_set {
   background: var(--mp-suggest-badge-interface-bg);
   color: var(--mp-suggest-badge-interface-fg);
 }

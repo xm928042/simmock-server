@@ -61,7 +61,6 @@
         :rows="24"
         :project-id="projectId"
         :api-id="apiId ?? null"
-        :interface-names="interfaceNames"
         :global-names="globalNames"
         :scene="scene"
         tone="dark"
@@ -128,7 +127,6 @@ const props = withDefaults(defineProps<{
   varsEnabled?: boolean
   projectId?: string | null
   apiId?: string | null
-  interfaceNames?: string[]
   globalNames?: string[]
   scene?: import('@/utils/varSuggest').VarSuggestScene
 }>(), {
@@ -139,7 +137,6 @@ const props = withDefaults(defineProps<{
   varsEnabled: false,
   projectId: null,
   apiId: null,
-  interfaceNames: undefined,
   globalNames: undefined,
   scene: undefined,
 })

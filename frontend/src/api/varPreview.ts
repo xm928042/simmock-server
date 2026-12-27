@@ -49,21 +49,20 @@ function djb2(s: string): string {
 
 /**
  * 缓存键。**三个维度缺一不可**：
- *   - `projectId`：换项目后 `vars.global.*` 是另一批变量；
- *   - `apiId`：换接口后 `vars.interface.*` 是另一批持久值（漏它会显示上一个接口的值）；
+ *   - `projectId`：换项目后 `vars.<set_slug>.*` 是另一批变量；
+ *   - `apiId`：请求关联的接口上下文（若传）；
  *   - `inner` + ctx 哈希：表达式或请求上下文变了，结果当然不同。
- * interfaceVars 拼串沿用旧实现：名册变化会让 hover 分类措辞变化，一并失效更稳。
  */
 export function hoverCacheKey(
   inner: string,
   requestCtx: unknown,
-  interfaceVars: string[] | undefined,
+  varSetSlugs: string[] | undefined,
   projectId?: string | null,
   apiId?: string | null,
 ): string {
   let ctxHash = '0'
   try { ctxHash = djb2(stableStringify(requestCtx || {})) } catch { ctxHash = '0' }
-  return inner + '|' + (interfaceVars || []).join(',') + '|' + (projectId ?? '-') + '|' + (apiId ?? '-') + '|' + ctxHash
+  return inner + '|' + (varSetSlugs || []).join(',') + '|' + (projectId ?? '-') + '|' + (apiId ?? '-') + '|' + ctxHash
 }
 
 function hoverCacheSet(key: string, entry: HoverCacheEntry) {
@@ -83,11 +82,11 @@ function hoverCacheSet(key: string, entry: HoverCacheEntry) {
 export function previewEntry(
   inner: string,
   requestCtx: Record<string, any> | RequestCtx | undefined,
-  interfaceVars: string[] | undefined,
+  varSetSlugs: string[] | undefined,
   projectId?: string | null,
   apiId?: string | null,
 ): Promise<PreviewEntryResult> {
-  const key = hoverCacheKey(inner, requestCtx, interfaceVars, projectId, apiId)
+  const key = hoverCacheKey(inner, requestCtx, varSetSlugs, projectId, apiId)
   const hit = hoverCache.get(key)
   if (hit && Date.now() - hit.t < hit.ttl) {
     hoverCache.delete(key)

@@ -57,29 +57,32 @@ eq(typedTemplateFragment('$${vars.gl'), 'vars.gl', '$${ 从第二个 $ 起识别
 // ---- 2) 候选顺序：命名空间 → 真实变量 → 函数名 ----
 const base = {
   globalNames: ['uid'],
-  interfaceNames: ['tok'],
+  varSets: [
+    { slug: 'checkout', name: 'Checkout', variables: ['tok'] },
+    { slug: 'global', name: 'global', variables: ['uid'] },
+  ],
   functionNames: ['now'],
 }
-eq(buildVarSuggestions('vars.gl', base), ['vars.global.uid', 'vars.global.'], '按已打片段过滤（含子命名空间）')
+eq(buildVarSuggestions('vars.gl', base), ['vars.global.'], '按已打片段过滤子命名空间')
 eq(buildVarSuggestions('nope', base), [], '没有候选以该片段开头 → 空数组')
 eq(buildVarSuggestions('', base),
-  ['vars.', 'request.', 'path', 'faker.', 'vars.interface.tok', 'vars.global.uid', 'vars.interface.', 'vars.global.', 'now'],
-  '空片段（刚打出 ${）→ 全部候选，顺序：命名空间 → 接口变量 → 全局变量 → 子命名空间 → 函数')
+  ['vars.', 'request.', 'path', 'faker.', 'vars.checkout.tok', 'vars.global.uid', 'vars.checkout.', 'vars.global.', 'now'],
+  '空片段（刚打出 ${）→ 全部候选，顺序：命名空间 → 变量 → 子命名空间 → 函数')
 eq(buildVarSuggestions('vars.', base),
-  ['vars.interface.tok', 'vars.global.uid', 'vars.interface.', 'vars.global.'],
-  '只留片段前缀命中的变量与子命名空间')
-eq(buildVarSuggestions('vars.interface.', base), ['vars.interface.tok'],
-  '接口级前缀命中')
+  ['vars.checkout.', 'vars.global.'],
+  'vars. 返回命中的集合子命名空间')
+eq(buildVarSuggestions('vars.checkout.', base), ['vars.checkout.tok'],
+  '自定义集合前缀命中')
 
 // ---- 3) 函数清单过滤：指令 / 带参展示名 / 文档占位名一律不收 ----
 {
   const opts = {
     globalNames: [],
-    interfaceNames: [],
+    varSets: [],
     functionNames: ['now', '$if', 'repeat(arr)', 'vars.global.x', 'path.x', 'x', 'a.b', 'a.b', 'zz'],
   }
   eq(buildVarSuggestions('', opts),
-    ['vars.', 'request.', 'path', 'faker.', 'vars.interface.', 'vars.global.', 'a.b', 'now', 'zz'],
+    ['vars.', 'request.', 'path', 'faker.', 'vars.global.', 'a.b', 'now', 'zz'],
     '非法函数名被过滤、重复名去重、函数按字典序')
   eq(buildVarSuggestions('path', opts), ['path'],
     '文档占位名 path.x 不被联想（只余命名空间 path）')
@@ -88,14 +91,14 @@ eq(buildVarSuggestions('vars.interface.', base), ['vars.interface.tok'],
 // ---- 4) 40 条上限仍然保留（此前函数太多把命名空间挤掉） ----
 {
   const many = Array.from({ length: 50 }, (_, i) => `v${i}`)
-  const got = buildVarSuggestions('vars.interface.', {
+  const got = buildVarSuggestions('vars.checkout.', {
     globalNames: [],
-    interfaceNames: many,
+    varSets: [{ slug: 'checkout', variables: many }],
     functionNames: [],
   })
   eq(got.length, 40, '候选上限 40 条')
-  eq(got[0], 'vars.interface.v0', '截断保留靠前的候选')
-  eq(got[39], 'vars.interface.v39', '截断是尾部截断')
+  eq(got[0], 'vars.checkout.v0', '截断保留靠前的候选')
+  eq(got[39], 'vars.checkout.v39', '截断是尾部截断')
 }
 
 // ---- 5) insertSuggestion：替换片段、光标落在 } 之后、光标后的内容不动 ----
@@ -117,7 +120,6 @@ eq(typedTemplateFragment('${vars.global.阿萨'), 'vars.global.阿萨', '中文�
 eq(
   buildVarSuggestions('vars.global.阿', {
     globalNames: ['阿萨德阿萨德', '其他变量'],
-    interfaceNames: [],
     functionNames: [],
   }),
   ['vars.global.阿萨德阿萨德'],
@@ -220,16 +222,38 @@ eq(
 
 // ---- 9) 结构化联想：空库 vars / vars. / request. / faker. / 大小写不敏感 / 脱敏 / 二级钻取 ----
 {
-  const emptyCtx = { globalVars: [], interfaceVars: [], functions: [] }
+  const emptyCtx = {
+    globalVars: [],
+    varSets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [] }],
+    functions: [],
+  }
   eq(
     buildVarSuggestionItems('vars', emptyCtx).map((i) => i.label),
-    ['vars.', 'vars.interface.', 'vars.global.'],
+    ['vars.', 'vars.global.'],
     '空变量项目输入 vars 仍给出命名空间候选',
   )
   eq(
     buildVarSuggestionItems('vars.', emptyCtx).map((i) => i.label),
-    ['vars.interface.', 'vars.global.'],
-    '空变量项目输入 vars. 仍给出 interface/global 子命名空间',
+    ['vars.global.'],
+    '空变量项目输入 vars. 仍给出 global 子命名空间',
+  )
+  eq(
+    buildVarSuggestionItems('vars.', {
+      ...emptyCtx,
+      includeEnvVars: true,
+      envVars: [{ key: 'BASE_URL' }],
+    }).map((i) => i.label),
+    ['vars.global.'],
+    'env 变量不会混入 vars.* 命名空间',
+  )
+  eq(
+    buildVarSuggestionItems('env.', {
+      ...emptyCtx,
+      includeEnvVars: true,
+      envVars: [{ key: 'BASE_URL' }],
+    }).map((i) => i.label),
+    ['env.BASE_URL'],
+    '显式启用 includeEnvVars 时支持 env.* 候选',
   )
   eq(
     buildVarSuggestionItems('request.', emptyCtx).map((i) => i.label),
@@ -248,7 +272,24 @@ eq(
       { name: 'my_user_id', description: '用户 ID', source: 'auto' },
       { name: 'user_id', description: null, source: 'manual' },
     ],
-    interfaceVars: [{ name: 'orderToken', description: '订单令牌' }],
+    varSets: [
+      {
+        slug: 'global',
+        name: 'global',
+        isBuiltin: true,
+        variables: [
+          { name: 'API_TOKEN', description: '明文绝不进候选', source: 'manual', isSecret: true },
+          { name: 'my_user_id', description: '用户 ID', source: 'auto' },
+          { name: 'user_id', description: null, source: 'manual' },
+        ],
+      },
+      {
+        slug: 'checkout',
+        name: 'Checkout',
+        isBuiltin: false,
+        variables: [{ name: 'orderToken', description: '订单令牌' }],
+      },
+    ],
     functions: [
       { name: 'random_int', signature: 'random_int(min, max)', description: '随机整数', description_en: 'Random integer' },
       { name: 'uuid', signature: 'uuid()', description: '随机 UUID', description_en: 'Random UUID' },
@@ -313,7 +354,6 @@ eq(
   // Faker 层级收口、12 语种切换联想与 cn_only 过滤
   const fakerCtx = {
     globalVars: [],
-    interfaceVars: [],
     functions: [
       { name: 'faker.name', signature: 'faker.name()', cn_only: false, description: '姓名' },
       { name: 'faker.id_card_cn', signature: 'faker.id_card_cn()', cn_only: true, description: '身份证' },
@@ -374,7 +414,10 @@ eq(
   // ---- 10) 场景能力矩阵收口 ----
   const sceneCtxBase = {
     globalVars: [{ name: 'secret' }],
-    interfaceVars: [{ name: 'order_id' }],
+    varSets: [
+      { slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'secret' }] },
+      { slug: 'checkout', name: 'Checkout', isBuiltin: false, variables: [{ name: 'order_id' }] },
+    ],
     functions: [
       { name: 'md5', signature: 'md5(str)', description: 'MD5' },
       { name: 'random_int', signature: 'random_int(min, max)', description: '随机整数' },

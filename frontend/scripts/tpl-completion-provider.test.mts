@@ -20,7 +20,7 @@
 import {
   registerTplCompletion,
   setCompletionProject,
-  setCompletionCaptureVars,
+  setCompletionVarSets,
   refreshCompletionVars,
   disposeTplCompletion,
 } from '../src/utils/tplCompletionProvider.ts'
@@ -116,7 +116,7 @@ const DEPS = { loadFunctions: async () => [] }
   // 数据只认当前项目：先给 93 喂一份，切到 81 后不得再报 93 的名字
   setBankVarFetcher(async (pid: string) => ({
     global: [{ name: `var_of_${pid}`, description: null, source: '手动' }],
-    interface: [],
+    sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: `var_of_${pid}`, description: null, source: '手动' }] }],
   }))
   setCompletionProject('93')
   await settle()
@@ -153,13 +153,13 @@ const DEPS = { loadFunctions: async () => [] }
   setCompletionProject('93') // 请求在飞（seq=1）
   setCompletionProject('81') // 请求在飞（seq=2）
   setCompletionProject('77') // 请求在飞（seq=3）
-  release['81']({ global: [{ name: 'v81', description: null, source: '手动' }], interface: [] })
+  release['81']({ global: [{ name: 'v81', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'v81', description: null, source: '手动' }] }] })
   await settle()
   eq(labels(await ask(p, '${vars.global.')), [], '中间那次切换（81）的响应迟到 → 丢弃，列表仍空')
-  release['93']({ global: [{ name: 'v93', description: null, source: '手动' }], interface: [] })
+  release['93']({ global: [{ name: 'v93', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'v93', description: null, source: '手动' }] }] })
   await settle()
   eq(labels(await ask(p, '${vars.global.')), [], '最早那次切换（93）的响应更迟到 → 同样丢弃')
-  release['77']({ global: [{ name: 'v77', description: null, source: '手动' }], interface: [] })
+  release['77']({ global: [{ name: 'v77', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'v77', description: null, source: '手动' }] }] })
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['v77'], '最后一次切换（77）的响应 → 落地')
 
@@ -167,10 +167,10 @@ const DEPS = { loadFunctions: async () => [] }
   release['93'] = release['81'] = undefined as any
   setCompletionProject('93') // seq=4，在飞
   setCompletionProject('81') // seq=5，在飞
-  release['81']({ global: [{ name: 'v81b', description: null, source: '手动' }], interface: [] })
+  release['81']({ global: [{ name: 'v81b', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'v81b', description: null, source: '手动' }] }] })
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['v81b'], '较新的一次（81）先落地 → 生效')
-  release['93']({ global: [{ name: 'v93b', description: null, source: '手动' }], interface: [] }) // 迟到的 93
+  release['93']({ global: [{ name: 'v93b', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'v93b', description: null, source: '手动' }] }] }) // 迟到的 93
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['v81b'], '迟到的 93 被序号丢弃：不会把槽改回 93')
 
@@ -193,7 +193,7 @@ const DEPS = { loadFunctions: async () => [] }
   const p = completion[0].provider
 
   // a) 先有一次成功加载，缓存里是 CRUD 前的旧名单
-  setBankVarFetcher(async () => ({ global: [{ name: 'old_var', description: null, source: '手动' }], interface: [] }))
+  setBankVarFetcher(async () => ({ global: [{ name: 'old_var', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'old_var', description: null, source: '手动' }] }] }))
   setCompletionProject('93')
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['old_var'], 'a) 初次加载：旧名单')
@@ -203,7 +203,7 @@ const DEPS = { loadFunctions: async () => [] }
   setBankVarFetcher(
     () =>
       new Promise((res) => {
-        releaseFresh = () => res({ global: [{ name: 'new_var', description: null, source: '手动' }], interface: [] })
+        releaseFresh = () => res({ global: [{ name: 'new_var', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'new_var', description: null, source: '手动' }] }] })
       }),
   )
   void refreshCompletionVars(true)
@@ -239,14 +239,14 @@ const DEPS = { loadFunctions: async () => [] }
   const p = completion[0].provider
 
   // 1) 编辑器挂载（项目 93）
-  setBankVarFetcher(async () => ({ global: [{ name: 'old_var', description: null, source: '手动' }], interface: [] }))
+  setBankVarFetcher(async () => ({ global: [{ name: 'old_var', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'old_var', description: null, source: '手动' }] }] }))
   setCompletionProject('93')
   await settle()
   eq(labels(await ask(p, '${vars.global.')), ['old_var'], '1) 编辑器挂载：旧名单')
 
   // 2) 用户在「全局变量」页新建变量：服务端已有 new_var，该页 CRUD 成功后
   //    invalidateBankVars() 把名册缓存清掉（F2 接上的那几处）
-  setBankVarFetcher(async () => ({ global: [{ name: 'new_var', description: null, source: '手动' }], interface: [] }))
+  setBankVarFetcher(async () => ({ global: [{ name: 'new_var', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'new_var', description: null, source: '手动' }] }] }))
   invalidateBankVars()
 
   // 3) 回到工作台，ExampleEditor 重新挂载：setCompletionProject('93')，同项目
@@ -258,7 +258,7 @@ const DEPS = { loadFunctions: async () => [] }
   let calls = 0
   setBankVarFetcher(async () => {
     calls++
-    return { global: [{ name: 'new_var', description: null, source: '手动' }], interface: [] }
+    return { global: [{ name: 'new_var', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'new_var', description: null, source: '手动' }] }] }
   })
   setCompletionProject('93')
   setCompletionProject('93')
@@ -294,7 +294,7 @@ const DEPS = { loadFunctions: async () => [] }
   eq(inflight.incomplete, true, 'F3b) 空种子也标 incomplete（否则控件收起且同词内不再重新询问）')
 
   // 前缀无匹配同样是空种子，口径必须一致
-  setBankVarFetcher(async () => ({ global: [{ name: 't5_alpha_token', description: null, source: '手动' }], interface: [] }))
+  setBankVarFetcher(async () => ({ global: [{ name: 't5_alpha_token', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 't5_alpha_token', description: null, source: '手动' }] }] }))
   setCompletionProject('81')
   await settle()
   const noMatch = await ask(p, '${vars.global.zzz')
@@ -320,19 +320,36 @@ const DEPS = { loadFunctions: async () => [] }
       { name: 't5_alpha_token', description: '验收用主 token', source: '手动', value: 'sk-live-abc' } as BankVarMeta,
       { name: 't5_beta_id', description: null, source: '自动写入' },
     ],
-    interface: [],
+    sets: [
+      {
+        slug: 'global',
+        name: 'global',
+        isBuiltin: true,
+        variables: [
+          { name: 't5_alpha_token', description: '验收用主 token', source: '手动' },
+          { name: 't5_beta_id', description: null, source: '自动写入' },
+        ],
+      },
+      {
+        slug: 'checkout',
+        name: 'Checkout',
+        isBuiltin: false,
+        variables: [
+          { name: 'latest_user_id', description: null, source: 'manual' },
+          { name: 'order_count', description: null, source: 'manual' },
+          { name: 'user_id', description: null, source: 'manual' },
+        ],
+      },
+    ],
   }))
   setCompletionProject('93')
   await settle()
 
-  // namespace 级：两个层级都提示，interface 在前（2026-10-13 起；旧实现只给 global。
-  // 2026-10-14：接口级由 `bank` 改名 `interface`，与后端 _HEADER_KNOWN_NS 硬切同步）
-  eq(labels(await ask(p, '${vars')), ['interface', 'global'], '${vars → interface + global')
-  eq(labels(await ask(p, '${vars.')), ['interface', 'global'], '${vars. → interface + global')
-  eq(labels(await ask(p, '${vars.g')), ['interface', 'global'], '${vars.g → interface + global')
-  eq(labels(await ask(p, '${vars.global')), ['interface', 'global'], '${vars.global → interface + global')
+  eq(labels(await ask(p, '${vars')), ['global', 'checkout'], '${vars → global + checkout')
+  eq(labels(await ask(p, '${vars.')), ['global', 'checkout'], '${vars. → global + checkout')
+  eq(labels(await ask(p, '${vars.g')), ['global', 'checkout'], '${vars.g → global + checkout')
+  eq(labels(await ask(p, '${vars.global')), ['global', 'checkout'], '${vars.global → global + checkout')
 
-  // members 级：全量 + 排序（手动的排前面）
   const all = await ask(p, '${vars.global.')
   eq(labels(all), ['t5_alpha_token', 't5_beta_id'], '${vars.global. → 全部变量，手动在前')
   eq(all.suggestions[0].detail, '验收用主 token', '有 description → 用作 detail')
@@ -341,61 +358,41 @@ const DEPS = { loadFunctions: async () => [] }
   eq(
     JSON.stringify(all.suggestions).includes('sk-live'),
     false,
-    '种子里不出现 value（夹具带 sk-live-abc，这条真承重）',
+    '种子里不出现 value',
   )
 
-  // ---- vars.interface：接口级变量（2026-10-13 新增，2026-10-14 改名）-------
-  // interface 与 global 是两个层级、两套名单：global 读 bank_variables 表的项目级行，
-  // interface 来自当前接口（持久值 + 前后置步骤 capture_rules，只含 scope!=='global'）。
-  // 这里钉住「互不串台」。
-  setCompletionCaptureVars(['latest_user_id', 'order_count', 'user_id'])
-  const ifaceAll = await ask(p, '${vars.interface.')
-  eq(labels(ifaceAll), ['latest_user_id', 'order_count', 'user_id'], '${vars.interface. → 接口级变量名')
+  const checkoutAll = await ask(p, '${vars.checkout.')
+  eq(labels(checkoutAll), ['latest_user_id', 'order_count', 'user_id'], '${vars.checkout. → 自定义集合变量名')
+  eq(checkoutAll.suggestions[0].detail, '变量集变量（数据银行）', 'detail 点明自定义集合变量')
+  eq(labels(await ask(p, '${vars.checkout.la')), ['latest_user_id'], 'checkout 前缀收窄')
+  eq(labels(await ask(p, '${vars.checkout.nope')), [], 'checkout 无匹配 → 空')
+  const checkoutNarrow = await ask(p, '${vars.checkout.la')
   eq(
-    ifaceAll.suggestions[0].detail,
-    '接口级变量（本接口：持久值 + 本次捕获）',
-    'detail 点明这是接口级（别和项目级 global 混）',
+    checkoutNarrow.suggestions[0].range,
+    { startLineNumber: 1, startColumn: 17, endLineNumber: 1, endColumn: 19 },
+    "typed='la' → 区间覆盖 17..19",
   )
-  // ★ controller 指定验收（2026-10-14）：`vars.interface` 的补全**只含**接口级捕获名，
-  //   项目级名单里的名字一个都不能漏进来。名单来源在 ExampleEditor 已按 scope 拆过
-  //   （captureVarNames 只收 scope !== 'global'），这里是端到端的第二道钉子：
-  //   拆错了（或 provider 又把两套并回一套）时，用户照补全写下的 `${vars.interface.x}`
-  //   在后端渲染成**接口级未定义**，而界面上一点提示都没有。
-  setCompletionCaptureVars(['tok_i'])
-  eq(labels(await ask(p, '${vars.interface.')), ['tok_i'], '★ vars.interface 补全只含 interface scope 的捕获名')
-  eq(
-    labels(await ask(p, '${vars.interface.')).includes('t5_alpha_token'),
-    false,
-    '★ global 名不进 interface 成员级',
-  )
-  eq(
-    labels(await ask(p, '${vars.global.')).includes('tok_i'),
-    false,
-    '★ interface 名也不进 global 成员级（两套名单没被并回一套）',
-  )
-  setCompletionCaptureVars(['latest_user_id', 'order_count', 'user_id'])
-  // 前缀收窄与空态
-  eq(labels(await ask(p, '${vars.interface.la')), ['latest_user_id'], 'interface 前缀收窄')
-  eq(labels(await ask(p, '${vars.interface.nope')), [], 'interface 无匹配 → 空')
-  // 区间同样只覆盖 typed：`${vars.interface.la` 共 19 字符、光标第 20 列，
-  // typed='la'（2 字符）占 18..20 列
-  const ifaceNarrow = await ask(p, '${vars.interface.la')
-  eq(
-    ifaceNarrow.suggestions[0].range,
-    { startLineNumber: 1, startColumn: 18, endLineNumber: 1, endColumn: 20 },
-    "typed='la' → 区间覆盖 18..20（${vars.interface. 之后那 2 个字符）",
-  )
-  // 空名单不炸（接口没配捕获规则时就是空）
-  setCompletionCaptureVars([])
-  eq(labels(await ask(p, '${vars.interface.')), [], '空捕获名单 → 空种子（不炸）')
-  setCompletionCaptureVars(['latest_user_id', 'order_count', 'user_id'])
+  eq(labels(await ask(p, '${vars.interface.')), [], 'vars.interface.* 不再联想任何变量')
+
+  setCompletionVarSets([
+    {
+      slug: 'global',
+      name: 'global',
+      isBuiltin: true,
+      variables: [
+        { name: 't5_alpha_token', description: '验收用主 token', source: '手动' },
+        { name: 't5_beta_id', description: null, source: '自动写入' },
+      ],
+    },
+    { slug: 'checkout', name: 'Checkout', isBuiltin: false, variables: [{ name: 'tok_c', source: 'manual' }] },
+  ])
+  eq(labels(await ask(p, '${vars.checkout.')), ['tok_c'], 'setCompletionVarSets 更新自定义集合')
+  eq(labels(await ask(p, '${vars.global.')).includes('tok_c'), false, '自定义集合名不混入 global')
 
   // 前缀收窄
   eq(labels(await ask(p, '${vars.global.t5_a')), ['t5_alpha_token'], '前缀收窄')
   eq(labels(await ask(p, '${vars.global.beta')), [], '非前缀子串 → 空（startsWith 口径）')
 
-  // 区间：只覆盖 typed 那段（默认取词口径按点断词，会把 vars.global.au 切成 au）
-  // `${vars.global.t5_a` 共 18 字符，光标在第 19 列，typed='t5_a' 占 15..19 列
   const narrowed = await ask(p, '${vars.global.t5_a')
   eq(
     narrowed.suggestions[0].range,
@@ -409,10 +406,7 @@ const DEPS = { loadFunctions: async () => [] }
     "typed='' → 零宽区间（纯插入）",
   )
   const rootInsert = (await ask(p, '${vars')).suggestions[0]
-  // suggestions[0] 现在是 interface（sortText 0_ 在前）；两个层级都必须自带点
-  eq(rootInsert.insertText, '.interface', "token='vars' → interface 必须自带点（否则插成 varsinterface）")
-  const rootGlobal = (await ask(p, '${vars')).suggestions[1]
-  eq(rootGlobal.insertText, '.global', "token='vars' → global 也必须自带点（否则插成 varsglobal）")
+  eq(rootInsert.insertText, '.global', "token='vars' → global 自带点")
 
   // ${...} 守卫：不在占位符内不补
   eq((await ask(p, 'plain text')).suggestions, [], '非占位符 → 空')
@@ -441,7 +435,7 @@ const DEPS = { loadFunctions: async () => [] }
   let called = false
   setBankVarFetcher(async () => {
     called = true
-    return { global: [{ name: 'should_not_appear', description: null, source: '手动' }], interface: [] }
+    return { global: [{ name: 'should_not_appear', description: null, source: '手动' }], sets: [{ slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'should_not_appear', description: null, source: '手动' }] }] }
   })
   setCompletionProject('93')
   await settle()
@@ -501,18 +495,34 @@ const DEPS = { loadFunctions: async () => [] }
       { name: 'tenant_id', description: null, source: 'manual' },
       { name: 'secret_key', description: 'hidden', source: 'manual', isSecret: true },
     ],
-    interface: [],
+    sets: [
+      {
+        slug: 'global',
+        name: 'global',
+        isBuiltin: true,
+        variables: [
+          { name: 'tenant_id', description: null, source: 'manual' },
+          { name: 'secret_key', description: 'hidden', source: 'manual', isSecret: true },
+        ],
+      },
+      {
+        slug: 'checkout',
+        name: 'Checkout',
+        isBuiltin: false,
+        variables: [{ name: 'req_tok', source: 'manual' }],
+      },
+    ],
   }))
   setCompletionProject('99')
-  setCompletionCaptureVars(['req_tok'])
   await settle()
 
   const rootEmpty = await ask(completion[0].provider, '${')
   const rootLabels = labels(rootEmpty)
   eq(rootLabels.includes('vars.'), true, '根级 `${` 包含 vars. 命名空间')
-  eq(rootLabels.includes('vars.interface.req_tok'), true, '根级 `${` 包含 vars.interface.*')
+  eq(rootLabels.includes('vars.checkout.req_tok'), true, '根级 `${` 包含 vars.<set_slug>.*')
   eq(rootLabels.includes('vars.global.tenant_id'), true, '根级 `${` 包含 vars.global.*')
   eq(rootLabels.includes('vars.tenant_id'), false, '根级 `${` 不生成扁平 vars.<name>')
+  eq(rootLabels.some((l: string) => l.startsWith('vars.interface.')), false, '根级 `${` 不再出现 vars.interface.*')
   const varsItem = (rootEmpty?.suggestions ?? []).find((x: any) => x.label === 'vars.')
   eq(varsItem?.command?.id, 'editor.action.triggerSuggest', 'vars. 附带 triggerSuggest 命令以继续展开二级补全')
   const secretItem = (rootEmpty?.suggestions ?? []).find((x: any) => x.label === 'vars.global.secret_key')
@@ -566,10 +576,12 @@ const DEPS = { loadFunctions: async () => [] }
   })
   setBankVarFetcher(async () => ({
     global: [{ name: 'uid', description: null, source: '手动' }],
-    interface: [{ name: 'tok', description: null, source: '捕获' }],
+    sets: [
+      { slug: 'global', name: 'global', isBuiltin: true, variables: [{ name: 'uid', description: null, source: '手动' }] },
+      { slug: 'checkout', name: 'Checkout', isBuiltin: false, variables: [{ name: 'tok', description: null, source: '捕获' }] },
+    ],
   }))
   setCompletionProject('93')
-  setCompletionCaptureVars(['tok'])
   await settle()
   const p = completion[0].provider
 

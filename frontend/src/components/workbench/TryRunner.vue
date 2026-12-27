@@ -68,7 +68,6 @@
       :mock-base-url="mockBaseUrl"
       :project-id="projectId || ''"
       :api-id="apiId ?? null"
-      :interface-vars="interfaceVars"
       :var-errors="varErrors"
       :blocked-title="varBlockMessage"
       :blocked-detail="varBlockDetail"
@@ -96,7 +95,6 @@
       :initial-subprotocol="initialWsSubprotocol"
       :project-id="props.projectId || ''"
       :api-id="props.apiId ?? null"
-      :interface-vars="props.interfaceVars"
     />
 
     <try-grpc-card
@@ -570,11 +568,8 @@ const props = defineProps<{
   projectCode?: string
   /** 当前 gRPC 接口所选 .proto 资产文件名（grpcurl -proto 用） */
   protoFilename?: string
-  /** 所属接口 id（变量解析：`vars.interface.*` 的持久值与名册都按接口读）。
-   *  缺省时不读接口作用域，任何 `vars.interface.*` 都会被后端判成未定义。 */
+  /** Optional API ID passed to preview expressions when available. */
   apiId?: string | null
-  /** 当前接口实时捕获的变量名（含未落库的前置步骤捕获）。 */
-  interfaceVars?: string[]
   /** 访客看不到调用日志入口（后端 member-only，点了必 403） */
   canViewLogs?: boolean
   /** 当前 API 的协议类型（http / graphql / sse / websocket / grpc） */

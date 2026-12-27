@@ -64,7 +64,6 @@
             placeholder="/api/xxx"
             :project-id="projectId || ''"
             :api-id="apiId ?? null"
-            :interface-vars="interfaceVars"
             scene="outbound_request"
             :invalid="!!pathVarError"
             @update:model-value="onPathInput"
@@ -163,7 +162,7 @@
         <div class="trc-pane-fill trc-pane-fill--boxed">
           <body-kv-rows
             :model-value="queryRows" mode="params" :project-id="projectId || ''"
-            vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars" :var-errors="varErrors"
+            vars-enabled :api-id="apiId ?? null" :var-errors="varErrors"
             scene="outbound_request"
             @update:model-value="onQueryRows"
           />
@@ -191,7 +190,7 @@
         <div v-if="headersMode === 'table'" class="trc-pane-fill trc-pane-fill--boxed">
           <body-kv-rows
             :model-value="headerRows" mode="headers" :project-id="projectId || ''"
-            vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars" :var-errors="varErrors"
+            vars-enabled :api-id="apiId ?? null" :var-errors="varErrors"
             scene="outbound_request"
             @update:model-value="onHeaderRows"
           />
@@ -202,7 +201,6 @@
             :class="{ 'is-invalid': !!headersErr }"
             tone="dark"
             :project-id="projectId || ''" :api-id="apiId ?? null"
-            :interface-names="interfaceVars"
             scene="outbound_request"
             :invalid="!!headersVarError"
             placeholder='{"Content-Type": "application/json"}'
@@ -248,7 +246,6 @@
               :rows="6"
               tone="dark"
               :project-id="projectId || ''" :api-id="apiId ?? null"
-              :interface-names="interfaceVars"
               scene="outbound_request"
               :invalid="!!bodyVarError"
               :placeholder="t('try.rawBodyPlaceholder')"
@@ -258,14 +255,14 @@
             <body-kv-rows
               v-else-if="bodyFormat === 'urlencoded'"
               :model-value="urlencRows" mode="urlencoded" :project-id="projectId ?? ''"
-              vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars" :var-errors="varErrors"
+              vars-enabled :api-id="apiId ?? null" :var-errors="varErrors"
               scene="outbound_request"
               @update:model-value="onBodyRows"
             />
             <body-kv-rows
               v-else
               :model-value="formDataRows" mode="form_data" :project-id="projectId ?? ''"
-              vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars" :var-errors="varErrors"
+              vars-enabled :api-id="apiId ?? null" :var-errors="varErrors"
               scene="outbound_request"
               @update:model-value="onBodyRows"
             />
@@ -295,7 +292,6 @@
     vars-enabled
     :project-id="projectId || ''"
     :api-id="apiId ?? null"
-    :interface-names="interfaceVars"
     scene="outbound_request"
     storage-key="simmock:try-card-expand-wrap"
     @update:model-value="onExpandToggle"
@@ -345,8 +341,6 @@ const props = defineProps<{
   projectId?: string
   /** 所属接口 id：变量名册 / 接口级预览要读接口作用域；缺省只读项目级 */
   apiId?: string | null
-  /** 当前接口实时捕获的变量名（含未落库的前置步骤捕获）。 */
-  interfaceVars?: string[]
   /**
    * 字段级变量错误（TryRunner 的 resolveCtx 产出）：key 与发送时的
    * flattenItems 同口径（path / headers.<k> / query.<k> / body /

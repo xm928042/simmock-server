@@ -6,7 +6,7 @@
  * Hard constraints:
  * - Zero runtime framework imports (runs cleanly in Node `--experimental-strip-types`);
  * - Zero hardcoded CJK characters (all labels resolve via `detailKey` in i18n);
- * - Strict Server variable scope: `vars.interface.*` and `vars.global.*` only (`includeFlatVars: false`).
+ * - Strict Server variable scope: named Data Bank sets `vars.<set_slug>.*` (`includeFlatVars: false`).
  */
 import {
   applyTemplateSuggestion,
@@ -18,6 +18,7 @@ import {
   FN_DEFAULT_ARGS,
   matchFakerNamespacePrefix,
   REQUEST_CONTEXT_PROPS,
+  RESERVED_VAR_SET_SLUGS,
   resolveStaticSuggestions,
   SCENE_CAPABILITIES,
   typedTemplateFragment,
@@ -26,8 +27,10 @@ import {
   type SceneCapabilities,
   type UnifiedSuggestionItem,
   type VarSuggestBankEntry,
+  type VarSuggestEnvEntry,
   type VarSuggestFnEntry,
   type VarSuggestScene,
+  type VarSuggestSetEntry,
   type VarSuggestionKind,
 } from './templateSuggestEngine.ts'
 
@@ -39,6 +42,7 @@ export {
   FN_DEFAULT_ARGS,
   matchFakerNamespacePrefix,
   REQUEST_CONTEXT_PROPS,
+  RESERVED_VAR_SET_SLUGS,
   resolveStaticSuggestions,
   SCENE_CAPABILITIES,
   typedTemplateFragment,
@@ -49,8 +53,10 @@ export type {
   FakerNamespaceMatch,
   SceneCapabilities,
   VarSuggestBankEntry,
+  VarSuggestEnvEntry,
   VarSuggestFnEntry,
   VarSuggestScene,
+  VarSuggestSetEntry,
   VarSuggestionKind,
 }
 
@@ -58,27 +64,41 @@ export type VarSuggestionItem = UnifiedSuggestionItem
 
 export interface VarSuggestContext {
   scene?: VarSuggestScene
-  globalVars: VarSuggestBankEntry[]
-  interfaceVars: VarSuggestBankEntry[]
+  includeEnvVars?: boolean
+  envVars?: VarSuggestEnvEntry[]
+  globalVars?: VarSuggestBankEntry[]
+  varSets?: VarSuggestSetEntry[]
   functions: VarSuggestFnEntry[]
   locale?: string
 }
 
 export interface VarSuggestOptions {
-  globalNames: string[]
-  interfaceNames: string[]
+  globalNames?: string[]
+  varSets?: Array<{ slug: string; name?: string; variables: string[] }>
   functionNames: string[]
+  envNames?: string[]
 }
 
 export function buildVarSuggestionItems(query: string, ctx: VarSuggestContext): VarSuggestionItem[] {
+  const effectiveSets: VarSuggestSetEntry[] =
+    ctx.varSets && ctx.varSets.length > 0
+      ? ctx.varSets
+      : [{
+          slug: 'global',
+          name: 'global',
+          isBuiltin: true,
+          variables: ctx.globalVars || [],
+        }]
+  const hasExplicitEnv = Boolean(ctx.includeEnvVars)
   const res = computeTemplateSuggestions({
     beforeCaret: `\${${query ?? ''}`,
     mode: 'request',
     scene: ctx.scene ?? 'mock_text',
     includeFlatVars: false,
-    includeEnvVars: false,
-    globalVars: ctx.globalVars || [],
-    interfaceVars: ctx.interfaceVars || [],
+    includeEnvVars: hasExplicitEnv,
+    envVars: ctx.envVars,
+    globalVars: ctx.globalVars,
+    varSets: effectiveSets,
     functions: ctx.functions || [],
     locale: ctx.locale,
     templateSuggest: true,
@@ -88,9 +108,25 @@ export function buildVarSuggestionItems(query: string, ctx: VarSuggestContext): 
 }
 
 export function buildVarSuggestions(query: string, opts: VarSuggestOptions): string[] {
+  const sets: VarSuggestSetEntry[] = (opts.varSets || []).map((s) => ({
+    slug: s.slug,
+    name: s.name || s.slug,
+    isBuiltin: s.slug === 'global',
+    variables: (s.variables || []).map((name) => ({ name })),
+  }))
+  if (!sets.some((s) => s.slug === 'global')) {
+    sets.unshift({
+      slug: 'global',
+      name: 'global',
+      isBuiltin: true,
+      variables: (opts.globalNames || []).map((name) => ({ name })),
+    })
+  }
+  const envVars = (opts.envNames || []).map((key) => ({ key }))
   return buildVarSuggestionItems(query, {
-    globalVars: (opts.globalNames || []).map((name) => ({ name })),
-    interfaceVars: (opts.interfaceNames || []).map((name) => ({ name })),
+    includeEnvVars: envVars.length > 0,
+    envVars,
+    varSets: sets,
     functions: (opts.functionNames || []).map((name) => ({ name })),
   }).map((item) => item.label)
 }

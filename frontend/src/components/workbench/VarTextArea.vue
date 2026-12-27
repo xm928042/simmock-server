@@ -80,6 +80,7 @@ import {
   typedTemplateFragment,
   type VarSuggestBankEntry,
   type VarSuggestScene,
+  type VarSuggestSetEntry,
   type VarSuggestionItem,
 } from '@/utils/varSuggest'
 import { charOffsetAt, placeHoverCard, spanAtOffset } from '@/utils/varHover'
@@ -96,10 +97,10 @@ const props = withDefaults(defineProps<{
   placeholder?: string
   readonly?: boolean
   rows?: number
-  /** 项目级变量名（`${vars.global.*}` 候选）。 */
+  /** Project global variable names (`${vars.global.*}`). */
   globalNames?: string[]
-  /** 接口级变量名（`${vars.interface.*}` 候选）。 */
-  interfaceNames?: string[]
+  /** Named Data Bank variable sets (`${vars.<set_slug>.*}`). */
+  varSets?: VarSuggestSetEntry[]
   projectId?: string | null
   apiId?: string | null
   requestCtx?: RequestCtx | Record<string, any>
@@ -139,7 +140,7 @@ let selEnd = caret
  * 自加载项目级与接口级变量元数据（含 description / source / isSecret，绝不含 value）。
  */
 const cachedGlobalVars = ref<BankVarMeta[]>([])
-const cachedInterfaceVars = ref<BankVarMeta[]>([])
+const cachedVarSets = ref<VarSuggestSetEntry[]>([])
 
 const globalVarEntries = computed<VarSuggestBankEntry[]>(() => {
   const byName = new Map<string, VarSuggestBankEntry>()
@@ -157,20 +158,29 @@ const globalVarEntries = computed<VarSuggestBankEntry[]>(() => {
   return [...byName.values()]
 })
 
-const interfaceVarEntries = computed<VarSuggestBankEntry[]>(() => {
-  const byName = new Map<string, VarSuggestBankEntry>()
-  for (const name of props.interfaceNames || []) {
-    byName.set(name, { name })
+const effectiveVarSets = computed<VarSuggestSetEntry[]>(() => {
+  const bySlug = new Map<string, VarSuggestSetEntry>()
+  for (const s of cachedVarSets.value) {
+    bySlug.set(s.slug, s)
   }
-  for (const v of cachedInterfaceVars.value) {
-    byName.set(v.name, {
-      name: v.name,
-      description: v.description,
-      source: v.source === SOURCE_AUTO ? 'auto' : v.source,
-      isSecret: v.isSecret,
+  for (const s of props.varSets || []) {
+    bySlug.set(s.slug, s)
+  }
+  if (!bySlug.has('global')) {
+    bySlug.set('global', {
+      slug: 'global',
+      name: 'global',
+      isBuiltin: true,
+      variables: globalVarEntries.value,
     })
+  } else {
+    const existing = bySlug.get('global')!
+    const varsByName = new Map<string, VarSuggestBankEntry>()
+    for (const v of existing.variables) varsByName.set(v.name, v)
+    for (const v of globalVarEntries.value) varsByName.set(v.name, v)
+    bySlug.set('global', { ...existing, variables: [...varsByName.values()] })
   }
-  return [...byName.values()]
+  return [...bySlug.values()]
 })
 
 function mergeBankVarMeta(current: BankVarMeta[], incoming: BankVarMeta[]): BankVarMeta[] {
@@ -184,11 +194,10 @@ function mergeBankVarMeta(current: BankVarMeta[], incoming: BankVarMeta[]): Bank
 function applyCachedRoster(): boolean {
   const pid = props.projectId
   if (!pid) return false
-  const exact = getCachedBankVarNames(pid, props.apiId)
-  // 既有语义：同步首屏只看 global 名单（getCachedBankVars）。
+  const exact = getCachedBankVarNames(pid)
   const cachedGlobals = getCachedBankVars(pid) ?? exact?.global ?? null
   if (cachedGlobals) cachedGlobalVars.value = cachedGlobals.slice()
-  if (exact) cachedInterfaceVars.value = exact.interface.slice()
+  if (exact) cachedVarSets.value = exact.sets.slice()
   return exact !== null
 }
 
@@ -200,33 +209,23 @@ async function ensureRoster() {
   const seq = ++rosterSeq
   if (!props.projectId || textareaUnmounted) return
   const pid = props.projectId
-  // apiId 也要快照：在飞时切接口（A→B），A 的响应回来时 projectId 仍相等，
-  // 不比对 apiId 会把 A 的接口名册并进 B 的候选（选中必然「变量未定义」）。
-  const api = props.apiId
   if (applyCachedRoster()) return
   try {
-    const set = await loadBankVarNames(pid, api)
+    const set = await loadBankVarNames(pid)
     if (textareaUnmounted || seq !== rosterSeq || props.projectId !== pid) return
     cachedGlobalVars.value = mergeBankVarMeta(cachedGlobalVars.value, set.global)
-    if (props.apiId !== api) return
-    cachedInterfaceVars.value = mergeBankVarMeta(cachedInterfaceVars.value, set.interface)
-    // 名册晚到时候选可能已经展开过一轮：聚焦在本框时补刷一次。
+    cachedVarSets.value = set.sets.slice()
     if (textareaEl.value && document.activeElement === textareaEl.value) refreshSuggestions()
   } catch {
     /* 名册拉取失败不影响输入；不写「已加载」标记，下次挂载重试 */
   }
 }
 ensureRoster()
-watch([() => props.projectId, () => props.apiId], ([pid, api], [oldPid, oldApi]) => {
-  // 与 VarInput 的清理口径逐条对齐：切上下文时旧候选与旧名册必须立刻作废，否则候选里
-  // 混进上一项目/接口的变量，选中必「变量未定义」。
-  // 全局名册跨接口不变 → 只有项目变了才清两份；仅接口变了只清 interface。
+watch([() => props.projectId, () => props.apiId], ([pid], [oldPid]) => {
   closeSuggest()
   if (pid !== oldPid) {
     cachedGlobalVars.value = []
-    cachedInterfaceVars.value = []
-  } else if (api !== oldApi) {
-    cachedInterfaceVars.value = []
+    cachedVarSets.value = []
   }
   void ensureRoster()
 })
@@ -256,7 +255,7 @@ function refreshSuggestions(text = lastText) {
   suggestions.value = buildVarSuggestionItems(typed, {
     scene: props.scene,
     globalVars: globalVarEntries.value,
-    interfaceVars: interfaceVarEntries.value,
+    varSets: effectiveVarSets.value,
     functions: fnMetas,
     locale: locale.value,
   })
@@ -497,7 +496,8 @@ async function showHover(clientX: number, clientY: number) {
   const pid = props.projectId
   const api = props.apiId
   hoverText.value = ''
-  const pv = await previewEntry(span.inner, props.requestCtx, props.interfaceNames, pid, api)
+  const setSlugs = effectiveVarSets.value.map((s) => s.slug)
+  const pv = await previewEntry(span.inner, props.requestCtx, setSlugs, pid, api)
   if (seq !== hoverSeq || props.projectId !== pid || props.apiId !== api) return
   const vw = typeof window !== 'undefined' ? window.innerWidth : 0
   const vh = typeof window !== 'undefined' ? window.innerHeight : 0
@@ -523,7 +523,7 @@ onMounted(() => {
     rosterSeq += 1
     closeSuggest()
     cachedGlobalVars.value = []
-    cachedInterfaceVars.value = []
+    cachedVarSets.value = []
     void ensureRoster()
   })
 })

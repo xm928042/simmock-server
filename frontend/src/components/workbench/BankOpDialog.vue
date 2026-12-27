@@ -60,14 +60,31 @@
       <el-form-item :label="t('bankOp.type')" required>
         <el-radio-group v-model="opForm.op_type" :disabled="!!opForm.id || readonly">
           <el-radio-button value="db_query">{{ t('bankOp.typeDbQuery') }}</el-radio-button>
+          <el-radio-button value="redis_cmd">{{ t('bankOp.typeRedisCmd') }}</el-radio-button>
           <el-radio-button value="http_request">{{ t('bankOp.typeHttpRequest') }}</el-radio-button>
         </el-radio-group>
+      </el-form-item>
+
+      <el-form-item :label="t('bankOp.owningSet')">
+        <el-select
+          v-model="opForm.set_slug"
+          :disabled="readonly"
+          :placeholder="t('bankOp.owningSetPlaceholder')"
+          @change="onOwningSetChange"
+        >
+          <el-option
+            v-for="s in availableSets"
+            :key="s.slug"
+            :label="`${s.name} (${s.slug})`"
+            :value="s.slug"
+          />
+        </el-select>
       </el-form-item>
 
       <template v-if="opForm.op_type === 'db_query'">
         <el-form-item :label="t('bankOp.datasource')" required>
           <el-select v-model="opForm.datasource_id" :disabled="readonly" :placeholder="t('bankOp.datasourcePlaceholder')">
-            <el-option v-for="d in datasources" :key="d.id" :value="d.id"
+            <el-option v-for="d in dbDatasources" :key="d.id" :value="d.id"
               :disabled="d.preset_enabled === false || d.is_enabled === false"
               :label="`${d.source === 'system' ? t('bankOp.systemPrefix') : ''}${d.name}（${d.host}:${d.port}/${d.database_name}）`" />
           </el-select>
@@ -207,7 +224,6 @@
                 tone="dark"
                 :readonly="readonly"
                 :project-id="projectId" :api-id="apiId ?? null"
-                :interface-names="interfaceVars"
                 :scene="apiId ? 'api_step' : 'bank_step'"
                 :placeholder="opForm.is_write
                   ? t('bankOp.sqlPlaceholderWrite')
@@ -259,6 +275,92 @@
         </el-form-item>
       </template>
 
+      <template v-else-if="opForm.op_type === 'redis_cmd'">
+        <el-form-item :label="t('bankOp.datasource')" required>
+          <el-select v-model="opForm.datasource_id" :disabled="readonly" :placeholder="t('bankOp.datasourcePlaceholder')">
+            <el-option v-for="d in redisDatasources" :key="d.id" :value="d.id"
+              :disabled="d.preset_enabled === false || d.is_enabled === false"
+              :label="`${d.source === 'system' ? t('bankOp.systemPrefix') : ''}${d.name}（${d.host}:${d.port}/${d.database_name}）`" />
+          </el-select>
+        </el-form-item>
+        <el-alert v-if="selectedDsDisabledReason" type="warning" :closable="false" show-icon
+          :title="selectedDsDisabledReason" class="op-ds-warn" />
+        <el-form-item :label="t('bankOp.redisCommandLabel')" required>
+          <div class="op-redis-cmd-row">
+            <el-input
+              v-model="opForm.redis_command"
+              :disabled="readonly"
+              :placeholder="t('bankOp.redisCommandPlaceholder')"
+              maxlength="64"
+            />
+            <el-input-number
+              v-model="opForm.timeout_ms"
+              :disabled="readonly"
+              :min="100"
+              :max="30000"
+              :step="500"
+              :aria-label="t('bankOp.timeoutAria')"
+              controls-position="right"
+            />
+            <el-button
+              size="small"
+              type="primary"
+              :loading="runLoading"
+              :disabled="readonly || runDisabled"
+              @click="onRun"
+            >
+              <el-icon><video-play /></el-icon>{{ t('bankOp.run') }}
+            </el-button>
+          </div>
+        </el-form-item>
+        <el-form-item :label="t('bankOp.redisArgsLabel')">
+          <var-text-area
+            :model-value="opForm.redisArgsText"
+            class="op-var-code"
+            :rows="4"
+            tone="dark"
+            :readonly="readonly"
+            :project-id="projectId"
+            :api-id="apiId ?? null"
+            :scene="apiId ? 'api_step' : 'bank_step'"
+            :placeholder="t('bankOp.redisArgsPlaceholder')"
+            @update:model-value="opForm.redisArgsText = $event"
+          />
+        </el-form-item>
+        <el-form-item v-if="hasPreview">
+          <div class="op-redis-preview">
+            <p class="cc-preview-status">
+              <el-tag v-if="runError" size="small" type="danger">{{ t('common.state.failed') }}</el-tag>
+              <el-tag v-else size="small" type="success">{{ runView.status }}</el-tag>
+              <span v-if="runElapsed" class="cc-dim">{{ runElapsed }} ms</span>
+            </p>
+            <el-alert v-if="runError" type="error" :closable="false" :title="runError" class="cc-err-alert" />
+            <template v-else>
+              <pickable-body-box
+                :text="runView.body" :format="runView.kind"
+                :truncated="runView.truncated"
+                :pickable="!readonly"
+                :target-kind="dragKind"
+                :target-path="dragPath"
+                :test-derived="testDerived"
+                max-height="260px"
+                :empty-text="t('bankOp.emptyResult')"
+                @pick="applyPick" @pick-range="applyPick"
+              />
+              <div v-if="captureEntries.length" class="cc-capture">
+                <span class="cc-dim">{{ t('bankOp.captureLabel') }}</span>
+                <el-tag v-for="c in captureEntries" :key="c.name" size="small" type="info">
+                  {{ c.name }} = {{ c.value }}
+                </el-tag>
+              </div>
+              <div v-if="runCaptureSkipped > 0" class="cc-capture">
+                <span class="cc-dim">{{ t('bankOp.captureSkipped', { n: runCaptureSkipped }) }}</span>
+              </div>
+            </template>
+          </div>
+        </el-form-item>
+      </template>
+
       <template v-else>
         <!-- 一个深色框装下整个请求：方法 + URL + 试运行在第一行，页签条第二行，
              编辑器与实时预览在下。采用 SimMock 统一的 URL 行 + 页签区形态 ——
@@ -300,7 +402,6 @@
                     :trigger-offset-right="68"
                     placeholder="https://example.com/api/xxx" :readonly="readonly"
                     :project-id="projectId" :api-id="apiId ?? null"
-                    :interface-vars="interfaceVars"
                     :scene="apiId ? 'api_step' : 'bank_step'"
                     @update:model-value="opForm.http_url = $event"
                   />
@@ -373,7 +474,7 @@
               <div v-show="activeTab === 'params'" id="op-pane-params" role="tabpanel" aria-labelledby="op-tab-params">
                 <body-kv-rows
                   v-model="paramRows" mode="params" :project-id="projectId" :readonly="readonly"
-                  vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars"
+                  vars-enabled :api-id="apiId ?? null"
                 />
               </div>
 
@@ -397,7 +498,7 @@
                 <body-kv-rows
                   v-if="headersMode === 'table'"
                   :model-value="headerRows" mode="headers" :project-id="projectId" :readonly="readonly"
-                  vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars"
+                  vars-enabled :api-id="apiId ?? null"
                   :scene="apiId ? 'api_step' : 'bank_step'"
                   @update:model-value="onHeaderRowsUpdate"
                 />
@@ -407,7 +508,6 @@
                   :class="{ 'is-invalid': formatErr?.field === 'headers' }"
                   tone="dark"
                   :readonly="readonly" :project-id="projectId" :api-id="apiId ?? null"
-                  :interface-names="interfaceVars"
                   :scene="apiId ? 'api_step' : 'bank_step'"
                   placeholder='{"Authorization": "Bearer xxx"}'
                   @update:model-value="opForm.httpHeadersText = $event"
@@ -452,7 +552,6 @@
                     :class="{ 'is-invalid': formatErr?.field === 'body' }"
                     tone="dark"
                     :readonly="readonly" :project-id="projectId" :api-id="apiId ?? null"
-                    :interface-names="interfaceVars"
                     :scene="apiId ? 'api_step' : 'bank_step'"
                     :placeholder="rawPlaceholder"
                     @update:model-value="opForm.http_body = $event"
@@ -465,14 +564,14 @@
                 <template v-else-if="bodyFormat === 'urlencoded'">
                   <body-kv-rows
                     v-model="urlencRows" mode="urlencoded" :project-id="projectId" :readonly="readonly"
-                    vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars"
+                    vars-enabled :api-id="apiId ?? null"
                     :scene="apiId ? 'api_step' : 'bank_step'"
                   />
                 </template>
                 <template v-else-if="bodyFormat === 'form_data'">
                   <body-kv-rows
                     v-model="formDataRows" mode="form_data" :project-id="projectId" :readonly="readonly"
-                    vars-enabled :api-id="apiId ?? null" :interface-vars="interfaceVars"
+                    vars-enabled :api-id="apiId ?? null"
                     :scene="apiId ? 'api_step' : 'bank_step'"
                   />
                 </template>
@@ -515,6 +614,21 @@
             </template>
           </code-template-card>
         </el-form-item>
+        <el-form-item :label="t('bankOp.httpTimeoutLabel')">
+          <div class="op-http-opts">
+            <el-input-number
+              v-model="opForm.timeout_ms"
+              :disabled="readonly"
+              :min="100"
+              :max="60000"
+              :step="500"
+              :aria-label="t('bankOp.timeoutAria')"
+              controls-position="right"
+            />
+            <span class="op-http-opt-label">{{ t('bankOp.httpFollowRedirects') }}</span>
+            <el-switch v-model="opForm.http_follow_redirects" :disabled="readonly" />
+          </div>
+        </el-form-item>
       </template>
 
       <!-- 变量表：点值回填的落点。活动行是承重概念，必须有键盘路径（上下方向键）。
@@ -545,35 +659,14 @@
             后端接口，为一行说明付这个代价不成比例。
           -->
           <p class="op-var-global-hint">
-            <!--
-              两版文案：有没有 api 上下文决定
-              「不勾」是什么语义 —— 有接口上下文时不勾 = 写**当前接口**的接口级
-              变量（立即落库）；没有时「不勾」= 不落库（降级预览）。
-              无 apiId 时**只渲染 global 半句**，绝不渲染一个空的 interface
-              区块 —— 渲染了用户会以为接口变量也写进去了。
-              措辞里不出现"不落库"以外的第三种说法：旧模型「不勾 = 请求期不落库」
-              在新模型已不成立（fallback 只进内存是唯一例外）。
-            -->
-            <template v-if="hasApiId">
-              <span class="hint-lead">{{ t('bankOp.globalLeadWithApi') }}</span>
-              <i18n-t keypath="bankOp.globalBodyWithApi" tag="span">
-                <template #iface><code>{{ t('bankOp.refInterface') }}</code></template>
-                <template #glob><code>{{ t('bankOp.refGlobal') }}</code></template>
-                <template #strong><b>{{ t('bankOp.apiCalledWhen') }}</b></template>
-              </i18n-t>
-            </template>
-            <template v-else>
-              <span class="hint-lead">{{ t('bankOp.globalLeadNoApi') }}</span>
-              <i18n-t keypath="bankOp.globalBodyNoApi" tag="span">
-                <template #glob><code>{{ t('bankOp.refGlobal') }}</code></template>
-                <template #strong><b>{{ t('bankOp.apiCalledWhen') }}</b></template>
-              </i18n-t>
-            </template>
+            <i18n-t keypath="bankOp.varsSetHint" tag="span">
+              <template #setRef><code>{{ t('bankOp.refSetExample') }}</code></template>
+            </i18n-t>
           </p>
           <div class="op-var-table" role="grid" :aria-label="t('bankOp.varsGridAria')">
             <div class="op-var-head" role="row">
               <span role="columnheader">{{ t('bankOp.colVar') }}</span>
-              <span role="columnheader" class="op-var-global" :title="t('bankOp.globalColTitle')">{{ t('bankOp.colGlobal') }}</span>
+              <span role="columnheader">{{ t('bankOp.colTargetSet') }}</span>
               <span role="columnheader">{{ t('bankOp.colPath') }}</span>
               <span role="columnheader">{{ t('bankOp.colRegex') }}</span>
               <span role="columnheader">{{ t('common.actions') }}</span>
@@ -609,12 +702,22 @@
                 点一行末尾的复选框就顺带把"活动行"挪走的话，上面的结果预览
                 回填会跟着换目标行，用户毫无预告地填错地方。
               -->
-              <span class="op-var-cell op-var-global" role="cell">
-                <el-checkbox
-                  v-model="r.global" size="small" :disabled="readonly"
-                  :aria-label="t('bankOp.rowGlobalAria', { n: i + 1 })"
-                  @click.stop
-                />
+              <span class="op-var-cell op-var-set" role="cell" @click.stop>
+                <el-select
+                  v-model="r.target_set_slug"
+                  size="small"
+                  clearable
+                  :disabled="readonly"
+                  :placeholder="t('bankOp.targetSetDefault')"
+                  :aria-label="t('bankOp.rowTargetSetAria', { n: i + 1 })"
+                >
+                  <el-option
+                    v-for="s in availableSets"
+                    :key="s.slug"
+                    :label="s.slug"
+                    :value="s.slug"
+                  />
+                </el-select>
               </span>
               <span class="op-var-cell op-var-path" role="cell">
                 <el-input
@@ -769,7 +872,6 @@
     vars-enabled
     :project-id="projectId"
     :api-id="apiId ?? null"
-    :interface-names="interfaceVars"
     :scene="apiId ? 'api_step' : 'bank_step'"
     storage-key="simmock:bank-op-expand-wrap"
   />
@@ -785,12 +887,14 @@ import { Aim, Brush, Check, Close, Delete, DocumentCopy, FullScreen, Moon, Plus,
 import {
   createOperation,
   getOperation,
+  listBankSets,
   listDataSources,
   previewOperation,
   runOperation,
   testJsonPath,
   updateOperation,
   type BankOperation,
+  type BankVariableSet,
   type DataSource,
   type OperationPreviewPayload,
   type OperationPreviewResult,
@@ -832,7 +936,6 @@ import { loadSqlKeywordSource } from '@/utils/sqlTokens'
 import { buildStepTestResult, type StepTestResult } from '@/utils/stepTestFormat'
 import type { PickDetail, PickRangeDetail } from '@/utils/pickRule'
 import {
-  GLOBAL_PREFIX,
   buildCaptureRules, capturePathForPick, pickTargetRow, suggestVarName, toFormCaptureRules,
   type FormCaptureRule,
 } from '@/utils/opCaptureRules'
@@ -890,8 +993,10 @@ const props = defineProps<{
    * 又决定这里渲染哪一版文案，两处各推一次必然漂。
    */
   apiId?: string | null
-  /** 当前接口实时捕获的变量名（含未落库的前置步骤捕获）。 */
-  interfaceVars?: string[]
+  /** Optional list of project variable sets supplied by DataBankDrawer. */
+  sets?: BankVariableSet[]
+  /** Default owning variable set slug for newly created operations. */
+  defaultSetSlug?: string
   /**
    * 一次性 AI 卡片 handoff。真类型是 assistantHandoff.ts 的
    * BankOpHandoffPayload，不是 bridge 内部用于卡片匹配的 BankOpDraftPayload。
@@ -937,15 +1042,14 @@ type OpForm = Partial<BankOperation> & {
   is_write: boolean
   captureRules: RuleRow[]
   httpHeadersText: string
+  redisArgsText: string
+  http_follow_redirects: boolean
 }
 
 let uidSeq = 0
 function newRule(patch: Partial<FormCaptureRule> = {}): RuleRow {
   uidSeq += 1
-  // global 显式给 false 而不是留 undefined：el-checkbox 的 v-model 拿到
-  // undefined 时"未勾选"是对的，但 RuleRow 这个字段从此半有半无，
-  // 读它的人每次都要多判一次。
-  return { var: '', path: '', regex: '', global: false, uid: uidSeq, ...patch }
+  return { var: '', path: '', regex: '', target_set_slug: undefined, uid: uidSeq, ...patch }
 }
 
 const opForm = ref<OpForm>(blankForm())
@@ -953,6 +1057,38 @@ const opForm = ref<OpForm>(blankForm())
  *  重置表单也读它，否则点一下重置就把密钥打回掩码值。 */
 const editRow = ref<BankOperation | null>(null)
 const datasources = ref<DataSource[]>([])
+const loadedSets = ref<BankVariableSet[]>([])
+const availableSets = computed<BankVariableSet[]>(() => {
+  const source = props.sets && props.sets.length > 0 ? props.sets : loadedSets.value
+  if (source.length > 0) {
+    return [...source].sort((a, b) => {
+      if (a.slug === 'global') return -1
+      if (b.slug === 'global') return 1
+      return (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.slug.localeCompare(b.slug)
+    })
+  }
+  return [{
+    id: 'global',
+    project_id: props.projectId,
+    slug: 'global',
+    name: 'global',
+    description: '',
+    is_builtin: true,
+    sort_order: 0,
+    variable_count: 0,
+    operation_count: 0,
+    created_at: '',
+    updated_at: '',
+  }]
+})
+const dbDatasources = computed(() => datasources.value.filter((d) => d.db_type !== 'redis'))
+const redisDatasources = computed(() => datasources.value.filter((d) => d.db_type === 'redis'))
+
+function onOwningSetChange(slug: string) {
+  const hit = availableSets.value.find((s) => s.slug === slug)
+  opForm.value.set_slug = slug || 'global'
+  opForm.value.set_id = hit && hit.id !== 'global' ? hit.id : undefined
+}
 /** 当前选中的数据源（含系统行）：停用/预设停用时给出警告，保存与执行由后端闸兜底。 */
 const selectedDs = computed(() =>
   datasources.value.find((d) => d.id === opForm.value.datasource_id) ?? null,
@@ -976,19 +1112,21 @@ const detailLoading = ref(false)
 const openDraftGate = createBankOpOpenDraftGate()
 
 function blankForm(): OpForm {
+  const defaultSlug = props.defaultSetSlug || 'global'
+  const matchedSet = availableSets.value.find((s) => s.slug === defaultSlug)
   return {
     op_type: 'db_query',
+    set_slug: defaultSlug,
+    set_id: matchedSet && matchedSet.id !== 'global' ? matchedSet.id : undefined,
     http_method: 'GET',
     timeout_ms: 5000,
-    // 100 → 1000，与后端 schema 默认值（`schemas/bank.py`）一致。
-    // 两侧不一致的后果不是报错而是「界面显示 1000、实际按 100 跑」——
-    // 用户以为拿满了 1000 行，变量里其实只有前 100 行。
     max_rows: 1000,
     is_write: false,
     captureRules: [],
     httpHeadersText: '',
-    // 新建操作默认 raw · json（最常见形态）。**不写 null**：null 是「存量行」的
-    // 口径，新操作写 null 会让下次打开时走一遍推导，平白多一条歧义。
+    redis_command: 'GET',
+    redisArgsText: '',
+    http_follow_redirects: false,
     http_body_format: 'raw',
     http_raw_type: 'json',
     http_urlencoded: [],
@@ -1000,13 +1138,12 @@ function blankForm(): OpForm {
 function fillForm(row: BankOperation): OpForm {
   return {
     ...row,
+    set_slug: row.set_slug || 'global',
     is_write: !!row.is_write,
-    // 映射在 utils/opCaptureRules（展开式 + 有断言）：`scope==='project'` 的行
-    // 置 `global: true`、`var` 保持**裸名**（起作用域由布尔承载，
-    // 不再拼 `global.` 前缀）；**`regex` 原样带过来**。这里再手抄一遍字段表就是
-    // 「编辑任一已有操作再保存，所有正则静默消失」的复刻。
     captureRules: toFormCaptureRules(row.capture_rules).map((r) => ({ ...r, uid: ++uidSeq })),
     httpHeadersText: row.http_headers ? JSON.stringify(row.http_headers) : '',
+    redisArgsText: Array.isArray(row.redis_args) ? row.redis_args.join('\n') : '',
+    http_follow_redirects: Boolean(row.http_follow_redirects),
   }
 }
 
@@ -1028,32 +1165,13 @@ function rulesFingerprint(rules: RuleRow[] | undefined): string {
   return built.ok ? JSON.stringify(built.rules) : ''
 }
 
-/**
- * 手输 `global.` 前缀 → 立即归一成复选框。
- *
- * 为什么需要这个 watcher：`buildCaptureRules` 对前缀有**自愈**（剥掉并按
- * project 发），但那是保存时才跑的。只靠它的话，用户在新行按老习惯打
- * `global.token` 而复选框没勾，他看到的是「未勾」（= bank 作用域），
- * 落库却是 `scope:'project'` —— **界面与落库相反**，而且想改回 bank 只有把
- * 前缀从输入框里删掉这一条路。复选框是界面上唯一的开关显示，必须随时反映
- * 真实语义，不能只在保存那刻才算数。
- *
- * 只在 bare **非空**时剥：用户正打到 `global.` 那一刻不能动他的输入框，
- * 否则那个点永远打不进去。
- */
-watch(
-  () => opForm.value.captureRules,
-  (rows) => {
-    for (const r of rows || []) {
-      const raw = (r.var || '').trim()
-      if (raw.length > GLOBAL_PREFIX.length && raw.startsWith(GLOBAL_PREFIX)) {
-        r.var = raw.slice(GLOBAL_PREFIX.length).trim()
-        r.global = true
-      }
-    }
-  },
-  { deep: true },
-)
+/** Parse newline-separated Redis arguments into a string array. */
+function parseRedisArgs(text: string): string[] {
+  return (text || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+}
 
 /** 打开时把表单里的格式字段搬到 UI 态（页签选中项、键值行、选中的资产）。 */
 function syncFormatStateFromForm() {
@@ -1299,7 +1417,7 @@ async function onSaveOp() {
     }
     const captureRules = built.rules
     let headers: Record<string, string> | null = null
-    if (f.httpHeadersText && f.httpHeadersText.trim()) {
+    if (f.op_type === 'http_request' && f.httpHeadersText && f.httpHeadersText.trim()) {
       try {
         headers = JSON.parse(f.httpHeadersText)
       } catch {
@@ -1307,22 +1425,27 @@ async function onSaveOp() {
         return
       }
     }
+    const owningSlug = f.set_slug || props.defaultSetSlug || 'global'
+    const owningSet = availableSets.value.find((s) => s.slug === owningSlug)
     const payload: Record<string, unknown> = {
       name: f.name,
       op_type: f.op_type,
+      set_slug: owningSlug,
+      set_id: f.set_id || (owningSet && owningSet.id !== 'global' ? owningSet.id : undefined),
       description: f.description,
       capture_rules: captureRules,
       timeout_ms: f.timeout_ms,
-      is_write: !!f.is_write,
+      is_write: !!(f.is_write && f.op_type === 'db_query'),
     }
     if (f.op_type === 'db_query') {
       payload.datasource_id = f.datasource_id
       payload.sql_text = f.sql_text
       payload.max_rows = f.max_rows
+    } else if (f.op_type === 'redis_cmd') {
+      payload.datasource_id = f.datasource_id
+      payload.redis_command = (f.redis_command || '').trim()
+      payload.redis_args = parseRedisArgs(f.redisArgsText)
     } else {
-      // 重复键只能在 JSON.parse 的**原文**里看见（解析后已「后者覆盖」）。
-      // headers 是手贴 JSON，重复键必然是误写：静默丢掉一个头，用户只会看到
-      // 「请求没带上 token」却查不出原因，比保存时报错难查得多。
       const headerDups = await findJsonDuplicateKeys(f.httpHeadersText || '')
       if (headerDups.length) {
         ElMessage.error(
@@ -1333,16 +1456,12 @@ async function onSaveOp() {
       payload.http_method = f.http_method
       payload.http_url = f.http_url
       payload.http_headers = headers
-      // http_body 此时已被 watcher 同步成「当前格式下真正要发的那份」：
-      // urlencoded 是序列化串，其余格式是原样文本。
       payload.http_body = f.http_body
-      // 正文格式五列（0047）。四处都必须显式给值（含 null/空数组）：
-      // 保存走的是 PUT，而后端用 exclude_unset 判定「改没改」—— 少给一个字段
-      // 等于「这项不改」，用户切了格式却存不下去。
       payload.http_body_format = bodyFormat.value
       payload.http_raw_type = bodyRawType.value
       payload.http_urlencoded = urlencRows.value.map(rowToWire)
       payload.http_form_data = formDataRows.value.map(rowToWire)
+      payload.http_follow_redirects = Boolean(f.http_follow_redirects)
     }
     const saved = f.id
       ? await updateOperation(props.projectId, f.id, payload as Partial<BankOperation>)
@@ -1406,40 +1525,28 @@ const runDisabled = computed(() => {
   if (opForm.value.op_type === 'db_query') {
     return !opForm.value.datasource_id || !opForm.value.sql_text?.trim()
   }
+  if (opForm.value.op_type === 'redis_cmd') {
+    return !opForm.value.datasource_id || !opForm.value.redis_command?.trim()
+  }
   return !opForm.value.http_url?.trim()
 })
-const hasApiId = computed(() => props.apiId != null)
 
-/**
- * 单行「立即写入」：跑**已保存**的操作，只把这一行的变量值写进对应变量表。
- * 落哪一层由行上的「全局」复选框决定：勾了 → 全局变量；没勾且带接口上下文 →
- * 接口级变量；没勾且没有接口上下文 → 不给写（先勾「全局」）。
- *
- * 为什么单独一个按钮而不是让 ▶ 试运行顺手写：▶ 是草稿预览端点
- * （preview_operation 契约"不落库"），跑的是表单里未保存的 SQL；写入会改
- * 共享状态，必须走已保存操作并明确点下。
- */
-type RowWriteScope = 'global' | 'interface'
 const rowWriteUid = ref<number | null>(null)
 
-function rowWriteScope(r: Pick<FormCaptureRule, 'global'>): RowWriteScope | null {
-  if (r.global) return 'global'
-  return hasApiId.value ? 'interface' : null
+function resolvedRowSetSlug(r: Pick<FormCaptureRule, 'target_set_slug'>): string {
+  return (r.target_set_slug || opForm.value.set_slug || 'global').trim() || 'global'
 }
 function rowWriteReady(r: RuleRow): boolean {
   return !!r.var?.trim() && (!!r.path?.trim() || !!r.regex?.trim())
 }
 function rowWriteDisabled(r: RuleRow): boolean {
   if (props.readonly || !opForm.value.id || rowWriteUid.value !== null) return true
-  if (runDisabled.value || !rowWriteReady(r)) return true
-  return rowWriteScope(r) === null
+  return runDisabled.value || !rowWriteReady(r)
 }
 function rowWriteTip(r: RuleRow): string {
   if (props.readonly) return t('bankOp.rowWriteReadonlyTip')
   if (!rowWriteReady(r)) return t('bankOp.rowWriteNeedRuleTip')
-  const scope = rowWriteScope(r)
-  if (!scope) return t('bankOp.rowWriteNeedGlobalTip')
-  return scope === 'global' ? t('bankOp.rowWriteGlobalTip') : t('bankOp.rowWriteInterfaceTip')
+  return t('bankOp.rowWriteSetTip')
 }
 
 async function onWriteRule(i: number) {
@@ -1448,9 +1555,6 @@ async function onWriteRule(i: number) {
   if (props.readonly) return
   const opId = opForm.value.id
   if (!opId) return
-  // **未保存的改动不生效**：后端按库里那份 capture_rules 求值。不拦的话
-  // 用户勾了「全局」却没保存就点，按钮看着按了勾选落库，实际按旧规则没写，
-  // 结论与界面相反。
   if (
     rulesFingerprint(opForm.value.captureRules) !== savedRulesFingerprint.value
     || bankOpFormFingerprint(opForm.value) !== baselineFormFingerprint.value
@@ -1458,29 +1562,23 @@ async function onWriteRule(i: number) {
     ElMessage.warning(t('bankOp.rulesUnsaved'))
     return
   }
-  const scope = rowWriteScope(r)
-  if (!scope || !rowWriteReady(r)) return
+  if (!rowWriteReady(r)) return
   const varName = r.var.trim()
+  const targetSetSlug = resolvedRowSetSlug(r)
   const seq = ++writeSeq
   rowWriteUid.value = r.uid
   try {
     const { data } = await runOperation(props.projectId, opId, {
       write_project_vars: true,
-      // api_id 为 null/undefined 时 runOperation 不发这个键（不带接口上下文）。
-      api_id: props.apiId ?? undefined,
       target_var: varName,
-      target_scope: scope,
+      target_set_slug: targetSetSlug,
     })
     if (seq !== writeSeq) return
-    const iWritten = Object.keys(data.interface_written_vars || {})
-    const gWritten = Object.keys(data.written_vars || {})
-    const writtenText = [
-      iWritten.length ? t('bankOp.writtenInterface', { list: iWritten.join(t('common.sep.list')) }) : '',
-      gWritten.length ? t('bankOp.writtenGlobal', { list: gWritten.join(t('common.sep.list')) }) : '',
-    ].filter(Boolean).join(t('common.sep.semicolon'))
-    const skipped = [
-      ...(data.interface_skipped_vars || []), ...(data.skipped_vars || []),
-    ]
+    const writtenKeys = Object.keys(data.written_vars || {})
+    const writtenText = writtenKeys.length
+      ? t('bankOp.writtenSet', { list: writtenKeys.join(t('common.sep.list')) })
+      : ''
+    const skipped = data.skipped_vars || []
     const captureSkipped = data.capture_skipped || 0
     const budgetHint = captureSkipped > 0
       ? t('bankOp.budgetMore', { n: captureSkipped })
@@ -1496,14 +1594,12 @@ async function onWriteRule(i: number) {
     } else {
       ElMessage.info(t('bankOp.rowWriteNotCaptured') + budgetHint)
     }
-    // 通知抽屉刷变量列表；名册缓存失效，刚写入的变量要立刻出现在联想/预览里。
     if (writtenText || skipped.length) {
       invalidateBankVars(props.projectId)
       emit('vars-written')
     }
   } catch (e) {
     if (seq !== writeSeq) return
-    // 参数化操作（SQL 含 :request.*）这条路没有 ▶ 那套参数采集，补可操作指引。
     const msg = errText(e, t('bankOp.writeFailed'))
     ElMessage.error(/request_ctx/.test(msg) ? t('bankOp.writeNeedsCtx', { msg }) : msg)
   } finally {
@@ -1515,22 +1611,27 @@ function buildPayload(requestCtx?: Record<string, unknown> | null): OperationPre
   const f = opForm.value
   const built = buildCaptureRules(f.captureRules)
   if (!built.ok) return { error: built.error }
+  const opType: OperationPreviewPayload['op_type'] =
+    f.op_type === 'http_request'
+      ? 'http_request'
+      : f.op_type === 'redis_cmd'
+        ? 'redis_cmd'
+        : 'db_query'
   const base: OperationPreviewPayload = {
-    op_type: f.op_type === 'http_request' ? 'http_request' : 'db_query',
+    op_type: opType,
     timeout_ms: f.timeout_ms ?? 5000,
-    // 兜底 100 → 1000，与新表单初值和后端默认**三处同值**。
-    // 漏这一处的症状是「界面写 1000、实际发 100」。
     max_rows: f.max_rows ?? 1000,
-    is_write: !!(f.is_write && f.op_type === 'db_query'),
+    is_write: !!(f.is_write && opType === 'db_query'),
     capture_rules: built.rules,
     op_name: f.name || null,
-    // 草稿试运行也要带接口上下文，否则 `${vars.interface.*}` 在预览里
-    // 恒判未定义而真跑能解析。null/undefined 都不发键（与 runOperation 同口径）。
-    api_id: props.apiId ?? undefined,
   }
-  if (f.op_type === 'db_query') {
+  if (opType === 'db_query') {
     base.datasource_id = f.datasource_id ?? null
     base.sql_text = f.sql_text ?? null
+  } else if (opType === 'redis_cmd') {
+    base.datasource_id = f.datasource_id ?? null
+    base.redis_command = (f.redis_command || '').trim()
+    base.redis_args = parseRedisArgs(f.redisArgsText)
   } else {
     let headers: Record<string, string> | null = null
     if (f.httpHeadersText && f.httpHeadersText.trim()) {
@@ -1544,12 +1645,11 @@ function buildPayload(requestCtx?: Record<string, unknown> | null): OperationPre
     base.http_url = f.http_url ?? null
     base.http_headers = headers
     base.http_body = f.http_body ?? null
-    // 与保存路径同一份格式态：草稿试运行也要按当前格式发，否则「配好了 form-data
-    // 点试一试」发出去的是 raw —— 界面与真实行为不一致，最难查的那类。
     base.http_body_format = bodyFormat.value
     base.http_raw_type = bodyRawType.value
     base.http_urlencoded = urlencRows.value.map(rowToWire)
     base.http_form_data = formDataRows.value.map(rowToWire)
+    base.http_follow_redirects = Boolean(f.http_follow_redirects)
   }
   // 有绑定占位时一定要给 ctx：不给就是后端 400「缺占位」，用户没处填
   if (requestCtx && Object.keys(requestCtx).length > 0) base.request_ctx = requestCtx
@@ -1567,7 +1667,7 @@ async function onRun(): Promise<boolean> {
     // headers 的重复键在构建 payload 之前挡下：与保存同一判据。放这里而不是
     // buildPayload 内部——后者是同步函数，检测要等一次后端往返（原文只有后端
     // 有权威 JSON 解析器）。只在会真正发送 headers 的分支检查，db_query 不误扰。
-    if (opForm.value.op_type !== 'db_query') {
+    if (opForm.value.op_type === 'http_request') {
       const headerDups = await findJsonDuplicateKeys(opForm.value.httpHeadersText || '')
       if (headerDups.length) {
         clearRun()
@@ -2115,7 +2215,13 @@ async function testDerived(req: DerivedTestRequest): Promise<DerivedTestResult> 
   if (req.scope === 'document') return evaluateOnDocument(req.regex)
   if (props.readonly) return { ok: false, hits: 0, message: t('bankOp.testTipReadonly') }
   const target = capturePathForPick(
-    opForm.value.op_type === 'http_request' ? 'http_request' : 'db_query', req.kind, req.path,
+    opForm.value.op_type === 'http_request'
+      ? 'http_request'
+      : opForm.value.op_type === 'redis_cmd'
+        ? 'redis_cmd'
+        : 'db_query',
+    req.kind,
+    req.path,
   )
   if (!target.ok) return { ok: false, hits: 0, message: target.reason }
   if (lastResult.value === null) {
@@ -2336,7 +2442,15 @@ function applyPick(d: PickDetail | PickRangeDetail) {
     ElMessage.info(t('bankOp.backfilledRegexOnly'))
     return
   }
-  const target = capturePathForPick(opForm.value.op_type === 'http_request' ? 'http_request' : 'db_query', d.kind, d.path)
+  const target = capturePathForPick(
+    opForm.value.op_type === 'http_request'
+      ? 'http_request'
+      : opForm.value.op_type === 'redis_cmd'
+        ? 'redis_cmd'
+        : 'db_query',
+    d.kind,
+    d.path,
+  )
   if (!target.ok) {
     ElMessage.warning(target.reason)
     return
@@ -2445,7 +2559,7 @@ watch(() => props.modelValue, async (open) => {
   }
   // 打开即预载变量名册（global + 当前接口）。四个输入面的 `${…}`
   // 联想与悬浮预览共用这份缓存；失败不毒化（loadBankVarNames 内部不写缓存）。
-  void loadBankVarNames(props.projectId, props.apiId ?? null)
+  void loadBankVarNames(props.projectId)
   // 新一次打开：上一代遗留的 pending apply 必须明确失败，不能悬挂到下一次。
   clearPendingPrefill(false)
   // 编辑已有操作时**必须**按 id 拉一次未脱敏原文：props.op 来自列表行，而列表把
@@ -2519,6 +2633,13 @@ watch(() => props.modelValue, async (open) => {
       datasources.value = (await listDataSources(props.projectId)).data
     } catch {
       /* 拦截器已提示；下拉空着，用户自会知道 */
+    }
+    if (!props.sets || props.sets.length === 0) {
+      try {
+        loadedSets.value = (await listBankSets(props.projectId)).data
+      } catch {
+        loadedSets.value = []
+      }
     }
   }
 })
@@ -2868,7 +2989,7 @@ onBeforeUnmount(() => {
 watch(() => opForm.value.op_type, (type, old) => {
   if (type === old) return
   clearRun()
-  if (type === 'http_request') opForm.value.is_write = false
+  if (type !== 'db_query') opForm.value.is_write = false
 })
 </script>
 
@@ -3340,17 +3461,28 @@ watch(() => opForm.value.op_type, (type, old) => {
 .op-var-head,
 .op-var-row {
   display: grid;
-  /*
-   * 5 列 = 变量名 | 全局 | 路径 | 正则 | 操作。原先有第 4 档 108px 给「填到…」
-   * 下拉，该列已于 移除；在变量名右侧插入「全局」复选框
-   * （52px：一个 checkbox 加左右留白，不抢路径的宽度）。
-   * 表头与行的档数必须与模板里的 cell 数一致，否则「操作」列会被挤进正则列
-   * （多出来的档在 grid 里自动生成）。
-   */
-  grid-template-columns: 1.1fr 52px 1.4fr 1.3fr 112px;
+  grid-template-columns: 1.05fr 124px 1.35fr 1.2fr 112px;
   align-items: center;
   gap: 6px;
   padding: 5px 8px;
+}
+.op-redis-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.op-redis-preview {
+  width: 100%;
+}
+.op-http-opts {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.op-http-opt-label {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 .op-var-head {
   background: var(--el-fill-color-light);

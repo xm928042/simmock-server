@@ -2,8 +2,7 @@
 <template>
   <div v-if="monacoOk && !plain" ref="hostRef" class="var-input" :class="{ 'is-var-error': invalid }"></div>
   <!--
-    在 `${` 或裸 `$` 之后给出变量命名空间、vars.interface.* / vars.global.*、上下文与函数候选，
-    选中后补全成 `${…}`。浅色面板不使用 Monaco 单例，改用 el-input + 共享 VarSuggestPopup。
+    Shows namespace, vars.<set_slug>.*, env.*, context, and function suggestions after `${` or bare `$`.
   -->
   <div v-else class="var-input-plain-wrap" :class="{ 'has-var-trigger': templateSuggest && !readonly }">
     <el-input
@@ -85,6 +84,7 @@ import {
   typedTemplateFragment,
   type VarSuggestBankEntry,
   type VarSuggestScene,
+  type VarSuggestSetEntry,
   type VarSuggestionItem,
 } from '@/utils/varSuggest'
 import type { BankVarMeta } from '@/utils/tplCompletion'
@@ -114,19 +114,14 @@ const props = withDefaults(defineProps<{
    * 标注、hover 文档与自动补全（深色代码区仍由 TemplateEditor 提供）。
    */
   plain?: boolean
-  /** 接口级变量名名单（`vars.interface.*` 的着色判定：在名单里才判可渲染）。
-   *  ⚠️ 只含 `scope !== 'global'` 的捕获规则（global 规则写的是项目级变量）。 */
-  interfaceVars?: string[]
-  /** 接口级变量名→来源 op 名（hover 显示“来源：<op 名>”） */
-  interfaceVarSources?: Record<string, string>
-  /** 项目级变量名→来源 op 名（`vars.global.*` 的 hover 用）。
-   *  ⚠️ 与 interfaceVarSources 分两张表：同一张表装两种 scope 时，同名变量会互相
-   *  覆盖，hover 于是指出另一个作用域的来源。 */
+  /** Named Data Bank variable sets (`vars.<set_slug>.*`) supplied by parent (falls back to cached roster). */
+  varSets?: VarSuggestSetEntry[]
+  /** Project global variable name -> source operation name (hover hint). */
   globalVarSources?: Record<string, string>
   requestCtx?: RequestCtx | Record<string, any>
-  /** 项目 id：hover 回显 `${vars.global.*}` 的值要读变量表，没它就只能报未定义 */
+  /** Project ID used to load variable set roster and hover previews. */
   projectId?: string | null
-  /** 接口 id：hover 回显 `${vars.interface.*}` 的持久值要读变量表；缺省 = 不读接口级。 */
+  /** Optional API ID passed to preview expressions when available. */
   apiId?: string | null
   /** 字段级变量错误（如「变量 vars.global.nope 未定义」）：只标红框。
    *  文案由「试一试」的聚合提示统一渲染，字段内不再重复。 */
@@ -159,7 +154,7 @@ const suggestPopupRef = ref<InstanceType<typeof VarSuggestPopup> | null>(null)
  * 函数目录走模块级缓存 templateFunctions.ts。
  */
 const cachedGlobalVars = ref<BankVarMeta[]>([])
-const cachedInterfaceVars = ref<BankVarMeta[]>([])
+const cachedVarSets = ref<VarSuggestSetEntry[]>([])
 
 const globalVarEntries = computed<VarSuggestBankEntry[]>(() => {
   const byName = new Map<string, VarSuggestBankEntry>()
@@ -177,31 +172,38 @@ const globalVarEntries = computed<VarSuggestBankEntry[]>(() => {
   return [...byName.values()]
 })
 
-const interfaceVarEntries = computed<VarSuggestBankEntry[]>(() => {
-  const byName = new Map<string, VarSuggestBankEntry>()
-  for (const name of props.interfaceVars || []) {
-    byName.set(name, { name })
+const effectiveVarSets = computed<VarSuggestSetEntry[]>(() => {
+  const bySlug = new Map<string, VarSuggestSetEntry>()
+  for (const s of cachedVarSets.value) {
+    bySlug.set(s.slug, s)
   }
-  for (const v of cachedInterfaceVars.value) {
-    byName.set(v.name, {
-      name: v.name,
-      description: v.description,
-      source: v.source === SOURCE_AUTO ? 'auto' : v.source,
-      isSecret: v.isSecret,
+  for (const s of props.varSets || []) {
+    bySlug.set(s.slug, s)
+  }
+  if (!bySlug.has('global')) {
+    bySlug.set('global', {
+      slug: 'global',
+      name: 'global',
+      isBuiltin: true,
+      variables: globalVarEntries.value,
     })
+  } else {
+    const existing = bySlug.get('global')!
+    const varsByName = new Map<string, VarSuggestBankEntry>()
+    for (const v of existing.variables) varsByName.set(v.name, v)
+    for (const v of globalVarEntries.value) varsByName.set(v.name, v)
+    bySlug.set('global', { ...existing, variables: [...varsByName.values()] })
   }
-  return [...byName.values()]
+  return [...bySlug.values()]
 })
 
-/** 同步读缓存。返回「本次 apiId 的名册是否已完整命中」（false 时调用方补拉一次）。 */
 function applyCachedRoster(): boolean {
   const pid = props.projectId
   if (!pid) return false
-  const exact = getCachedBankVarNames(pid, props.apiId)
-  // 既有语义：同步首屏只看 global 名单（getCachedBankVars）。
+  const exact = getCachedBankVarNames(pid)
   const cachedGlobals = getCachedBankVars(pid) ?? exact?.global ?? null
   if (cachedGlobals) cachedGlobalVars.value = cachedGlobals.slice()
-  if (exact) cachedInterfaceVars.value = exact.interface.slice()
+  if (exact) cachedVarSets.value = exact.sets.slice()
   return exact !== null
 }
 
@@ -229,19 +231,12 @@ async function ensurePlainRoster() {
   const seq = ++plainRosterSeq
   if (!props.projectId || plainUnmounted) return
   const pid = props.projectId
-  // apiId 也要快照：请求在飞时切接口（A→B），A 的响应回来时 projectId 仍相等，
-  // 不比对 apiId 就会把 A 的接口名册并进 B 的候选里（选中必然「变量未定义」）。
-  const api = props.apiId
   if (applyCachedRoster()) return
   try {
-    const set = await loadBankVarNames(pid, api)
+    const set = await loadBankVarNames(pid)
     if (plainUnmounted || seq !== plainRosterSeq || props.projectId !== pid) return
-    // 项目没变时 global 名册与 apiId 无关（后端 items 是项目级），晚到的 global
-    // 名可以安全并入；interface 名册只在发起时的 apiId 仍是当前 apiId 时才并。
     cachedGlobalVars.value = mergeBankVarMeta(cachedGlobalVars.value, set.global)
-    if (props.apiId === api) {
-      cachedInterfaceVars.value = mergeBankVarMeta(cachedInterfaceVars.value, set.interface)
-    }
+    cachedVarSets.value = set.sets.slice()
     const el = plainInputEl()
     if (isPlainFocused.value && el && document.activeElement === el) {
       refreshPlainSuggestions(lastPlainText)
@@ -293,7 +288,7 @@ function refreshPlainSuggestions(text = lastPlainText, allowStaticOnFocus = fals
     const items = buildVarSuggestionItems(fragment, {
       scene: props.scene,
       globalVars: globalVarEntries.value,
-      interfaceVars: interfaceVarEntries.value,
+      varSets: effectiveVarSets.value,
       functions: fnMetas.value,
       locale: locale.value,
     })
@@ -570,7 +565,8 @@ async function showPlainHover(clientX: number, clientY: number) {
   const pid = props.projectId
   const api = props.apiId
   hoverText.value = ''
-  const pv = await previewEntry(span.inner, props.requestCtx, props.interfaceVars, pid, api)
+  const setSlugs = effectiveVarSets.value.map((s) => s.slug)
+  const pv = await previewEntry(span.inner, props.requestCtx, setSlugs, pid, api)
   if (seq !== hoverSeq || props.projectId !== pid || props.apiId !== api) return
   const vw = typeof window !== 'undefined' ? window.innerWidth : 0
   const vh = typeof window !== 'undefined' ? window.innerHeight : 0
@@ -670,7 +666,7 @@ async function ensureHoverCopyCommand() {
 }
 
 // 任务 5：hover provider（每实例注册、只响应自家 model、unmount 时 dispose）。
-// 不用模块级一次守卫的原因：requestCtx / interfaceVars 是实例级 prop，首挂载者闭包会给后挂实例喂过期上下文；
+// 不用模块级一次守卫的原因：requestCtx / varSets 是实例级 prop，首挂载者闭包会给后挂实例喂过期上下文；
 // 按 model 过滤 + dispose 达到同样的“不叠加、不冲突”目标（TemplateEditor 的富 provider 仍可共存，monaco 会合并展示）。
 let hoverDisposable: MonacoType.IDisposable | null = null
 function registerVarHover() {
@@ -689,8 +685,8 @@ function registerVarHover() {
         return { range, contents: [{ value: t('varInput.unclosedHover') }] }
       }
       const inner = span.inner.trim()
-      const iface = new Set(props.interfaceVars || [])
-      const k = classifyInner(span.inner, { functions: fnNames.value, interfaceVars: iface })
+      const setSlugs = effectiveVarSets.value.map((s) => s.slug)
+      const k = classifyInner(span.inner, { functions: fnNames.value, varSetSlugs: new Set(setSlugs) })
       // T1 三态 hover 文案：可渲染（函数签名/变量说明）/ unknown；T3 变量说明
       const head: MonacoType.IMarkdownString[] = []
       if (k === 'function') {
@@ -704,29 +700,27 @@ function registerVarHover() {
         } else {
           head.push({ value: t('varInput.fnHeader', { name: fnName }) })
         }
+      } else if (k === 'env') {
+        head.push({ value: t('varInput.envVarDoc', { expr: inner }) })
       } else if (k === 'global') {
         const varName = inner.slice('vars.global.'.length)
         const src = (props.globalVarSources || {})[varName]
         head.push({ value: src
-          ? t('varInput.globalWithSource', { expr: span.inner.trim(), source: src })
-          : t('varInput.globalNoSource', { expr: span.inner.trim() }) })
-      } else if (k === 'interface') {
-        // 补的分支：此前只特判 global，接口级变量掉进最后的 unknown 支
-        // 着色（refreshDeco）认它是已知变量、hover 却说「未知变量，不参与渲染」，
-        // 同一串字两处口径打架。
-        const varName = inner.slice('vars.interface.'.length)
-        const src = (props.interfaceVarSources || {})[varName]
-        head.push({ value: src
-          ? t('varInput.ifaceWithSource', { expr: span.inner.trim(), source: src })
-          : t('varInput.ifaceNoSource', { expr: span.inner.trim() }) })
-      } else if (k === 'request' || k === 'faker' || k === 'path') {
+          ? t('varInput.globalWithSource', { expr: inner, source: src })
+          : t('varInput.globalNoSource', { expr: inner }) })
+      } else if (k === 'var_set') {
+        const rest = inner.slice('vars.'.length)
+        const dot = rest.indexOf('.')
+        const setSlug = dot > 0 ? rest.slice(0, dot) : ''
+        head.push({ value: t('varInput.varSetNoSource', { expr: inner, set: setSlug }) })
+      } else if (k === 'request' || k === 'faker' || k === 'path' || k === 'path_params' || k === 'upstream') {
         const ns = inner.split('.')[0]
         head.push({ value: t('varInput.ctxVar', { name: ns, kind: k }) })
       } else {
-        head.push({ value: t('varInput.unknownVar', { expr: span.inner.trim() }) })
+        head.push({ value: t('varInput.unknownVar', { expr: inner }) })
       }
       // T4：requestCtx 转正为 hover 的请求上下文来源（任务 2 留的死参，在此消费；未传则调接口时缺省）
-      const pv = await previewEntry(span.inner, props.requestCtx, props.interfaceVars, props.projectId, props.apiId)
+      const pv = await previewEntry(span.inner, props.requestCtx, setSlugs, props.projectId, props.apiId)
       const copyKey = stashHoverCopy(pv.copyText)
       return {
         range,
@@ -744,7 +738,7 @@ function refreshDeco() {
   if (!editor || !monaco) return
   const model = editor.getModel(); if (!model) return
   const text = model.getValue()
-  const iface = new Set(props.interfaceVars || [])
+  const varSetSlugs = new Set(effectiveVarSets.value.map((s) => s.slug))
   const decos: MonacoType.editor.IModelDeltaDecoration[] = []
   // T2：未闭合 error marker（与着色同循环收集，无未闭合时清空）
   const markers: MonacoType.editor.IMarkerData[] = []
@@ -762,7 +756,7 @@ function refreshDeco() {
       })
       continue
     }
-    const k = classifyInner(s.inner, { functions: fnNames.value, interfaceVars: iface })
+    const k = classifyInner(s.inner, { functions: fnNames.value, varSetSlugs })
     if (k === 'unknown') {
       decos.push({ range: r, options: { inlineClassName: 'mpt-var-pill mpt-var-unknown' } })
     } else {
@@ -893,9 +887,9 @@ watch(() => props.modelValue, (v) => {
   }
 })
 watch(() => props.readonly, (v) => editor?.updateOptions({ readOnly: v === true }))
-watch(() => props.interfaceVars, refreshDeco)
+watch(() => props.varSets, refreshDeco)
 
-// plain 名册：首挂同步读缓存，异步补一次；projectId/apiId 变化时重来。
+// plain 名册：首挂同步读缓存，异步补一次；projectId 变化时重来。
 // 页面滚动任意容器都隐藏悬浮并重算联想浮层位置（capture 能收到不冒泡的元素 scroll）。
 onMounted(() => {
   if (typeof window !== 'undefined') {
@@ -909,21 +903,17 @@ onMounted(() => {
     plainRosterSeq += 1
     closePlainSuggest()
     cachedGlobalVars.value = []
-    cachedInterfaceVars.value = []
+    cachedVarSets.value = []
     void ensurePlainRoster()
   })
 })
-watch([() => props.projectId, () => props.apiId], ([pid, apiId], [oldPid, oldApiId]) => {
+watch([() => props.projectId, () => props.apiId], ([pid], [oldPid]) => {
   if (!props.plain) return
-  // 先隐藏：作废在飞 hover（hoverSeq++），关闭旧上下文候选，并撤掉旧值。
   hidePlainHover()
   closePlainSuggest()
   if (pid !== oldPid) {
     cachedGlobalVars.value = []
-    cachedInterfaceVars.value = []
-  } else if (apiId !== oldApiId) {
-    // 全局名册跨接口不变，接口名册必须作废（否则会把上一个接口的变量联想出来）。
-    cachedInterfaceVars.value = []
+    cachedVarSets.value = []
   }
   void ensurePlainRoster()
 })

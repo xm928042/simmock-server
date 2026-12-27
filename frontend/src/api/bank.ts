@@ -6,10 +6,11 @@
  * - `DataSource`: 明文密码直传（TLS 下），映射 `has_secret` -> `has_password`、
  *   `managed_by_server || preset_id` -> `source: 'system' | 'project'`
  * - `BankOperation`: 后端 `http_call` ↔ 前端 `http_request`，并展开/收拢 `http_config`
- * - `BankVariable`: 后端 `api` ↔ 前端 `interface`
+ * - `BankVariableSet` & `BankVariable`: 基于命名变量集 `set_id` / `set_slug` 管理（内置 `global` 不可删除/重命名）
  */
 import type { AxiosResponse } from 'axios'
 import type { BodyFormRowWire } from '@/utils/httpBodyFormat'
+import type { VarSuggestSetEntry } from '@/utils/templateSuggestEngine'
 import api from './client'
 import { listApis } from './apis'
 
@@ -107,16 +108,32 @@ function normalizeDataSource(raw: BackendDataSource): DataSource {
   }
 }
 
+export interface BankVariableSet {
+  id: string
+  project_id: string
+  slug: string
+  name: string
+  description: string
+  is_builtin: boolean
+  sort_order: number
+  variable_count: number
+  operation_count: number
+  created_at: string
+  updated_at: string
+}
+
 export interface CaptureRule {
   var: string
   path?: string | null
-  scope?: 'interface' | 'global'
   regex?: string | null
+  target_set_slug?: string | null
 }
 
 export interface BankOperation {
   id: string
   project_id?: string
+  set_id?: string
+  set_slug?: string
   key?: string
   name: string
   op_type: 'db_query' | 'http_request' | 'redis_cmd'
@@ -133,6 +150,7 @@ export interface BankOperation {
   http_urlencoded?: BodyFormRowWire[] | null
   http_form_data?: BodyFormRowWire[] | null
   http_body_asset_id?: string | null
+  http_follow_redirects?: boolean | null
   capture_rules?: CaptureRule[] | null
   timeout_ms: number
   max_rows: number
@@ -143,6 +161,8 @@ export interface BankOperation {
 interface BackendBankOperation {
   id: string
   project_id: string
+  set_id: string
+  set_slug: string
   key: string
   name: string
   op_type: string
@@ -168,13 +188,15 @@ function normalizeBankOperation(raw: BackendBankOperation): BankOperation {
   return {
     id: raw.id,
     project_id: raw.project_id,
+    set_id: raw.set_id,
+    set_slug: raw.set_slug,
     key: raw.key,
     name: raw.name,
     op_type: opType,
     datasource_id: raw.datasource_id ?? null,
     sql_text: raw.sql_text ?? null,
     redis_command: raw.redis_command ?? null,
-    redis_args: raw.redis_args ?? null,
+    redis_args: Array.isArray(raw.redis_args) ? raw.redis_args : null,
     http_method: hc.method ?? null,
     http_url: hc.url ?? null,
     http_headers: hc.headers ?? null,
@@ -184,6 +206,7 @@ function normalizeBankOperation(raw: BackendBankOperation): BankOperation {
     http_urlencoded: hc.urlencoded ?? null,
     http_form_data: hc.form_data ?? null,
     http_body_asset_id: hc.body_asset_id ?? null,
+    http_follow_redirects: typeof hc.follow_redirects === 'boolean' ? hc.follow_redirects : null,
     capture_rules: Array.isArray(raw.capture_rules) ? raw.capture_rules : [],
     timeout_ms: raw.timeout_ms,
     max_rows: raw.max_rows,
@@ -202,6 +225,7 @@ function buildHttpConfig(payload: Partial<BankOperation>): Record<string, unknow
     || payload.http_urlencoded !== undefined
     || payload.http_form_data !== undefined
     || payload.http_body_asset_id !== undefined
+    || payload.http_follow_redirects !== undefined
   if (!hasHttpFields) return undefined
   return {
     method: payload.http_method || 'GET',
@@ -213,6 +237,9 @@ function buildHttpConfig(payload: Partial<BankOperation>): Record<string, unknow
     urlencoded: payload.http_urlencoded ?? null,
     form_data: payload.http_form_data ?? null,
     body_asset_id: payload.http_body_asset_id ?? null,
+    ...(payload.http_follow_redirects !== undefined && payload.http_follow_redirects !== null
+      ? { follow_redirects: Boolean(payload.http_follow_redirects) }
+      : {}),
   }
 }
 
@@ -232,6 +259,8 @@ function serializeOperationPayload(
     if (payload.name !== undefined) out.name = payload.name
     if (rawType !== undefined) out.op_type = rawType
   }
+  if (payload.set_id !== undefined) out.set_id = payload.set_id
+  if (payload.set_slug !== undefined) out.set_slug = payload.set_slug
   if (payload.datasource_id !== undefined) out.datasource_id = payload.datasource_id
   if (payload.sql_text !== undefined) out.sql_text = payload.sql_text
   if (payload.redis_command !== undefined) out.redis_command = payload.redis_command
@@ -251,20 +280,17 @@ export interface OperationRunResult {
   capture: Record<string, unknown>
   capture_skipped?: number
   written_vars?: Record<string, unknown>
-  skipped_vars?: { name: string; reason: string }[]
-  interface_written_vars?: Record<string, unknown>
-  interface_skipped_vars?: { name: string; reason: string }[]
+  skipped_vars?: { name: string; set_slug?: string; reason: string }[]
 }
 
 export interface BankVariable {
   id: string
   project_id?: string
+  set_id?: string
+  set_slug?: string
   key?: string
   name: string
   value?: string | null
-  scope: 'global' | 'interface'
-  api_id?: string | null
-  api_name?: string | null
   is_secret?: boolean
   has_secret?: boolean
   description?: string | null
@@ -275,10 +301,10 @@ export interface BankVariable {
 interface BackendBankVariable {
   id: string
   project_id: string
+  set_id: string
+  set_slug: string
   key: string
   name: string
-  scope: string
-  api_id: string | null
   value: string | null
   is_secret: boolean
   has_secret: boolean
@@ -291,12 +317,11 @@ function normalizeVariable(raw: BackendBankVariable): BankVariable {
   return {
     id: raw.id,
     project_id: raw.project_id,
+    set_id: raw.set_id,
+    set_slug: raw.set_slug,
     key: raw.key,
     name: raw.name,
     value: raw.value,
-    scope: raw.scope === 'api' || raw.scope === 'interface' ? 'interface' : 'global',
-    api_id: raw.api_id ?? null,
-    api_name: null,
     is_secret: raw.is_secret,
     has_secret: raw.has_secret,
     description: raw.description ?? null,
@@ -374,6 +399,43 @@ export function testDataSource(projectId: string, id: string) {
   )
 }
 
+// ---- 变量集（Bank Variable Sets） ----
+export async function listBankSets(projectId: string): Promise<AxiosResponse<BankVariableSet[]>> {
+  const res = await api.get<{ items: BankVariableSet[] }>(
+    `/api/projects/${encodeURIComponent(projectId)}/bank/sets`,
+  )
+  return { ...res, data: res.data?.items ?? [] }
+}
+
+export async function createBankSet(
+  projectId: string,
+  payload: { slug: string; name: string; description?: string; sort_order?: number },
+): Promise<AxiosResponse<BankVariableSet>> {
+  const res = await api.post<{ set: BankVariableSet }>(
+    `/api/projects/${encodeURIComponent(projectId)}/bank/sets`,
+    payload,
+  )
+  return { ...res, data: res.data.set }
+}
+
+export async function updateBankSet(
+  projectId: string,
+  setId: string,
+  payload: { slug?: string; name?: string; description?: string; sort_order?: number },
+): Promise<AxiosResponse<BankVariableSet>> {
+  const res = await api.patch<{ set: BankVariableSet }>(
+    `/api/projects/${encodeURIComponent(projectId)}/bank/sets/${encodeURIComponent(setId)}`,
+    payload,
+  )
+  return { ...res, data: res.data.set }
+}
+
+export function deleteBankSet(projectId: string, setId: string) {
+  return api.delete<{ ok: boolean; deleted_set_id: string }>(
+    `/api/projects/${encodeURIComponent(projectId)}/bank/sets/${encodeURIComponent(setId)}`,
+  )
+}
+
 // ---- 操作资产 ----
 export interface OperationList {
   items: BankOperation[]
@@ -385,15 +447,23 @@ export interface OperationListQuery {
   pageSize?: number
   keyword?: string
   opType?: 'db_query' | 'http_request' | 'redis_cmd'
+  setId?: string
+  setSlug?: string
 }
 
 export async function listOperations(
   projectId: string,
   query: OperationListQuery = {},
 ): Promise<AxiosResponse<OperationList>> {
-  const { page = 1, pageSize = PAGE_SIZE, keyword, opType } = query
+  const { page = 1, pageSize = PAGE_SIZE, keyword, opType, setId, setSlug } = query
   const res = await api.get<{ items: BackendBankOperation[] }>(
     `/api/projects/${projectId}/bank-operations`,
+    {
+      params: {
+        set_id: setId || undefined,
+        set_slug: setSlug || undefined,
+      },
+    },
   )
   let items = (res.data?.items ?? []).map(normalizeBankOperation)
   if (opType) {
@@ -402,7 +472,7 @@ export async function listOperations(
   const kw = (keyword || '').trim().toLowerCase()
   if (kw) {
     items = items.filter((op) =>
-      [op.name, op.sql_text, op.http_url, op.description]
+      [op.name, op.sql_text, op.redis_command, op.http_url, op.description, op.set_slug]
         .filter(Boolean)
         .some((s) => String(s).toLowerCase().includes(kw)),
     )
@@ -459,11 +529,10 @@ export function runOperation(
   options?: {
     request_ctx?: Record<string, unknown> | null
     write_project_vars?: boolean
-    api_id?: string | null
     /** 只写这一行的变量（行内「立即写入」）；不传 = 按勾选批量写。 */
     target_var?: string
-    /** 目标变量的作用域；与 target_var 配套，避免同名跨作用域歧义。 */
-    target_scope?: 'global' | 'interface'
+    /** 目标变量集 slug（可选覆盖规则默认 target_set_slug 或操作所属集合）。 */
+    target_set_slug?: string
     variables?: Record<string, unknown>
     params?: unknown[]
   },
@@ -473,9 +542,8 @@ export function runOperation(
   if (options?.params) body.params = options.params
   if (options?.request_ctx) body.request_ctx = options.request_ctx
   if (options?.write_project_vars) body.write_project_vars = true
-  if (options?.api_id) body.api_id = options.api_id
   if (options?.target_var) body.target_var = options.target_var
-  if (options?.target_scope) body.target_scope = options.target_scope
+  if (options?.target_set_slug) body.target_set_slug = options.target_set_slug
   return api.post<OperationRunResult>(
     `/api/projects/${projectId}/bank-operations/${id}/execute`,
     Object.keys(body).length ? body : {},
@@ -507,6 +575,8 @@ export interface OperationPreviewPayload {
   op_type: 'db_query' | 'http_request' | 'redis_cmd'
   datasource_id?: string | null
   sql_text?: string | null
+  redis_command?: string | null
+  redis_args?: string[] | null
   http_method?: string | null
   http_url?: string | null
   http_headers?: Record<string, string> | null
@@ -516,6 +586,7 @@ export interface OperationPreviewPayload {
   http_urlencoded?: BodyFormRowWire[] | null
   http_form_data?: BodyFormRowWire[] | null
   http_body_asset_id?: string | null
+  http_follow_redirects?: boolean | null
   capture_rules?: CaptureRule[] | null
   timeout_ms: number
   max_rows: number
@@ -523,7 +594,6 @@ export interface OperationPreviewPayload {
   confirm_write?: boolean
   confirm_token?: string | null
   request_ctx?: Record<string, unknown> | null
-  api_id?: string | null
   op_name?: string | null
 }
 
@@ -600,8 +670,8 @@ export interface VariableListQuery {
   pageSize?: number
   keyword?: string
   source?: string
-  scope?: 'global' | 'interface'
-  apiId?: string
+  setId?: string
+  setSlug?: string
   masked?: boolean
   silent?: boolean
 }
@@ -615,26 +685,26 @@ export async function listVariables(
     pageSize = PAGE_SIZE,
     keyword,
     source,
-    scope,
-    apiId,
+    setId,
+    setSlug,
     silent = false,
   } = query
-  const backendScope = scope === 'interface' ? 'api' : scope || undefined
   const res = await api.get<{ items: BackendBankVariable[] }>(
     `/api/projects/${projectId}/bank-variables`,
     {
       params: {
-        scope: backendScope,
-        api_id: scope === 'interface' ? (apiId || undefined) : undefined,
+        set_id: setId || undefined,
+        set_slug: setSlug || undefined,
       },
       silent,
     },
   )
   let items = (res.data?.items ?? []).map(normalizeVariable)
-  if (scope === 'interface' && apiId) {
-    items = items.filter((v) => v.api_id === apiId)
-  } else if (scope === 'global') {
-    items = items.filter((v) => v.scope === 'global')
+  if (setId) {
+    items = items.filter((v) => v.set_id === setId)
+  }
+  if (setSlug) {
+    items = items.filter((v) => v.set_slug === setSlug)
   }
   const kw = (keyword || '').trim().toLowerCase()
   if (kw) {
@@ -652,13 +722,43 @@ export async function listVariables(
   }
 }
 
-export async function listBankVarNames(projectId: string, apiId?: string | null) {
-  const res = await api.get<{ items: BackendBankVariable[] }>(
-    `/api/projects/${projectId}/bank-variables`,
-  )
-  const all = (res.data?.items ?? []).map(normalizeVariable)
-  const globalItems = all
-    .filter((v) => v.scope === 'global')
+export async function listBankVarNames(projectId: string) {
+  const [setsRes, varsRes] = await Promise.all([
+    api.get<{ items: BankVariableSet[] }>(`/api/projects/${projectId}/bank/sets`),
+    api.get<{ items: BackendBankVariable[] }>(`/api/projects/${projectId}/bank-variables`),
+  ])
+  const allSets = setsRes.data?.items ?? []
+  const allVars = (varsRes.data?.items ?? []).map(normalizeVariable)
+  const varsBySlug = new Map<string, VarSuggestSetEntry['variables']>()
+  for (const v of allVars) {
+    const slug = v.set_slug || 'global'
+    const bucket = varsBySlug.get(slug) ?? []
+    bucket.push({
+      name: v.name,
+      description: v.description ?? null,
+      source: v.source ?? 'manual',
+      isSecret: Boolean(v.is_secret),
+    })
+    varsBySlug.set(slug, bucket)
+  }
+  const sets: VarSuggestSetEntry[] = allSets.map((s) => ({
+    slug: s.slug,
+    name: s.name,
+    isBuiltin: Boolean(s.is_builtin || s.slug === 'global'),
+    description: s.description ?? null,
+    variables: varsBySlug.get(s.slug) ?? [],
+  }))
+  if (!sets.some((s) => s.slug === 'global')) {
+    sets.unshift({
+      slug: 'global',
+      name: 'global',
+      isBuiltin: true,
+      description: null,
+      variables: varsBySlug.get('global') ?? [],
+    })
+  }
+  const globalItems = allVars
+    .filter((v) => (v.set_slug || 'global') === 'global')
     .map((v) => ({
       name: v.name,
       description: v.description ?? null,
@@ -666,22 +766,11 @@ export async function listBankVarNames(projectId: string, apiId?: string | null)
       is_secret: Boolean(v.is_secret),
       updated_at: v.updated_at ?? null,
     }))
-  const interfaceItems = apiId
-    ? all
-        .filter((v) => v.scope === 'interface' && v.api_id === apiId)
-        .map((v) => ({
-          name: v.name,
-          description: v.description ?? null,
-          source: v.source ?? 'manual',
-          is_secret: Boolean(v.is_secret),
-          updated_at: v.updated_at ?? null,
-        }))
-    : undefined
   return {
-    ...res,
+    ...varsRes,
     data: {
       items: globalItems,
-      ...(interfaceItems ? { interface_items: interfaceItems } : {}),
+      sets,
     },
   }
 }
@@ -693,8 +782,8 @@ export async function createVariable(
   const body = {
     key: payload.key?.trim() || makeSlugKey('var', payload.name),
     name: payload.name || '',
-    scope: payload.scope === 'interface' ? 'api' : payload.scope || 'global',
-    api_id: payload.scope === 'interface' ? (payload.api_id || null) : null,
+    set_id: payload.set_id || undefined,
+    set_slug: payload.set_slug || undefined,
     value: payload.value ?? '',
     is_secret: payload.is_secret ?? false,
     source: payload.source || 'manual',
@@ -724,13 +813,16 @@ export interface BatchCreateVariablesResp {
 export async function batchCreateVariables(
   projectId: string,
   items: Partial<BankVariable>[],
+  defaults?: { set_id?: string; set_slug?: string },
 ): Promise<AxiosResponse<BatchCreateVariablesResp>> {
   const body = {
+    set_id: defaults?.set_id || undefined,
+    set_slug: defaults?.set_slug || undefined,
     items: items.map((payload) => ({
       key: payload.key?.trim() || makeSlugKey('var', payload.name),
       name: (payload.name || '').trim(),
-      scope: payload.scope === 'interface' ? 'api' : payload.scope || 'global',
-      api_id: payload.scope === 'interface' ? (payload.api_id || null) : null,
+      set_id: payload.set_id || defaults?.set_id || undefined,
+      set_slug: payload.set_slug || defaults?.set_slug || undefined,
       value: payload.value ?? '',
       is_secret: payload.is_secret ?? false,
       source: payload.source || 'manual',
@@ -758,8 +850,8 @@ export async function updateVariable(
   const body = {
     key: payload.key,
     name: payload.name,
-    scope: payload.scope === 'interface' ? 'api' : payload.scope,
-    api_id: payload.api_id,
+    set_id: payload.set_id,
+    set_slug: payload.set_slug,
     value: payload.value,
     is_secret: payload.is_secret,
     source: payload.source,

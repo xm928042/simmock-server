@@ -177,7 +177,7 @@ eq('未知算子可区分大小写', mod.resolveOperatorOptions(OPTS, 'zzz').len
 console.log('\n[4] matchValuePlaceholder')
 const REGEX_HINT = '输入正则表达式，如 ^\\d+$'
 // 2026-11-12 Task 9：通用占位符改为提示变量语法（中英目录同步改）。
-const VAR_HINT = '值（支持 ${vars.global.*} / ${vars.interface.*}）'
+const VAR_HINT = '值（支持 ${env.*} / ${vars.<set_slug>.*}）'
 eq('matches 给正则示例', mod.matchValuePlaceholder('matches'), REGEX_HINT)
 eq('matches 占位符与通用占位符不同（否则正则提示丢失）', mod.matchValuePlaceholder('matches') !== mod.matchValuePlaceholder('equalTo'), true)
 eq(

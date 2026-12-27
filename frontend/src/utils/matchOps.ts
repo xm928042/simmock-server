@@ -27,7 +27,7 @@
  * **一项**且补在**末尾**、保留原值、label 含原值且标注「未知」；对自身结果再解析幂等（不重复补）；
  * **入参不被就地 mutate**；父级传自定义 options 时判定不写死常量；大小写不混淆。
  * [4] matchValuePlaceholder（7 条）——matches 给正则示例且与通用占位符不同（否则正则提示丢失）；
- * 其余 6 个算子与空/未知值一律用通用占位符「值（支持 ${vars.global.*} / ${vars.interface.*}）」
+ * 其余 6 个算子与空/未知值一律用通用占位符「值（支持 ${env.*} / ${vars.<set_slug>.*}）」
  * （不误导成正则）；七个算子占位符都非空。
  * [5] showsValueInput（7 条）——absent/exists 不渲染值框、equalTo/matches 渲染；7 个算子里
  * **恰好 5 个**显示值框；脏值（''/zzz/EQUALTO/ABSENT）按比较类对待（后端兜底 equalTo 也比值）。

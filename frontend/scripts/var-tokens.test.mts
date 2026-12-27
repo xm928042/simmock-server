@@ -29,35 +29,28 @@ function eq(actual: unknown, expected: unknown, label: string) {
   }
 }
 /** 默认名单里只有 json_parse 一个函数；接口级名单按需给，函数名单也可按需替换。 */
-const ctx = (interfaceVars: string[] = [], functions: string[] = ['json_parse']): ClassifyCtx => ({
+const ctx = (varSetSlugs: string[] = [], functions: string[] = ['json_parse']): ClassifyCtx => ({
   functions: new Set(functions),
-  interfaceVars: new Set(interfaceVars),
+  varSetSlugs: new Set(varSetSlugs),
 })
 const closed = (inner: string): VarSpan => ({ open: 0, end: 0, inner, closed: true })
 
-// ---- 1) vars.interface：名单命中判 interface，缺席判 interface-missing ----
-// 这一组钉的是「着色按名单判存在」这条契约：用户报的 bug（补全/着色/hover 名单
-// 混进 global 规则）在着色侧的落点就是这里 —— 名单里塞了不该有的名字，
-// `${vars.interface.` 就会**多着一批色**，而后端渲染时它们是未定义。
-eq(classifyInner('vars.interface.tok', ctx(['tok'])), 'interface', '名单命中 → interface')
-eq(classifyInner('vars.interface.nope', ctx(['tok'])), 'interface-missing', '名单缺席 → interface-missing')
-eq(classifyInner('vars.interface.tok', ctx([])), 'interface-missing', '空名单（接口还没产出）→ interface-missing，不是 unknown')
-// 全名匹配，不是前缀匹配
-eq(classifyInner('vars.interface.tok2', ctx(['tok'])), 'interface-missing', '同名前缀不算命中（全名比较）')
-// 两侧空白容忍（inner 会被 trim）
-eq(classifyInner('  vars.interface.tok  ', ctx(['tok'])), 'interface', '首尾空白容忍')
+// ---- 1) vars.<set_slug>.<var_name> 与 env.* ----
+eq(classifyInner('env.BASE_URL', ctx()), 'env', 'env.BASE_URL → env')
+eq(shouldRender(closed('env.BASE_URL'), ctx()), true, 'env.BASE_URL → 可渲染')
+eq(classifyInner('vars.global.a', ctx()), 'global', 'vars.global.a → global')
+eq(classifyInner('vars.checkout.tok', ctx(['global', 'checkout'])), 'var_set', '已知变量集 → var_set')
+eq(classifyInner('vars.unknown_set.tok', ctx(['global', 'checkout'])), 'unknown', '未知变量集（名单外）→ unknown')
+eq(classifyInner('vars.checkout.tok', ctx([])), 'var_set', '空名单时合法自定义 slug → var_set')
+eq(classifyInner('  vars.checkout.tok  ', ctx(['global', 'checkout'])), 'var_set', '首尾空白容忍')
 
-// ---- 2) shouldRender：interface 在列、interface-missing 不在列 ----
-// interface-missing 不入列是**故意的**：名字不在名单里时后端按未定义处理，
-// 前端也不该渲染 —— 否则用户看到"能渲染的绿色"却拿到空值。
-eq(shouldRender(closed('vars.interface.tok'), ctx(['tok'])), true, 'interface → 可渲染')
-eq(shouldRender(closed('vars.interface.nope'), ctx(['tok'])), false, 'interface-missing → 不可渲染')
-eq(shouldRender(closed('vars.global.a'), ctx()), true, 'global → 可渲染（项目级不带名单）')
+// ---- 2) shouldRender：var_set / global / env 在列，保留命名空间不可渲染 ----
+eq(shouldRender(closed('vars.checkout.tok'), ctx(['global', 'checkout'])), true, 'var_set → 可渲染')
+eq(shouldRender(closed('vars.unknown_set.tok'), ctx(['global', 'checkout'])), false, '名单外 var_set → 不可渲染')
+eq(shouldRender(closed('vars.global.a'), ctx()), true, 'global → 可渲染')
 eq(shouldRender(closed('json_parse(b)'), ctx()), true, '已知函数 → 可渲染')
 eq(shouldRender(closed('json_parse'), ctx()), false, '裸函数名（无括号）→ 不可渲染（后端同口径）')
-eq(shouldRender(closed('vars.whatever'), ctx()), false, '未知命名空间 → 不可渲染')
-// 2026-10-16 全局审计：`path_params` 与 `path` 等价（手册 §7.2），后端已收录，
-// 前端必须同口径；`faker_ar.name()` 这类"命名空间 + 方法"也属已知项。
+eq(shouldRender(closed('vars.whatever'), ctx()), false, '缺变量名 → 不可渲染')
 eq(classifyInner('path_params.id', ctx()), 'path_params', 'path_params → 可渲染（与 path 等价）')
 eq(shouldRender(closed('path_params.id'), ctx()), true, 'path_params → 可渲染')
 eq(shouldRender(closed('faker_ar.name()'), ctx([], ['faker_ar'])), true, '命名空间 + 方法 → 可渲染')
@@ -72,23 +65,24 @@ eq(classifyInner('faker_xx.name()', ctx()), 'unknown', '非法语种 faker_xx. �
 eq(shouldRender(closed('faker_xx.name()'), ctx()), false, '非法语种 faker_xx. → 不可渲染')
 eq(shouldRender(closed(''), ctx()), false, '空 → 不可渲染')
 
-// ---- 3) 硬切：vars.bank / vars.project 一律 unknown ----
-// 后端 `_HEADER_KNOWN_NS` 现在只有 vars.interface. / vars.global.，旧名走后端
-// 「命名空间不存在」那支。前端若还认它，就制造了**反向**的三方不一致：
-// 「前端着色成可渲染、后端报命名空间不存在」—— 比不着色更难排查。
+// ---- 3) 保留命名空间（含旧 interface / env / api / request 等）一律 unknown ----
 {
-  const legacy = ctx(['tok'])
-  eq(classifyInner('vars.bank.tok', legacy), 'unknown', 'vars.bank（旧名）→ unknown，不再着成可渲染')
-  eq(classifyInner('vars.project.tok', legacy), 'unknown', 'vars.project（旧名）→ unknown')
-  eq(shouldRender(closed('vars.bank.tok'), legacy), false, 'vars.bank 不可渲染')
+  const legacy = ctx([])
+  eq(classifyInner('vars.interface.tok', legacy), 'unknown', 'vars.interface（保留字）→ unknown')
+  eq(classifyInner('vars.env.tok', legacy), 'unknown', 'vars.env（保留字）→ unknown')
+  eq(classifyInner('vars.api.tok', legacy), 'unknown', 'vars.api（保留字）→ unknown')
+  eq(shouldRender(closed('vars.interface.tok'), legacy), false, 'vars.interface 不可渲染')
+  eq(classifyInner('vars.bank.tok', ctx(['global', 'checkout'])), 'unknown', 'vars.bank（不在项目集合内）→ unknown')
+  eq(classifyInner('vars.project.tok', ctx(['global', 'checkout'])), 'unknown', 'vars.project（不在项目集合内）→ unknown')
+  eq(shouldRender(closed('vars.bank.tok'), ctx(['global', 'checkout'])), false, 'vars.bank 不可渲染')
 }
 
 // ---- 4) 未闭合：无论名字多对都不可渲染 ----
 {
-  const spans = scanVarSpans('${vars.interface.tok')
+  const spans = scanVarSpans('${vars.checkout.tok')
   eq(spans.length, 1, '未闭合占位符仍产出 span（用于标红）')
   eq(spans[0].closed, false, 'span.closed = false')
-  eq(shouldRender(spans[0], ctx(['tok'])), false, '未闭合 → 不可渲染（名字对也不行）')
+  eq(shouldRender(spans[0], ctx(['global', 'checkout'])), false, '未闭合 → 不可渲染（名字对也不行）')
 }
 
 console.log(`\n${pass + fails} 条断言：${pass} 通过, ${fails} 失败`)

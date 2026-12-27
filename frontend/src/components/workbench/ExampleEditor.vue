@@ -236,8 +236,7 @@
                   key-mode="autocomplete"
                   :key-placeholder="t('exampleEditor.keyHeaderPH')"
                   :suggestions="headerNameSuggestions"
-                  :interface-vars="captureVarNames"
-                  :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources"
+                  :global-var-sources="globalVarSources"
                   :project-id="props.projectId || ''"
                   :api-id="props.modelValue?.api_id"
                   :request-ctx="requestCtx"
@@ -274,8 +273,7 @@
                   :readonly="readonly"
                   key-mode="input"
                   :key-placeholder="t('exampleEditor.keyQueryPH')"
-                  :interface-vars="captureVarNames"
-                  :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources"
+                  :global-var-sources="globalVarSources"
                   :project-id="props.projectId || ''"
                   :api-id="props.modelValue?.api_id"
                   :request-ctx="requestCtx"
@@ -313,8 +311,7 @@
                   key-mode="autocomplete"
                   :key-placeholder="t('exampleEditor.keyPathPH')"
                   :suggestions="pathParamSuggestions"
-                  :interface-vars="captureVarNames"
-                  :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources"
+                  :global-var-sources="globalVarSources"
                   :project-id="props.projectId || ''"
                   :api-id="props.modelValue?.api_id"
                   :request-ctx="requestCtx"
@@ -360,8 +357,7 @@
                   key-mode="input"
                   :key-placeholder="t('exampleEditor.keyBodyPH')"
                   :key-title="t('exampleEditor.keyBodyTitle')"
-                  :interface-vars="captureVarNames"
-                  :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources"
+                  :global-var-sources="globalVarSources"
                   :project-id="props.projectId || ''"
                   :api-id="props.modelValue?.api_id"
                   :request-ctx="requestCtx"
@@ -548,7 +544,7 @@
                 {{ t('exampleEditor.respHeaders') }}
                 <help-icon :tip="t('exampleEditor.respHeadersHelp')" anchor="response-headers" />
               </div>
-              <kv-editor label="" :model-value="(form.response_headers as any) || {}" :readonly="readonly" :vars-enabled="true" :interface-vars="captureVarNames" :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="props.projectId || ''" :api-id="props.modelValue?.api_id" :locked-keys="isBinaryFormat ? CONTENT_TYPE_LOCK : []" :locked-hint="CONTENT_TYPE_LOCK_HINT" @update:model-value="form.response_headers = $event" />
+              <kv-editor label="" :model-value="(form.response_headers as any) || {}" :readonly="readonly" :vars-enabled="true" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="props.projectId || ''" :api-id="props.modelValue?.api_id" :locked-keys="isBinaryFormat ? CONTENT_TYPE_LOCK : []" :locked-hint="CONTENT_TYPE_LOCK_HINT" @update:model-value="form.response_headers = $event" />
             </div>
             <div
               v-show="activeResp === 'b'" id="ee-resp-pane-b" role="tabpanel"
@@ -595,7 +591,7 @@
                 @remove="onRemoveAsset"
                 @update:body="onResponseBodyChange"
               />
-              <template-editor v-else ref="editorRef" :model-key="templateModelKey" :model-value="form.response_body || ''" class="tpl-monaco" :project-id="props.projectId || ''" :capture-vars="captureVarNames" :readonly="readonly" @update:model-value="onResponseBodyChange" />
+              <template-editor v-else ref="editorRef" :model-key="templateModelKey" :model-value="form.response_body || ''" class="tpl-monaco" :project-id="props.projectId || ''" :readonly="readonly" @update:model-value="onResponseBodyChange" />
             </template>
             </div>
           </template>
@@ -831,7 +827,7 @@
               </el-button>
             </el-tooltip>
           </div>
-          <template-editor ref="expandEditorRef" :model-value="form.response_body || ''" :project-id="props.projectId || ''" :capture-vars="captureVarNames" :readonly="readonly" @update:model-value="onResponseBodyChange" />
+          <template-editor ref="expandEditorRef" :model-value="form.response_body || ''" :project-id="props.projectId || ''" :readonly="readonly" @update:model-value="onResponseBodyChange" />
         </el-dialog>
           </el-tab-pane>
           <el-tab-pane name="pre" :lazy="true">
@@ -1144,7 +1140,6 @@
       :risks="tryRisks"
       :project-id="props.projectId || ''"
       :project-code="props.projectCode || ''"
-      :interface-vars="captureVarNames"
       :can-view-logs="isStrictMember !== false"
       @refill="refillTryCtx"
       @sent="() => schedulePreview(0)"
@@ -1168,7 +1163,6 @@
       :readonly="readonly"
       :op="bankOpEditing"
       :api-id="props.modelValue?.api_id"
-      :interface-vars="captureVarNames"
       @saved="loadBankOps"
     />
   </div>
@@ -1649,29 +1643,7 @@ const tryRisks = computed<string[]>(() => {
 
 /** 单步超时已下沉到 ApiStepsPane 的行内输入（每步独立），此处不重复计算 */
 /**
- * 当前接口引用到的操作会捕获的**接口级**变量名（供模板补全 + 页面桥本地试运行用样例值）。
- *
- * ⚠️ 按 scope 拆：只收 `scope !== 'global'` 的规则（缺省即 interface）。
- * 混进 global 规则会让 `${vars.interface.` 联想出/回显成本该用 `vars.global.` 引用的
- * 名字 —— 用户照着补全写下的模板，后端渲染时是「接口级未定义」，而界面上一点提示都没有。
- */
-const captureVarNames = computed(() => {
-  const ids = [...(form.pre_steps || []), ...(props.apiPreSteps || []), ...(props.apiPostSteps || [])].map((s) => s.op_id)
-  const names: string[] = []
-  for (const op of bankOps.value) {
-    if (ids.includes(op.id)) {
-      for (const r of op.capture_rules || []) {
-        if (r.scope !== 'global') names.push(r.var)
-      }
-    }
-  }
-  return names
-})
-/** 项目级名单：只收 `scope === 'global'` 的规则。
- *
- * ⚠️ 为什么不复用上面那份名单：页面桥的 `sample_vars` 有 `interface` / `global`
- * 两个键，同名变量在不同作用域有不同真值。只发一份会把接口级引用错配到项目级值。
- * 与接口级名单同一套 ids 过滤（"当前接口引用到的操作"），只是 scope 相反。
+ * Variable names captured into the built-in `global` Data Bank set by operations attached to this API.
  */
 const globalCaptureVarNames = computed(() => {
   const ids = [...(form.pre_steps || []), ...(props.apiPreSteps || []), ...(props.apiPostSteps || [])].map((s) => s.op_id)
@@ -1679,39 +1651,25 @@ const globalCaptureVarNames = computed(() => {
   for (const op of bankOps.value) {
     if (ids.includes(op.id)) {
       for (const r of op.capture_rules || []) {
-        if (r.scope === 'global') names.push(r.var)
+        const targetSet = r.target_set_slug || op.set_slug || 'global'
+        if (targetSet === 'global') names.push(r.var)
       }
     }
   }
   return names
 })
-/**
- * 两个作用域**各一张**来源映射（供 VarInput hover 显示“来源：<op 名>”，o.name 无则用 `#${o.id}`）。
- *
- * ⚠️ 必须分开：同一张表里放两种 scope 时，同名变量（一个接口级规则
- * 叫 `token`、一个 global 规则也叫 `token`）会互相覆盖，hover 于是指出**另一个作用域**
- * 的来源（`Object.fromEntries` 后写覆盖先写，连"谁赢"都不确定）。
- */
-const interfaceVarSources = computed<Record<string, string>>(() =>
-  Object.fromEntries(
-    (bankOps.value || []).flatMap((o) =>
-      ((o.capture_rules || []) as { var: string; scope?: string }[])
-        .filter((r) => r.scope !== 'global')
-        .map((r) => [r.var, o.name || `#${shortId(o.id)}`])),
-  ),
-)
-/** `scope === 'global'` 的规则 → 来源映射（`${vars.global.*}` 的 hover 用它）。 */
+/** Source operation map for `${vars.global.*}` hover hints. */
 const globalVarSources = computed<Record<string, string>>(() =>
   Object.fromEntries(
     (bankOps.value || []).flatMap((o) =>
-      ((o.capture_rules || []) as { var: string; scope?: string }[])
-        .filter((r) => r.scope === 'global')
+      (o.capture_rules || [])
+        .filter((r) => (r.target_set_slug || o.set_slug || 'global') === 'global')
         .map((r) => [r.var, o.name || `#${shortId(o.id)}`])),
   ),
 )
 
 /**
- * 加载全量操作（步骤下拉 + 变量来源映射都按 op 遍历，见 interfaceVarSources / globalVarSources）。
+ * 加载全量操作（步骤下拉 + 变量来源映射都按 op 遍历，见 globalVarSources）。
  *
  * 带**代际号**：这个函数有 5 个调用方（onMounted / openBank / 抽屉 @changed /
  * @saved / onEditStepOp 的失败兜底），连点两下就会并发。没有代革号时先发后至会把
@@ -1855,10 +1813,6 @@ async function onTestStep(phase: 'pre' | 'post', opId: string, stepIdx: number) 
   try {
     const { data } = await runOperation(pid, opId, {
       request_ctx: approval.requestCtx,
-      // api_id（4 路径矩阵第 2 行）：本组件永远在某个接口的上下文里（props.modelValue
-      // 就是那个接口的模板），所以这里带值 —— 接口级变量照写，而**不勾**
-      // write_project_vars（只想看结果，不动项目级共享变量）。
-      api_id: props.modelValue?.api_id ?? undefined,
     })
     if (capturedSeq !== stepTestSeq || props.modelValue?.api_id !== capturedApiId || props.projectId !== pid) return
     const ms = Math.round(performance.now() - t0)
@@ -1960,25 +1914,18 @@ async function onAiApply(template: string, mode: 'editor' | 'try' | 'save'): Pro
  * 请求级状态不落库、不写日志、不进会话历史。
  */
 const pageBridge = useAssistantPageBridgeStore()
-const sampleVars = ref<Record<string, Record<string, string>>>({ interface: {}, global: {} })
+const sampleVars = ref<Record<string, Record<string, string>>>({ global: {} })
 let sampleVarsSeq = 0
 let unregisterPage: (() => void) | null = null
 const pageBridgeId = computed(() => `example-editor-${props.projectId || 0}-${props.modelValue?.id ?? 'new'}`)
 
 async function refreshSampleVars(): Promise<void> {
-  // 访客跳过（双保险）：bank-variables 对访客 403。实际通常连请求都不会发——
-  // 访客的 bankOps 为空 → captureVarNames 空 → loadSampleVarValues 见空名单
-  // 直接返回（sampleVars.ts）。这里挡在更外层，语义上也不该为访客拉变量。
   if (isStrictMember.value === false) return
   const seq = ++sampleVarsSeq
   const projectId = props.projectId || ''
-  const apiId = props.modelValue?.api_id ?? undefined
-  const [interfaceValues, globalValues] = await Promise.all([
-    loadSampleVarValues(projectId, captureVarNames.value, 'interface', apiId),
-    loadSampleVarValues(projectId, globalCaptureVarNames.value, 'global'),
-  ])
+  const globalValues = await loadSampleVarValues(projectId, globalCaptureVarNames.value, 'global')
   if (seq !== sampleVarsSeq) return
-  sampleVars.value = limitSampleVars(interfaceValues, globalValues)
+  sampleVars.value = limitSampleVars(globalValues)
 }
 
 function getPageState(): PageState | null {
@@ -3932,10 +3879,7 @@ async function runPreview() {
         // ${vars.global.*} 在编辑器里直接渲染得出来（不必每次点「试一试」）。
         // 没有项目上下文时不传。
         project_id: props.projectId || null,
-        // api_id 用于读**本接口**的接口级持久值喂 ${vars.interface.*}。
-        // 不给它，预览会把接口级值当项目级渲染、同时把正确的
-        // ${vars.interface.X} 判成未定义 —— 两个结论都与真跑相反，用户会照
-        // 预览去"修"一个本来正确的模板。
+        // Optional api_id context passed through to template preview.
         api_id: props.modelValue?.api_id ?? null,
       }, { silent: true, signal: abort.signal }),
       // 校验也必须知道响应格式：`$if/$switch/$set/$raw` 只在
@@ -4487,7 +4431,6 @@ watch([
 ], registerExamplePage)
 // 名单 / 当前接口 id 变化时重拉两个命名空间的真值；代际号丢弃迟到响应。
 watch([
-  captureVarNames,
   globalCaptureVarNames,
   () => props.modelValue?.api_id,
   () => props.projectId,

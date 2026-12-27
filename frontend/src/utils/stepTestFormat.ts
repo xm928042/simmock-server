@@ -57,8 +57,8 @@ export interface StepTestResult {
  * 只提**接口级**：这两条路径都不勾 `write_project_vars`，全局桶恒空 ——
  * 为它写一个永不渲染的分支比没有更坏（本项目对「永不渲染的分支」有明确判据）。
  */
-function writeNoteOf(data: { interface_written_vars?: Record<string, unknown> | null } | null): string {
-  const names = Object.keys(data?.interface_written_vars || {})
+function writeNoteOf(data: { written_vars?: Record<string, unknown> | null } | null): string {
+  const names = Object.keys(data?.written_vars || {})
   return names.length
     ? tr('stepTestFormat.writtenVars', { list: names.join(tr('stepTestFormat.nameSep')) })
     : ''
@@ -127,11 +127,12 @@ function dbSummary(result: Record<string, unknown>): string {
 export function buildStepTestResult(
   op: BankOperation, stepIdx: number, ms: number,
   data: { op_type?: string; result?: unknown;
-          interface_written_vars?: Record<string, unknown> | null } | null,
+          written_vars?: Record<string, unknown> | null } | null,
 ): StepTestResult {
   const opName = op.name || `#${shortId(op.id)}`
   const result = (data?.result ?? {}) as Record<string, unknown>
-  const isHttp = (data?.op_type || op.op_type) === 'http_request'
+  const effectiveType = data?.op_type || op.op_type
+  const isHttp = effectiveType === 'http_request' || effectiveType === 'http_call'
 
   let rawBody: string
   if (isHttp) {

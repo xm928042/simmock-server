@@ -6,7 +6,8 @@
  * `{ ... }` is parsed as a vue-i18n placeholder and throws on compile.
  */
 export default {
-  ctxVars: 'Variables namespace (vars.interface.* / vars.global.*)',
+  ctxEnv: 'Environment variables (env.*)',
+  ctxVars: "Variable set namespace (vars.{'<'}set_slug{'>'}.*)",
   ctxRequest: 'Request object (method/path/headers/query/body/...)',
   ctxPath: 'Path parameters dict',
   ctxFaker: 'faker namespace (faker.name(), ...)',

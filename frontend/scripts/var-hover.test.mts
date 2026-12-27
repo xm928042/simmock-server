@@ -228,7 +228,7 @@ function eq(actual: unknown, expected: unknown, label: string) {
   const retEnd = preview.indexOf('\n}', retStart)
   const ret = retStart >= 0 ? preview.slice(retStart, retEnd) : ''
   eq(ret.length > 0, true, '前置：取到 hoverCacheKey 的返回串实现')
-  eq(/'\|' \+ \(interfaceVars \|\| \[\]\)\.join\(','\)/.test(ret), true, '返回串含 interfaceVars 分段')
+  eq(/'\|' \+ \(varSetSlugs \|\| \[\]\)\.join\(','\)/.test(ret), true, '返回串含 varSetSlugs 分段')
   eq(/'\|' \+ \(projectId \?\? '-'\)/.test(ret), true, '★ 返回串含 projectId 分段（换项目不能命中旧项目变量）')
   eq(/'\|' \+ \(apiId \?\? '-'\)/.test(ret), true, '★ 返回串含 apiId 分段（换接口不能命中旧接口级持久值）')
   eq(/ctxHash/.test(ret), true, '返回串含 ctx 哈希')

@@ -30,8 +30,6 @@
         :placeholder="keyPlaceholder"
         :static-suggestions="staticKeySuggestions"
         :open-static-on-focus="staticKeySuggestions.length > 0"
-        :interface-vars="interfaceVars"
-        :interface-var-sources="interfaceVarSources"
         :global-var-sources="globalVarSources"
         :request-ctx="requestCtx"
         :project-id="projectId"
@@ -71,8 +69,6 @@
         tone="dark"
         :readonly="readonly"
         :placeholder="matchValuePlaceholder(item.operator)"
-        :interface-vars="interfaceVars"
-        :interface-var-sources="interfaceVarSources"
         :global-var-sources="globalVarSources"
         :request-ctx="requestCtx"
         :project-id="projectId"
@@ -138,18 +134,12 @@ const props = withDefaults(defineProps<{
   keyPlaceholder?: string
   keyTitle?: string
   suggestions?: (q: string, cb: (r: { value: string }[]) => void) => void
-  /** 接口级变量名名单（透传给 VarInput 做 `vars.interface.*` 缺失染色） */
-  interfaceVars?: string[]
-  /** 接口级变量名→来源 op 名（透传给 VarInput hover 显示来源） */
-  interfaceVarSources?: Record<string, string>
-  /** 项目级变量名→来源 op 名（透传给 VarInput 的 `vars.global.*` hover） */
+  /** Project global variable name -> source op name (hover hint). */
   globalVarSources?: Record<string, string>
-  // 必须与 VarInput 的同名 prop 保持同一个 union：TypeScript 里 interface 没有
-  // 隐式索引签名，RequestCtx 不能赋值给 Record<string, any>，只标后者会报类型错。
   requestCtx?: RequestCtx | Record<string, any>
-  /** 项目 id：hover 回显 ${vars.global.*} 的值要读变量表 */
+  /** Project ID used to load Data Bank variable sets and hover previews. */
   projectId?: string | null
-  /** 接口 id：hover 回显 ${vars.interface.*} 的持久值要读变量表；缺省 = 不读接口级 */
+  /** Optional API ID passed to preview expressions when available. */
   apiId?: string | null
 }>(), {
   readonly: false,

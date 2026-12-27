@@ -21,7 +21,6 @@
             :readonly="active"
             :project-id="props.projectId || ''"
             :api-id="props.apiId ?? null"
-            :interface-vars="props.interfaceVars"
             scene="outbound_request"
             placeholder="/ws/chat"
             @update:model-value="pathInput = $event"
@@ -84,7 +83,6 @@
           :readonly="!isConnected"
           :project-id="props.projectId || ''"
           :api-id="props.apiId ?? null"
-          :interface-names="props.interfaceVars"
           scene="outbound_request"
           :placeholder="frameType === 'binary'
             ? t('protocol.tryWsSendBinaryHint')
@@ -147,7 +145,6 @@ const props = defineProps<{
   initialSubprotocol?: string
   projectId?: string
   apiId?: string | null
-  interfaceVars?: string[]
 }>()
 
 const { t } = useI18n()

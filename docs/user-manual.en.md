@@ -1082,8 +1082,7 @@ Without `$raw`, `${var}` would be evaluated as an expression and might error.
 
 ### 7.9 Variables and the data bank (data-bank)
 
-"More → Data bank" is the platform's variable and operation management center; it manages variables and can run database queries and API requests. The drawer has only two tabs, "Operations" and "Variables"; Variables has two
-sub-tabs, "Global variables" and "Interface variables". Datasources live in "Project settings → Datasources"; AI configuration lives in
+"More → Data bank" is the platform's variable and operation management center; it manages variables and can run database queries, Redis commands, and API requests. The drawer has only two tabs, "Operations" and "Variables"; "Variables" lists the built-in `global` variable set alongside custom named variable sets. Datasources live in "Project settings → Datasources"; AI configuration lives in
 "Personal center → AI config" or "System settings → AI config", not in the data bank.
 
 **Variables (`${env.*}` / `${vars.<set_slug>.*}`)**

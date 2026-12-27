@@ -13,9 +13,10 @@ export default {
   globalWithSource: '**${expr}** — global variable (source: {source})',
   globalNoSource:
     '**${expr}** — global variable (defined manually or not captured yet; resolves to undefined)',
-  ifaceWithSource: '**${expr}** — interface variable (source: {source})',
-  ifaceNoSource:
-    '**${expr}** — interface variable (not captured for this API yet; resolves to undefined)',
+  varSetWithSource: '**${expr}** — variable set `{set}` (source: {source})',
+  varSetNoSource:
+    '**${expr}** — variable set `{set}` (resolves to undefined if not captured yet)',
+  envVarDoc: '**${expr}** — environment variable (`env.*`)',
   ctxVar: '**{name}** — context variable ({kind})',
   unknownVar: '**${expr}** — unknown variable (unknown); not rendered, output as written',
 
@@ -28,9 +29,9 @@ export default {
   unclosedHover: '**Unclosed variable** — missing `{\'}\'}`, fix it before rendering',
   unclosedMarker: 'Unclosed variable: missing `{\'}\'}`',
   insertVarTrigger: "Insert variable or function ({'${...}'})",
-  ctxVars: 'Variables namespace (vars.interface.* / vars.global.*)',
+  ctxVars: "Variable set namespace (vars.{'<'}set_slug{'>'}.*)",
   badgeGlobal: 'Global',
-  badgeInterface: 'API',
+  badgeVarSet: 'Set',
   badgeContext: 'Ctx',
   badgeFaker: 'Faker',
   badgeFunction: 'Fn',

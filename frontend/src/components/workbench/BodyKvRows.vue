@@ -36,7 +36,6 @@
           :readonly="readonly"
           :project-id="projectId"
           :api-id="apiId ?? null"
-          :interface-vars="interfaceVars"
           :static-suggestions="mode === 'headers' ? headerKeySuggestions : []"
           :open-static-on-focus="mode === 'headers'"
           :scene="scene"
@@ -76,7 +75,6 @@
           :readonly="readonly"
           :project-id="projectId"
           :api-id="apiId ?? null"
-          :interface-vars="interfaceVars"
           :static-suggestions="mode === 'headers' ? getHeaderValueSuggestions(r.key) : []"
           :open-static-on-focus="mode === 'headers' && getHeaderValueSuggestions(r.key).length > 0"
           :scene="scene"
@@ -129,7 +127,6 @@ const props = defineProps<{
   readonly?: boolean
   varsEnabled?: boolean
   apiId?: string | null
-  interfaceVars?: string[]
   /**
    * 字段级变量错误，key 与 TryRunner 的 flattenItems 同口径：
    * params 行是 `query.<key>` / `query_key.<i>`，headers 行是 `headers.<key>` / `headers_key.<i>`，

@@ -361,7 +361,7 @@ export async function confirmWriteRun(
   let countText = countUnavailableText()
   let needConfirm = true
   try {
-    // apiId 非空时必须透传，否则含 `${vars.interface.*}` 的写操作
+    // 传入 apiId 时透传给 previewOperation（若存在）
     // COUNT 会 400，红框只能显示「行数未知」。
     const { data } = await countBankOperation(projectId, row.id, requestCtx, apiId)
     // 带上**真参数**时要说清这个数字是怎么来的，否则用户会以为红框在吓人。

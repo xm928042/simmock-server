@@ -7,14 +7,14 @@
  * would make the comparison never match).
  */
 export default {
-  nsInterfaceDetail: 'Interface-level variables (this API)',
-  nsInterfaceDoc:
-    'Variables attached to **this API**: the last persisted value plus values captured by this request’s pre/post steps (this request’s value wins). They are not visible from another API. Until a value exists, fall back with `default()`.',
-  nsGlobalDetail: 'Project-level variables (stored in the data bank)',
+  nsGlobalDetail: 'Built-in global variable set (shared across APIs)',
   nsGlobalDoc:
-    'Project-level variables stored in the data bank, shared across APIs. Names must match `^[a-zA-Z_][a-zA-Z0-9_]*$`.',
+    'The built-in `global` Data Bank variable set, shared across APIs and protected from deletion, renaming, or slug changes. Variable names must match `^[a-zA-Z_][a-zA-Z0-9_]*$`.',
+  nsVarSetDetail: 'Custom variable set (Data Bank)',
+  nsVarSetDoc:
+    "A named project variable set referenced via `vars.{'<'}set_slug{'>'}.{'<'}var_name{'>'}`. Slugs must match `^[a-z_][a-z0-9_]*$` and cannot collide with reserved namespaces.",
 
-  ifaceVarDetail: 'Interface-level variable (this API: persisted + captured now)',
+  varSetVarDetail: 'Variable set entry (Data Bank)',
   globalFromWriteback: 'Global variable (written back by an API)',
   globalPlain: 'Global variable',
 }

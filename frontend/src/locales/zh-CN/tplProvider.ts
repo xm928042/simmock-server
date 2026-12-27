@@ -6,7 +6,8 @@
  * "Invalid token in placeholder"）。英文同理。
  */
 export default {
-  ctxVars: '变量命名空间（vars.interface.* / vars.global.*）',
+  ctxEnv: '环境变量（env.*）',
+  ctxVars: "变量集命名空间（vars.{'<'}set_slug{'>'}.*）",
   ctxRequest: '请求对象（method/path/headers/query/body/...）',
   ctxPath: '路径参数 dict',
   ctxFaker: 'faker 命名空间（faker.name() 等）',

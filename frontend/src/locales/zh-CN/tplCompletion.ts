@@ -5,14 +5,14 @@
  * 判断比对的是**后端数据值**，不翻译（数据契约，翻译了判断就永远不成立）。
  */
 export default {
-  nsInterfaceDetail: '接口级变量（本接口）',
-  nsInterfaceDoc:
-    '挂在**当前接口**下的变量：上次落库的持久值 + 本次请求期前置/后置步骤捕获出的值（本次优先）。换一个接口就看不到。还没值时用 `default()` 兜底。',
-  nsGlobalDetail: '项目级变量（数据银行落库）',
+  nsGlobalDetail: '内置全局变量集（跨接口共享）',
   nsGlobalDoc:
-    '数据银行里的项目级变量，跨接口共享。变量名由 `^[a-zA-Z_][a-zA-Z0-9_]*$` 约束。',
+    '数据银行内置的 `global` 变量集，跨接口共享，不可删除、重命名或修改 slug。变量名由 `^[a-zA-Z_][a-zA-Z0-9_]*$` 约束。',
+  nsVarSetDetail: '自定义变量集（数据银行）',
+  nsVarSetDoc:
+    "项目下的命名变量集，通过 `vars.{'<'}set_slug{'>'}.{'<'}var_name{'>'}` 引用；slug 须匹配 `^[a-z_][a-z0-9_]*$` 且不得与保留命名空间冲突。",
 
-  ifaceVarDetail: '接口级变量（本接口：持久值 + 本次捕获）',
+  varSetVarDetail: '变量集变量（数据银行）',
   globalFromWriteback: '全局变量（来自接口写回）',
   globalPlain: '全局变量',
 }

@@ -54,7 +54,7 @@ import {
   LANG_ID,
   registerTplCompletion,
   setCompletionProject,
-  setCompletionCaptureVars,
+  setCompletionVarSets,
   refreshCompletionVars,
 } from '@/utils/tplCompletionProvider'
 import { sharedTemplateModelPool } from '@/utils/monacoModelPool'
@@ -67,12 +67,8 @@ const props = defineProps<{
   modelKey?: string
   /** 项目 id：补全据此拉「当前项目」的全局变量名（空串 = 未选中项目，不拉） */
   projectId?: string
-  /** 当前接口的接口级变量名（`vars.interface.` 的联想名单）。
-   *  与 projectId 是**两个层级**：projectId 决定项目级 `vars.global.*` 的名单
-   *  （读 bank_variables 表的项目级行），本 prop 决定接口级 `vars.interface.*` 的
-   *  名单（来自当前接口前后置步骤的 capture_rules，且只收 `scope !== 'global'` 的
-   *  那些）。父组件算好传进来。 */
-  captureVars?: string[]
+  /** Optional override for named Data Bank variable sets (`vars.<set_slug>.*`). */
+  varSets?: import('@/utils/varSuggest').VarSuggestSetEntry[]
   /** 联想能力场景收口（未传时按 language 自动选 mock_body / mock_text）。 */
   scene?: import('@/utils/varSuggest').VarSuggestScene
 }>()
@@ -387,8 +383,7 @@ onMounted(async () => {
     })
     // 设定补全要服务的项目，并预热全局变量名册：首次输入 ${vars.global. 时名单已在手
     setCompletionProject(props.projectId || '')
-    // 接口级变量名（${vars.interface.} 的名单）：与项目级分开喂，两个层级
-    setCompletionCaptureVars(props.captureVars || [])
+    if (props.varSets) setCompletionVarSets(props.varSets)
     // ⚠️ 上面几次动态 import 期间组件可能已被卸载（切格式 / 切 example 时会
     // 快速 v-if 掉编辑器）：Vue 已把模板 ref 置空，此时再 create(null) 会抛
     // `Cannot read properties of null (reading 'parentNode')`（Monaco 的
@@ -610,11 +605,11 @@ watch(
   (pid) => setCompletionProject(pid || ''),
 )
 
-// 接口的前后置步骤变更 → 接口级变量名换一批。直接覆盖即可：名单本来就是
-// 「当前接口」的全量快照，没有需要合并的旧状态。
 watch(
-  () => props.captureVars,
-  (caps) => setCompletionCaptureVars(caps || []),
+  () => props.varSets,
+  (sets) => {
+    if (sets) setCompletionVarSets(sets)
+  },
 )
 
 // ---------------------------------------------------------------------------

@@ -11,5 +11,5 @@ export default {
   opAbsent: 'Does not exist',
   unknownOp: '{op} (unknown)',
   regexPlaceholder: 'Enter a regular expression, e.g. ^\\d+$',
-  valuePlaceholder: "Value (supports {'${vars.global.*}'} / {'${vars.interface.*}'})",
+  valuePlaceholder: "Value (supports {'${env.*}'} / {'${'}vars.{'<'}set_slug{'>'}.*{'}'})",
 }

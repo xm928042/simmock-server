@@ -28,6 +28,10 @@
           <personal-ai-settings-content />
         </el-tab-pane>
 
+        <el-tab-pane :label="t('preferences.tabs.tokens')" name="tokens" lazy>
+          <desktop-tokens-tab />
+        </el-tab-pane>
+
         <el-tab-pane :label="t('preferences.tabs.theme')" name="theme">
           <theme-preference-tab />
         </el-tab-pane>
@@ -43,6 +47,7 @@ import { useRoute, useRouter } from 'vue-router'
 
 import AppShell from '@/components/AppShell.vue'
 import PersonalAiSettingsContent from '@/components/assistant/PersonalAiSettingsContent.vue'
+import DesktopTokensTab from '@/components/preferences/DesktopTokensTab.vue'
 import ProfileTab from '@/components/preferences/ProfileTab.vue'
 import ThemePreferenceTab from '@/components/preferences/ThemePreferenceTab.vue'
 
@@ -54,11 +59,17 @@ const router = useRouter()
 function queryTab(raw: unknown): string {
   return String(Array.isArray(raw) ? raw[0] ?? '' : raw ?? '')
 }
+function resolvedTab(raw: unknown): string {
+  const q = queryTab(raw)
+  if (q === 'ai' || q === 'tokens' || q === 'theme') return q
+  return 'profile'
+}
 // 助手「去设置」直达 /preferences?tab=ai；同页 query 变化不重建组件，
 // 另需 watcher 承接。
-const activeTab = ref(queryTab(route.query.tab) === 'ai' ? 'ai' : 'profile')
+const activeTab = ref(resolvedTab(route.query.tab))
 watch(() => route.query.tab, (raw) => {
-  if (queryTab(raw) === 'ai') activeTab.value = 'ai'
+  const q = queryTab(raw)
+  if (q === 'ai' || q === 'tokens' || q === 'theme') activeTab.value = q
 })
 /*
  * 三个 Tab 共用一个 .el-tabs__content 滚动容器：不复位会串用上一个 Tab 的
@@ -69,8 +80,9 @@ watch(activeTab, (tab) => {
   nextTick(() => {
     rootRef.value?.querySelector<HTMLElement>('.el-tabs__content')?.scrollTo({ top: 0 })
   })
-  // 从 AI Tab 手动切走时清掉 ?tab=ai：否则刷新会被送回 AI Tab。
-  if (tab !== 'ai' && queryTab(route.query.tab) === 'ai') {
+  // 从指定 Tab 手动切走时清掉 ?tab=：否则刷新会被送回旧 Tab。
+  const qt = queryTab(route.query.tab)
+  if ((qt === 'ai' || qt === 'tokens' || qt === 'theme') && tab !== qt) {
     const { tab: _drop, ...rest } = route.query
     void router.replace({ query: rest })
   }

@@ -2,20 +2,14 @@
  * Bank operation capture-rule validation (utils/opCaptureRules.ts).
  */
 export default {
-  guideIface:
-    'Use the bare name `{name}` (do not tick “Global” — it is an interface variable, attached to this interface only and never written to the project level)',
-  guideGlobal: 'Use the bare name `{name}`; tick the “Global” column to write it to a global variable',
+  guideSet: 'Use the bare name `{name}` and pick target set `{set}`',
+  guideReserved: 'Use the bare name `{name}` and choose a valid non-reserved variable set',
   varsRef:
     'Variable name {raw} is invalid: `vars.{ns}.` is how a template references a variable, not the name itself. {guide}',
   varsRefBare:
     'Variable name {raw} is invalid: `vars.{ns}.` is how a template references a variable, not the name itself. Use a valid bare name (start with a letter; letters, digits and underscores only)',
-  ifaceGuide:
-    'Use the bare name `{name}` — the prefix is redundant: interface variables do not tick “Global” (they stay on this interface and are not written to the project level); only project-level ones do',
-  ifaceGuideBare:
-    'Use a bare name (start with a letter; letters, digits and underscores only) — the prefix is redundant: interface variables do not tick “Global”; only project-level ones do',
-  ifaceRef:
-    'Variable name {raw} is invalid: `{prefix}` is how you reference an interface variable, not the name itself. {guide}',
-  bothPrefix: ' (also, `global.` and `interface.` cannot be written together)',
+  invalidSetSlug:
+    'Target variable set slug `{slug}` is invalid: must match ^[a-z_][a-z0-9_]*$ and not use a reserved namespace',
   globalRef:
     'Variable name {raw} is invalid: {prefix} must be followed by a bare name (start with a letter; letters, digits and underscores only)',
   plain: 'Variable name {raw} is invalid: start with a letter; letters, digits and underscores only',

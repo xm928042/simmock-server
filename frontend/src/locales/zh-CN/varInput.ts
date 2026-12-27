@@ -11,8 +11,9 @@ export default {
 
   globalWithSource: '**${expr}** — 全局变量（来源：{source}）',
   globalNoSource: '**${expr}** — 全局变量（手动定义或尚未捕获，取不到按 undefined 处理）',
-  ifaceWithSource: '**${expr}** — 接口级变量（来源：{source}）',
-  ifaceNoSource: '**${expr}** — 接口级变量（本接口未捕获到该名，取不到按 undefined 处理）',
+  varSetWithSource: '**${expr}** — 变量集 `{set}`（来源：{source}）',
+  varSetNoSource: '**${expr}** — 变量集 `{set}`（未捕获到该变量时按 undefined 处理）',
+  envVarDoc: '**${expr}** — 环境变量（`env.*`）',
   ctxVar: '**{name}** — 上下文变量（{kind}）',
   unknownVar: '**${expr}** — 未知变量（unknown），不参与渲染，将按原文输出',
 
@@ -25,9 +26,9 @@ export default {
   unclosedHover: '**变量未闭合** — 缺少 `{\'}\'}`，补全后方可渲染',
   unclosedMarker: '变量未闭合：缺少 `{\'}\'}`',
   insertVarTrigger: "插入变量或函数（{'${...}'}）",
-  ctxVars: '变量命名空间（vars.interface.* / vars.global.*）',
+  ctxVars: "变量集命名空间（vars.{'<'}set_slug{'>'}.*）",
   badgeGlobal: '全局',
-  badgeInterface: '接口',
+  badgeVarSet: '变量集',
   badgeContext: '上下文',
   badgeFaker: 'Faker',
   badgeFunction: '函数',

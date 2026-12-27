@@ -53,20 +53,6 @@
       </div>
     </div>
 
-    <div v-if="scope === 'interface'" class="bve-api-row">
-      <label class="bve-api-label" for="bve-api-select">{{ t('dataBank.varApiLabel') }} *</label>
-      <el-select
-        id="bve-api-select"
-        v-model="selectedApiId"
-        :placeholder="t('dataBank.pickApiPH')"
-        filterable
-        size="small"
-        class="bve-api-select"
-      >
-        <el-option v-for="a in apiOptions || []" :key="a.id" :label="a.label" :value="a.id" />
-      </el-select>
-    </div>
-
     <div
       v-if="summaryErrors.length > 0"
       ref="summaryRef"

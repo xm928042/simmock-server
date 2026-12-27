@@ -440,7 +440,7 @@ eq(applyGateOpen({ tested: true, ok: true }), true, '测过且命中 → 放行'
   // 段内只可能残留「说明它被删了」的注释，所以另外盯住两个真会渲染的东西：
   // 表头的列文案，和那个 el-select 本体（谁想把它加回来都会红）
   lacks(head, '填到', '① 表头没有「填到…」这一列')
-  lacks(tpl, '<el-select', '① 变量表里不再有 el-select（下拉本体已移除）')
+  has(tpl, '<el-select', '① 变量表保留目标集合下拉（target_set_slug）')
   lacks(dlg, 'FILL_PLACEHOLDER', '① 占位文案常量连同它的 docstring 一起删了')
   lacks(tpl, '@update:model-value="setActiveRule"',
     '① 模板不再调 setActiveRule（那一列是它原先的调用方）')

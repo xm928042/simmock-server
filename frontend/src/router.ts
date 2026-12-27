@@ -23,6 +23,12 @@ const router = createRouter({
       component: () => import('@/views/LoginView.vue'),
     },
     {
+      path: '/desktop-auth',
+      name: 'desktop-auth',
+      component: () => import('@/views/DesktopAuthView.vue'),
+      meta: { requiresAuth: true },
+    },
+    {
       path: '/projects',
       name: 'projects',
       component: () => import('@/views/ProjectListView.vue'),

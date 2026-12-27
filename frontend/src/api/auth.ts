@@ -63,6 +63,63 @@ export async function login(payload: LoginPayload) {
   return res
 }
 
+export interface UserTokenMetadata {
+  id: string
+  name: string
+  token_prefix: string
+  expires_at: string | null
+  last_used_at: string | null
+  revoked_at: string | null
+  created_at: string
+  status: 'active' | 'expired' | 'revoked'
+}
+
+export interface CreateUserTokenPayload {
+  name: string
+  expires_in_days?: number
+}
+
+export interface CreateUserTokenResponse {
+  token: string
+  token_id: string
+  token_prefix: string
+  expires_at: string | null
+  item: UserTokenMetadata
+}
+
+export interface DesktopAuthorizePayload {
+  redirect_uri: string
+  code_challenge: string
+  code_challenge_method: 'S256'
+  state: string
+  token_name?: string
+  expires_in_days?: number
+}
+
+export interface DesktopAuthorizeResponse {
+  code: string
+  redirect_url: string
+  expires_at: string
+}
+
+export function listUserTokens() {
+  return api.get<{ items: UserTokenMetadata[] }>('/api/auth/tokens')
+}
+
+export function createUserToken(payload: CreateUserTokenPayload) {
+  return api.post<CreateUserTokenResponse>('/api/auth/tokens', payload)
+}
+
+export function revokeUserToken(tokenId: string) {
+  return api.delete<{ ok: boolean; item: UserTokenMetadata }>(
+    `/api/auth/tokens/${encodeURIComponent(tokenId)}`,
+  )
+}
+
+export function desktopAuthorize(payload: DesktopAuthorizePayload) {
+  return api.post<DesktopAuthorizeResponse>('/api/auth/desktop/authorize', payload)
+}
+
 /** 主动登出（吊销当前会话 token_version）。 */
 export function logoutApi() {
   return api.post('/api/auth/logout', undefined, { silent: true, skipAuthRedirect: true })

@@ -12,5 +12,5 @@ export default {
   opAbsent: '不存在',
   unknownOp: '{op}（未知）',
   regexPlaceholder: '输入正则表达式，如 ^\\d+$',
-  valuePlaceholder: "值（支持 {'${vars.global.*}'} / {'${vars.interface.*}'}）",
+  valuePlaceholder: "值（支持 {'${env.*}'} / {'${'}vars.{'<'}set_slug{'>'}.*{'}'}）",
 }

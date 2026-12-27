@@ -9,7 +9,7 @@ import type * as MonacoType from 'monaco-editor/esm/vs/editor/editor.api'
 import type { FunctionMeta } from '@/api/template'
 import type { BankVarMeta } from '@/utils/tplCompletion'
 import {
-  loadBankVars,
+  loadBankVarNames,
   invalidateBankVars,
   getCachedBankVars,
   onBankVarsInvalidated,
@@ -19,6 +19,7 @@ import {
   DIRECTIVE_DOCS,
   type UnifiedSuggestionItem,
   type VarSuggestScene,
+  type VarSuggestSetEntry,
 } from '@/utils/templateSuggestEngine'
 import { i18n } from '@/locales/index.ts'
 import { fnDescriptionOf, fnNameOf, fnSignatureOf } from '@/utils/fnText'
@@ -55,7 +56,7 @@ let _functionsCache: FunctionMeta[] | null = null
 let _functionsPromise: Promise<FunctionMeta[]> | null = null
 
 let bankVars: BankVarMeta[] = []
-let interfaceCaps: string[] = []
+let bankVarSets: VarSuggestSetEntry[] = []
 let currentProjectId = ''
 let bankVarsSeq = 0
 let bankVarsStale = false
@@ -64,6 +65,7 @@ let bankVarsInvSeq = 0
 const _unsubscribeBankVarsInvalidated = onBankVarsInvalidated((pid) => {
   if (pid === undefined || pid === currentProjectId) {
     bankVars = []
+    bankVarSets = []
     bankVarsStale = true
     bankVarsInvSeq += 1
   }
@@ -138,8 +140,8 @@ export function setCompletionProject(projectId: string): void {
   currentProjectId = pid
   if (changed) {
     bankVars = []
+    bankVarSets = []
     bankVarsStale = false
-    interfaceCaps = []
     invalidateBankVars()
     void refreshCompletionVars(true)
   } else if (pid && (bankVarsStale || getCachedBankVars(pid) === null)) {
@@ -147,8 +149,8 @@ export function setCompletionProject(projectId: string): void {
   }
 }
 
-export function setCompletionCaptureVars(caps: string[]): void {
-  interfaceCaps = caps
+export function setCompletionVarSets(sets: VarSuggestSetEntry[]): void {
+  bankVarSets = sets
 }
 
 export async function refreshCompletionVars(force = false): Promise<void> {
@@ -157,13 +159,15 @@ export async function refreshCompletionVars(force = false): Promise<void> {
   const pid = currentProjectId || ''
   if (!pid) {
     bankVars = []
+    bankVarSets = []
     bankVarsStale = false
     return
   }
-  const vars = await loadBankVars(pid, { force })
+  const roster = await loadBankVarNames(pid, { force })
   if (seq !== bankVarsSeq) return
   if (invAtCall !== bankVarsInvSeq) return
-  bankVars = vars
+  bankVars = roster.global
+  bankVarSets = roster.sets
   bankVarsStale = false
 }
 
@@ -186,15 +190,16 @@ export function disposeTplCompletion(): void {
   _completionRegistered = false
   _hoverRegistered = false
   _functionsCache = null
-  interfaceCaps = []
   _functionsPromise = null
   bankVars = []
+  bankVarSets = []
   bankVarsStale = false
   currentProjectId = ''
 }
 
 const DIRECTIVE_MAP = new Map(DIRECTIVE_DOCS.map((d) => [d.key, d]))
 const HOVER_CTX_MAP: Record<string, string> = {
+  env: 'tplProvider.ctxEnv',
   vars: 'tplProvider.ctxVars',
   request: 'tplProvider.ctxRequest',
   path: 'tplProvider.ctxPath',
@@ -221,7 +226,7 @@ export function registerTplCompletion(
       const beforeCaret = line.slice(0, position.column - 1)
       const afterCaret = line.slice(position.column - 1)
       const snapshotBankVars = bankVars
-      const snapshotInterfaceCaps = interfaceCaps
+      const snapshotVarSets = bankVarSets
       const functions = await ensureFunctions()
 
       const modelScene = (model as unknown as Record<string, unknown>).__simmockScene as
@@ -230,6 +235,25 @@ export function registerTplCompletion(
       const langId = typeof model.getLanguageId === 'function' ? model.getLanguageId() : LANG_ID
       const defaultScene: VarSuggestScene =
         !langId || langId === 'json' || langId === LANG_ID ? 'mock_body' : 'mock_text'
+      const normalizedSets: VarSuggestSetEntry[] = snapshotVarSets.length > 0
+        ? snapshotVarSets.map((s) => ({
+            ...s,
+            variables: s.variables.map((v) => ({
+              ...v,
+              source: v.source === SOURCE_AUTO ? 'auto' : v.source,
+            })),
+          }))
+        : [{
+            slug: 'global',
+            name: 'global',
+            isBuiltin: true,
+            variables: snapshotBankVars.map((v) => ({
+              name: v.name,
+              description: v.description,
+              source: v.source === SOURCE_AUTO ? 'auto' : v.source,
+              isSecret: v.isSecret,
+            })),
+          }]
       const res = computeTemplateSuggestions({
         beforeCaret,
         afterCaret,
@@ -237,13 +261,7 @@ export function registerTplCompletion(
         scene: modelScene ?? defaultScene,
         includeFlatVars: false,
         includeEnvVars: false,
-        globalVars: snapshotBankVars.map((v) => ({
-          name: v.name,
-          description: v.description,
-          source: v.source === SOURCE_AUTO ? 'auto' : v.source,
-          isSecret: v.isSecret,
-        })),
-        interfaceVars: snapshotInterfaceCaps.map((name) => ({ name })),
+        varSets: normalizedSets,
         functions,
         locale: activeLocale(),
         templateSuggest: true,

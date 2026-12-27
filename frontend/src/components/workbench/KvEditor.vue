@@ -34,8 +34,6 @@
               :open-static-on-focus="true"
               :template-suggest="varsEnabled"
               placeholder="Header Key"
-              :interface-vars="interfaceVars"
-              :interface-var-sources="interfaceVarSources"
               :global-var-sources="globalVarSources"
               :request-ctx="requestCtx"
               :project-id="projectId"
@@ -51,11 +49,11 @@
                  且 readonly 仍会把值显示出来（disabled 的空框会让人以为值丢了）。 -->
             <el-tooltip v-if="isLocked(row.k)" :content="lockedHint" placement="top">
               <span class="kv-locked-cell">
-                <VarInput v-if="varsEnabled" :model-value="row.v" plain :readonly="true" :interface-vars="interfaceVars" :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="projectId" :api-id="apiId" :scene="scene || 'mock_text'" @update:model-value="row.v = $event; emitUp()" />
+                <VarInput v-if="varsEnabled" :model-value="row.v" plain :readonly="true" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="projectId" :api-id="apiId" :scene="scene || 'mock_text'" @update:model-value="row.v = $event; emitUp()" />
                 <el-input v-else v-model="row.v" size="small" readonly />
               </span>
             </el-tooltip>
-            <VarInput v-else-if="varsEnabled" :model-value="row.v" plain :readonly="readonly" placeholder="值（支持 ${函数} / ${vars.interface.*} / ${vars.global.*}）" :static-suggestions="getHeaderValueSuggestions(row.k)" :open-static-on-focus="getHeaderValueSuggestions(row.k).length > 0" :interface-vars="interfaceVars" :interface-var-sources="interfaceVarSources" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="projectId" :api-id="apiId" :scene="scene || 'mock_text'" @update:model-value="row.v = $event; emitUp()" />
+            <VarInput v-else-if="varsEnabled" :model-value="row.v" plain :readonly="readonly" :placeholder="t('matchOps.valuePlaceholder')" :static-suggestions="getHeaderValueSuggestions(row.k)" :open-static-on-focus="getHeaderValueSuggestions(row.k).length > 0" :global-var-sources="globalVarSources" :request-ctx="requestCtx" :project-id="projectId" :api-id="apiId" :scene="scene || 'mock_text'" @update:model-value="row.v = $event; emitUp()" />
             <el-input v-else v-model="row.v" size="small" placeholder="值" :disabled="readonly" @change="emitUp" @input="emitUp" />
           </td>
           <!--
@@ -81,6 +79,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Delete, Plus } from '@/components/icons'
 import type { RequestCtx } from '@/api/template'
 import VarInput from './VarInput.vue'
@@ -91,6 +90,7 @@ import {
 } from '@/utils/httpBodyFormat'
 
 const responseHeaderNames = [...COMMON_RESPONSE_HEADER_NAMES]
+const { t } = useI18n()
 
 const props = defineProps<{
   /** 内标题：为空不渲染（外层已有表单 label 时可省略，避免重复） */
@@ -98,17 +98,13 @@ const props = defineProps<{
   modelValue: Record<string, string>
   /** 只读：禁用输入 + 隐藏增删行 */
   readonly?: boolean
-  /** 接口级变量名名单（透传给 VarInput 做 `vars.interface.*` 缺失染色） */
-  interfaceVars?: string[]
-  /** 接口级变量名→来源 op 名（透传给 VarInput hover 显示来源） */
-  interfaceVarSources?: Record<string, string>
-  /** 项目级变量名→来源 op 名（透传给 VarInput 的 `vars.global.*` hover） */
+  /** Project global variable name -> source op name (hover hint). */
   globalVarSources?: Record<string, string>
-  /** 模拟请求上下文（透传给 VarInput 悬浮预览） */
+  /** Mock request context passed to VarInput live preview. */
   requestCtx?: RequestCtx | Record<string, any>
-  /** 项目 id：hover 回显 ${vars.global.*} 的值要读变量表 */
+  /** Project ID used to load Data Bank variable sets and hover previews. */
   projectId?: string | null
-  /** 接口 id：hover 回显 ${vars.interface.*} 的持久值要读变量表；缺省 = 不读接口级 */
+  /** Optional API ID passed to preview expressions when available. */
   apiId?: string | null
   /** 变量模式开关：默认 false 保持原 el-input；仅需变量着色的场景显式开启 */
   varsEnabled?: boolean

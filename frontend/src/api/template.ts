@@ -129,11 +129,8 @@ export function previewTemplate(
      */
     project_id?: string | null
     /**
-     * 接口 id。**只用来读该接口的接口级持久值**，
-     * 喂进 `${vars.interface.*}` —— 与 `project_id` 并列在顶层，故意**不放进
-     * `RequestCtx`**：`RequestCtx` 是「模板里能引用的请求上下文」，而 api_id 是
-     * 「读哪一批持久值」的维度（后端 `PreviewRequest.api_id` 有完整理由）。
-     * 缺省 = 不读接口级，`${vars.interface.X}` 在预览里判未定义。
+     * 可选接口 id（与 `project_id` 并列在顶层，不放进 `RequestCtx`）。
+     * 项目数据银行变量统一按命名变量集 `${vars.<set_slug>.*}` 解析。
      */
     api_id?: string | null
     /**
@@ -222,8 +219,7 @@ export function tryExpression(payload: {
    */
   projectId?: string | null
   /**
-   * 接口 id：同 `previewTemplate` 的 `api_id`，取该接口的接口级持久值喂
-   * `${vars.interface.X}`（hover 回显那条路）。
+   * 接口 id：与 `previewTemplate` 的 `api_id` 同源。
    */
   apiId?: string | null
 }) {
