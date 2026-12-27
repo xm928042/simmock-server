@@ -226,7 +226,7 @@ function eq(actual: unknown, expected: unknown, label: string) {
       name: 'global',
       isBuiltin: true,
       variables: [
-        { name: 'API_SECRET', description: '敏感描述', source: 'manual', isSecret: true },
+        { name: 'API_SECRET', description: '敏感描述', source: 'manual', isSecret: true, value: 'sk-secret-val' } as BankVarMeta & { value?: string },
         { name: 'tenant_id', description: '租户编号', source: SOURCE_AUTO },
       ],
     },
@@ -248,6 +248,7 @@ function eq(actual: unknown, expected: unknown, label: string) {
   const secretSeed = roots.find((s) => s.label === 'vars.global.API_SECRET')!
   eq(secretSeed.detail, '密钥变量（已脱敏）', '根级密钥变量展示脱敏文案')
   eq(secretSeed.documentation, undefined, '根级密钥变量不泄露 description')
+  eq(JSON.stringify(roots).includes('sk-secret-val'), false, '根级种子不包含 value')
   eq(
     buildGlobalVarSeeds(varSets[0].variables, 'API_')[0].detail,
     '密钥变量（已脱敏）',

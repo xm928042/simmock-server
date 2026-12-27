@@ -340,9 +340,11 @@
             :rows="3"
             :project-id="props.projectId"
             :api-id="props.apiId ?? null"
+            :placeholder="editingSecretExisting ? t('dataBank.secretKeepPH') : ''"
             scene="bank_var"
             @update:model-value="varForm.value = $event"
           />
+          <div v-if="editingSecretExisting" class="db-hint">{{ t('dataBank.secretKeepHint') }}</div>
         </el-form-item>
         <el-form-item :label="t('dataBank.varNotesLabel')">
           <el-input v-model="varForm.description" type="textarea" :rows="2" maxlength="500" />
@@ -407,6 +409,7 @@ import {
   deleteVariable,
   getBankUsage,
   getOperation,
+  listAllSetVariables,
   listBankSets,
   listOperations,
   listVariables,
@@ -979,23 +982,29 @@ async function onRunOp(row: BankOperation) {
 
 // ---- Variable Create / Edit (with duplicate overwrite confirmation) ----
 const varDialogVisible = ref(false)
+const editingSecretExisting = ref(false)
 const varForm = ref<Partial<BankVariable> & { id?: string; set_id?: string; set_slug?: string }>({})
 
 function openVarDialog(row?: BankVariable) {
   if (props.readonly) return
   if (row) {
+    const isSecret = Boolean(row.is_secret)
+    editingSecretExisting.value = isSecret
     varForm.value = {
       id: row.id,
       name: row.name,
-      value: row.value ?? '',
+      value: isSecret ? '' : (row.value ?? ''),
+      is_secret: isSecret,
       description: row.description ?? '',
       set_id: row.set_id || activeSetId.value,
       set_slug: row.set_slug || activeSetSlug.value,
     }
   } else {
+    editingSecretExisting.value = false
     varForm.value = {
       name: '',
       value: '',
+      is_secret: false,
       description: '',
       set_id: activeSetId.value,
       set_slug: activeSetSlug.value,
@@ -1019,47 +1028,66 @@ async function onSaveVar() {
   const targetSet = bankSets.value.find((s) => s.id === varForm.value.set_id) ?? activeSet.value
   const targetSetId = targetSet?.id || varForm.value.set_id
   const targetSetSlug = targetSet?.slug || varForm.value.set_slug || 'global'
+  const hasValueInput = (varForm.value.value ?? '') !== ''
 
   saving.value = true
   try {
-    // Always verify duplicate names across the entire target set (never rely only on current page).
-    const existingList = await listVariables(props.projectId, {
-      page: 1,
-      pageSize: 200,
-      setSlug: targetSetSlug,
-      silent: true,
-    })
-    const duplicate = (existingList.data.items ?? []).find(
+    // Check duplicates against the full unsliced set variable list (never truncated at 200).
+    const existingList = await listAllSetVariables(props.projectId, targetSetSlug, true)
+    const duplicate = (existingList.data ?? []).find(
       (v) => v.name === trimmedName && v.id !== varForm.value.id,
     )
     if (duplicate) {
-      const ok = await confirmAction(
-        t('dataBank.overwriteConfirm', { set: targetSetSlug, name: trimmedName }),
-        t('dataBank.overwriteConfirmTitle'),
-      )
+      if (
+        varForm.value.id
+        && varForm.value.id !== duplicate.id
+        && editingSecretExisting.value
+        && !hasValueInput
+        && !duplicate.is_secret
+      ) {
+        ElMessage.warning(t('dataBank.secretMoveNeedsValue'))
+        return
+      }
+      const confirmMsg = duplicate.is_secret
+        ? t('dataBank.overwriteSecretConfirm', { set: targetSetSlug, name: trimmedName })
+        : t('dataBank.overwriteConfirm', { set: targetSetSlug, name: trimmedName })
+      const ok = await confirmAction(confirmMsg, t('dataBank.overwriteConfirmTitle'))
       if (!ok) return
-      await updateVariable(props.projectId, duplicate.id, {
+      const overwritePayload: Partial<BankVariable> = {
         name: trimmedName,
-        value: varForm.value.value ?? '',
         description: varForm.value.description ?? '',
         set_id: targetSetId,
         set_slug: targetSetSlug,
-      })
+      }
+      if (duplicate.is_secret || editingSecretExisting.value) {
+        overwritePayload.is_secret = true
+        if (hasValueInput) overwritePayload.value = varForm.value.value
+      } else {
+        overwritePayload.value = varForm.value.value ?? ''
+      }
+      await updateVariable(props.projectId, duplicate.id, overwritePayload)
       if (varForm.value.id && varForm.value.id !== duplicate.id) {
         await deleteVariable(props.projectId, varForm.value.id)
       }
     } else if (varForm.value.id) {
-      await updateVariable(props.projectId, varForm.value.id, {
+      const patchPayload: Partial<BankVariable> = {
         name: trimmedName,
-        value: varForm.value.value ?? '',
         description: varForm.value.description ?? '',
         set_id: targetSetId,
         set_slug: targetSetSlug,
-      })
+      }
+      if (editingSecretExisting.value) {
+        patchPayload.is_secret = true
+        if (hasValueInput) patchPayload.value = varForm.value.value
+      } else {
+        patchPayload.value = varForm.value.value ?? ''
+      }
+      await updateVariable(props.projectId, varForm.value.id, patchPayload)
     } else {
       await createVariable(props.projectId, {
         name: trimmedName,
         value: varForm.value.value ?? '',
+        is_secret: Boolean(varForm.value.is_secret),
         description: varForm.value.description ?? '',
         set_id: targetSetId,
         set_slug: targetSetSlug,

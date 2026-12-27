@@ -114,6 +114,7 @@ import { login } from '@/api/auth'
 import { useAuthStore } from '@/stores/auth'
 import { currentLocale } from '@/locales/index.ts'
 import { createStarMockSession, type StarMockPayload } from '@/utils/loginStarMock'
+import { safePostLoginRedirect } from '@/utils/desktopAuth'
 
 const route = useRoute()
 const router = useRouter()
@@ -229,7 +230,7 @@ async function onSubmit() {
     // 成功：按钮变绿 + 终端回填这次登录（唯一反馈通道），随即跳转
     loginOk.value = true
     appendIntercept(200, t('auth.login.loginSuccess'), Date.now() - t0, { kind: 'ok' })
-    const redirect = (route.query.redirect as string) || '/projects'
+    const redirect = safePostLoginRedirect(route.query.redirect)
     router.replace(redirect)
   } catch (err: any) {
     const data = err?.response?.data

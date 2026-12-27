@@ -609,9 +609,12 @@ export interface OperationPreviewResult {
 }
 
 export function previewOperation(projectId: string, payload: OperationPreviewPayload) {
-  const wirePayload = {
+  const opType = payload.op_type === 'http_request' ? 'http_call' : payload.op_type
+  const httpConfig = opType === 'http_call' ? buildHttpConfig(payload) : undefined
+  const wirePayload: Record<string, unknown> = {
     ...payload,
-    op_type: payload.op_type === 'http_request' ? 'http_call' : payload.op_type,
+    op_type: opType,
+    ...(httpConfig ? { http_config: httpConfig } : {}),
   }
   return api.post<OperationPreviewResult>(
     `/api/projects/${projectId}/bank-operations/preview`,
@@ -719,6 +722,25 @@ export async function listVariables(
   return {
     ...res,
     data: { items: paged, total },
+  }
+}
+
+/** Fetches all variables in a variable set without client-side pagination slicing (used for duplicate checks). */
+export async function listAllSetVariables(
+  projectId: string,
+  setSlug: string,
+  silent = true,
+): Promise<AxiosResponse<BankVariable[]>> {
+  const res = await api.get<{ items: BackendBankVariable[] }>(
+    `/api/projects/${projectId}/bank-variables`,
+    {
+      params: { set_slug: setSlug || undefined },
+      silent,
+    },
+  )
+  return {
+    ...res,
+    data: (res.data?.items ?? []).map(normalizeVariable),
   }
 }
 
@@ -847,16 +869,15 @@ export async function updateVariable(
   id: string,
   payload: Partial<BankVariable>,
 ): Promise<AxiosResponse<BankVariable>> {
-  const body = {
-    key: payload.key,
-    name: payload.name,
-    set_id: payload.set_id,
-    set_slug: payload.set_slug,
-    value: payload.value,
-    is_secret: payload.is_secret,
-    source: payload.source,
-    description: payload.description,
-  }
+  const body: Record<string, unknown> = {}
+  if (payload.key !== undefined) body.key = payload.key
+  if (payload.name !== undefined) body.name = payload.name
+  if (payload.set_id !== undefined) body.set_id = payload.set_id
+  if (payload.set_slug !== undefined) body.set_slug = payload.set_slug
+  if (payload.value !== undefined) body.value = payload.value
+  if (payload.is_secret !== undefined) body.is_secret = payload.is_secret
+  if (payload.source !== undefined) body.source = payload.source
+  if (payload.description !== undefined) body.description = payload.description
   const res = await api.patch<{ variable: BackendBankVariable }>(
     `/api/projects/${projectId}/bank-variables/${id}`,
     body,

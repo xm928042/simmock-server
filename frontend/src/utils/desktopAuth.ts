@@ -76,3 +76,20 @@ export function isValidDesktopAuthState(raw: string): boolean {
   const trimmed = raw.trim()
   return trimmed.length > 0 && trimmed.length <= 256 && !/[\x00-\x1f\x7f]/.test(trimmed)
 }
+
+/**
+ * Restricts post-login redirect targets to safe same-origin relative paths.
+ * Rejects arrays, external URLs, protocol-relative paths (`//...`), backslashes, and CRLF.
+ */
+export function safePostLoginRedirect(raw: unknown): string {
+  if (typeof raw !== 'string') return '/projects'
+  if (
+    !raw.startsWith('/')
+    || raw.startsWith('//')
+    || raw.includes('\\')
+    || /[\r\n]/.test(raw)
+  ) {
+    return '/projects'
+  }
+  return raw
+}

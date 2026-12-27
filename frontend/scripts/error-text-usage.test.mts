@@ -37,7 +37,7 @@ const SRC = join(ROOT, 'src')
 const ALLOW: Record<string, string> = {
   // 登录页：data 来自**登录响应体**（不是 axios error.response），且这一行是
   // `specificErrorText(err) || data?.message` 的兜底尾 —— 真源已经先跑过了。
-  'src/views/LoginView.vue:242': '真源之后的二次兜底，非绕过',
+  'src/views/LoginView.vue:243': '真源之后的二次兜底，非绕过',
   // ⚠️ 2026-10-30 审计 P2-8：原有两条豁免（assetImage / assetLibrary 的 docstring）
   // 指向的都是**注释行** —— 主扫描跳过注释，stale 检查却照认，于是"豁免永远有效"。
   // 两处代码里本来就没有绕过真源的取值，豁免纯属噪音，直接删掉。
