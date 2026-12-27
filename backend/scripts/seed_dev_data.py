@@ -1190,33 +1190,53 @@ def ensure_example_versions(
     return updated
 
 
+def ensure_bank_set(
+    api: Api,
+    token: str,
+    project_ref: str,
+    slug: str,
+    name: str,
+    description: str = "",
+) -> dict:
+    for existing in _items(api, token, f"/api/projects/{project_ref}/bank/sets"):
+        if existing.get("slug") == slug:
+            _bump(False)
+            return existing
+    res = api.request(
+        "POST",
+        f"/api/projects/{project_ref}/bank/sets",
+        {"slug": slug, "name": name, "description": description},
+        token=token,
+        expected=(201,),
+    )
+    _bump(True)
+    assert isinstance(res, dict)
+    return res["set"]
+
+
 def ensure_bank_variable(
     api: Api,
     token: str,
     project_ref: str,
     name: str,
     value: str,
-    scope: str = "global",
-    api_id: str | None = None,
+    set_slug: str = "global",
     is_secret: bool = False,
     description: str = "",
 ) -> dict:
     for existing in _items(api, token, f"/api/projects/{project_ref}/bank-variables"):
-        if existing.get("name") != name or existing.get("scope") != scope:
-            continue
-        if scope == "api" and str(existing.get("api_id")) != str(api_id):
+        existing_set = existing.get("set_slug") or "global"
+        if existing.get("name") != name or existing_set != set_slug:
             continue
         _bump(False)
         return existing
     body: dict[str, object] = {
         "name": name,
-        "scope": scope,
+        "set_slug": set_slug,
         "value": value,
         "is_secret": is_secret,
         "description": description,
     }
-    if api_id:
-        body["api_id"] = api_id
     res = api.request(
         "POST",
         f"/api/projects/{project_ref}/bank-variables",
@@ -1339,7 +1359,7 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
             "response_headers": {
                 "X-Request-Id": "${uuid()}",
                 "X-Mock-At": "${now_iso()}",
-                "X-Tier": "${vars.interface.tier_label}",
+                "X-Tier": "${vars.tier_label}",
             },
             "response_body": json_tpl(
                 {
@@ -1352,7 +1372,7 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
                     "price": "${random_float(9.9, 999.9)}",
                     "currency": "${vars.global.currency}",
                     "greeting": "${vars.global.greeting}",
-                    "rendered_at": "${vars.interface.now_label}",
+                    "rendered_at": "${vars.now_label}",
                     "stock": "${stock}",
                     "tier": "${tier}",
                     "tags": [
@@ -2272,14 +2292,21 @@ def stage_bank(api: Api, token: str, args: argparse.Namespace) -> None:
     apis = _items(api, token, f"/api/projects/{ref}/apis?page_size=200")
     products_api = next(a for a in apis if a.get("path") == "/products/{id}")
     ensure_bank_variable(api, token, ref, "latest_order_no", "ORD-20261214")
+    products_set = ensure_bank_set(
+        api,
+        token,
+        ref,
+        slug="products",
+        name="商品变量集",
+        description="商品接口演示变量集",
+    )
     ensure_bank_variable(
         api,
         token,
         ref,
         "stock_hint",
         "有货",
-        scope="api",
-        api_id=products_api["id"],
+        set_slug=products_set["slug"],
         description="商品接口专用变量",
     )
 

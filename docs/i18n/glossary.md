@@ -26,7 +26,7 @@
 | 数据源 | Data Source | 两词，中间有空格。**不要写 datasource 一词** —— 错误文案里已累积 17 处一词拼写（见下文边界情况），与 32 处正确拼写并存 |
 | 操作资产 | Operation Asset | |
 | 变量 | Variable | |
-| 接口变量 | Interface Variable | |
+| 变量集合 | Variable Set | 替代已废弃的「接口变量」（变量归属 `global` 或自定义变量集） |
 | 全局变量 | Global Variable | |
 | 调用日志 | Call Log | |
 | 调用统计 | Call Stats | |

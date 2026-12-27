@@ -1,6 +1,6 @@
 /**
- * Data Bank drawer: operation assets table, test-run result, the two variable scopes
- * (global / interface) and the variable dialog.
+ * Data Bank drawer: operation assets table, test-run result, variable sets
+ * and the variable dialog.
  */
 export default {
   // ---- Shell ----
