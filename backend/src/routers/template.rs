@@ -96,8 +96,11 @@ async fn load_vars_context(
         Ok(a) => a,
         Err(_) => return Ok((env_map, vars, secrets, faker_locale)),
     };
+    // D-07 secret tiering: Member+ decrypts secrets strictly in memory (scrubbed to [REDACTED]
+    // before leaving the server); Viewer never receives decrypted secrets. Preview never exposes
+    // internal `row.key` aliases.
     let allow_secrets = access.effective_role >= ProjectRole::Member;
-    let resolved = crate::bank::resolve_context_secrets_for_principal(
+    let resolved = crate::bank::resolve_context_secrets_for_preview(
         &ctx.state.pool,
         &ctx.state.config.master_key,
         principal,

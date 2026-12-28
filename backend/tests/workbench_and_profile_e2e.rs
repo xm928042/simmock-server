@@ -721,6 +721,8 @@ async fn workbench_profile_comments_template_and_search_e2e() {
     assert_eq!(tp_cn_undef["ok"], false);
     assert_eq!(tp_cn_undef["error"]["code"], "template.undefined_variable");
 
+    // Under D-07 secret tiering: Member+ (admin) evaluates in memory with plaintext redacted,
+    // while Viewer sees `template.undefined_variable`. Plaintext never leaks to either role.
     let (st, tp_cn_secret) = send_json(
         &state,
         Method::POST,
@@ -734,11 +736,65 @@ async fn workbench_profile_comments_template_and_search_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "template_preview cn secret: {tp_cn_secret}");
-    assert_eq!(tp_cn_secret["ok"], false);
-    assert_eq!(tp_cn_secret["error"]["code"], "template.undefined_variable");
+    assert_eq!(tp_cn_secret["ok"], true, "member+ preview should resolve secret in memory: {tp_cn_secret}");
+    assert_eq!(tp_cn_secret["rendered"]["s"], "[REDACTED]");
     assert!(
         !tp_cn_secret.to_string().contains("TOP_SECRET_CN_999"),
         "secret value must not appear in preview response: {tp_cn_secret}"
+    );
+
+    let (st, viewer_user) = send_json(
+        &state,
+        Method::POST,
+        "/api/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "tpl_viewer",
+            "password": "ViewerPassword123!",
+            "display_name": "Template Viewer",
+            "role": "user"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create viewer user: {viewer_user}");
+    let viewer_id = viewer_user["user"]["id"].as_str().unwrap();
+    let (st, _) = send_json(
+        &state,
+        Method::POST,
+        &format!("/api/projects/{pid}/members"),
+        Some(&admin_token),
+        Some(json!({ "user_id": viewer_id, "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, viewer_login) = send_json(
+        &state,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "tpl_viewer", "password": "ViewerPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_token = viewer_login["access_token"].as_str().unwrap();
+    let (st, tp_cn_secret_viewer) = send_json(
+        &state,
+        Method::POST,
+        "/api/template/preview",
+        Some(viewer_token),
+        Some(json!({
+            "template": "{\"s\":\"${vars.global.机密中文}\"}",
+            "mode": "json",
+            "project_id": pid
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "viewer secret preview: {tp_cn_secret_viewer}");
+    assert_eq!(tp_cn_secret_viewer["ok"], false);
+    assert_eq!(tp_cn_secret_viewer["error"]["code"], "template.undefined_variable");
+    assert!(
+        !tp_cn_secret_viewer.to_string().contains("TOP_SECRET_CN_999"),
+        "secret value must not appear in viewer preview response: {tp_cn_secret_viewer}"
     );
 
     let (st, tp_key_global) = send_json(

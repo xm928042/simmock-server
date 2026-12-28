@@ -1801,6 +1801,49 @@ pub async fn resolve_context_secrets_for_principal(
     allow_secrets: bool,
     env_slug_override: Option<&str>,
 ) -> Result<ResolvedContextSecrets, ServerError> {
+    resolve_context_secrets_inner(
+        pool,
+        master_key,
+        principal,
+        project,
+        allow_secrets,
+        true,
+        env_slug_override,
+    )
+    .await
+}
+
+/// Variant of [`resolve_context_secrets_for_principal`] that omits internal `row.key` aliases
+/// (used by `/api/template/preview`, which binds canonical display variable names only).
+pub async fn resolve_context_secrets_for_preview(
+    pool: &PgPool,
+    master_key: &str,
+    principal: &AuthPrincipal,
+    project: &ProjectRecord,
+    allow_secrets: bool,
+    env_slug_override: Option<&str>,
+) -> Result<ResolvedContextSecrets, ServerError> {
+    resolve_context_secrets_inner(
+        pool,
+        master_key,
+        principal,
+        project,
+        allow_secrets,
+        false,
+        env_slug_override,
+    )
+    .await
+}
+
+async fn resolve_context_secrets_inner(
+    pool: &PgPool,
+    master_key: &str,
+    principal: &AuthPrincipal,
+    project: &ProjectRecord,
+    allow_secrets: bool,
+    include_key_aliases: bool,
+    env_slug_override: Option<&str>,
+) -> Result<ResolvedContextSecrets, ServerError> {
     if allow_secrets {
         crate::auth::authorize_project_access(pool, principal, project, ProjectRole::Member)
             .await?;
@@ -1854,13 +1897,15 @@ pub async fn resolve_context_secrets_for_principal(
                     let val = Value::String(pt);
                     if let Some(Value::Object(set_obj)) = vars_map.get_mut(&row.set_slug) {
                         set_obj.insert(row.name.clone(), val.clone());
-                        set_obj.insert(row.key.clone(), val.clone());
+                        if include_key_aliases {
+                            set_obj.insert(row.key.clone(), val.clone());
+                        }
                     }
                     if row.set_slug == "global" {
                         if !set_slug_set.contains(&row.name) {
                             vars_map.insert(row.name, val.clone());
                         }
-                        if !set_slug_set.contains(&row.key) {
+                        if include_key_aliases && !set_slug_set.contains(&row.key) {
                             vars_map.insert(row.key, val);
                         }
                     }
@@ -1871,13 +1916,16 @@ pub async fn resolve_context_secrets_for_principal(
         let val = Value::String(row.value.unwrap_or_default());
         if let Some(Value::Object(set_obj)) = vars_map.get_mut(&row.set_slug) {
             set_obj.insert(row.name.clone(), val.clone());
-            set_obj.insert(row.key.clone(), val.clone());
+            // Only callers requesting key aliases (bank execution) bind internal `key` names.
+            if include_key_aliases {
+                set_obj.insert(row.key.clone(), val.clone());
+            }
         }
         if row.set_slug == "global" {
             if !set_slug_set.contains(&row.name) {
                 vars_map.insert(row.name, val.clone());
             }
-            if !set_slug_set.contains(&row.key) {
+            if include_key_aliases && !set_slug_set.contains(&row.key) {
                 vars_map.insert(row.key, val);
             }
         }

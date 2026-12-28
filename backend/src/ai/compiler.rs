@@ -382,7 +382,11 @@ fn validate_pre_steps(
             }
             ScenarioStepKind::BankOp => {
                 let op_key = spec.operation_key.as_deref().map(str::trim).unwrap_or("");
-                if op_key.is_empty() {
+                let has_op_id = obj
+                    .get("operation_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if op_key.is_empty() && !has_op_id {
                     push_issue(
                         issues,
                         Some(key),
