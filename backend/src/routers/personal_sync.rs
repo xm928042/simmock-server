@@ -2573,7 +2573,7 @@ fn decide_incremental_upsert(
 enum ParsedIncrementalEntity {
     Datasource(DataSourceSpec),
     BankSet(BankVariableSetSpec),
-    Request(SavedRequestSpec),
+    Request(Box<SavedRequestSpec>),
     Environment(EnvironmentSpec),
 }
 
@@ -2697,7 +2697,7 @@ async fn personal_sync_incremental_push_tx(
                 };
                 validate_personal_space_secrets(&dummy).map_err(map_protocol_err)?;
                 validate_personal_space(&dummy, false)?;
-                ParsedIncrementalEntity::Request(req)
+                ParsedIncrementalEntity::Request(Box::new(req))
             }
             SyncEntityKind::Environment => {
                 let mut env: EnvironmentSpec = serde_json::from_value(change.payload.clone())
@@ -3131,7 +3131,8 @@ async fn personal_sync_incremental_push_tx(
                     .await?;
                 }
             }
-            ParsedIncrementalEntity::Request(mut req) => {
+            ParsedIncrementalEntity::Request(req_box) => {
+                let mut req = *req_box;
                 req.binary_file_path = None;
                 let payload_json =
                     serde_json::to_value(&req).map_err(|_| ServerError::internal_error())?;
