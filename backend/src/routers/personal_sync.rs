@@ -61,6 +61,30 @@ const FORBIDDEN_BANK_VAR_KEYS: &[&str] = &[
 
 const FORBIDDEN_AUTH_EXTRA_KEYS: &[&str] = &["secret", "secrets_ciphertext", "plaintext"];
 
+const REQUEST_SENSITIVE_KEY_NAMES: [&str; 8] = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-simmock-token",
+    "x-auth-token",
+    "x-access-token",
+];
+
+const REQUEST_SENSITIVE_KEY_SUBSTRINGS: [&str; 8] = [
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "credential",
+    "api-key",
+    "api_key",
+    "apikey",
+];
+
+const AUTH_SCHEME_PREFIXES: [&str; 5] = ["bearer", "basic", "token", "apikey", "digest"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConflictStrategy {
     Fail,
@@ -325,8 +349,272 @@ fn forbidden_plaintext_err(label_zh: &str, label_en: &str) -> ServerError {
     )
 }
 
+fn is_sensitive_request_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    REQUEST_SENSITIVE_KEY_NAMES.contains(&lower.as_str())
+        || REQUEST_SENSITIVE_KEY_SUBSTRINGS
+            .iter()
+            .any(|needle| lower.contains(needle))
+}
+
+fn strip_template_placeholders(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        if rest.starts_with("${") {
+            let after_prefix = &rest[2..];
+            let mut depth = 1usize;
+            let mut consumed = None;
+            for (idx, ch) in after_prefix.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            consumed = Some(2 + idx + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(len) = consumed {
+                rest = &rest[len..];
+                continue;
+            }
+        } else if rest.starts_with("{{") {
+            if let Some(end_idx) = rest[2..].find("}}") {
+                rest = &rest[2 + end_idx + 2..];
+                continue;
+            }
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn strip_auth_scheme_prefixes(input: &str) -> String {
+    let mut current = input.trim_start();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let mut matched_len = None;
+        for scheme in AUTH_SCHEME_PREFIXES {
+            if let Some(after) = lower.strip_prefix(scheme) {
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    matched_len = Some(scheme.len());
+                    break;
+                }
+            }
+        }
+        let Some(len) = matched_len else {
+            break;
+        };
+        current = current[len..].trim_start();
+    }
+    current.trim().to_string()
+}
+
+fn contains_raw_prefixed_token(input: &str, prefix: &str) -> bool {
+    let bytes = input.as_bytes();
+    let plen = prefix.len();
+    let mut i = 0;
+    while i + plen < bytes.len() {
+        if input[i..].starts_with(prefix) {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                let mut end = i + plen;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || matches!(bytes[end], b'.' | b'_' | b'-'))
+                {
+                    end += 1;
+                }
+                if end - (i + plen) >= 4 {
+                    return true;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or_default();
+        i += ch.len_utf8();
+    }
+    false
+}
+
+fn contains_raw_smp_token(input: &str) -> bool {
+    contains_raw_prefixed_token(input, "smp_") || contains_raw_prefixed_token(input, "smu_")
+}
+
+fn contains_smp_token_in_json(value: &Value) -> bool {
+    match value {
+        Value::String(s) => contains_raw_smp_token(s),
+        Value::Array(items) => items.iter().any(contains_smp_token_in_json),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| contains_raw_smp_token(k) || contains_smp_token_in_json(v)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn has_pem_private_key(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    upper.contains("-----BEGIN") && upper.contains("PRIVATE KEY-----")
+}
+
+fn contains_pem_private_key_in_json(value: &Value) -> bool {
+    match value {
+        Value::String(s) => has_pem_private_key(s),
+        Value::Array(items) => items.iter().any(contains_pem_private_key_in_json),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| has_pem_private_key(k) || contains_pem_private_key_in_json(v)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn has_non_templated_bearer_literal(text: &str) -> bool {
+    let stripped = strip_template_placeholders(text);
+    let lower = stripped.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 7 <= bytes.len() {
+        if lower[i..].starts_with("bearer") {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let after = &lower[i + 6..];
+            if prev_ok && after.starts_with(char::is_whitespace) {
+                let tail = after.trim_start();
+                let token = tail
+                    .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
+                    .next()
+                    .unwrap_or("");
+                if !token.is_empty() {
+                    return true;
+                }
+            }
+        }
+        let ch = lower[i..].chars().next().unwrap_or_default();
+        i += ch.len_utf8();
+    }
+    false
+}
+
+fn contains_bearer_literal_in_json(value: &Value) -> bool {
+    match value {
+        Value::String(s) => has_non_templated_bearer_literal(s),
+        Value::Array(items) => items.iter().any(contains_bearer_literal_in_json),
+        Value::Object(map) => map.values().any(contains_bearer_literal_in_json),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn validate_sensitive_kv_entry(
+    req_id: &str,
+    section_zh: &str,
+    section_en: &str,
+    key: &str,
+    val: &Value,
+) -> Result<(), ServerError> {
+    if is_sensitive_request_key(key) {
+        match val {
+            Value::Null => {}
+            Value::String(s) => {
+                let stripped = strip_template_placeholders(s);
+                let literal = strip_auth_scheme_prefixes(&stripped);
+                if !literal.is_empty() {
+                    return Err(forbidden_plaintext_err(
+                        &format!(
+                            "个人请求 `{req_id}` 的敏感{section_zh} `{}` 包含明文凭据，请改用 `${{env.*}}`、`${{vars.*}}` 或 `{{{{ vars.* }}}}` 变量占位符",
+                            key.trim()
+                        ),
+                        &format!(
+                            "Sensitive {section_en} `{}` in personal request `{req_id}` contains a plaintext secret; use `${{env.*}}`, `${{vars.*}}`, or `{{{{ vars.* }}}}` placeholders instead",
+                            key.trim()
+                        ),
+                    ));
+                }
+            }
+            _ => {
+                return Err(forbidden_plaintext_err(
+                    &format!(
+                        "个人请求 `{req_id}` 的敏感{section_zh} `{}` 包含非占位符明文凭据",
+                        key.trim()
+                    ),
+                    &format!(
+                        "Sensitive {section_en} `{}` in personal request `{req_id}` contains a non-placeholder plaintext secret",
+                        key.trim()
+                    ),
+                ));
+            }
+        }
+    }
+
+    if let Some(s) = val.as_str() {
+        if has_pem_private_key(s) {
+            return Err(forbidden_plaintext_err(
+                &format!("个人请求 `{req_id}` 的{section_zh}包含 PEM 私钥明文"),
+                &format!(
+                    "Plaintext PEM private key detected in {section_en} of personal request `{req_id}`"
+                ),
+            ));
+        }
+        if has_non_templated_bearer_literal(s) {
+            return Err(forbidden_plaintext_err(
+                &format!(
+                    "个人请求 `{req_id}` 的{section_zh}包含明文 `Bearer` 令牌，请改用 `${{env.*}}` 或 `${{vars.*}}` 变量占位符"
+                ),
+                &format!(
+                    "Plaintext `Bearer` token detected in {section_en} of personal request `{req_id}`; use `${{env.*}}` or `${{vars.*}}` placeholders instead"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_sensitive_kv_json(
+    req_id: &str,
+    section_zh: &str,
+    section_en: &str,
+    value: &Value,
+) -> Result<(), ServerError> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                validate_sensitive_kv_entry(req_id, section_zh, section_en, k, v)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let key = obj.get("key").and_then(Value::as_str).unwrap_or("");
+                if let Some(val) = obj.get("value") {
+                    validate_sensitive_kv_entry(req_id, section_zh, section_en, key, val)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_personal_json_secrets(raw: &Value) -> Result<(), ServerError> {
     validate_project_json_secrets(raw).map_err(map_protocol_err)?;
+
+    if contains_smp_token_in_json(raw) {
+        return Err(forbidden_plaintext_err(
+            "个人空间同步数据中检测到明文 `smp_` 或 `smu_` 令牌，请改用 `${env.*}` 或 `${vars.*}` 占位符",
+            "Plaintext `smp_` or `smu_` token detected in personal space payload; use `${env.*}` or `${vars.*}` placeholders instead",
+        ));
+    }
 
     if let Some(envs) = raw.get("environments").and_then(Value::as_array) {
         for (idx, item) in envs.iter().enumerate() {
@@ -358,6 +646,16 @@ fn validate_personal_json_secrets(raw: &Value) -> Result<(), ServerError> {
                                 &format!("个人环境 `{slug}` 变量包含禁止字段 `{key}`"),
                                 &format!(
                                     "Personal environment `{slug}` variable contains forbidden field `{key}`"
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(default_val) = var_obj.get("default_value") {
+                        if contains_pem_private_key_in_json(default_val) {
+                            return Err(forbidden_plaintext_err(
+                                &format!("个人环境 `{slug}` 变量包含 PEM 私钥明文"),
+                                &format!(
+                                    "Plaintext PEM private key detected in personal environment `{slug}` variable"
                                 ),
                             ));
                         }
@@ -397,6 +695,16 @@ fn validate_personal_json_secrets(raw: &Value) -> Result<(), ServerError> {
                             ));
                         }
                     }
+                    if let Some(val) = var_obj.get("value") {
+                        if contains_pem_private_key_in_json(val) {
+                            return Err(forbidden_plaintext_err(
+                                &format!("个人变量集 `{slug}` 变量包含 PEM 私钥明文"),
+                                &format!(
+                                    "Plaintext PEM private key detected in personal bank set `{slug}` variable"
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -404,26 +712,100 @@ fn validate_personal_json_secrets(raw: &Value) -> Result<(), ServerError> {
 
     if let Some(reqs) = raw.get("requests").and_then(Value::as_array) {
         for (idx, req_val) in reqs.iter().enumerate() {
-            let Some(auth_obj) = req_val.get("auth").and_then(Value::as_object) else {
-                continue;
-            };
             let req_id = req_val
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("requests[{idx}]"));
-            for key in auth_obj.keys() {
-                if FORBIDDEN_AUTH_EXTRA_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
-                    return Err(forbidden_plaintext_err(
-                        &format!("个人请求 `{req_id}` 鉴权配置包含禁止字段 `{key}`"),
-                        &format!(
-                            "Personal request `{req_id}` auth contains forbidden field `{key}`"
-                        ),
-                    ));
+
+            if let Some(auth_obj) = req_val.get("auth").and_then(Value::as_object) {
+                for key in auth_obj.keys() {
+                    if FORBIDDEN_AUTH_EXTRA_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+                        return Err(forbidden_plaintext_err(
+                            &format!("个人请求 `{req_id}` 鉴权配置包含禁止字段 `{key}`"),
+                            &format!(
+                                "Personal request `{req_id}` auth contains forbidden field `{key}`"
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            for (field, section_zh, section_en) in [
+                ("headers", "请求头", "header"),
+                ("grpc_metadata", "gRPC 元数据", "gRPC metadata"),
+                ("query", "Query 参数", "query parameter"),
+                ("params", "Query 参数", "query parameter"),
+            ] {
+                if let Some(kv_val) = req_val.get(field) {
+                    validate_sensitive_kv_json(&req_id, section_zh, section_en, kv_val)?;
+                }
+            }
+
+            for (field, field_zh, field_en) in [
+                ("url", "URL", "URL"),
+                ("body", "请求体", "body"),
+                ("body_text", "请求体", "body"),
+                ("graphql_variables", "GraphQL 变量", "GraphQL variables"),
+                ("grpc_message_json", "gRPC 消息体", "gRPC message"),
+                ("ws_send_text", "WebSocket 消息", "WebSocket payload"),
+            ] {
+                if let Some(text) = req_val.get(field).and_then(Value::as_str) {
+                    if has_pem_private_key(text) {
+                        return Err(forbidden_plaintext_err(
+                            &format!("个人请求 `{req_id}` 的{field_zh}包含 PEM 私钥明文"),
+                            &format!(
+                                "Plaintext PEM private key detected in {field_en} of personal request `{req_id}`"
+                            ),
+                        ));
+                    }
+                    if has_non_templated_bearer_literal(text) {
+                        return Err(forbidden_plaintext_err(
+                            &format!(
+                                "个人请求 `{req_id}` 的{field_zh}包含明文 `Bearer` 令牌，请改用 `${{env.*}}` 或 `${{vars.*}}` 变量占位符"
+                            ),
+                            &format!(
+                                "Plaintext `Bearer` token detected in {field_en} of personal request `{req_id}`; use `${{env.*}}` or `${{vars.*}}` placeholders instead"
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            for (field, field_zh, field_en) in [
+                ("pre_steps", "前置步骤", "pre_steps"),
+                ("post_steps", "后置步骤", "post_steps"),
+            ] {
+                if let Some(steps_val) = req_val.get(field) {
+                    if contains_pem_private_key_in_json(steps_val) {
+                        return Err(forbidden_plaintext_err(
+                            &format!("个人请求 `{req_id}` 的{field_zh}包含 PEM 私钥明文"),
+                            &format!(
+                                "Plaintext PEM private key detected in {field_en} of personal request `{req_id}`"
+                            ),
+                        ));
+                    }
+                    if contains_bearer_literal_in_json(steps_val) {
+                        return Err(forbidden_plaintext_err(
+                            &format!(
+                                "个人请求 `{req_id}` 的{field_zh}包含明文 `Bearer` 令牌，请改用 `${{env.*}}` 或 `${{vars.*}}` 变量占位符"
+                            ),
+                            &format!(
+                                "Plaintext `Bearer` token detected in {field_en} of personal request `{req_id}`; use `${{env.*}}` or `${{vars.*}}` placeholders instead"
+                            ),
+                        ));
+                    }
                 }
             }
         }
+    }
+
+    if contains_pem_private_key_in_json(raw) {
+        return Err(forbidden_plaintext_err(
+            "个人空间同步数据中检测到 PEM 私钥明文",
+            "Plaintext PEM private key detected in personal space payload",
+        ));
     }
 
     Ok(())

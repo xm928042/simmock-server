@@ -1857,3 +1857,381 @@ async fn personal_sync_entity_merges_remote_modified_dangling_ds_and_redis_move(
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn personal_sync_blocks_smp_smu_pem_and_literal_auth_headers() {
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+    let users = seed_users_and_tokens(&state).await;
+
+    let (_, init) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    let base_hashes = init["base_hashes"].clone();
+
+    let assert_rejected_without_echo = |st: StatusCode, res: &Value, secret: &str, label: &str| {
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "{label}: expected 400, got {st}: {res}"
+        );
+        assert_eq!(
+            res["error"]["code"].as_str(),
+            Some("server.secret_plaintext_forbidden"),
+            "{label}: unexpected error code: {res}"
+        );
+        let serialized = res.to_string();
+        assert!(
+            !serialized.contains(secret),
+            "{label}: response echoed secret literal `{secret}`: {serialized}"
+        );
+    };
+
+    // 1. Plaintext smp_ / smu_ tokens across request fields, non-secret env/bank vars, and pre/post steps
+    let smp_header = "smp_hdr_leaked_token_1111";
+    let smu_body = "smu_body_leaked_token_2222";
+    let smp_url = "smp_url_leaked_token_3333";
+    let smu_query = "smu_query_leaked_token_4444";
+    let smp_env = "smp_env_leaked_token_5555";
+    let smu_bank = "smu_bank_leaked_token_6666";
+    let smp_pre_step = "smp_pre_step_leaked_7777";
+    let smu_post_step = "smu_post_step_leaked_8888";
+
+    let mut req_smp_header = sample_request("r-smp-hdr", "SMP Header", "https://example.com/a");
+    req_smp_header["headers"] = json!({ "x-custom": smp_header });
+
+    let mut req_smu_body = sample_request("r-smu-body", "SMU Body", "https://example.com/b");
+    req_smu_body["body_mode"] = json!("json");
+    req_smu_body["body"] = json!(format!(r#"{{"tok":"{smu_body}"}}"#));
+
+    let req_smp_url = sample_request(
+        "r-smp-url",
+        "SMP URL",
+        &format!("https://example.com/c?ref={smp_url}"),
+    );
+
+    let mut req_smu_query = sample_request("r-smu-qry", "SMU Query", "https://example.com/d");
+    req_smu_query["query"] = json!({ "ref": smu_query });
+
+    let mut req_smp_pre_step = sample_request("r-smp-pre", "SMP Pre", "https://example.com/e");
+    req_smp_pre_step["pre_steps"] = json!([{
+        "id": "pre-1",
+        "kind": "set_var",
+        "var_name": "tok",
+        "value": smp_pre_step
+    }]);
+
+    let mut req_smu_post_step = sample_request("r-smu-post", "SMU Post", "https://example.com/f");
+    req_smu_post_step["post_steps"] = json!([{
+        "id": "post-1",
+        "kind": "api_call",
+        "api_key": "hook",
+        "override_body": smu_post_step
+    }]);
+
+    let token_cases = vec![
+        (
+            "smp in request header",
+            smp_header,
+            json!({ "requests": [req_smp_header], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" }),
+        ),
+        (
+            "smu in request body",
+            smu_body,
+            json!({ "requests": [req_smu_body], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" }),
+        ),
+        (
+            "smp in request url",
+            smp_url,
+            json!({ "requests": [req_smp_url], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" }),
+        ),
+        (
+            "smu in request query",
+            smu_query,
+            json!({ "requests": [req_smu_query], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" }),
+        ),
+        (
+            "smp in non-secret env default_value",
+            smp_env,
+            json!({
+                "requests": [],
+                "environments": [{
+                    "slug": "dev-local",
+                    "name": "Dev Local",
+                    "scope": "local",
+                    "is_default": false,
+                    "variables": [{ "key": "PUBLIC_NOTE", "default_value": smp_env, "is_secret": false, "description": "" }]
+                }],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            }),
+        ),
+        (
+            "smu in non-secret bank var value",
+            smu_bank,
+            json!({
+                "requests": [],
+                "environments": [],
+                "bank": {
+                    "datasources": [],
+                    "sets": [{
+                        "slug": "tokens",
+                        "name": "Tokens",
+                        "description": "",
+                        "is_builtin": false,
+                        "variables": [{ "key": "note", "name": "note", "value": smu_bank, "is_secret": false, "source": "manual" }],
+                        "operations": []
+                    }]
+                },
+                "updated_at": ""
+            }),
+        ),
+        (
+            "smp in pre_steps",
+            smp_pre_step,
+            json!({ "requests": [req_smp_pre_step], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" }),
+        ),
+        (
+            "smu in post_steps",
+            smu_post_step,
+            json!({ "requests": [req_smu_post_step], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" }),
+        ),
+    ];
+
+    for (label, secret, space) in token_cases {
+        let (st, res) = api_call(
+            &state,
+            Method::POST,
+            "/api/personal/sync/push",
+            Some(&users.alice_jwt),
+            Some(json!({ "space": space, "base_hashes": base_hashes })),
+        )
+        .await;
+        assert_rejected_without_echo(st, &res, secret, label);
+    }
+
+    // 2. PEM private keys in request body, non-secret env value, non-secret bank var, and pre_steps
+    let pkcs8_pem_marker = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCB";
+    let rsa_pem_marker = "MIIEowIBAAKCAQEA1234567890";
+    let ec_pem_marker = "MHcCAQEEI1234567890abcdef";
+    let pkcs8_pem = format!("-----BEGIN PRIVATE KEY-----\n{pkcs8_pem_marker}\n-----END PRIVATE KEY-----");
+    let rsa_pem = format!("-----BEGIN RSA PRIVATE KEY-----\n{rsa_pem_marker}\n-----END RSA PRIVATE KEY-----");
+    let ec_pem = format!("-----BEGIN EC PRIVATE KEY-----\n{ec_pem_marker}\n-----END EC PRIVATE KEY-----");
+
+    let mut req_pem_body = sample_request("r-pem-body", "PEM Body", "https://example.com/pem");
+    req_pem_body["body_mode"] = json!("raw");
+    req_pem_body["body"] = json!(pkcs8_pem);
+
+    let mut req_pem_step = sample_request("r-pem-step", "PEM Step", "https://example.com/pem2");
+    req_pem_step["pre_steps"] = json!([{
+        "id": "pre-pem",
+        "kind": "set_var",
+        "var_name": "k",
+        "value": ec_pem
+    }]);
+
+    let pem_cases = vec![
+        (
+            "PEM private key in request body",
+            pkcs8_pem_marker,
+            json!({ "requests": [req_pem_body], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" }),
+        ),
+        (
+            "RSA PEM private key in non-secret env value",
+            rsa_pem_marker,
+            json!({
+                "requests": [],
+                "environments": [{
+                    "slug": "pem-env",
+                    "name": "PEM Env",
+                    "scope": "local",
+                    "is_default": false,
+                    "variables": [{ "key": "CERT_BODY", "default_value": rsa_pem, "is_secret": false, "description": "" }]
+                }],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            }),
+        ),
+        (
+            "EC PEM private key in non-secret bank var",
+            ec_pem_marker,
+            json!({
+                "requests": [],
+                "environments": [],
+                "bank": {
+                    "datasources": [],
+                    "sets": [{
+                        "slug": "certs",
+                        "name": "Certs",
+                        "description": "",
+                        "is_builtin": false,
+                        "variables": [{ "key": "pem", "name": "pem", "value": ec_pem, "is_secret": false, "source": "manual" }],
+                        "operations": []
+                    }]
+                },
+                "updated_at": ""
+            }),
+        ),
+        (
+            "EC PEM private key in pre_steps",
+            ec_pem_marker,
+            json!({ "requests": [req_pem_step], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" }),
+        ),
+    ];
+
+    for (label, secret, space) in pem_cases {
+        let (st, res) = api_call(
+            &state,
+            Method::POST,
+            "/api/personal/sync/push",
+            Some(&users.alice_jwt),
+            Some(json!({ "space": space, "base_hashes": base_hashes })),
+        )
+        .await;
+        assert_rejected_without_echo(st, &res, secret, label);
+    }
+
+    // 3. Non-templated literal auth headers/query params and Bearer literals rejected
+    let literal_cases = vec![
+        (
+            "Authorization Bearer literal",
+            "sk_live_123",
+            json!({ "headers": { "Authorization": "Bearer sk_live_123" } }),
+        ),
+        (
+            "X-Api-Key literal",
+            "secret123",
+            json!({ "headers": { "X-Api-Key": "secret123" } }),
+        ),
+        (
+            "Cookie literal",
+            "raw_cookie_val",
+            json!({ "headers": { "Cookie": "session=raw_cookie_val" } }),
+        ),
+        (
+            "X-Auth-Token literal",
+            "literal-auth-tok",
+            json!({ "headers": { "X-Auth-Token": "literal-auth-tok" } }),
+        ),
+        (
+            "sensitive query param api_key literal",
+            "literal-query-key",
+            json!({ "query": { "api_key": "literal-query-key" } }),
+        ),
+        (
+            "non-sensitive header Bearer literal",
+            "sk_live_custom_hdr",
+            json!({ "headers": { "X-Custom": "Bearer sk_live_custom_hdr" } }),
+        ),
+        (
+            "request body Bearer literal",
+            "sk_live_body_999",
+            json!({ "body_mode": "json", "body": r#"{"auth":"Bearer sk_live_body_999"}"# }),
+        ),
+        (
+            "request url Bearer literal",
+            "sk_live_url_888",
+            json!({ "url": "https://example.com/hook?auth=Bearer sk_live_url_888" }),
+        ),
+        (
+            "pre_steps Bearer literal",
+            "sk_live_step_777",
+            json!({
+                "pre_steps": [{
+                    "id": "s-bearer",
+                    "kind": "set_var",
+                    "var_name": "hdr",
+                    "value": "Bearer sk_live_step_777"
+                }]
+            }),
+        ),
+    ];
+
+    for (idx, (label, secret, patch)) in literal_cases.into_iter().enumerate() {
+        let mut req = sample_request(&format!("r-lit-{idx}"), label, "https://example.com/lit");
+        for (k, v) in patch.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let (st, res) = api_call(
+            &state,
+            Method::POST,
+            "/api/personal/sync/push",
+            Some(&users.alice_jwt),
+            Some(json!({
+                "space": { "requests": [req], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" },
+                "base_hashes": base_hashes
+            })),
+        )
+        .await;
+        assert_rejected_without_echo(st, &res, secret, label);
+    }
+
+    // 4. Templated placeholders in sensitive headers/query/body/steps succeed (200 OK)
+    let mut templated_req = sample_request("r-ok-tpl", "Templated Auth", "https://example.com/ok");
+    templated_req["headers"] = json!({
+        "Authorization": "Bearer ${env.API_TOKEN}",
+        "X-Api-Key": "${vars.auth.key}",
+        "Cookie": "{{ vars.session_cookie }}"
+    });
+    templated_req["query"] = json!({ "api_key": "${env.QUERY_KEY}" });
+    templated_req["body_mode"] = json!("json");
+    templated_req["body"] = json!(r#"{"hdr":"Bearer ${env.API_TOKEN}"}"#);
+    templated_req["pre_steps"] = json!([{
+        "id": "pre-ok",
+        "kind": "set_var",
+        "var_name": "auth_hdr",
+        "value": "Bearer {{ vars.api_token }}"
+    }]);
+
+    let (st, ok_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": { "requests": [templated_req], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" },
+            "base_hashes": base_hashes
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "templated auth request must succeed: {ok_res}");
+
+    // Verify rejected secret strings never leaked into audit logs
+    let audit_texts: Vec<String> = sqlx::query_scalar("SELECT detail::text FROM simmock_audit_logs")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    for forbidden in [
+        smp_header,
+        smu_body,
+        smp_url,
+        smu_query,
+        smp_env,
+        smu_bank,
+        smp_pre_step,
+        smu_post_step,
+        pkcs8_pem_marker,
+        rsa_pem_marker,
+        ec_pem_marker,
+        "sk_live_123",
+        "secret123",
+        "raw_cookie_val",
+        "literal-auth-tok",
+        "literal-query-key",
+        "sk_live_custom_hdr",
+        "sk_live_body_999",
+        "sk_live_url_888",
+        "sk_live_step_777",
+    ] {
+        for detail in &audit_texts {
+            assert!(!detail.contains(forbidden), "audit log leaked {forbidden}");
+        }
+    }
+
+    db.cleanup().await;
+}
