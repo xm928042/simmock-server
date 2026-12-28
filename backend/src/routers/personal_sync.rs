@@ -36,6 +36,7 @@ use crate::routers::{
 enum ConflictStrategy {
     Fail,
     PreferLocal,
+    ForceLocal,
     PreferRemote,
 }
 
@@ -44,6 +45,7 @@ impl ConflictStrategy {
         match self {
             Self::Fail => "fail",
             Self::PreferLocal => "prefer_local",
+            Self::ForceLocal => "force_local",
             Self::PreferRemote => "prefer_remote",
         }
     }
@@ -61,6 +63,8 @@ struct ParsedPersonalPushRequest {
     conflict_strategy: ConflictStrategy,
     resolutions: BTreeMap<String, ResolutionChoice>,
     expected_revision: Option<String>,
+    confirm_replace: bool,
+    confirm_deletes: bool,
 }
 
 #[derive(Debug, FromRow)]
@@ -204,6 +208,10 @@ fn map_personal_sync_tx_error(err: PersonalSyncTxError) -> ServerError {
 
 enum PersonalSyncPushOutcome {
     Conflict(Box<SyncPlan>),
+    ConfirmDeletes {
+        pending_delete_keys: Vec<String>,
+        plan: Box<SyncPlan>,
+    },
     Applied {
         space: PersonalSpaceEnvelope,
         base_hashes: BTreeMap<String, String>,
@@ -291,6 +299,17 @@ fn validate_personal_json_secrets(raw: &Value) -> Result<(), ServerError> {
     validate_personal_space_json_secrets(raw).map_err(map_protocol_err)
 }
 
+fn parse_optional_bool(obj: &serde_json::Map<String, Value>, field: &str) -> Result<bool, ServerError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(ServerError::validation_failed(
+            format!("{field} 必须为布尔值"),
+            format!("`{field}` must be a boolean"),
+        )),
+    }
+}
+
 fn parse_personal_push_body(raw: Value) -> Result<ParsedPersonalPushRequest, ServerError> {
     let Some(obj) = raw.as_object() else {
         return Err(ServerError::bad_request(
@@ -346,7 +365,8 @@ fn parse_personal_push_body(raw: Value) -> Result<ParsedPersonalPushRequest, Ser
             })?;
             match s.trim().to_ascii_lowercase().as_str() {
                 "fail" => ConflictStrategy::Fail,
-                "local" | "force_local" | "prefer_local" => ConflictStrategy::PreferLocal,
+                "local" | "prefer_local" => ConflictStrategy::PreferLocal,
+                "force_local" => ConflictStrategy::ForceLocal,
                 "remote" | "prefer_remote" => ConflictStrategy::PreferRemote,
                 _ => {
                     return Err(ServerError::validation_failed(
@@ -421,12 +441,17 @@ fn parse_personal_push_body(raw: Value) -> Result<ParsedPersonalPushRequest, Ser
         }
     };
 
+    let confirm_replace = parse_optional_bool(obj, "confirm_replace")?;
+    let confirm_deletes = parse_optional_bool(obj, "confirm_deletes")?;
+
     Ok(ParsedPersonalPushRequest {
         space_val,
         base_hashes,
         conflict_strategy,
         resolutions,
         expected_revision,
+        confirm_replace,
+        confirm_deletes,
     })
 }
 
@@ -1010,6 +1035,61 @@ async fn load_personal_space_from_db(
     Ok(space)
 }
 
+fn is_personal_space_non_empty(space: &PersonalSpaceEnvelope) -> bool {
+    !space.requests.is_empty()
+        || !space.environments.is_empty()
+        || !space.bank.datasources.is_empty()
+        || space.bank.sets.iter().any(|s| {
+            !s.is_builtin
+                || s.slug != "global"
+                || !s.variables.is_empty()
+                || !s.operations.is_empty()
+        })
+}
+
+fn personal_space_entity_keys(space: &PersonalSpaceEnvelope) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for req in &space.requests {
+        keys.insert(format!("request:{}", req.id));
+    }
+    for env in &space.environments {
+        keys.insert(format!("env:{}", env.slug));
+    }
+    for ds in &space.bank.datasources {
+        keys.insert(format!("bank_ds:{}", ds.key));
+    }
+    for set in &space.bank.sets {
+        keys.insert(format!("bank_set:{}", set.slug));
+    }
+    keys
+}
+
+fn confirm_deletes_response(
+    pending_delete_keys: &[String],
+    plan: &SyncPlan,
+    request_id: &str,
+) -> Response<Full<Bytes>> {
+    json_response(
+        StatusCode::CONFLICT,
+        &json!({
+            "error": {
+                "code": "server.sync_confirm_deletes_required",
+                "message_zh": format!(
+                    "本次同步将删除 {} 个云端个人空间实体，请先核对待删清单并显式传 confirm_deletes: true",
+                    pending_delete_keys.len()
+                ),
+                "message_en": format!(
+                    "This sync would delete {} remote personal-space entities; review `pending_delete_keys` and pass `confirm_deletes: true`",
+                    pending_delete_keys.len()
+                ),
+                "request_id": request_id
+            },
+            "pending_delete_keys": pending_delete_keys,
+            "plan": plan
+        }),
+    )
+}
+
 fn conflict_response(plan: &SyncPlan, request_id: &str) -> Response<Full<Bytes>> {
     let (message_zh, message_en) = if plan.conflict_count > 0 && plan.pull_count > 0 {
         (
@@ -1076,13 +1156,28 @@ fn merge_personal_spaces(
                 .get(&item.entity_key)
                 .copied()
                 .unwrap_or(ResolutionChoice::Local),
-            SyncConflictStatus::RemoteModified | SyncConflictStatus::Conflict => {
+            SyncConflictStatus::RemoteModified => {
                 if let Some(explicit) = resolutions.get(&item.entity_key).copied() {
                     explicit
                 } else {
                     match strategy {
                         ConflictStrategy::Fail => return None,
-                        ConflictStrategy::PreferLocal => ResolutionChoice::Local,
+                        ConflictStrategy::PreferLocal | ConflictStrategy::PreferRemote => {
+                            ResolutionChoice::Remote
+                        }
+                        ConflictStrategy::ForceLocal => ResolutionChoice::Local,
+                    }
+                }
+            }
+            SyncConflictStatus::Conflict => {
+                if let Some(explicit) = resolutions.get(&item.entity_key).copied() {
+                    explicit
+                } else {
+                    match strategy {
+                        ConflictStrategy::Fail => return None,
+                        ConflictStrategy::PreferLocal | ConflictStrategy::ForceLocal => {
+                            ResolutionChoice::Local
+                        }
                         ConflictStrategy::PreferRemote => ResolutionChoice::Remote,
                     }
                 }
@@ -1926,6 +2021,24 @@ async fn personal_sync_push_tx(
         }
     }
 
+    if parsed.conflict_strategy == ConflictStrategy::ForceLocal && !parsed.confirm_replace {
+        return Err(PersonalSyncTxError::Server(ServerError::new(
+            StatusCode::CONFLICT,
+            "server.sync_confirm_replace_required",
+            "使用 force_local 全量覆盖个人空间前必须显式传 confirm_replace: true",
+            "Explicit `confirm_replace: true` is required before overwriting personal space with `force_local`",
+        )));
+    }
+
+    if parsed.base_hashes.is_none() && is_personal_space_non_empty(&current_remote) {
+        return Err(PersonalSyncTxError::Server(ServerError::new(
+            StatusCode::CONFLICT,
+            "server.sync_base_required",
+            "检测到云端已有个人空间数据，请先拉取合并到本地后再推送",
+            "Remote personal space is not empty; pull and merge before pushing",
+        )));
+    }
+
     // Preserve built-in `global` when omitted by the client so omission never deletes or falsely conflicts.
     let mut incoming_for_plan = incoming.clone();
     if !incoming_for_plan.bank.sets.iter().any(|s| s.slug == "global") {
@@ -1955,6 +2068,37 @@ async fn personal_sync_push_tx(
 
     sanitize_personal_space_for_sync(&mut merged);
     validate_personal_space_secrets(&merged).map_err(map_protocol_err)?;
+
+    let merged_keys = personal_space_entity_keys(&merged);
+    let deleted_keys: Vec<String> = current_hashes
+        .keys()
+        .filter(|k| !merged_keys.contains(*k))
+        .cloned()
+        .collect();
+    if !deleted_keys.is_empty() && !parsed.confirm_deletes {
+        let global_is_non_empty = current_remote.bank.sets.iter().any(|s| {
+            s.slug == "global" && (!s.variables.is_empty() || !s.operations.is_empty())
+        });
+        let remote_total = current_hashes
+            .keys()
+            .filter(|k| k.as_str() != "bank_set:global" || global_is_non_empty)
+            .count();
+        let exempt_small_delete = parsed.base_hashes.as_ref().is_some_and(|bh| {
+            !bh.is_empty()
+                && deleted_keys.len() < 5
+                && deleted_keys.len().saturating_mul(2) <= remote_total
+                && deleted_keys
+                    .iter()
+                    .all(|k| current_hashes.get(k).is_some_and(|rh| bh.get(k) == Some(rh)))
+        });
+        if !exempt_small_delete {
+            return Ok(PersonalSyncPushOutcome::ConfirmDeletes {
+                pending_delete_keys: deleted_keys,
+                plan: Box::new(plan),
+            });
+        }
+    }
+
     validate_personal_space(&merged, true)?;
 
     persist_personal_space_tx(tx, owner_user_id, &merged).await?;
@@ -2019,20 +2163,26 @@ async fn personal_sync_push_tx(
 
     let new_revision = compute_personal_revision(&new_base_hashes);
 
+    let mut audit_detail = json!({
+        "conflict_strategy": parsed.conflict_strategy.as_str(),
+        "resolution_count": parsed.resolutions.len(),
+        "entity_count": new_base_hashes.len(),
+        "request_count": final_space.requests.len(),
+        "environment_count": final_space.environments.len(),
+        "datasource_count": final_space.bank.datasources.len(),
+        "bank_set_count": final_space.bank.sets.len()
+    });
+    if !deleted_keys.is_empty() {
+        audit_detail["deleted_keys"] = json!(deleted_keys);
+        audit_detail["pre_delete_entity_count"] = json!(current_hashes.len());
+    }
+
     record_audit_log(
         &mut **tx,
         AuditLogEntry::from_principal(principal, "personal_sync.push", "personal_space")
             .with_project_id(None)
             .with_target_id(owner_user_id.to_string())
-            .with_detail(json!({
-                "conflict_strategy": parsed.conflict_strategy.as_str(),
-                "resolution_count": parsed.resolutions.len(),
-                "entity_count": new_base_hashes.len(),
-                "request_count": final_space.requests.len(),
-                "environment_count": final_space.environments.len(),
-                "datasource_count": final_space.bank.datasources.len(),
-                "bank_set_count": final_space.bank.sets.len()
-            }))
+            .with_detail(audit_detail)
             .with_request_id(Some(ctx.request_id.clone()))
             .with_client_ip(ctx.client_ip.clone()),
     )
@@ -2106,6 +2256,14 @@ pub async fn personal_sync_push(
 
     match outcome {
         PersonalSyncPushOutcome::Conflict(plan) => Ok(conflict_response(&plan, &ctx.request_id)),
+        PersonalSyncPushOutcome::ConfirmDeletes {
+            pending_delete_keys,
+            plan,
+        } => Ok(confirm_deletes_response(
+            &pending_delete_keys,
+            &plan,
+            &ctx.request_id,
+        )),
         PersonalSyncPushOutcome::Applied {
             space,
             base_hashes,

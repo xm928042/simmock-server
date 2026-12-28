@@ -2322,3 +2322,377 @@ async fn personal_sync_blocks_smp_smu_pem_and_literal_auth_headers() {
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn personal_sync_blocks_empty_push_without_base_hashes() {
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+    let users = seed_users_and_tokens(&state).await;
+
+    let (st, init) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "init pull failed: {init}");
+
+    let seed = json!({
+        "requests": [
+            sample_request("req-1", "One", "https://example.com/1"),
+            sample_request("req-2", "Two", "https://example.com/2"),
+            sample_request("req-3", "Three", "https://example.com/3")
+        ],
+        "environments": [],
+        "bank": { "datasources": [], "sets": [] },
+        "updated_at": ""
+    });
+    let (st, pushed) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({ "space": seed, "base_hashes": init["base_hashes"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "seed 3 requests failed: {pushed}");
+
+    // Empty space with conflict_strategy="local" and NO base_hashes must be rejected with 409.
+    let (st, err_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": empty_space(),
+            "conflict_strategy": "local"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected 409 without base_hashes: {err_res}");
+    assert_eq!(err_res["error"]["code"].as_str(), Some("server.sync_base_required"));
+
+    let (st, pulled) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "pull after rejected push failed: {pulled}");
+    assert_eq!(
+        pulled["space"]["requests"].as_array().unwrap().len(),
+        3,
+        "remote requests must remain intact after missing base_hashes rejection"
+    );
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn personal_sync_requires_confirm_deletes_and_confirm_replace() {
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+    let users = seed_users_and_tokens(&state).await;
+
+    let (_, init) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+
+    let seed = json!({
+        "requests": [
+            sample_request("req-1", "One", "https://example.com/1"),
+            sample_request("req-2", "Two", "https://example.com/2"),
+            sample_request("req-3", "Three", "https://example.com/3")
+        ],
+        "environments": [],
+        "bank": { "datasources": [], "sets": [] },
+        "updated_at": ""
+    });
+    let (st, seeded) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({ "space": seed, "base_hashes": init["base_hashes"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "seed push failed: {seeded}");
+    let base_hashes = seeded["base_hashes"].clone();
+
+    // 1. force_local without confirm_replace -> 409 server.sync_confirm_replace_required
+    let (st, force_err) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": empty_space(),
+            "base_hashes": base_hashes,
+            "conflict_strategy": "force_local"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected 409 for force_local without confirm_replace: {force_err}");
+    assert_eq!(
+        force_err["error"]["code"].as_str(),
+        Some("server.sync_confirm_replace_required")
+    );
+
+    // 2. Old base_hashes + empty space + local without confirm_deletes -> 409 server.sync_confirm_deletes_required
+    let (st, del_err) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": empty_space(),
+            "base_hashes": base_hashes,
+            "conflict_strategy": "local"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected 409 without confirm_deletes: {del_err}");
+    assert_eq!(
+        del_err["error"]["code"].as_str(),
+        Some("server.sync_confirm_deletes_required")
+    );
+    let pending = del_err["pending_delete_keys"].as_array().unwrap();
+    assert_eq!(pending.len(), 3, "expected 3 pending_delete_keys: {del_err}");
+    assert!(del_err["plan"].is_object(), "expected plan in 409 response: {del_err}");
+
+    let (st, still_there) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(still_there["space"]["requests"].as_array().unwrap().len(), 3);
+
+    // 3. Resend with confirm_deletes: true -> 200 OK, deletes executed, audit log records deleted_keys + pre_delete_entity_count
+    let (st, del_ok) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": empty_space(),
+            "base_hashes": base_hashes,
+            "conflict_strategy": "local",
+            "confirm_deletes": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "expected 200 with confirm_deletes=true: {del_ok}");
+    assert_eq!(del_ok["space"]["requests"].as_array().unwrap().len(), 0);
+
+    let audit_detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM simmock_audit_logs WHERE actor_id = $1 AND action = 'personal_sync.push' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(users.alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_detail["pre_delete_entity_count"].as_u64(), Some(4));
+    assert_eq!(
+        audit_detail["deleted_keys"],
+        json!(["request:req-1", "request:req-2", "request:req-3"])
+    );
+
+    // 4. Small legitimate delete (1 of 3 requests, matching base_hashes) is exempt without confirm_deletes
+    let (st, reseeded) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({ "space": seed, "base_hashes": del_ok["base_hashes"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reseed failed: {reseeded}");
+    let partial_space = json!({
+        "requests": [
+            sample_request("req-1", "One", "https://example.com/1"),
+            sample_request("req-2", "Two", "https://example.com/2")
+        ],
+        "environments": [],
+        "bank": { "datasources": [], "sets": [] },
+        "updated_at": ""
+    });
+    let (st, small_del_ok) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": partial_space,
+            "base_hashes": reseeded["base_hashes"],
+            "conflict_strategy": "local"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "small legitimate delete should be exempt: {small_del_ok}");
+    assert_eq!(small_del_ok["space"]["requests"].as_array().unwrap().len(), 2);
+
+    let small_audit: Value = sqlx::query_scalar(
+        "SELECT detail FROM simmock_audit_logs WHERE actor_id = $1 AND action = 'personal_sync.push' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(users.alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(small_audit["deleted_keys"], json!(["request:req-3"]));
+    assert_eq!(small_audit["pre_delete_entity_count"].as_u64(), Some(4));
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn personal_sync_prefer_local_preserves_remote_modified_request() {
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+    let users = seed_users_and_tokens(&state).await;
+
+    let (_, init) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    let init_base = init["base_hashes"].clone();
+
+    // Device A pushes R1 starting from init_base
+    let (st, res_a) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [sample_request("R1", "Device A R1", "https://example.com/r1")],
+                "environments": [],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
+            "base_hashes": init_base
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "device A push R1 failed: {res_a}");
+
+    // Device B (still on pre-R1 init_base) pushes only R2 with conflict_strategy="local".
+    // R1 is RemoteModified so PreferLocal MUST keep remote R1 alongside local R2.
+    let (st, res_b) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [sample_request("R2", "Device B R2", "https://example.com/r2")],
+                "environments": [],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
+            "base_hashes": init_base,
+            "conflict_strategy": "local"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "device B push R2 with local failed: {res_b}");
+    let mut ids: Vec<&str> = res_b["space"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["R1", "R2"], "R1 must be preserved alongside R2: {res_b}");
+
+    // Confirm GET /api/personal/sync matches
+    let (st, pulled) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mut pulled_ids: Vec<&str> = pulled["space"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    pulled_ids.sort_unstable();
+    assert_eq!(pulled_ids, vec!["R1", "R2"]);
+
+    // Verify force_local with confirm_replace=true + confirm_deletes=true replaces intentionally
+    let (st, force_ok) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [sample_request("R2", "Device B Only", "https://example.com/r2")],
+                "environments": [],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
+            "base_hashes": init_base,
+            "conflict_strategy": "force_local",
+            "confirm_replace": true,
+            "confirm_deletes": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "confirmed force_local replace should succeed: {force_ok}");
+    let remaining: Vec<&str> = force_ok["space"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining, vec!["R2"]);
+
+    // Deleting the sole remaining request (1/1 = 100% > 50%, excluding empty global) requires confirmation
+    let (st, sole_del_err) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "space": {
+                "requests": [sample_request("R3", "Only R3", "https://example.com/r3")],
+                "environments": [],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
+            "base_hashes": force_ok["base_hashes"],
+            "conflict_strategy": "local"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "deleting sole user request must require confirm_deletes: {sole_del_err}");
+    assert_eq!(
+        sole_del_err["error"]["code"].as_str(),
+        Some("server.sync_confirm_deletes_required")
+    );
+    assert_eq!(sole_del_err["pending_delete_keys"], json!(["request:R2"]));
+
+    db.cleanup().await;
+}
