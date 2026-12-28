@@ -94,6 +94,7 @@ struct SyncBankVarRow {
     secrets_ciphertext: Option<String>,
     is_secret: bool,
     source: String,
+    description: String,
 }
 
 #[derive(Debug, FromRow)]
@@ -621,7 +622,7 @@ async fn load_project_envelope_from_db(
 
     let bank_var_rows = sqlx::query_as::<_, SyncBankVarRow>(
         r#"
-        SELECT id, key, name, set_id, value, secrets_ciphertext, is_secret, source
+        SELECT id, key, name, set_id, value, secrets_ciphertext, is_secret, source, description
         FROM simmock_bank_variables
         WHERE project_id = $1
         ORDER BY created_at ASC, key ASC, name ASC
@@ -643,6 +644,7 @@ async fn load_project_envelope_from_db(
                 value,
                 is_secret: row.is_secret,
                 source: row.source,
+                description: (!row.description.is_empty()).then_some(row.description),
             });
     }
 
@@ -2662,7 +2664,7 @@ async fn sync_push_tx(
     for (set_id, set_spec) in &incoming_set_ids {
         let existing_set_vars = sqlx::query_as::<_, SyncBankVarRow>(
             r#"
-            SELECT id, key, name, set_id, value, secrets_ciphertext, is_secret, source
+            SELECT id, key, name, set_id, value, secrets_ciphertext, is_secret, source, description
             FROM simmock_bank_variables
             WHERE set_id = $1 AND project_id = $2
             FOR UPDATE
@@ -2687,6 +2689,7 @@ async fn sync_push_tx(
                     secrets_ciphertext: bv.secrets_ciphertext.clone(),
                     is_secret: bv.is_secret,
                     source: bv.source.clone(),
+                    description: bv.description.clone(),
                 },
             );
             existing_bv_by_name.insert(bv.name.clone(), bv);

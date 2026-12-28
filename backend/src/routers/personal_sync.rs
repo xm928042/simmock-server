@@ -120,6 +120,7 @@ struct PersonalBankVarRow {
     value: Option<String>,
     is_secret: bool,
     source: String,
+    description: String,
     updated_at: DateTime<Utc>,
 }
 
@@ -932,7 +933,7 @@ async fn load_personal_space_from_db(
 
     let var_rows = sqlx::query_as::<_, PersonalBankVarRow>(
         r#"
-        SELECT v.id, v.set_id, v.key, v.name, v.value, v.is_secret, v.source, v.updated_at
+        SELECT v.id, v.set_id, v.key, v.name, v.value, v.is_secret, v.source, v.description, v.updated_at
         FROM simmock_bank_variables v
         INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
         WHERE s.owner_user_id = $1 AND s.project_id IS NULL AND v.project_id IS NULL
@@ -956,6 +957,7 @@ async fn load_personal_space_from_db(
                 value: if row.is_secret { None } else { row.value },
                 is_secret: row.is_secret,
                 source: row.source,
+                description: (!row.description.is_empty()).then_some(row.description),
             });
     }
 
