@@ -2156,6 +2156,11 @@ async fn personal_sync_blocks_smp_smu_pem_and_literal_auth_headers() {
             json!({ "headers": { "Authorization": "Bearer {{ 'sk_live_REAL_SECRET' }}" } }),
         ),
         (
+            "bare single-quoted Bearer literal bypass",
+            "sk_live_quoted",
+            json!({ "headers": { "X-Custom": "Bearer 'sk_live_quoted'" } }),
+        ),
+        (
             "X-Api-Key Jinja string literal bypass",
             "secret123",
             json!({ "headers": { "X-Api-Key": "{{ 'secret123' }}" } }),
@@ -2305,6 +2310,7 @@ async fn personal_sync_blocks_smp_smu_pem_and_literal_auth_headers() {
         "sk_live_url_888",
         "sk_live_step_777",
         "sk_live_REAL_SECRET",
+        "sk_live_quoted",
         "sk_live_fallback",
         "sk_live_12345",
         "MII_KEY_IN_HEADER_NAME",

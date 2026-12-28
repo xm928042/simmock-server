@@ -781,8 +781,7 @@ struct DesktopAuthorizeRequest {
 struct DesktopExchangeRequest {
     code: String,
     code_verifier: String,
-    #[serde(default)]
-    redirect_uri: Option<String>,
+    redirect_uri: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1017,6 +1016,13 @@ pub async fn desktop_exchange(
     if !is_valid_pkce_verifier(&body.code_verifier) {
         return Err(ServerError::desktop_auth_code_invalid());
     }
+    let supplied_redirect_uri = body.redirect_uri.trim();
+    if supplied_redirect_uri.is_empty() {
+        return Err(ServerError::bad_request(
+            "缺少必填字段 redirect_uri",
+            "Missing required field `redirect_uri`",
+        ));
+    }
 
     let code_hash = crypto::hash_token_sha256(raw_code);
     let mut tx = ctx.state.pool.begin().await?;
@@ -1061,10 +1067,8 @@ pub async fn desktop_exchange(
     {
         return Err(ServerError::desktop_auth_code_invalid());
     }
-    if let Some(ref supplied_uri) = body.redirect_uri {
-        if !crypto::constant_time_eq_str(supplied_uri.trim(), &row.redirect_uri) {
-            return Err(ServerError::desktop_auth_code_invalid());
-        }
+    if !crypto::constant_time_eq_str(supplied_redirect_uri, &row.redirect_uri) {
+        return Err(ServerError::desktop_auth_code_invalid());
     }
     if !crypto::verify_pkce_s256(&body.code_verifier, &row.code_challenge) {
         return Err(ServerError::desktop_auth_code_invalid());

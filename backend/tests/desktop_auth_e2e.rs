@@ -403,7 +403,8 @@ async fn pkce_round_trip_and_principal_boundaries() {
         None,
         Some(json!({
             "code": admin_code,
-            "code_verifier": verifier
+            "code_verifier": verifier,
+            "redirect_uri": "http://[::1]:43124/callback"
         })),
     )
     .await;
@@ -772,6 +773,43 @@ async fn exchange_rejects_wrong_verifier_expired_and_concurrent_replay() {
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "wrong verifier must 401");
 
+    // Missing, empty, or whitespace redirect_uri must be rejected with 400 without consuming code1.
+    for (label, payload) in [
+        (
+            "missing redirect_uri",
+            json!({
+                "code": code1,
+                "code_verifier": verifier
+            }),
+        ),
+        (
+            "empty redirect_uri",
+            json!({
+                "code": code1,
+                "code_verifier": verifier,
+                "redirect_uri": ""
+            }),
+        ),
+        (
+            "whitespace redirect_uri",
+            json!({
+                "code": code1,
+                "code_verifier": verifier,
+                "redirect_uri": "   "
+            }),
+        ),
+    ] {
+        let (st, body) = send_req(
+            &state,
+            Method::POST,
+            "/api/auth/desktop/exchange",
+            None,
+            Some(payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{label} must 400: {body}");
+    }
+
     let (st, _) = send_req(
         &state,
         Method::POST,
@@ -866,7 +904,8 @@ async fn exchange_rejects_wrong_verifier_expired_and_concurrent_replay() {
         None,
         Some(json!({
             "code": code2,
-            "code_verifier": verifier
+            "code_verifier": verifier,
+            "redirect_uri": redirect_uri
         })),
     )
     .await;
@@ -880,7 +919,8 @@ async fn exchange_rejects_wrong_verifier_expired_and_concurrent_replay() {
         None,
         Some(json!({
             "code": "nonexistent_code_12345",
-            "code_verifier": verifier
+            "code_verifier": verifier,
+            "redirect_uri": redirect_uri
         })),
     )
     .await;
@@ -1206,7 +1246,8 @@ async fn user_token_crud_and_revocation_on_password_change_reset_and_disable() {
         None,
         Some(json!({
             "code": pre_pw_code,
-            "code_verifier": verifier_pw
+            "code_verifier": verifier_pw,
+            "redirect_uri": "http://127.0.0.1:43123/callback"
         })),
     )
     .await;
@@ -1303,7 +1344,8 @@ async fn user_token_crud_and_revocation_on_password_change_reset_and_disable() {
         None,
         Some(json!({
             "code": pre_dis_code,
-            "code_verifier": verifier_dis
+            "code_verifier": verifier_dis,
+            "redirect_uri": "http://127.0.0.1:43123/callback"
         })),
     )
     .await;
