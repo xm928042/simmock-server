@@ -82,6 +82,15 @@
           </el-form-item>
         </el-form>
 
+        <el-alert
+          type="warning"
+          :closable="false"
+          show-icon
+          class="da-alert"
+          :title="t('auth.desktopAuth.privilegeTitle')"
+          :description="t('auth.desktopAuth.privilegeDesc')"
+        />
+
         <p class="da-notice">{{ t('auth.desktopAuth.scopeNotice') }}</p>
 
         <div class="da-actions">

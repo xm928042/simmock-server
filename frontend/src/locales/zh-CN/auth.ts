@@ -56,6 +56,8 @@ export default {
     invalidParamsTitle: '授权参数不完整或无效',
     invalidParamsDesc: '缺少有效的 PKCE S256 挑战码（code_challenge）或 state 参数，无法完成桌面端授权。',
     scopeNotice: '授权后将签发个人桌面访问令牌（smu_），你可随时在「个人中心 → 桌面端与令牌」中吊销。',
+    privilegeTitle: 'smu_ 令牌权限边界',
+    privilegeDesc: '桌面访问令牌（smu_）严格遵循你在各项目中的成员 RBAC 角色；不继承平台超级管理员特权，不能修改密码、管理令牌或修改系统级设置。',
     confirmBtn: '确认授权',
     cancelBtn: '取消',
     cancelledTitle: '已取消授权',

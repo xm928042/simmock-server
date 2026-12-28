@@ -358,20 +358,19 @@ export async function confirmWriteRun(
 ): Promise<boolean> {
   const sql = row.sql_text || ''
   const hasWhere = /\bwhere\b/i.test(sql)
-  let countText = countUnavailableText()
+  let countText = tr('bankWriteGuard.rowsAfterExec')
   let needConfirm = true
   try {
-    // 传入 apiId 时透传给 previewOperation（若存在）
-    // COUNT 会 400，红框只能显示「行数未知」。
     const { data } = await countBankOperation(projectId, row.id, requestCtx, apiId)
-    // 带上**真参数**时要说清这个数字是怎么来的，否则用户会以为红框在吓人。
-    // 注意不能用 `requestCtx ? …`：`{}` 在 JS 里 truthy，而空 ctx 意味着
-    // 根本没绑参数（正则误报 + 用户留空时可达），此时 count 算的是**全表**，
-    // 标上"按你给的参数预览"就是在撒谎。
-    const byParam = Object.keys(requestCtx ?? {}).length > 0
-    countText = tr('bankWriteGuard.countRows', { count: data.count })
-      + (byParam ? tr('bankWriteGuard.countByParam') : '')
-    needConfirm = !hasWhere || data.count > 1
+    if (data.count == null || data.count_unavailable) {
+      countText = tr('bankWriteGuard.rowsAfterExec')
+      needConfirm = true
+    } else {
+      const byParam = Object.keys(requestCtx ?? {}).length > 0
+      countText = tr('bankWriteGuard.countRows', { count: data.count })
+        + (byParam ? tr('bankWriteGuard.countByParam') : '')
+      needConfirm = !hasWhere || data.count > 1
+    }
   } catch {
     /* COUNT 失败（如 INSERT/多表更新 400，拦截器已提示）：行数未知，照样红框确认 */
   }
@@ -379,6 +378,46 @@ export async function confirmWriteRun(
   try {
     await ElMessageBox.confirm(
       draftWriteConfirmText(sql, countText, hasWhere),
+      tr('bankWriteGuard.confirmTitle'),
+      {
+        type: 'error',
+        confirmButtonText: tr('bankWriteGuard.confirmOk'),
+        cancelButtonText: tr('bankWriteGuard.cancel'),
+      },
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Confirms a backend two-hop `preview_only`/`need_confirm` response before resending with `confirm_token`. */
+export async function confirmTwoHopWrite(
+  row: BankOperation,
+  preview: {
+    preview_sql?: string | null
+    estimated_rows?: number | null
+  },
+  requestCtx?: Record<string, unknown>,
+): Promise<boolean> {
+  const est = typeof preview.estimated_rows === 'number' && Number.isFinite(preview.estimated_rows)
+    ? preview.estimated_rows
+    : null
+  const byParam = Object.keys(requestCtx ?? {}).length > 0
+  const countText = est == null
+    ? tr('bankWriteGuard.rowsAfterExec')
+    : tr('bankWriteGuard.countRows', { count: est }) + (byParam ? tr('bankWriteGuard.countByParam') : '')
+  const summary = preview.preview_sql
+    || row.sql_text
+    || (row.op_type === 'redis_cmd'
+      ? `${(row.redis_command || '').toUpperCase()} ${(row.redis_args || []).join(' ')}`.trim()
+      : `${(row.http_method || 'POST').toUpperCase()} ${row.http_url || ''}`.trim())
+  const message = row.op_type === 'db_query'
+    ? draftWriteConfirmText(summary, countText, /\bwhere\b/i.test(summary))
+    : tr('bankWriteGuard.confirmNonSqlText', { summary, count: countText })
+  try {
+    await ElMessageBox.confirm(
+      message,
       tr('bankWriteGuard.confirmTitle'),
       {
         type: 'error',

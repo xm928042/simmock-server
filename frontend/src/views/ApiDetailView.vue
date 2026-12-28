@@ -428,6 +428,7 @@ import { copyToClipboard } from '@/utils/clipboard'
 import { shortId } from '@/utils/shortId'
 import { useCtxMenu } from '@/utils/ctxMenu'
 import { writeSelection, clearSelection } from '@/utils/workbenchMemory'
+import { normalizeApiSteps } from '@/utils/apiSteps'
 import { prefetchLastRequestContext } from '@/api/logs'
 import {
   invalidateApiDetailCache,
@@ -603,30 +604,8 @@ function hasStubChanges(): boolean {
   }
 }
 
-// 接口级前后置：数据由 ApiStepsPane 在模板页签内直接编辑 form.pre_steps/post_steps（同引用，原地变更）
-
-/** 后端步骤归一化：只保留 op_id/required/fallback/timeout_ms，其余丢弃 */
-function normalizeApiSteps(raw: unknown): ApiStep[] {
-  if (!Array.isArray(raw)) return []
-  const out: ApiStep[] = []
-  for (const s of raw) {
-    if (!s || typeof s !== 'object') continue
-    const r = s as Record<string, unknown>
-    const opId = String(r.op_id ?? '').trim()
-    if (!opId) continue
-    const step: ApiStep = { op_id: opId }
-    if (r.required === false) step.required = false
-    if (r.fallback && typeof r.fallback === 'object') {
-      step.fallback = { ...(r.fallback as Record<string, unknown>) }
-    }
-    // timeout_ms 缺失/脏值不落到 form：交给 ApiStepsPane 按 10s 展示，
-    // 避免把后端回落后的默认值当成用户显式配置存回去
-    const t = Number(r.timeout_ms)
-    if (Number.isFinite(t) && t >= 100 && t <= 30_000) step.timeout_ms = Math.round(t)
-    out.push(step)
-  }
-  return out
-}
+// 接口级前后置：数据由 ApiStepsPane 在模板页签内直接编辑 form.pre_steps/post_steps（同引用，原地变更）；
+// 归一化逻辑复用 @/utils/apiSteps::normalizeApiSteps，保留全部合法 ScenarioStepSpec（不再要求 op_id）。
 
 /** 接口级前后置编辑已搬进 ApiStepsPane（模板页签内），增删与 fallback 解析见该组件；数据仍归本页 form 所有，随保存透传 */
 

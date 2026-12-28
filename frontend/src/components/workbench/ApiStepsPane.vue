@@ -36,35 +36,40 @@
       >
         <div class="ad-steps-row-main">
           <span class="ad-steps-idx">{{ i + 1 }}.</span>
-          <el-select
-            :model-value="step.op_id"
-            size="small"
-            filterable
-            :placeholder="t('apiSteps.pickOp')"
-            class="ad-steps-op"
-            :disabled="!canEdit"
-            @change="(id: string) => { step.op_id = id }"
-          >
-            <el-option v-for="op in bankOps" :key="op.id" :value="op.id"
-              :label="opLabel(op)" />
-          </el-select>
-          <el-tooltip
-            v-if="!opById(step.op_id) && opsMode !== 'loading'"
-            :content="opsMode === 'restricted'
-              ? t('apiSteps.opRestrictedTip')
-              : t('apiSteps.opMissingTip', { id: step.op_id })"
-            placement="top"
-          >
-            <span
-              class="ad-steps-opname ad-steps-opname--plain"
-              :class="{ 'ad-steps-opname--missing': opsMode === 'ready' }"
-              :title="step.op_id"
+          <template v-if="!step.kind || step.kind === 'bank_op'">
+            <el-select
+              :model-value="selectedOpId(step)"
+              size="small"
+              filterable
+              :placeholder="t('apiSteps.pickOp')"
+              class="ad-steps-op"
+              :disabled="!canEdit"
+              @change="(id: string) => onPickOp(step, id)"
             >
-              #{{ shortId(step.op_id) }}<template v-if="opsMode === 'ready'"> {{ t('apiSteps.opDeleted') }}</template>
+              <el-option v-for="op in bankOps" :key="op.id" :value="op.id"
+                :label="opLabel(op)" />
+            </el-select>
+            <el-tooltip
+              v-if="!opForStep(step) && opsMode !== 'loading'"
+              :content="opsMode === 'restricted'
+                ? t('apiSteps.opRestrictedTip')
+                : t('apiSteps.opMissingTip', { id: missingRefText(step) })"
+              placement="top"
+            >
+              <span
+                class="ad-steps-opname ad-steps-opname--plain"
+                :class="{ 'ad-steps-opname--missing': opsMode === 'ready' }"
+                :title="missingRefText(step)"
+              >
+                {{ missingRefBadge(step) }}<template v-if="opsMode === 'ready'"> {{ t('apiSteps.opDeleted') }}</template>
+              </span>
+            </el-tooltip>
+            <span v-else-if="!opForStep(step)" class="ad-steps-opname ad-steps-opname--plain" :title="missingRefText(step)">
+              {{ missingRefBadge(step) }}
             </span>
-          </el-tooltip>
-          <span v-else-if="!opById(step.op_id)" class="ad-steps-opname ad-steps-opname--plain" :title="step.op_id">
-            #{{ shortId(step.op_id) }}
+          </template>
+          <span v-else class="ad-steps-opname ad-steps-opname--plain">
+            [{{ step.kind }}] {{ step.var_name || step.api_key || (step.delay_ms != null ? `${step.delay_ms}ms` : step.id) }}
           </span>
           <div class="ad-steps-tail">
             <div class="ad-steps-timeout">
@@ -90,8 +95,8 @@
                   type="button"
                   class="ad-steps-iconbtn"
                   :class="{ 'ad-steps-iconbtn--busy': testingStepIdx === i }"
-                  :disabled="!canEdit"
-                  @click="emit('test-step', step.op_id, i)"
+                  :disabled="!canEdit || !selectedOpId(step)"
+                  @click="emit('test-step', selectedOpId(step), i)"
                 ><el-icon><VideoPlay /></el-icon></button>
               </span>
             </el-tooltip>
@@ -121,13 +126,13 @@
               :title="t('apiSteps.continueFailOn')"
               @click="toggleOptional(step)"
             ><el-icon><CircleCheckFilled /></el-icon></button>
-            <el-tooltip v-if="canEdit && opById(step.op_id)" :content="t('apiSteps.editOpTip')" placement="top">
+            <el-tooltip v-if="canEdit && opForStep(step)" :content="t('apiSteps.editOpTip')" placement="top">
               <span>
                 <button
                   type="button"
                   class="ad-steps-iconbtn"
                   :disabled="!canEdit"
-                  @click="emit('edit-op', step.op_id)"
+                  @click="emit('edit-op', opForStep(step)!.id)"
                 ><el-icon><Edit /></el-icon></button>
               </span>
             </el-tooltip>
@@ -202,9 +207,7 @@
           <body-preview-box :text="r.body" :format="r.kind" />
           <p v-if="r.truncated" class="ad-steps-preview-truncated">{{ t('apiSteps.truncated') }}</p>
           <!--
-            静默落库的反馈：这一步带 api 上下文时
-            会把接口级变量**立即写库**，而这块面板原先只说「试运行」+ 结果
-            用户以为只是看了一眼，实际库已经改了。有落库就当场说清落了哪些。
+            静默落库的反馈：如本步显式写回了变量集，当场说明写入了哪些变量。
           -->
           <p v-if="r.writeNote" class="ad-steps-preview-write">{{ r.writeNote }}</p>
         </div>
@@ -226,6 +229,13 @@ import { useI18n } from 'vue-i18n'
 import { ArrowRight, CircleCheck, CircleCheckFilled, Collection, Delete, Edit, FullScreen, Plus, VideoPlay } from '@/components/icons'
 import type { ApiStep } from '@/api/apis'
 import type { BankOperation } from '@/api/bank'
+import {
+  assignBankOpToStep,
+  createBankOpStep,
+  formatBankOpStepLabel,
+  resolveStepBankOp,
+  stepMissingRefLabel,
+} from '@/utils/apiSteps'
 import HelpIcon from '@/components/common/HelpIcon.vue'
 import FallbackKvList from './FallbackKvList.vue'
 
@@ -308,17 +318,35 @@ function toggleFold(stepIdx: number) {
 
 const isPre = computed(() => props.kind === 'pre')
 const title = computed(() => t(isPre.value ? 'apiSteps.titlePre' : 'apiSteps.titlePost'))
-// 口径：捕获**不是**只写回项目级。写进哪一层由每行
-// 的「全局」复选框决定（scope），不勾就是**当前接口的接口级变量**（默认）。
-// 旧文案「只写回全局变量」/「捕获的变量在模板里用 ${vars.global.变量名} 引用」
-// 教的是错命名空间：用户照它写 ${vars.global.token}，而捕获默认落接口级 ——
-// 真跑直接报「变量未定义：vars.global 里没有名为「token」的变量」。
+// 捕获按每条规则的 target_set_slug 写入对应变量集（缺省为操作所属变量集），
+// 模板里用 ${vars.<set_slug>.变量名} 或 ${vars.global.变量名} 引用。
 const hint = computed(() => t(isPre.value ? 'apiSteps.hintPre' : 'apiSteps.hintPost'))
 const helpTip = computed(() => t(isPre.value ? 'apiSteps.helpTipPre' : 'apiSteps.helpTipPost'))
 const emptyText = computed(() => t(isPre.value ? 'apiSteps.emptyPre' : 'apiSteps.emptyPost'))
 
-const opById = (id: string | undefined) =>
-  (props.bankOps || []).find((o) => o.id === id)
+const opForStep = (step: ApiStep): BankOperation | undefined =>
+  resolveStepBankOp(step, props.bankOps || [])
+
+const selectedOpId = (step: ApiStep): string =>
+  opForStep(step)?.id ?? step.op_id ?? ''
+
+function onPickOp(step: ApiStep, id: string) {
+  const hit = (props.bankOps || []).find((o) => o.id === id)
+  if (hit) {
+    assignBankOpToStep(step, hit)
+  } else {
+    step.op_id = id
+  }
+}
+
+function missingRefText(step: ApiStep): string {
+  return stepMissingRefLabel(step)
+}
+
+function missingRefBadge(step: ApiStep): string {
+  if (step.operation_key) return `${step.operation_set_slug || 'global'} / ${step.operation_key}`
+  return step.op_id ? `#${shortId(step.op_id)}` : ''
+}
 
 /** 只读态下禁用按钮的说明（工作台会按成员名单加载中/失败注入更准确的原因；
  *  独立挂载时回落到通用文案，与 WorkbenchView 工具栏同一措辞） */
@@ -329,13 +357,9 @@ const readonlyTip = computed(
   () => injectedReadonlyTip?.value || t('workbench.readonlyProjectTip'),
 )
 
-/** 下拉里的一项：`#12 名字 · 接口请求` */
+/** 下拉里的一项：`<set_slug> / <op_name>` */
 function opLabel(op: BankOperation): string {
-  return t('apiSteps.opOption', {
-    id: shortId(op.id),
-    name: op.name,
-    type: t(op.op_type === 'db_query' ? 'apiSteps.typeDbQuery' : 'apiSteps.typeHttp'),
-  })
+  return formatBankOpStepLabel(op)
 }
 
 function toggleOptional(step: ApiStep) {
@@ -421,10 +445,9 @@ function clampSeconds(s: number): number {
 function addStep() {
   const list = props.steps
   if (!props.canEdit || !Array.isArray(list)) return
-  if ((props.bankOps || []).length === 0 || list.length >= MAX_API_STEPS) return
-  const id = props.bankOps[0]?.id
-  if (!id) return
-  list.push({ op_id: id, timeout_ms: DEFAULT_TIMEOUT_S * 1000 })
+  const firstOp = (props.bankOps || [])[0]
+  if (!firstOp || list.length >= MAX_API_STEPS) return
+  list.push(createBankOpStep(firstOp, list.length, DEFAULT_TIMEOUT_S * 1000))
 }
 
 /** fallback 双向已移到 FallbackKvList（列表式 key/value 编辑） */

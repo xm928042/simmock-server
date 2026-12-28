@@ -56,7 +56,8 @@ export interface BankOpDraftRule {
   var: string
   path: string
   regex?: string
-  scope?: 'interface' | 'global'
+  scope?: 'global'
+  target_set_slug?: string
 }
 
 export interface BankOpDraftApplyPlan {
@@ -115,7 +116,10 @@ export function bankOpPrefillPayload(value: unknown): BankOpPrefillFields {
       }
       if (typeof r.path === 'string') rule.path = r.path
       if (typeof r.regex === 'string' || r.regex === null) rule.regex = r.regex
-      if (r.scope === 'global' || r.scope === 'interface') rule.scope = r.scope
+      if (r.scope === 'global') rule.scope = 'global'
+      if (typeof r.target_set_slug === 'string' && r.target_set_slug.trim()) {
+        rule.target_set_slug = r.target_set_slug.trim()
+      }
       return rule
     }),
   }

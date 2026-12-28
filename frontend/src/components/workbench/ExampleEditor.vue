@@ -1273,7 +1273,8 @@ import {
   RESP_FORMAT_TO_CT,
   resolveFormatOnLoad,
 } from '@/utils/assetLibrary'
-import { approveOperationRun } from '@/utils/bankWriteGuard'
+import { approveOperationRun, confirmTwoHopWrite } from '@/utils/bankWriteGuard'
+import { resolveStepBankOp } from '@/utils/apiSteps'
 import { buildStepTestFailure, buildStepTestResult, type StepTestResult } from '@/utils/stepTestFormat'
 import type { ApiProtocol, ApiStep, GrpcMethodSpec, MatchType } from '@/api/apis'
 import { copyToClipboard } from '@/utils/clipboard'
@@ -1646,7 +1647,9 @@ const tryRisks = computed<string[]>(() => {
  * Variable names captured into the built-in `global` Data Bank set by operations attached to this API.
  */
 const globalCaptureVarNames = computed(() => {
-  const ids = [...(form.pre_steps || []), ...(props.apiPreSteps || []), ...(props.apiPostSteps || [])].map((s) => s.op_id)
+  const ids = [...(form.pre_steps || []), ...(props.apiPreSteps || []), ...(props.apiPostSteps || [])]
+    .map((s) => resolveStepBankOp(s, bankOps.value)?.id)
+    .filter((id): id is string => Boolean(id))
   const names: string[] = []
   for (const op of bankOps.value) {
     if (ids.includes(op.id)) {
@@ -1811,9 +1814,18 @@ async function onTestStep(phase: 'pre' | 'post', opId: string, stepIdx: number) 
   testingStepIdx.value = { ...testingStepIdx.value, [phase]: stepIdx }
   const t0 = performance.now()
   try {
-    const { data } = await runOperation(pid, opId, {
+    let { data } = await runOperation(pid, opId, {
       request_ctx: approval.requestCtx,
     })
+    if (capturedSeq !== stepTestSeq || props.modelValue?.api_id !== capturedApiId || props.projectId !== pid) return
+    if (data.need_confirm || data.preview_only) {
+      const ok = await confirmTwoHopWrite(op, data, approval.requestCtx)
+      if (!ok || capturedSeq !== stepTestSeq || props.modelValue?.api_id !== capturedApiId || props.projectId !== pid) return
+      ;({ data } = await runOperation(pid, opId, {
+        request_ctx: approval.requestCtx,
+        confirm_token: data.confirm_token,
+      }))
+    }
     if (capturedSeq !== stepTestSeq || props.modelValue?.api_id !== capturedApiId || props.projectId !== pid) return
     const ms = Math.round(performance.now() - t0)
     upsertResult(phase, buildStepTestResult(op, stepIdx, ms, data))

@@ -4,7 +4,7 @@
  * `nameSep` 是列表拼接标点（英文 `, `）；`rowCount` 的 `{n}` 是行数。
  */
 export default {
-  writtenVars: '已写入本接口的接口级变量：{list}',
+  writtenVars: '已写入变量集：{list}',
   nameSep: '、',
 
   unknownStatus: '未知状态',

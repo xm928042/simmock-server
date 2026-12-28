@@ -312,8 +312,17 @@
             :rows="3"
             :project-id="projectId"
             scene="bank_var"
+            :placeholder="editingSecretExisting ? t('projectVars.secretKeepPlaceholder') : ''"
             @update:model-value="form.value = $event"
           />
+        </el-form-item>
+        <el-form-item :label="t('projectVars.secretLabel')">
+          <el-switch v-model="form.is_secret" />
+          <el-checkbox
+            v-if="editingSecretExisting && form.is_secret"
+            v-model="form.clear_secret"
+            class="vars-clear-secret"
+          >{{ t('projectVars.clearSecretLabel') }}</el-checkbox>
         </el-form-item>
         <el-form-item :label="t('projectVars.colNotes')" prop="description">
           <el-input v-model="form.description" type="textarea" :rows="2" maxlength="500" />
@@ -576,12 +585,22 @@ function openExpand(row: BankVariable, field: 'value' | 'description' = 'value')
 // ---- 新建/编辑 ----
 const dialogVisible = ref(false)
 const formRef = ref<FormInstance>()
-const form = ref<{ id?: string; name: string; value: string; description: string }>({
+const form = ref<{
+  id?: string
+  name: string
+  value: string
+  description: string
+  is_secret: boolean
+  clear_secret: boolean
+}>({
   name: '',
   value: '',
   description: '',
+  is_secret: false,
+  clear_secret: false,
 })
 const editingSource = ref('')
+const editingSecretExisting = ref(false)
 const rules: FormRules = {
   name: [{ required: true, message: t('projectVars.nameRequired'), trigger: 'blur' }],
 }
@@ -591,15 +610,20 @@ const batchVisible = ref(false)
 async function openDialog(row?: BankVariable) {
   if (!canEdit.value) return
   if (row) {
+    const isSecret = Boolean(row.is_secret)
+    editingSecretExisting.value = isSecret
     form.value = {
       id: row.id,
       name: row.name,
-      value: row.value ?? '',
+      value: isSecret ? '' : (row.value ?? ''),
       description: row.description ?? '',
+      is_secret: isSecret,
+      clear_secret: false,
     }
     editingSource.value = row.source || ''
     dialogVisible.value = true
   } else {
+    editingSecretExisting.value = false
     batchVisible.value = true
   }
 }
@@ -616,7 +640,23 @@ async function onSave() {
   saving.value = true
   try {
     const f = form.value
-    const payload = { name: f.name, value: f.value, description: f.description || undefined }
+    const payload: Partial<BankVariable> = {
+      name: f.name,
+      description: f.description || undefined,
+      is_secret: Boolean(f.is_secret),
+    }
+    if (f.id && editingSecretExisting.value && f.is_secret) {
+      // Secret edit: leaving value blank preserves existing ciphertext unless clear_secret is checked.
+      if (f.clear_secret) {
+        payload.clear_secret = true
+      } else if (f.value !== '') {
+        payload.value = f.value
+      }
+    } else if (f.is_secret && f.clear_secret) {
+      payload.clear_secret = true
+    } else {
+      payload.value = f.value
+    }
     if (f.id) await updateVariable(projectId.value, f.id, payload)
     else await createVariable(projectId.value, payload)
     ElMessage.success(t('projectVars.saved'))

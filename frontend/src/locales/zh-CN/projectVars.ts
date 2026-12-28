@@ -43,6 +43,9 @@ export default {
   expandTitle: '变量值：{name}',
   expandNotesTitle: '备注：{name}',
   nameRequired: '请输入变量名',
+  secretLabel: '机密变量',
+  secretKeepPlaceholder: '留空保留现有密文；如需清除请勾选下方「清除密文」',
+  clearSecretLabel: '清除现有密文',
   saved: '变量已保存',
   deleteConfirm: '删除变量「{name}」？模板里引用它的位置将取不到值。',
   deleteConfirmTitle: '删除确认',
@@ -55,7 +58,7 @@ export default {
 
   // ---- 类 Postman 批量新增弹窗 ----
   batchDlgTitle: '新建 / 批量新增变量',
-  batchDlgIfaceTitle: '新建 / 批量新增接口变量',
+  batchDlgIfaceTitle: '新建 / 批量新增变量集变量',
   batchModeTable: '表格模式',
   batchModeBulk: '批量文本',
   batchClearEmpty: '清理空行',

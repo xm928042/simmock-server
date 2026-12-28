@@ -4,7 +4,7 @@
  * `nameSep` is list punctuation; `rowCount`'s `{n}` is the row count.
  */
 export default {
-  writtenVars: 'Written to this API’s interface-level variables: {list}',
+  writtenVars: 'Written to variable sets: {list}',
   nameSep: ', ',
 
   unknownStatus: 'unknown status',

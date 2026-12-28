@@ -327,6 +327,28 @@
             @update:model-value="opForm.redisArgsText = $event"
           />
         </el-form-item>
+        <el-form-item :label="t('bankOp.allowWrite')">
+          <el-switch v-model="opForm.is_write" :disabled="readonly" />
+          <span class="db-hint">{{ t('bankOp.redisAllowWriteHint') }}</span>
+        </el-form-item>
+        <el-alert
+          v-if="redisLooksLikeWrite && !opForm.is_write"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="op-ds-warn"
+        >
+          <template #title>
+            <span>{{ t('bankOp.redisWriteCommandHint', { cmd: (opForm.redis_command || '').trim().toUpperCase() }) }}</span>
+            <el-button
+              v-if="!readonly"
+              link
+              type="warning"
+              size="small"
+              @click="opForm.is_write = true"
+            >{{ t('bankOp.redisEnableWriteBtn') }}</el-button>
+          </template>
+        </el-alert>
         <el-form-item v-if="hasPreview">
           <div class="op-redis-preview">
             <p class="cc-preview-status">
@@ -746,8 +768,8 @@
               <span class="op-var-cell op-var-ops" role="cell">
                 <!--
                   图标按钮：测试 / 立即写入本行变量 / 删除，都是纯动作。
-                  写入按钮只作用于本行（跑已保存的操作，只把这一行的值落到
-                  全局或接口级变量），所以放在行操作栏而不是 SQL 卡工具栏。
+                  写入按钮只作用于本行（跑已保存的操作，只把这一行的值落到目标变量集），
+                  所以放在行操作栏而不是 SQL 卡工具栏。
                 -->
                 <el-tooltip :content="testTip" placement="top">
                   <span>
@@ -934,6 +956,7 @@ import { formatSql } from '@/utils/sqlFormat'
 import { loadSqlKeywordSource } from '@/utils/sqlTokens'
 
 import { buildStepTestResult, type StepTestResult } from '@/utils/stepTestFormat'
+import { isNonIdempotentHttpMethod, isRedisWriteCommand } from '@/utils/bankOperationResult'
 import type { PickDetail, PickRangeDetail } from '@/utils/pickRule'
 import {
   buildCaptureRules, capturePathForPick, pickTargetRow, suggestVarName, toFormCaptureRules,
@@ -982,15 +1005,8 @@ const props = defineProps<{
    */
   readonly?: boolean
   /**
-   * 当前接口 id。
-   *
-   * **有值** = 这个操作是在某个接口的上下文里被打开的（ExampleEditor 的前后置
-   * 步骤面板、由接口页打开的数据银行抽屉），于是写入按钮会把不勾「全局」的捕获
-   * **自动**写进该接口的接口级变量；**无值** = 全局入口（WorkbenchView 的数据银行
-   * 抽屉），降级为只写全局变量。
-   *
-   * 为什么是 prop 而不是从别处推：同一份「有没有接口上下文」既决定发不发 api_id、
-   * 又决定这里渲染哪一版文案，两处各推一次必然漂。
+   * 当前接口 id（仅用于模板变量联想与步骤上下文标记）。
+   * 写入变量统一按每条捕获规则的 `target_set_slug` 或操作所属变量集落库。
    */
   apiId?: string | null
   /** Optional list of project variable sets supplied by DataBankDrawer. */
@@ -1435,7 +1451,7 @@ async function onSaveOp() {
       description: f.description,
       capture_rules: captureRules,
       timeout_ms: f.timeout_ms,
-      is_write: !!(f.is_write && f.op_type === 'db_query'),
+      is_write: f.op_type === 'http_request' ? false : Boolean(f.is_write),
     }
     if (f.op_type === 'db_query') {
       payload.datasource_id = f.datasource_id
@@ -1549,6 +1565,10 @@ function rowWriteTip(r: RuleRow): string {
   return t('bankOp.rowWriteSetTip')
 }
 
+const redisLooksLikeWrite = computed(() =>
+  opForm.value.op_type === 'redis_cmd' && isRedisWriteCommand(opForm.value.redis_command),
+)
+
 async function onWriteRule(i: number) {
   const r = opForm.value.captureRules[i]
   if (!r || rowWriteUid.value !== null) return
@@ -1568,12 +1588,36 @@ async function onWriteRule(i: number) {
   const seq = ++writeSeq
   rowWriteUid.value = r.uid
   try {
-    const { data } = await runOperation(props.projectId, opId, {
+    const reqOpts = {
       write_project_vars: true,
       target_var: varName,
       target_set_slug: targetSetSlug,
-    })
+    }
+    let { data } = await runOperation(props.projectId, opId, reqOpts)
     if (seq !== writeSeq) return
+    if (data.need_confirm || data.preview_only) {
+      const built = buildPayload(null)
+      const fallbackPayload: OperationPreviewPayload = 'error' in built
+        ? {
+            op_type: opForm.value.op_type ?? 'db_query',
+            sql_text: opForm.value.sql_text ?? null,
+            redis_command: opForm.value.redis_command ?? null,
+            redis_args: parseRedisArgs(opForm.value.redisArgsText),
+            http_method: opForm.value.http_method ?? null,
+            http_url: opForm.value.http_url ?? null,
+            timeout_ms: opForm.value.timeout_ms ?? 5000,
+            max_rows: opForm.value.max_rows ?? 1000,
+            is_write: Boolean(opForm.value.is_write),
+          }
+        : built
+      const ok = await confirmDraftWrite(fallbackPayload, data, undefined)
+      if (seq !== writeSeq || !ok) return
+      ;({ data } = await runOperation(props.projectId, opId, {
+        ...reqOpts,
+        confirm_token: data.confirm_token,
+      }))
+      if (seq !== writeSeq) return
+    }
     const writtenKeys = Object.keys(data.written_vars || {})
     const writtenText = writtenKeys.length
       ? t('bankOp.writtenSet', { list: writtenKeys.join(t('common.sep.list')) })
@@ -1621,7 +1665,7 @@ function buildPayload(requestCtx?: Record<string, unknown> | null): OperationPre
     op_type: opType,
     timeout_ms: f.timeout_ms ?? 5000,
     max_rows: f.max_rows ?? 1000,
-    is_write: !!(f.is_write && opType === 'db_query'),
+    is_write: opType === 'http_request' ? false : Boolean(f.is_write),
     capture_rules: built.rules,
     op_name: f.name || null,
   }
@@ -1700,7 +1744,7 @@ async function onRun(): Promise<boolean> {
     const { data } = await previewOperation(props.projectId, payload)
     if (seq !== runSeq) return false
 
-    if (!data.need_confirm) {
+    if (!data.need_confirm && !data.preview_only) {
       applyPreview(data, t0)
       return true
     }
@@ -1760,19 +1804,28 @@ async function confirmDraftWrite(
   data: OperationPreviewResult,
   requestCtx: Record<string, unknown> | undefined,
 ): Promise<boolean> {
-  const sql = payload.sql_text || ''
-  const hasWhere = /\bwhere\b/i.test(sql)
-  // 空 ctx = 根本没绑参数（正则误报 + 用户留空时可达），此时 count 算的是全表，
-  // 标上「按你给的参数预览」就是在撒谎 —— 与 confirmWriteRun 同一道判据
+  const est = data.estimated_rows ?? data.affected_rows ?? null
   const byParam = Object.keys(requestCtx ?? {}).length > 0
-  const countText = data.count_unavailable || data.affected_rows == null
-    ? countUnavailableText()
+  const countText = est == null
+    ? t('bankOp.rowsAfterExec')
     : byParam
-      ? t('bankOp.countRowsPreview', { n: data.affected_rows })
-      : t('bankOp.countRows', { n: data.affected_rows })
+      ? t('bankOp.countRowsPreview', { n: est })
+      : t('bankOp.countRows', { n: est })
+
+  const summary = data.preview_sql
+    || payload.sql_text
+    || (payload.op_type === 'redis_cmd'
+      ? `${(payload.redis_command || '').toUpperCase()} ${(payload.redis_args || []).join(' ')}`.trim()
+      : (isNonIdempotentHttpMethod(payload.http_method) || payload.op_type === 'http_request'
+          ? `${(payload.http_method || 'POST').toUpperCase()} ${payload.http_url || ''}`.trim()
+          : ''))
+
+  const message = payload.op_type === 'db_query'
+    ? draftWriteConfirmText(summary, countText, /\bwhere\b/i.test(summary))
+    : t('bankOp.confirmNonSqlWriteText', { summary, count: countText })
   try {
     await ElMessageBox.confirm(
-      draftWriteConfirmText(sql, countText, hasWhere),
+      message,
       t('bankOp.confirmWriteTitle'),
       { type: 'error', confirmButtonText: t('bankOp.confirmWriteOk'), cancelButtonText: t('common.action.cancel') },
     )
@@ -2129,11 +2182,13 @@ const dragPath = computed<string>(() => {
  * 而试运行就是测试的**前置步骤**，把它藏起来只会让人以为功能坏了。
  * 现在缺样例时 onTestRule 会自己跑一次，跑不出来才停。
  */
-const canTest = computed(() => !props.readonly && !runDisabled.value)
-/** 悬浮注释只说「干了什么」，不复述样例来源、也不给操作指引。 */
+const hasSampleResult = computed(() => lastResult.value !== null && lastResult.value !== undefined)
+const canTest = computed(() => !props.readonly && !runDisabled.value && hasSampleResult.value)
 const testTip = computed(() => (props.readonly
   ? t('bankOp.testTipReadonly')
-  : (runDisabled.value ? t('bankOp.testTipDisabled') : t('bankOp.testTip'))))
+  : (!hasSampleResult.value
+      ? t('bankOp.testNeedRun')
+      : (runDisabled.value ? t('bankOp.testTipDisabled') : t('bankOp.testTip')))))
 /** 正在为这一行代跑试运行的 uid：让图标按钮转圈（testState.loading 那时还没建）。 */
 const autoRunUid = ref<number | null>(null)
 
@@ -2224,7 +2279,7 @@ async function testDerived(req: DerivedTestRequest): Promise<DerivedTestResult> 
     req.path,
   )
   if (!target.ok) return { ok: false, hits: 0, message: target.reason }
-  if (lastResult.value === null) {
+  if (lastResult.value === null || lastResult.value === undefined) {
     return { ok: false, hits: 0, message: t('bankOp.testNeedRun') }
   }
   const sample = safeStringify(lastResult.value)
@@ -2262,20 +2317,10 @@ async function onTestRule(i: number) {
     return
   }
   const uid = r.uid
-  // 缺样例就地代跑一次试运行。
-  // 跑不出来就地停：失败原因已经画在上面的结果预览里，不重复弹提示。
-  if (lastResult.value === null) {
-    autoRunUid.value = uid
-    try {
-      if (!await onRun()) return
-    } finally {
-      autoRunUid.value = null
-    }
-    // 代跑期间用户可能已经改了输入框/删了这一行：结论会挂到错的地方。
-    // **不比对 testSeq**：代跑成功会走 applyPreview → clearRun → testSeq+1，
-    // 那正是「样例换新、旧结论作废」的机制，不是「有人抢跑」。拿它当闸会让
-    // 代跑那一发永远作废自己 —— 症状是「要点两下才出结果」。
-    if (opForm.value.captureRules[i]?.uid !== uid) return
+  // 严禁在无试运行结果时发送 "undefined" 给 /bank-jsonpath-test。
+  if (lastResult.value === null || lastResult.value === undefined) {
+    ElMessage.warning(t('bankOp.testNeedRun'))
+    return
   }
   // 求值序号在代跑**之后**取：清样例的 clearRun 会 +1，在它之前取就等于
   // 自己把自己作废。
@@ -2387,8 +2432,9 @@ function testText(values: unknown[]): string {
 }
 
 function safeStringify(v: unknown): string {
+  if (v === undefined) return ''
   try {
-    return JSON.stringify(v, null, 2) ?? String(v)
+    return JSON.stringify(v, null, 2) ?? ''
   } catch {
     return String(v)
   }
