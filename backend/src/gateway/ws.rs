@@ -31,7 +31,8 @@ use super::{
     execute_gateway_steps, execute_post_steps_isolated, extract_string_operator_and_value,
     gateway_error_headers,
     gateway_error_json, gateway_error_status, match_protocol_table, clone_project_vars, merge_headers,
-    non_empty_owned, render_response_headers_async, render_text_async, scrub_bilingual_error,
+    non_empty_owned, render_response_headers_async, render_text_async, resolve_request_env_vars,
+    scrub_bilingual_error,
     scrub_headers_map, BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData,
     MAX_GATEWAY_DELAY_MS, TemplateRequestContext,
 };
@@ -199,7 +200,7 @@ pub async fn handle_ws_request(
         path_params: route_match.path_params.clone(),
         metadata: headers.clone(),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(&data, &headers).clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -286,7 +287,7 @@ pub async fn handle_ws_request(
         path_params: route_match.path_params.clone(),
         metadata: headers.clone(),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(&data, &headers).clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });

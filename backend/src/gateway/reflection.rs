@@ -1316,6 +1316,7 @@ service HiddenSvc { rpc Dump (Ping) returns (Ping); }
             normalized_base_path: String::new(),
             global_headers: BTreeMap::new(),
             env_vars: serde_json::Map::new(),
+            server_env_vars_by_slug: std::collections::HashMap::new(),
             vars: BTreeMap::new(),
             secret_values: Vec::new(),
             proto_sources: BTreeMap::new(),

@@ -25,7 +25,8 @@ use super::{
     compute_delay_ms_capped, elapsed_ms_i32, execute_gateway_steps, execute_post_steps_isolated,
     gateway_error_headers,
     gateway_error_json, gateway_error_status, match_protocol_table, clone_project_vars, merge_headers,
-    non_empty_owned, render_response_headers_async, render_text_async, scrub_bilingual_error,
+    non_empty_owned, render_response_headers_async, render_text_async, resolve_request_env_vars,
+    scrub_bilingual_error,
     scrub_headers_map, select_stub_example, BoxBody, GatewayProjectData, MAX_GATEWAY_DELAY_MS,
     TemplateRequestContext,
 };
@@ -164,7 +165,7 @@ pub async fn handle_sse_request(
         body_json: body_json.clone(),
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(&data, &headers).clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -273,7 +274,7 @@ pub async fn handle_sse_request(
         body_json,
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(&data, &headers).clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });

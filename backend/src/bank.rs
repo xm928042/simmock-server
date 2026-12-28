@@ -1761,6 +1761,190 @@ pub async fn normalize_step_list(
     serde_json::to_value(normalized).map_err(|_| ServerError::internal_error())
 }
 
+/// Resolved project template context (`env` + `vars`) and redaction list for secret-tiered execution.
+pub struct ResolvedContextSecrets {
+    pub env_map: Map<String, Value>,
+    pub vars_map: Map<String, Value>,
+    pub secret_values: Vec<String>,
+    pub faker_locale: String,
+}
+
+#[derive(FromRow)]
+struct CtxBankVarRow {
+    id: Uuid,
+    set_slug: String,
+    key: String,
+    name: String,
+    value: Option<String>,
+    secrets_ciphertext: Option<String>,
+    is_secret: bool,
+}
+
+#[derive(FromRow)]
+struct CtxEnvRow {
+    id: Uuid,
+    variables_json: Value,
+    secrets_ciphertext: Option<String>,
+}
+
+/// Loads project `env` and `vars` namespaces with secret-tier gating (D-07):
+/// - When `allow_secrets == true`, requires project `Member+` access, injects decrypted bank & env
+///   secrets into memory-only `vars_map`/`env_map`, and records every plaintext in `secret_values`
+///   so callers can scrub all outputs/headers/results/SQL.
+/// - When `allow_secrets == false`, only non-secret values are injected while decrypting secrets
+///   solely into `secret_values` for redaction.
+pub async fn resolve_context_secrets_for_principal(
+    pool: &PgPool,
+    master_key: &str,
+    principal: &AuthPrincipal,
+    project: &ProjectRecord,
+    allow_secrets: bool,
+    env_slug_override: Option<&str>,
+) -> Result<ResolvedContextSecrets, ServerError> {
+    if allow_secrets {
+        crate::auth::authorize_project_access(pool, principal, project, ProjectRole::Member)
+            .await?;
+    }
+
+    let set_slugs: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT slug
+        FROM simmock_bank_variable_sets
+        WHERE project_id = $1 AND owner_user_id IS NULL
+        ORDER BY is_builtin DESC, sort_order ASC, slug ASC
+        "#,
+    )
+    .bind(project.id)
+    .fetch_all(pool)
+    .await?;
+    let set_slug_set: std::collections::HashSet<String> = set_slugs.iter().cloned().collect();
+
+    let mut vars_map = Map::new();
+    for slug in &set_slugs {
+        vars_map.insert(slug.clone(), Value::Object(Map::new()));
+    }
+    vars_map
+        .entry("global".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+
+    let var_rows = sqlx::query_as::<_, CtxBankVarRow>(
+        r#"
+        SELECT v.id, s.slug AS set_slug, v.key, v.name, v.value, v.secrets_ciphertext, v.is_secret
+        FROM simmock_bank_variables v
+        INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
+        WHERE v.project_id = $1 AND s.owner_user_id IS NULL
+        ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC, v.created_at ASC, v.name ASC
+        "#,
+    )
+    .bind(project.id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut secret_values = Vec::new();
+    for row in var_rows {
+        if row.is_secret {
+            if let Some(ct) = row.secrets_ciphertext.as_deref().filter(|s| !s.is_empty()) {
+                let pt = decrypt_bank_secret(
+                    master_key,
+                    &bank_variable_aad(project.id, row.id),
+                    ct,
+                )?;
+                secret_values.push(pt.clone());
+                if allow_secrets {
+                    let val = Value::String(pt);
+                    if let Some(Value::Object(set_obj)) = vars_map.get_mut(&row.set_slug) {
+                        set_obj.insert(row.name.clone(), val.clone());
+                        set_obj.insert(row.key.clone(), val.clone());
+                    }
+                    if row.set_slug == "global" {
+                        if !set_slug_set.contains(&row.name) {
+                            vars_map.insert(row.name, val.clone());
+                        }
+                        if !set_slug_set.contains(&row.key) {
+                            vars_map.insert(row.key, val);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let val = Value::String(row.value.unwrap_or_default());
+        if let Some(Value::Object(set_obj)) = vars_map.get_mut(&row.set_slug) {
+            set_obj.insert(row.name.clone(), val.clone());
+            set_obj.insert(row.key.clone(), val.clone());
+        }
+        if row.set_slug == "global" {
+            if !set_slug_set.contains(&row.name) {
+                vars_map.insert(row.name, val.clone());
+            }
+            if !set_slug_set.contains(&row.key) {
+                vars_map.insert(row.key, val);
+            }
+        }
+    }
+
+    let env_row_opt = if let Some(slug) = env_slug_override.map(str::trim).filter(|s| !s.is_empty()) {
+        sqlx::query_as::<_, CtxEnvRow>(
+            r#"
+            SELECT id, variables_json, secrets_ciphertext
+            FROM simmock_environments
+            WHERE project_id = $1 AND slug = $2
+            LIMIT 1
+            "#,
+        )
+        .bind(project.id)
+        .bind(slug)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, CtxEnvRow>(
+            r#"
+            SELECT id, variables_json, secrets_ciphertext
+            FROM simmock_environments
+            WHERE project_id = $1
+            ORDER BY is_default DESC, CASE WHEN scope = 'server' THEN 0 ELSE 1 END ASC, created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(project.id)
+        .fetch_optional(pool)
+        .await?
+    };
+
+    let mut env_btree = BTreeMap::new();
+    if let Some(env_row) = env_row_opt {
+        crate::gateway::extract_non_secret_env_vars(&env_row.variables_json, &mut env_btree);
+        if let Some(ct) = env_row
+            .secrets_ciphertext
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(sec_map) = crate::routers::environments::decrypt_env_secrets_map(
+                master_key,
+                project.id,
+                env_row.id,
+                Some(ct),
+            ) {
+                for (k, v) in sec_map {
+                    if !v.is_empty() {
+                        secret_values.push(v.clone());
+                    }
+                    if allow_secrets {
+                        env_btree.insert(k, Value::String(v));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ResolvedContextSecrets {
+        env_map: env_btree.into_iter().collect(),
+        vars_map,
+        secret_values,
+        faker_locale: project.faker_locale.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

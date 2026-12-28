@@ -24,7 +24,8 @@ use super::{
     execute_gateway_steps, execute_post_steps_isolated, get_or_compile_proto_registry,
     gateway_error_status,
     grpc_api_normalized_path, clone_project_vars, merge_headers, non_empty_owned,
-    render_json_value_async, render_response_headers_async, scrub_bilingual_error,
+    render_json_value_async, render_response_headers_async, resolve_request_env_vars,
+    scrub_bilingual_error,
     scrub_headers_map, BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData,
     TemplateRequestContext,
 };
@@ -259,7 +260,7 @@ pub async fn handle_grpc_request(
         metadata: headers.clone(),
         body_json: request_body_json.clone(),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(&data, &headers).clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -323,7 +324,7 @@ pub async fn handle_grpc_request(
             client_ip.as_deref(),
             &decoded_frames,
             request_body_json.as_ref(),
-            &data.env_vars,
+            resolve_request_env_vars(&data, &headers),
             &vars,
         ),
         faker_locale.clone(),
@@ -361,7 +362,7 @@ pub async fn handle_grpc_request(
             client_ip.as_deref(),
             &decoded_frames,
             request_body_json.as_ref(),
-            &data.env_vars,
+            resolve_request_env_vars(&data, &headers),
             &vars,
             faker_locale.clone(),
             Arc::clone(&state.outbound_policy),

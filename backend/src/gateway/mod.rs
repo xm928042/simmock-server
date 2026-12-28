@@ -167,6 +167,7 @@ pub struct GatewayProjectData {
     pub normalized_base_path: String,
     pub global_headers: BTreeMap<String, String>,
     pub env_vars: serde_json::Map<String, Value>,
+    pub server_env_vars_by_slug: HashMap<String, serde_json::Map<String, Value>>,
     pub vars: BTreeMap<String, Value>,
     pub secret_values: Vec<String>,
     pub proto_sources: BTreeMap<String, String>,
@@ -176,8 +177,27 @@ pub struct GatewayProjectData {
 #[derive(Debug, Clone, FromRow)]
 pub struct GatewayEnvRow {
     pub slug: String,
+    pub scope: String,
     pub is_default: bool,
     pub variables_json: Value,
+}
+
+/// Resolves non-secret `env` map for a public Mock Gateway request.
+/// Supports optional `x-simmock-env` header switching ONLY among `scope = 'server'` environments.
+#[must_use]
+pub fn resolve_request_env_vars<'a>(
+    data: &'a GatewayProjectData,
+    headers: &BTreeMap<String, String>,
+) -> &'a serde_json::Map<String, Value> {
+    if let Some(slug) = lookup_case_insensitive(headers, "x-simmock-env")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(env_map) = data.server_env_vars_by_slug.get(slug) {
+            return env_map;
+        }
+    }
+    &data.env_vars
 }
 
 #[derive(Debug, FromRow)]
@@ -726,7 +746,7 @@ pub async fn load_gateway_project_data(
 
     let env_rows = sqlx::query_as::<_, GatewayEnvRow>(
         r#"
-        SELECT slug, is_default, variables_json
+        SELECT slug, scope, is_default, variables_json
         FROM simmock_environments
         WHERE project_id = $1
         ORDER BY is_default DESC, CASE WHEN scope = 'server' THEN 0 ELSE 1 END ASC, created_at ASC
@@ -804,6 +824,14 @@ pub async fn load_gateway_project_data(
         extract_non_secret_env_vars(&default_env.variables_json, &mut env_btree);
     }
     let env_vars: serde_json::Map<String, Value> = env_btree.into_iter().collect();
+    let mut server_env_vars_by_slug: HashMap<String, serde_json::Map<String, Value>> = HashMap::new();
+    for erow in &env_rows {
+        if erow.scope.eq_ignore_ascii_case("server") {
+            let mut m = BTreeMap::new();
+            extract_non_secret_env_vars(&erow.variables_json, &mut m);
+            server_env_vars_by_slug.insert(erow.slug.clone(), m.into_iter().collect());
+        }
+    }
 
     // 3. Load `.proto` sources for gRPC dynamic descriptor compilation.
     let proto_rows = sqlx::query_as::<_, GatewayProtoAssetRow>(
@@ -869,6 +897,7 @@ pub async fn load_gateway_project_data(
         normalized_base_path,
         global_headers,
         env_vars,
+        server_env_vars_by_slug,
         vars,
         secret_values,
         proto_sources,
@@ -2670,6 +2699,7 @@ mod tests {
             normalized_base_path: String::new(),
             global_headers: BTreeMap::new(),
             env_vars: env_vars.clone(),
+            server_env_vars_by_slug: HashMap::new(),
             vars,
             secret_values: Vec::new(),
             proto_sources: BTreeMap::new(),

@@ -25,7 +25,8 @@ use super::{
     gateway_error_headers,
     gateway_error_json, gateway_error_status, looks_like_graphql_payload, match_protocol_table,
     merge_headers, non_empty_owned, parse_gateway_request_body, clone_project_vars,
-    render_response_headers_async, render_stub_body_async, scrub_bilingual_error,
+    render_response_headers_async, render_stub_body_async, resolve_request_env_vars,
+    scrub_bilingual_error,
     scrub_headers_map, select_stub_example_detailed, AiGatewayAttribution,
     BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData, TemplateRequestContext,
 };
@@ -286,7 +287,7 @@ async fn execute_http_stub(
         raw_body: Some(request_text.clone()),
         form: form.clone(),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(data, &headers).clone(),
         vars: vars.clone(),
     });
 
@@ -376,7 +377,7 @@ async fn execute_http_stub(
         raw_body: Some(request_text.clone()),
         form,
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(data, &headers).clone(),
         vars: vars.clone(),
     });
 
@@ -743,7 +744,7 @@ async fn handle_graphql(
         body_json: template_body_json.clone(),
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(&data, &headers).clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -838,7 +839,7 @@ async fn handle_graphql(
         body_json: template_body_json,
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(&data, &headers).clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });

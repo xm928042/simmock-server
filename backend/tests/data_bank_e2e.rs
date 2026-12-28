@@ -1580,7 +1580,8 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
         assert_eq!(st, StatusCode::CREATED);
         let ins_op_id = ins_op["operation"]["id"].as_str().unwrap().to_string();
 
-        let (st, ins_exec) = send_req(
+        // First call without confirm_token returns two-hop write_preview and does NOT mutate DB.
+        let (st, ins_preview) = send_req(
             &test_state,
             Method::POST,
             &format!("/api/projects/bank-demo/bank-operations/{ins_op_id}/execute"),
@@ -1593,8 +1594,57 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
+        assert_eq!(st, StatusCode::OK, "write preview: {ins_preview}");
+        assert_eq!(ins_preview["preview_only"], true);
+        assert_eq!(ins_preview["needs_confirmation"], true);
+        assert_eq!(ins_preview["write_preview"]["needs_confirmation"], true);
+        let confirm_tok = ins_preview["confirm_token"]
+            .as_str()
+            .expect("confirm_token")
+            .to_string();
+        let pre_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bank_test_items WHERE name = 'gadget'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(pre_count, 0, "first hop must NOT execute write");
+
+        // Second hop with valid confirm_token executes and returns normalized fields.
+        let (st, ins_exec) = send_req(
+            &test_state,
+            Method::POST,
+            &format!("/api/projects/bank-demo/bank-operations/{ins_op_id}/execute"),
+            Some(&bob_token),
+            Some(json!({
+                "variables": {
+                    "new_name": "gadget",
+                    "new_amount": 999
+                },
+                "confirm_token": confirm_tok
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "confirmed write exec: {ins_exec}");
         assert_eq!(ins_exec["captured_vars"]["inserted_name"], "gadget");
+        assert_eq!(ins_exec["capture"]["inserted_name"], "gadget");
+        assert!(ins_exec.get("result").is_some());
+        assert_eq!(ins_exec["write_preview"]["needs_confirmation"], false);
+
+        // Replaying the same confirm_token MUST fail with 4xx.
+        let (st, replay_err) = send_req(
+            &test_state,
+            Method::POST,
+            &format!("/api/projects/bank-demo/bank-operations/{ins_op_id}/execute"),
+            Some(&bob_token),
+            Some(json!({
+                "variables": {
+                    "new_name": "gadget",
+                    "new_amount": 999
+                },
+                "confirm_token": confirm_tok
+            })),
+        )
+        .await;
+        assert!(st.is_client_error(), "replayed confirm_token must fail 4xx: {st} {replay_err}");
 
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bank_test_items WHERE name = 'gadget'")
             .fetch_one(&pool)
@@ -1805,8 +1855,8 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
         assert_eq!(st, StatusCode::CREATED);
         let http_op_id = http_op["operation"]["id"].as_str().unwrap().to_string();
 
-        // Blocked under production strict AppState::new
-        let (st, err) = send_req(
+        // First hop without confirm_token returns write_preview; second hop under strict_state hits SSRF 403.
+        let (st, strict_prev) = send_req(
             &strict_state,
             Method::POST,
             &format!("/api/projects/bank-demo/bank-operations/{http_op_id}/execute"),
@@ -1814,16 +1864,37 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
             None,
         )
         .await;
+        assert_eq!(st, StatusCode::OK, "http write preview: {strict_prev}");
+        assert_eq!(strict_prev["needs_confirmation"], true);
+        let strict_tok = strict_prev["confirm_token"].as_str().unwrap().to_string();
+        let (st, err) = send_req(
+            &strict_state,
+            Method::POST,
+            &format!("/api/projects/bank-demo/bank-operations/{http_op_id}/execute"),
+            Some(&bob_token),
+            Some(json!({ "confirm_token": strict_tok })),
+        )
+        .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(err["error"]["code"], "outbound.ssrf_blocked");
 
-        // Allowed under test_state (127.0.0.1/32 allowed)
-        let (st, http_exec) = send_req(
+        // Allowed under test_state (127.0.0.1/32 allowed) after two-hop confirmation
+        let (st, http_prev) = send_req(
             &test_state,
             Method::POST,
             &format!("/api/projects/bank-demo/bank-operations/{http_op_id}/execute"),
             Some(&bob_token),
             None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let http_tok = http_prev["confirm_token"].as_str().unwrap().to_string();
+        let (st, http_exec) = send_req(
+            &test_state,
+            Method::POST,
+            &format!("/api/projects/bank-demo/bank-operations/{http_op_id}/execute"),
+            Some(&bob_token),
+            Some(json!({ "confirm_token": http_tok })),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -1938,4 +2009,230 @@ async fn data_bank_presets_grants_ssrf_sql_sqlite_variables_and_http_e2e() {
     echo_handle.abort();
     db.cleanup().await;
     test_res.expect("E2E test task must not panic");
+}
+
+#[tokio::test]
+async fn w14_bank_contract_secret_preservation_limits_and_template_preview() {
+    let db = TempPgDb::create().await;
+    let state = build_strict_state(&db);
+
+    let (st, setup) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/setup",
+        None,
+        Some(json!({ "username": "w14admin", "password": "AdminPassword!2026" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "setup: {setup}");
+    let jwt = setup["access_token"].as_str().unwrap().to_string();
+
+    let (st, proj) = send_req(
+        &state,
+        Method::POST,
+        "/api/projects",
+        Some(&jwt),
+        Some(json!({ "code": "w14-bank", "name": "W14 Bank" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "proj: {proj}");
+    let project_id = proj["project"]["id"].as_str().unwrap().to_string();
+
+    // 1. Oversized value (> 65535 bytes) returns 400 (not 500) on create & patch
+    let big_val = "x".repeat(65_536);
+    let (st, big_err) = send_req(
+        &state,
+        Method::POST,
+        "/api/projects/w14-bank/bank-variables",
+        Some(&jwt),
+        Some(json!({ "name": "too_big", "value": big_val })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "oversized create must be 400: {big_err}");
+
+    // 2. Secret PATCH preserves ciphertext on "", null, and omitted value; clears only on clear_secret=true
+    let secret_pt = "w14_super_secret_env_bank_value_2026";
+    let (st, sec_var) = send_req(
+        &state,
+        Method::POST,
+        "/api/projects/w14-bank/bank-variables",
+        Some(&jwt),
+        Some(json!({ "name": "api_secret", "is_secret": true, "value": secret_pt })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create secret var: {sec_var}");
+    let sec_var_id = sec_var["variable"]["id"].as_str().unwrap().to_string();
+    let orig_ct: Option<String> = sqlx::query_scalar(
+        "SELECT secrets_ciphertext FROM simmock_bank_variables WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&sec_var_id).unwrap())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(orig_ct.is_some());
+
+    for patch_body in [
+        json!({ "value": "" }),
+        json!({ "value": null }),
+        json!({ "description": "updated note" }),
+    ] {
+        let (st, patched) = send_req(
+            &state,
+            Method::PATCH,
+            &format!("/api/projects/w14-bank/bank-variables/{sec_var_id}"),
+            Some(&jwt),
+            Some(patch_body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "patch secret var: {patched}");
+        let ct_now: Option<String> = sqlx::query_scalar(
+            "SELECT secrets_ciphertext FROM simmock_bank_variables WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(&sec_var_id).unwrap())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(ct_now, orig_ct, "ciphertext must be preserved");
+    }
+
+    // Check oversized PATCH -> 400
+    let (st, _) = send_req(
+        &state,
+        Method::PATCH,
+        &format!("/api/projects/w14-bank/bank-variables/{sec_var_id}"),
+        Some(&jwt),
+        Some(json!({ "value": big_val })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. Authenticated Member+ /api/template/preview injects decrypted secret for internal eval, scrubs output
+    let env_secret_pt = "w14_env_secret_value_99887766";
+    let (st, _) = send_req(
+        &state,
+        Method::POST,
+        "/api/projects/w14-bank/environments",
+        Some(&jwt),
+        Some(json!({
+            "slug": "prod",
+            "name": "Prod",
+            "scope": "server",
+            "is_default": true,
+            "variables": [
+                { "key": "ENV_SEC", "is_secret": true, "default_value": null, "description": "" },
+                { "key": "PUBLIC_TAG", "is_secret": false, "default_value": "v1", "description": "" }
+            ],
+            "secret_values": { "ENV_SEC": env_secret_pt }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, tpl_prev) = send_req(
+        &state,
+        Method::POST,
+        "/api/template/preview",
+        Some(&jwt),
+        Some(json!({
+            "project_id": project_id,
+            "mode": "json",
+            "template": r#"{"bank_len":"${vars.global.api_secret | length}","env_len":"${env.ENV_SEC | length}","echo":"${vars.global.api_secret}|${env.ENV_SEC}"}"#
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "template preview: {tpl_prev}");
+    assert_eq!(tpl_prev["rendered"]["bank_len"], secret_pt.len(), "tpl_prev={tpl_prev}");
+    assert_eq!(tpl_prev["rendered"]["env_len"], env_secret_pt.len(), "tpl_prev={tpl_prev}");
+    let rendered_str = tpl_prev.to_string();
+    assert!(!rendered_str.contains(secret_pt), "bank secret leaked in preview: {rendered_str}");
+    assert!(!rendered_str.contains(env_secret_pt), "env secret leaked in preview: {rendered_str}");
+    assert!(rendered_str.contains("[REDACTED]"));
+
+    // Now explicit clear_secret=true clears ciphertext
+    let (st, cleared) = send_req(
+        &state,
+        Method::PATCH,
+        &format!("/api/projects/w14-bank/bank-variables/{sec_var_id}"),
+        Some(&jwt),
+        Some(json!({ "clear_secret": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "clear_secret: {cleared}");
+    let ct_cleared: Option<String> = sqlx::query_scalar(
+        "SELECT secrets_ciphertext FROM simmock_bank_variables WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&sec_var_id).unwrap())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(ct_cleared.is_none());
+
+    // 4. datasource_key resolution + preview timeout_ms > 120000 -> 400 + normalized preview fields
+    let (st, ds_res) = send_req(
+        &state,
+        Method::POST,
+        "/api/projects/w14-bank/datasources",
+        Some(&jwt),
+        Some(json!({
+            "key": "mem_ds",
+            "name": "Mem SQLite",
+            "db_type": "sqlite",
+            "database_name": ":memory:"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create ds: {ds_res}");
+
+    let (st, op_by_key) = send_req(
+        &state,
+        Method::POST,
+        "/api/projects/w14-bank/bank-operations",
+        Some(&jwt),
+        Some(json!({
+            "key": "op_via_key",
+            "name": "Op Via Key",
+            "op_type": "db_query",
+            "datasource_key": "mem_ds",
+            "sql_text": "SELECT 1 AS one"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create op via datasource_key: {op_by_key}");
+    assert_eq!(op_by_key["operation"]["datasource_id"], ds_res["datasource"]["id"]);
+
+    let (st, bad_timeout) = send_req(
+        &state,
+        Method::POST,
+        "/api/projects/w14-bank/bank-operations/preview",
+        Some(&jwt),
+        Some(json!({
+            "op_type": "db_query",
+            "datasource_key": "mem_ds",
+            "sql_text": "SELECT 1 AS one",
+            "timeout_ms": 120_001
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "timeout > 120000 must return 400: {bad_timeout}");
+
+    let (st, prev_ok) = send_req(
+        &state,
+        Method::POST,
+        "/api/projects/w14-bank/bank-operations/preview",
+        Some(&jwt),
+        Some(json!({
+            "op_type": "db_query",
+            "datasource_key": "mem_ds",
+            "sql_text": "SELECT 42 AS answer"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "preview ok: {prev_ok}");
+    assert_eq!(prev_ok["op_type"], "db_query");
+    assert!(prev_ok.get("result").is_some());
+    assert!(prev_ok.get("capture").is_some());
+    assert_eq!(prev_ok["captured_mutations"], json!([]));
+    assert_eq!(prev_ok["write_preview"]["needs_confirmation"], false);
+
+    db.cleanup().await;
 }

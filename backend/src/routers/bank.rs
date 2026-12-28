@@ -16,7 +16,7 @@ use crate::audit::{record_audit_log, AuditLogEntry};
 use crate::auth::{authorize_project_access, resolve_project, ProjectRole};
 use crate::bank::{
     authorize_datasource_execution, authorize_datasource_execution_conn, bank_variable_aad,
-    datasource_aad, db_type_str, decrypt_bank_secret, encrypt_bank_secret,
+    datasource_aad, db_type_str, encrypt_bank_secret,
     ensure_project_global_set, execute_http_bank_call, map_core_error, parse_capture_rules,
     scrub_json_with_secret_values, scrub_text_with_secret_values,
     validate_and_normalize_connection_target, validate_bank_key, validate_custom_bank_set_slug,
@@ -688,6 +688,8 @@ struct CreateBankOperationRequest {
     #[serde(default)]
     datasource_id: Option<Uuid>,
     #[serde(default)]
+    datasource_key: Option<String>,
+    #[serde(default)]
     sql_text: Option<String>,
     #[serde(default)]
     redis_command: Option<String>,
@@ -721,6 +723,8 @@ struct PatchBankOperationRequest {
     op_type: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     datasource_id: Option<Option<Uuid>>,
+    #[serde(default)]
+    datasource_key: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     sql_text: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -756,6 +760,9 @@ struct ExecuteBankOperationRequest {
     /// Optional target variable set slug override (defaults to rule's `target_set_slug` or operation's set).
     #[serde(default)]
     target_set_slug: Option<String>,
+    /// Single-use confirmation token returned by the first write-preview hop.
+    #[serde(default)]
+    confirm_token: Option<String>,
 }
 
 /// 单个写回值的落库上限（按 UTF-8 字节；与前端/旧 Python 后端同口径）。
@@ -2208,11 +2215,6 @@ pub async fn patch_bank_set(
                 return Err(builtin_set_immutable_error());
             }
         }
-        if let Some(ref raw_name) = body.name {
-            if raw_name.trim() != existing.name {
-                return Err(builtin_set_immutable_error());
-            }
-        }
     }
 
     let next_slug = if existing.is_builtin {
@@ -2222,9 +2224,7 @@ pub async fn patch_bank_set(
     } else {
         existing.slug.clone()
     };
-    let next_name = if existing.is_builtin {
-        existing.name.clone()
-    } else if let Some(ref raw_name) = body.name {
+    let next_name = if let Some(ref raw_name) = body.name {
         validate_nonempty_name(raw_name, 120, "变量集名称 name", "Bank set `name`")?
     } else {
         existing.name.clone()
@@ -2456,6 +2456,23 @@ pub async fn create_bank_variable(
         "变量描述 description",
         "Bank variable `description`",
     )?;
+
+    if let Some(ref v) = body.value {
+        if v.len() > MAX_BANK_VAR_VALUE_BYTES {
+            return Err(ServerError::validation_failed(
+                format!(
+                    "变量值超长：{} 字节，超过单值上限 {} 字节",
+                    v.len(),
+                    MAX_BANK_VAR_VALUE_BYTES
+                ),
+                format!(
+                    "Bank variable value exceeds {} UTF-8 bytes ({} bytes)",
+                    MAX_BANK_VAR_VALUE_BYTES,
+                    v.len()
+                ),
+            ));
+        }
+    }
 
     let var_id = Uuid::new_v4();
     let (db_value, secrets_ciphertext) = if is_secret {
@@ -2793,20 +2810,37 @@ pub async fn patch_bank_variable(
         None => existing.description.clone(),
     };
 
+    if let Some(Some(ref v)) = body.value {
+        if v.len() > MAX_BANK_VAR_VALUE_BYTES {
+            return Err(ServerError::validation_failed(
+                format!(
+                    "变量值超长：{} 字节，超过单值上限 {} 字节",
+                    v.len(),
+                    MAX_BANK_VAR_VALUE_BYTES
+                ),
+                format!(
+                    "Bank variable value exceeds {} UTF-8 bytes ({} bytes)",
+                    MAX_BANK_VAR_VALUE_BYTES,
+                    v.len()
+                ),
+            ));
+        }
+    }
+
     let target_is_secret = body.is_secret.unwrap_or(existing.is_secret);
     let (db_value, secrets_ciphertext): (Option<String>, Option<String>) = if target_is_secret {
         let ct = if body.clear_secret == Some(true) {
             None
         } else {
             match body.value {
-                Some(None) => None,
-                Some(Some(ref v)) if v.is_empty() => None,
-                Some(Some(ref v)) => Some(encrypt_bank_secret(
+                Some(Some(ref v)) if !v.is_empty() => Some(encrypt_bank_secret(
                     &ctx.state.config.master_key,
                     &bank_variable_aad(project.id, var_id),
                     v,
                 )?),
-                None => {
+                // Empty string, explicit null, or omitted value preserves existing secret ciphertext;
+                // only explicit `clear_secret: true` clears it.
+                _ => {
                     if existing.is_secret {
                         existing.secrets_ciphertext.clone()
                     } else if let Some(ref plain) = existing.value.filter(|s| !s.is_empty()) {
@@ -3271,12 +3305,19 @@ pub async fn create_bank_operation(
     crate::routers::lock_project_for_update(&mut *tx, project.id).await?;
     let (set_id, set_slug) =
         resolve_project_bank_set(&mut tx, project.id, body.set_id, body.set_slug.as_deref()).await?;
+    let resolved_ds_id = resolve_operation_datasource_id(
+        &mut tx,
+        project.id,
+        body.datasource_id,
+        body.datasource_key.as_deref(),
+    )
+    .await?;
     let validated = validate_operation_fields(
         &mut tx,
         project.id,
         OperationFieldsInput {
             op_type,
-            datasource_id: body.datasource_id,
+            datasource_id: resolved_ds_id,
             sql_text: body.sql_text,
             redis_command: body.redis_command,
             redis_args: redis_args_val,
@@ -3443,9 +3484,18 @@ pub async fn patch_bank_operation(
         Some(ref ot) => validate_op_type(ot)?,
         None => validate_op_type(&peek_op_type)?,
     };
-    let pre_ds_id = match body.datasource_id {
-        Some(v) => v,
-        None => peek_ds_id,
+    let pre_ds_id = if let Some(ds_opt) = body.datasource_id {
+        ds_opt
+    } else if body.datasource_key.is_some() {
+        resolve_operation_datasource_id(
+            &mut tx,
+            project.id,
+            None,
+            body.datasource_key.as_deref(),
+        )
+        .await?
+    } else {
+        peek_ds_id
     };
     if matches!(pre_op_type, "db_query" | "redis_cmd") {
         if let Some(ds_id) = pre_ds_id {
@@ -3495,9 +3545,12 @@ pub async fn patch_bank_operation(
         Some(ref ot) => validate_op_type(ot)?,
         None => validate_op_type(&existing.op_type)?,
     };
-    let datasource_id = match body.datasource_id {
-        Some(v) => v,
-        None => existing.datasource_id,
+    let datasource_id = if let Some(ds_opt) = body.datasource_id {
+        ds_opt
+    } else if body.datasource_key.is_some() {
+        pre_ds_id
+    } else {
+        existing.datasource_id
     };
     if op_type != pre_op_type || datasource_id != pre_ds_id {
         return Err(ServerError::conflict(
@@ -3774,102 +3827,150 @@ struct BankOpExecInput<'a> {
     params: Option<&'a [Value]>,
 }
 
+async fn resolve_operation_datasource_id(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project_id: Uuid,
+    datasource_id: Option<Uuid>,
+    datasource_key: Option<&str>,
+) -> Result<Option<Uuid>, ServerError> {
+    if let Some(id) = datasource_id {
+        return Ok(Some(id));
+    }
+    let Some(key) = datasource_key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let found: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM simmock_data_sources WHERE project_id = $1 AND key = $2 LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let id = found.ok_or_else(|| {
+        ServerError::not_found(
+            format!("未找到 key 为 `{key}` 的数据源"),
+            format!("Datasource with key `{key}` not found in this project"),
+        )
+    })?;
+    Ok(Some(id))
+}
+
+fn is_non_idempotent_http_config(http_config: Option<&Value>) -> bool {
+    http_config
+        .and_then(|c| c.get("method"))
+        .and_then(Value::as_str)
+        .is_some_and(|m| {
+            !matches!(
+                m.trim().to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "OPTIONS"
+            )
+        })
+}
+
+fn compute_bank_write_op_hash(
+    project_id: Uuid,
+    user_id: Uuid,
+    op: &BankOperationDto,
+    body: &ExecuteBankOperationRequest,
+) -> String {
+    let payload = json!({
+        "project_id": project_id,
+        "user_id": user_id,
+        "op_id": op.id,
+        "op_key": op.key,
+        "op_type": op.op_type,
+        "sql_text": op.sql_text,
+        "redis_command": op.redis_command,
+        "redis_args": op.redis_args,
+        "http_config": op.http_config,
+        "is_write": op.is_write,
+        "variables": body.variables,
+        "params": body.params,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    hex::encode(Sha256::digest(&bytes))
+}
+
+fn normalize_bank_op_payload(op_key: &str, op_type: &str, mut payload: Value) -> Value {
+    let duration_ms = payload
+        .get("duration_ms")
+        .cloned()
+        .unwrap_or_else(|| json!(0));
+    let status_code = if op_type == "http_call" {
+        payload.get("status_code").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let result_json = payload
+        .get("result_json")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let result = if op_type == "http_call" {
+        json!({
+            "status_code": status_code,
+            "final_url": payload.get("final_url").cloned().unwrap_or(Value::Null),
+            "headers": payload.get("headers").cloned().unwrap_or_else(|| json!({})),
+            "body": payload.get("body").cloned().unwrap_or(Value::Null),
+        })
+    } else {
+        result_json.clone()
+    };
+    let captured_vars = payload
+        .get("captured_vars")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    if let Some(obj) = payload.as_object_mut() {
+        obj.entry("operation_key".to_string())
+            .or_insert_with(|| Value::String(op_key.to_string()));
+        obj.entry("op_type".to_string())
+            .or_insert_with(|| Value::String(op_type.to_string()));
+        obj.entry("duration_ms".to_string()).or_insert(duration_ms);
+        obj.insert("status_code".to_string(), status_code);
+        obj.insert("result".to_string(), result);
+        obj.entry("result_json".to_string()).or_insert(result_json);
+        obj.insert("capture".to_string(), captured_vars.clone());
+        obj.entry("captured_vars".to_string())
+            .or_insert(captured_vars);
+        obj.entry("captured_mutations".to_string())
+            .or_insert_with(|| json!([]));
+        obj.entry("write_preview".to_string()).or_insert_with(|| {
+            json!({
+                "needs_confirmation": false,
+                "confirm_token": null,
+                "confirm_expires_at": null,
+                "preview_sql": null,
+                "estimated_rows": null
+            })
+        });
+    }
+    payload
+}
+
 async fn run_bank_operation_core(
     ctx: &RequestContext,
     principal: &crate::auth::AuthPrincipal,
     project: &crate::auth::ProjectRecord,
     input: BankOpExecInput<'_>,
-) -> Result<Value, ServerError> {
-    // Load project variable sets & variables into memory-only template context / redaction set.
-    let set_slugs: Vec<String> = sqlx::query_scalar(
-        "SELECT slug FROM simmock_bank_variable_sets WHERE project_id = $1 AND owner_user_id IS NULL",
+) -> Result<(Value, Vec<String>), ServerError> {
+    let resolved_ctx = crate::bank::resolve_context_secrets_for_principal(
+        &ctx.state.pool,
+        &ctx.state.config.master_key,
+        principal,
+        project,
+        true,
+        None,
     )
-    .bind(project.id)
-    .fetch_all(&ctx.state.pool)
     .await?;
-    let set_slug_set: std::collections::HashSet<String> = set_slugs.iter().cloned().collect();
-
-    let var_rows = sqlx::query_as::<_, BankVariableRow>(
-        r#"
-        SELECT
-            v.id, v.project_id, v.set_id, s.slug AS set_slug, v.key, v.name,
-            v.value, v.secrets_ciphertext, v.is_secret, v.source, v.description,
-            v.created_at, v.updated_at
-        FROM simmock_bank_variables v
-        INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
-        WHERE v.project_id = $1 AND s.owner_user_id IS NULL
-        ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC, v.created_at ASC, v.name ASC
-        "#,
-    )
-    .bind(project.id)
-    .fetch_all(&ctx.state.pool)
-    .await?;
-
-    let mut vars_map = Map::new();
-    for slug in &set_slugs {
-        vars_map.insert(slug.clone(), Value::Object(Map::new()));
-    }
-    vars_map
-        .entry("global".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-
-    let mut secret_plaintexts = Vec::new();
-    for var in var_rows {
-        let resolved_val = if var.is_secret {
-            if let Some(ct) = var.secrets_ciphertext.as_deref().filter(|s| !s.is_empty()) {
-                let pt = decrypt_bank_secret(
-                    &ctx.state.config.master_key,
-                    &bank_variable_aad(project.id, var.id),
-                    ct,
-                )?;
-                secret_plaintexts.push(pt.clone());
-                Some(Value::String(pt))
-            } else {
-                None
-            }
-        } else {
-            var.value.map(Value::String)
-        };
-        let Some(val) = resolved_val else {
-            continue;
-        };
-        if let Some(Value::Object(set_obj)) = vars_map.get_mut(&var.set_slug) {
-            set_obj.insert(var.name.clone(), val.clone());
-            set_obj.insert(var.key.clone(), val.clone());
-        }
-        if var.set_slug == "global" {
-            if !set_slug_set.contains(&var.name) {
-                vars_map.insert(var.name.clone(), val.clone());
-            }
-            if !set_slug_set.contains(&var.key) {
-                vars_map.insert(var.key.clone(), val);
-            }
-        }
-    }
+    let mut vars_map = resolved_ctx.vars_map;
+    let env_map = resolved_ctx.env_map;
+    let secret_plaintexts = resolved_ctx.secret_values;
 
     if let Some(override_vars) = input.variables {
         for (k, v) in override_vars {
             vars_map.insert(k.clone(), v.clone());
         }
     }
-
-    let env_json_opt: Option<Value> = sqlx::query_scalar(
-        r#"
-        SELECT variables_json
-        FROM simmock_environments
-        WHERE project_id = $1
-        ORDER BY is_default DESC, CASE WHEN scope = 'server' THEN 0 ELSE 1 END ASC, created_at ASC
-        LIMIT 1
-        "#,
-    )
-    .bind(project.id)
-    .fetch_optional(&ctx.state.pool)
-    .await?;
-    let mut env_btree = std::collections::BTreeMap::new();
-    if let Some(ref env_raw) = env_json_opt {
-        crate::gateway::extract_non_secret_env_vars(env_raw, &mut env_btree);
-    }
-    let env_map: Map<String, Value> = env_btree.into_iter().collect();
 
     let mut root = Map::new();
     for (k, v) in &vars_map {
@@ -3991,8 +4092,9 @@ async fn run_bank_operation_core(
         _ => return Err(ServerError::internal_error()),
     };
 
+    response_payload = normalize_bank_op_payload(input.op_key, input.op_type, response_payload);
     scrub_json_with_secret_values(&mut response_payload, &secret_plaintexts);
-    Ok(response_payload)
+    Ok((response_payload, secret_plaintexts))
 }
 
 /// `POST /api/projects/{project_ref}/bank-operations/{op_id}/execute` — `Member+`.
@@ -4042,7 +4144,149 @@ pub async fn execute_bank_operation(
     // Pre-validate capture rules before executing the operation.
     let _ = parse_capture_rules(&op.capture_rules)?;
 
-    let mut response_payload = run_bank_operation_core(
+    // Two-hop write confirmation for write SQL/Redis or non-idempotent HTTP calls.
+    let needs_write_confirm =
+        op.is_write || (op.op_type == "http_call" && is_non_idempotent_http_config(op.http_config.as_ref()));
+    if needs_write_confirm {
+        let op_hash = compute_bank_write_op_hash(project.id, principal.actor_id(), &op, &body);
+        match body
+            .confirm_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => {
+                let token = crate::ai::actions::generate_confirm_token();
+                let token_digest = hex::encode(Sha256::digest(token.as_bytes()));
+                let expires_at = Utc::now() + chrono::Duration::minutes(5);
+                let binding = json!({
+                    "kind": "bank_op_write",
+                    "user_id": principal.actor_id().to_string(),
+                    "project_id": project.id.to_string(),
+                    "op_id": op.id.to_string(),
+                    "op_hash": op_hash,
+                });
+                let mut tx = ctx.state.pool.begin().await?;
+                sqlx::query("DELETE FROM simmock_confirm_token_bindings WHERE expires_at <= NOW()")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "DELETE FROM simmock_confirm_token_uses WHERE consumed_at < NOW() - INTERVAL '1 day'",
+                )
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO simmock_confirm_token_bindings (token_digest, versions_json, expires_at) VALUES ($1, $2, $3)",
+                )
+                .bind(&token_digest)
+                .bind(&binding)
+                .bind(expires_at)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+
+                let resolved_for_scrub = crate::bank::resolve_context_secrets_for_principal(
+                    &ctx.state.pool,
+                    &ctx.state.config.master_key,
+                    &principal,
+                    &project,
+                    false,
+                    None,
+                )
+                .await?;
+                let preview_sql = op.sql_text.as_deref().map(|s| {
+                    scrub_text_with_secret_values(s, &resolved_for_scrub.secret_values)
+                });
+                let expires_rfc3339 = expires_at.to_rfc3339();
+                return Ok(json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "preview_only": true,
+                        "needs_confirmation": true,
+                        "confirm_token": token,
+                        "confirm_expires_at": expires_rfc3339,
+                        "operation_key": op.key,
+                        "op_type": op.op_type,
+                        "duration_ms": 0,
+                        "status_code": null,
+                        "result": null,
+                        "result_json": null,
+                        "capture": {},
+                        "captured_vars": {},
+                        "captured_mutations": [],
+                        "write_preview": {
+                            "needs_confirmation": true,
+                            "confirm_token": token,
+                            "confirm_expires_at": expires_rfc3339,
+                            "preview_sql": preview_sql,
+                            "estimated_rows": null
+                        }
+                    }),
+                ));
+            }
+            Some(raw_token) => {
+                let token_digest = hex::encode(Sha256::digest(raw_token.as_bytes()));
+                let mut tx = ctx.state.pool.begin().await?;
+                let binding_row: Option<(Value, DateTime<Utc>)> = sqlx::query_as(
+                    "SELECT versions_json, expires_at FROM simmock_confirm_token_bindings WHERE token_digest = $1 FOR UPDATE",
+                )
+                .bind(&token_digest)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some((versions_json, expires_at)) = binding_row else {
+                    return Err(ServerError::new(
+                        StatusCode::CONFLICT,
+                        "server.confirm_token_invalid",
+                        "确认票据无效或已过期",
+                        "Invalid or unknown confirmation token",
+                    ));
+                };
+                if expires_at <= Utc::now() {
+                    return Err(ServerError::new(
+                        StatusCode::CONFLICT,
+                        "server.confirm_token_expired",
+                        "确认票据已过期，请重新预览",
+                        "Confirmation token expired; re-preview before confirming",
+                    ));
+                }
+                let matches = versions_json.get("kind").and_then(Value::as_str)
+                    == Some("bank_op_write")
+                    && versions_json.get("user_id").and_then(Value::as_str)
+                        == Some(principal.actor_id().to_string().as_str())
+                    && versions_json.get("project_id").and_then(Value::as_str)
+                        == Some(project.id.to_string().as_str())
+                    && versions_json.get("op_id").and_then(Value::as_str)
+                        == Some(op.id.to_string().as_str())
+                    && versions_json.get("op_hash").and_then(Value::as_str)
+                        == Some(op_hash.as_str());
+                if !matches {
+                    return Err(ServerError::new(
+                        StatusCode::CONFLICT,
+                        "server.confirm_token_mismatch",
+                        "确认票据与当前操作参数或用户不匹配",
+                        "Confirmation token does not match this operation or caller",
+                    ));
+                }
+                let claimed = sqlx::query(
+                    "INSERT INTO simmock_confirm_token_uses (token) VALUES ($1) ON CONFLICT (token) DO NOTHING",
+                )
+                .bind(&token_digest)
+                .execute(&mut *tx)
+                .await?;
+                if claimed.rows_affected() != 1 {
+                    return Err(ServerError::new(
+                        StatusCode::CONFLICT,
+                        "server.confirm_token_already_used",
+                        "确认票据已被消费，禁止重放执行",
+                        "Confirmation token has already been consumed; replay denied",
+                    ));
+                }
+                tx.commit().await?;
+            }
+        }
+    }
+
+    let (mut response_payload, _secret_plaintexts) = run_bank_operation_core(
         ctx,
         &principal,
         &project,
@@ -4217,6 +4461,8 @@ struct PreviewBankOperationRequest {
     #[serde(default)]
     datasource_id: Option<Uuid>,
     #[serde(default)]
+    datasource_key: Option<String>,
+    #[serde(default)]
     sql_text: Option<String>,
     #[serde(default)]
     redis_command: Option<String>,
@@ -4272,9 +4518,32 @@ pub async fn preview_bank_operation(
         body.op_type.as_str()
     };
     let op_type = validate_op_type(raw_op_type)?;
-    let timeout_ms = body.timeout_ms.unwrap_or(5_000).clamp(1, 120_000);
+    let timeout_ms = body.timeout_ms.unwrap_or(5_000);
+    if timeout_ms <= 0 || timeout_ms > 120_000 {
+        return Err(ServerError::validation_failed(
+            "超时时间 timeout_ms 必须在 1 到 120000 毫秒之间",
+            "`timeout_ms` must be between 1 and 120000 ms",
+        ));
+    }
     let max_rows = body.max_rows.unwrap_or(100).max(1);
     let capture_rules_json = body.capture_rules.unwrap_or_else(|| json!([]));
+
+    let resolved_ds_id = if body.datasource_id.is_some() {
+        body.datasource_id
+    } else if body.datasource_key.is_some() {
+        let mut tx = ctx.state.pool.begin().await?;
+        let id = resolve_operation_datasource_id(
+            &mut tx,
+            project.id,
+            None,
+            body.datasource_key.as_deref(),
+        )
+        .await?;
+        tx.commit().await?;
+        id
+    } else {
+        None
+    };
 
     let synthesized_http_config = if body.http_config.is_some() {
         body.http_config
@@ -4329,7 +4598,7 @@ pub async fn preview_bank_operation(
         .filter(|s| !s.is_empty())
         .unwrap_or("preview_draft");
 
-    let payload = run_bank_operation_core(
+    let (payload, _secret_plaintexts) = run_bank_operation_core(
         ctx,
         &principal,
         &project,
@@ -4337,7 +4606,7 @@ pub async fn preview_bank_operation(
             op_key: "preview_draft",
             op_name,
             op_type,
-            datasource_id: body.datasource_id,
+            datasource_id: resolved_ds_id,
             sql_text: body.sql_text.as_deref(),
             redis_command: body.redis_command.as_deref(),
             redis_args: body.redis_args.as_ref(),

@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::ai::guide;
 use crate::auth::{authorize_project_access, resolve_project, AuthPrincipal, ProjectRole};
-use crate::bank::{bank_variable_aad, decrypt_bank_secret, scrub_json_with_secret_values, scrub_text_with_secret_values};
+use crate::bank::{scrub_json_with_secret_values, scrub_text_with_secret_values};
 use crate::error::ServerError;
 use crate::gateway::build_template_engine;
 use crate::http_app::json_response;
@@ -74,16 +74,6 @@ fn value_to_string_map(val: Option<&Value>) -> BTreeMap<String, String> {
     map
 }
 
-#[derive(sqlx::FromRow)]
-struct PreviewBankVarRow {
-    id: Uuid,
-    set_slug: String,
-    name: String,
-    value: Option<String>,
-    secrets_ciphertext: Option<String>,
-    is_secret: bool,
-}
-
 async fn load_vars_context(
     ctx: &RequestContext,
     principal: &AuthPrincipal,
@@ -102,83 +92,26 @@ async fn load_vars_context(
         Ok(p) => p,
         Err(_) => return Ok((env_map, vars, secrets, faker_locale)),
     };
-    if authorize_project_access(&ctx.state.pool, principal, &project, ProjectRole::Viewer)
-        .await
-        .is_err()
-    {
-        return Ok((env_map, vars, secrets, faker_locale));
-    }
-    faker_locale = Some(project.faker_locale.clone());
-
-    let set_slugs: Vec<String> = sqlx::query_scalar(
-        r#"
-        SELECT slug
-        FROM simmock_bank_variable_sets
-        WHERE project_id = $1 AND owner_user_id IS NULL
-        ORDER BY is_builtin DESC, sort_order ASC, slug ASC
-        "#,
+    let access = match authorize_project_access(&ctx.state.pool, principal, &project, ProjectRole::Viewer).await {
+        Ok(a) => a,
+        Err(_) => return Ok((env_map, vars, secrets, faker_locale)),
+    };
+    let allow_secrets = access.effective_role >= ProjectRole::Member;
+    let resolved = crate::bank::resolve_context_secrets_for_principal(
+        &ctx.state.pool,
+        &ctx.state.config.master_key,
+        principal,
+        &project,
+        allow_secrets,
+        None,
     )
-    .bind(project.id)
-    .fetch_all(&ctx.state.pool)
     .await?;
-    let set_slug_set: HashSet<String> = set_slugs.iter().cloned().collect();
-    for slug in &set_slugs {
-        vars.insert(slug.clone(), Value::Object(Map::new()));
+    env_map = resolved.env_map;
+    for (k, v) in resolved.vars_map {
+        vars.insert(k, v);
     }
-    vars.entry("global".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-
-    let rows = sqlx::query_as::<_, PreviewBankVarRow>(
-        r#"
-        SELECT v.id, s.slug AS set_slug, v.name, v.value, v.secrets_ciphertext, v.is_secret
-        FROM simmock_bank_variables v
-        INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
-        WHERE v.project_id = $1 AND s.owner_user_id IS NULL
-        ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC, v.created_at ASC, v.name ASC
-        "#,
-    )
-    .bind(project.id)
-    .fetch_all(&ctx.state.pool)
-    .await?;
-
-    for row in rows {
-        if row.is_secret {
-            if let Some(ct) = row.secrets_ciphertext.as_deref().filter(|s| !s.is_empty()) {
-                let pt = decrypt_bank_secret(
-                    &ctx.state.config.master_key,
-                    &bank_variable_aad(project.id, row.id),
-                    ct,
-                )?;
-                secrets.push(pt);
-            }
-            continue;
-        }
-        let jval = Value::String(row.value.unwrap_or_default());
-        if let Some(Value::Object(set_map)) = vars.get_mut(&row.set_slug) {
-            set_map.insert(row.name.clone(), jval.clone());
-        }
-        if row.set_slug == "global" && !set_slug_set.contains(&row.name) {
-            vars.insert(row.name, jval);
-        }
-    }
-
-    let env_json_opt: Option<Value> = sqlx::query_scalar(
-        r#"
-        SELECT variables_json
-        FROM simmock_environments
-        WHERE project_id = $1
-        ORDER BY is_default DESC, CASE WHEN scope = 'server' THEN 0 ELSE 1 END ASC, created_at ASC
-        LIMIT 1
-        "#,
-    )
-    .bind(project.id)
-    .fetch_optional(&ctx.state.pool)
-    .await?;
-    if let Some(ref env_raw) = env_json_opt {
-        let mut env_btree = BTreeMap::new();
-        crate::gateway::extract_non_secret_env_vars(env_raw, &mut env_btree);
-        env_map = env_btree.into_iter().collect();
-    }
+    secrets = resolved.secret_values;
+    faker_locale = Some(resolved.faker_locale);
 
     Ok((env_map, vars, secrets, faker_locale))
 }
