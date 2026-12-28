@@ -1200,6 +1200,20 @@ impl SettingsRuntime {
         self.login_limiter.check_and_record(key, rule)
     }
 
+    /// Checks and records a desktop PKCE exchange attempt (30/min per IP, reusing `login_limiter`).
+    pub fn check_desktop_exchange_rate_limit(&self, client_ip: Option<&str>) -> Result<(), u64> {
+        let ip = client_ip
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let key = format!("desktop_exchange:{ip}");
+        let rule = LoginRateLimitRule {
+            max_attempts: 30,
+            window: Duration::from_secs(60),
+        };
+        self.login_limiter.check_and_record(&key, rule)
+    }
+
     /// Computes the effective JWT TTL in seconds (`env` override wins over `jwt_expires_min`).
     #[must_use]
     pub fn effective_jwt_ttl_secs(&self, config: &ServerConfig) -> u64 {

@@ -2480,7 +2480,7 @@ pub async fn grant_workflow_step(
     step_key_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
+    let user = principal.require_user_jwt()?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
     let task = load_owned_writable_task(&ctx.state.pool, task_id, &principal).await?;
 
