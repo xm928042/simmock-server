@@ -12,7 +12,7 @@
 
 **SimMock** 是一个面向开发、测试与多团队协作的**开源可自托管 Web API Mock 平台**。它将 **接口管理、单接口多响应规则路由、可编程动态模板引擎、真实数据源（SQL/HTTP 数据银行）、未命中透传代理与录制、OpenAPI 3 & CLI 契约门禁、全局 AI 助手、调用日志与团队 RBAC 审计** 收进同一个工作台。
 
-后端基于 **Rust（`hyper` / `tower` + `sqlx`）+ PostgreSQL 16** 并直嵌 **`simmock-core` 共享内核**，前端基于 **Vue 3 + TypeScript**。全量 HTTP 管理接口采用干净的无版本号路径 `/api/...`，通过规范化 42 张 PostgreSQL 表（`JSONB`/`GIN`/`pg_trgm`/部分唯一索引/月度声明式分区表）支撑团队协作与多协议网关。
+后端基于 **Rust（`hyper` / `tower` + `sqlx`）+ PostgreSQL 16** 并直嵌 **`simmock-core` 共享内核**，前端基于 **Vue 3 + TypeScript**。全量 HTTP 管理接口采用干净的无版本号路径 `/api/...`，通过规范化 50 张 PostgreSQL 表（`JSONB`/`GIN`/`pg_trgm`/部分唯一索引/月度声明式分区表）支撑团队协作与多协议网关。
 
 <p align="center">
   <img src="docs/showcase/assets/zh/hero.gif" alt="SimMock 工作台演示" width="900" />
@@ -252,7 +252,7 @@ curl -sSf -X POST http://127.0.0.1:8000/api/auth/setup \
 | 组件 | 地址 | 说明 |
 |---|---|---|
 | Rust 后端 | `http://127.0.0.1:8000` | `hyper` + `tower` + `sqlx`，无版本前缀 `/api/...`，启动自动应用 `migrations/` |
-| PostgreSQL 16 | `127.0.0.1:15432` | 42 张规范化表（含 `pg_trgm`/`GIN`/部分唯一索引/月度分区表），全量参考 [simmock_schema.sql](simmock_schema.sql) |
+| PostgreSQL 16 | `127.0.0.1:15432` | 50 张规范化表（含 `pg_trgm`/`GIN`/部分唯一索引/月度分区表），全量参考 [simmock_schema.sql](simmock_schema.sql) |
 | 前端协作台 | `http://localhost:5173` | Vue 3 + Vite 工作台 |
 
 4. **就绪检查**：

@@ -1159,6 +1159,17 @@ Right below it, "Asset library" is the media entry point, storing images/files f
 - **Target variable set (`target_set_slug`)**: each row in the variable table can select its own target variable set (defaulting to the operation's owning set, or `global` / any custom variable set); variables with the same name in different sets never collide. Each row has a write button in its action column: clicking it writes only that row (runs the saved operation, persisting only when write-back is explicitly requested and overwriting same-name variables); on the public Mock gateway captures stay in per-request memory only. Live preview reads the persisted values from the variable table (see "Pre-steps" in this section).
 - **The "Test run" in the dialog runs the unsaved draft**: you can run without saving first, and running does not persist;
   the "Test run" on a row of the data bank list runs the saved one (see 7.10)
+- **Built-in `global` set rules & two-hop write confirmation**:
+  - The built-in `global` variable set cannot be deleted and its slug cannot be changed, but its **display `name` can be edited**. Custom named variable sets support full CRUD, and operation `key` / variable names are isolated per set.
+  - **Two-hop write preview confirmation**: SQL/Redis operations with `is_write=true` and non-idempotent HTTP calls (`POST`, `PUT`, `PATCH`, `DELETE`) return `preview_only: true`, `write_preview.needs_confirmation: true`, and a single-use `confirm_token` (5-minute TTL) on the first `/execute` call without mutating data. The UI opens a danger confirmation dialog showing the execution summary (displaying “affected rows will be returned after execution” when no estimate is available — never hardcoding `0 rows`) and executes only when resubmitted with `confirm_token`.
+  - **Redis `is_write` toggle**: `redis_cmd` operations expose the “Allow writes” toggle with warnings and a quick-enable prompt for mutating commands (`SET`, `DEL`, `HSET`, `LPUSH`, `ZADD`, etc.), persisting `is_write: Boolean(opForm.is_write)`.
+  - **`0006` upgrade diagnostic SQL for legacy `http_call` rows**: If upgrading across `0006` encounters malformed `http_call` rows, inspect them in PostgreSQL with:
+    ```sql
+    SELECT id, project_id, set_id, key, name, op_type, http_config
+    FROM simmock_bank_operations
+    WHERE op_type = 'http_call'
+      AND (http_config IS NULL OR jsonb_typeof(http_config) <> 'object' OR COALESCE(trim(http_config->>'url'), '') = '');
+    ```
 - **There are two entries into editing an operation, both opening the same edit page**: the ✏️ in the data bank drawer's operation table,
   and the ✏️ on an operation row in pre-/post-steps. The ✏️ on a step row **only opens the edit page, not the data bank drawer**
   — you are already editing this step's config; the drawer behind it would only be one more thing to close
@@ -1962,7 +1973,7 @@ grpcurl -plaintext -proto 'chat.proto' -H 'x-simmock-project:demo' -d '{}' 'loca
 ```
 
 - "Copy grpcurl command" generates the command from the current `service` / `method_name` and API address, automatically adding the project routing header `-H 'x-simmock-project:<code>'`, `-d '{}'`, and `-proto '<filename>'` when the selected `.proto` asset can be resolved; when no host can be parsed from the address it falls back to `127.0.0.1:8000`, and when no configuration is filled it falls back to `pkg.Service/Method`. When "Allow server reflection" is enabled for the API, `grpcurl` can omit `-proto` and discover services via reflection (the project routing header `-H 'x-simmock-project:<code>'` or `<project_code>.grpc.<domain>` authority is still required).
-- **SimMock Desktop / gRPC client debugging** (in local development, after `./dev-start.sh`, `:5173` serves both HTTP/1.1 and gRPC h2c; in a single-container Docker deployment connect directly to `:8000`):
+- **MengDeck Desktop / gRPC client debugging** (in local development, after `./dev-start.sh`, `:5173` serves both HTTP/1.1 and gRPC h2c; in a single-container Docker deployment connect directly to `:8000`):
   1. Create a gRPC request, set the address to `localhost:5173` (or backend `localhost:8000`), and turn TLS/SSL off (plaintext h2c);
   2. At method selection, use `Use server reflection` to auto-discover (first enable "Allow server reflection" on the API and save, add `x-simmock-project` metadata first, and set `call_type` to Server streaming), or use `Import a .proto file` to import the project `.proto` and select `demo.Greeter/StreamHello`;
   3. Add metadata `x-simmock-project` = `<project code>` (no leading or trailing spaces in key or value);
@@ -2772,6 +2783,19 @@ created at, actions (edit, reset password, disable or enable, delete). You canno
   - Disable confirmation "Disable this user? They will not be able to sign in". Note: a disabled user loses sign-in immediately.
   - Delete confirmation "Delete this user? Their projects are kept and transferred to you". Dangerous: deleting a user does not delete their projects — those transfer to the actor,
     their memberships are removed, and audit actors are nulled while the records remain.
+
+### 21.4 MengDeck Desktop Connection & Personal Space Sync (mengdeck-sync)
+
+- **Token types**:
+  - **`smu_` personal desktop access token**: Issued via MengDeck Desktop PKCE authorization (`/desktop-auth`), bound to one user account across their accessible projects and personal space. It **strictly enforces per-project RBAC roles, does not inherit platform `super_admin` privileges, and cannot change passwords, manage tokens, or alter system settings**.
+  - **`smp_` project token**: Created under Project Settings → Tokens, scoped to a single project with `read`/`write` permissions for CI/automation only.
+- **Revocation & session isolation**:
+  - Signing out of the browser or triggering `single_session` eviction does **not** revoke `smu_` desktop tokens.
+  - Changing your password, an admin resetting your password, or disabling your account **immediately revokes** all active `smu_` tokens; individual tokens can also be revoked anytime under Personal Center → Desktop & Tokens.
+- **Personal space incremental sync**:
+  - Syncs personal requests, personal data sources, personal variable sets, and **personal environments marked `scope='server'`** only. Environments marked `scope='local'` **never leave the local device**.
+  - Deletions record `deleted_at` tombstones with per-owner monotonic `seq` in `simmock_personal_sync_revisions`, and destructive deletions require explicit confirmation to prevent accidental data loss.
+
 ## 22. Grants (auth)
 
 AI configuration has two levels: **system configs** (maintained by administrators, with a system-managed key) and **personal configs**

@@ -2,153 +2,149 @@
 
 [English](database.en.md) | 简体中文
 
-本文档说明 SimMock 的数据库架构、初始化规范、41 张核心业务表结构分组、日志分区维护以及备份升级约定。
+本文档说明 `simmock-server` 的 **PostgreSQL 16+** 数据库架构、SQLx 迁移（`0001`..`0007`）、全量 **50 张**表清单、关键触发器与月度分区维护约定。
 
 ---
 
 ## 1. 数据库环境要求
 
-- **唯一存储方言**：**MySQL 8.0+**（应用本身存储仅支持 MySQL，不支持 SQLite；SQLite 仅可作为「数据银行」的被查询外部数据源）。
-  - 日志统计分位数依赖 MySQL 8.0 窗口函数（5.7 不支持）。
-  - 广泛使用 `JSON`、`MEDIUMTEXT` 及 MySQL `RANGE` 分区特性。
-- **字符集与排序规则**：库与所有表强制使用 `utf8mb4` / `utf8mb4_unicode_ci`。连接执行建表或维护 SQL 时必须保留 `SET NAMES utf8mb4;`。
-- **时区建议**：建议将 MySQL 服务默认时区设为 UTC（`--default-time-zone='+00:00'`）。应用侧统一以 UTC 写入时间。
-- **`max_allowed_packet`**：使用数据库存储后端（`db`）保存上传文件或大响应体时，建议在 MySQL 服务端配置 `max_allowed_packet >= 64M`（至少 `16M`）。
-- **表前缀与共享库兼容性**：全部 41 张业务表统一以 `simmock_` 开头。初始化脚本 [simmock_schema.sql](../simmock_schema.sql) 不使用 `alembic_version` 等通用元数据表，可安全部署于独立库或权限受限的共享库。
+- **唯一存储方言**：**PostgreSQL 16+**（应用自身存储与测试基线仅支持 PostgreSQL；MySQL / SQLite / Redis 仅作为「数据银行」的外部被测数据源连接器）。
+- **核心扩展与特性**：
+  - 使用 `JSONB`、`GIN`、`pg_trgm` 检索索引、部分唯一索引与外键/检查约束保障多租户与跨表一致性；
+  - `simmock_request_logs` 采用原生声明式按月范围分区（`PARTITION BY RANGE (created_at)`）。
+- **时区规范**：全部时间戳字段使用 `TIMESTAMPTZ`，统一按 UTC 写入与比较。
+- **表前缀与真源一致性**：全部 **50 张**业务与分区表统一以 `simmock_` 开头。仓库根目录 [simmock_schema.sql](../simmock_schema.sql) 为全量 DDL 快照真源，与 `backend/migrations/` 一一对应。
 
 ---
 
-## 2. 核心设计约定
+## 2. Schema 管理与 SQLx 迁移（`0001`..`0007`）
 
-### 2.1 零外键约束与级联清理
+服务端启动时通过 `sqlx::migrate!` 自动在事务内按顺序应用增量迁移：
 
-[simmock_schema.sql](../simmock_schema.sql) **不创建任何数据库外键（FOREIGN KEY）**，原因如下：
+| 迁移文件 | 说明 |
+|---|---|
+| `0001_initial_schema.sql` | PostgreSQL 16 规范化基线 schema（用户、项目、接口/模板/版本、日志分区、数据银行、存储、AI 与工作流表） |
+| `0002_comments.sql` | 协作评论与评论附件图片表（`simmock_comments`、`simmock_comment_images`） |
+| `0003_drop_scenarios_and_load.sql` | 移除旧版场景与压测遗留表，收敛服务端职责边界 |
+| `0004_audit_log_snapshots.sql` | 为审计日志补充操作前后快照字段以支持审计恢复 |
+| `0005_defect_remediation.sql` | 基线缺陷修复与约束校准 |
+| `0006_user_tokens_bank_sets_and_personal_space.sql` | 新增 `smu_` 用户令牌、`simmock_desktop_auth_codes`、命名变量集 `simmock_bank_variable_sets`、个人空间表与同步修订表 |
+| `0007_personal_sync_and_bank_set_remediation.sql` | 移除旧项目级 `operation.key` 唯一约束（改为集合内唯一）、补齐变量 `(set_id, key)` 唯一约束、强化触发器 `simmock_enforce_bank_set_project_match` 校验 `personal_datasource_id` 归属，并为 `simmock_personal_sync_revisions` 增加 `deleted_at` 墓碑与单调 `seq` |
 
-1. 兼容无 `REFERENCES` 权限的共享数据库账号，避免建表中断。
-2. 避免双向引用成环（如 `simmock_users` 与 `simmock_ai_configs`）以及 MySQL 禁止对 `STORED` 生成列基列建立 `CASCADE` 外键（如 `simmock_bank_variables.api_id`）。
-3. 保证审计日志等历史追溯记录在父资源被删除后仍可独立保留。
-
-所有删除项目、删除用户、删除目录、删除接口、删除数据源及删除会话时的级联删除与外键置空，全部由应用层 [cascade.py](../backend/app/services/cascade.py) 显式事务保证。
-
-### 2.2 Schema 管理与版本演进（纯 SQL）
-
-SimMock 采用**纯 SQL 管理模式**（不使用 Alembic，不存在 `alembic_version` 表）：
-
-- **首次建库 / 空库重建**：唯一真源为仓库根目录的 [simmock_schema.sql](../simmock_schema.sql)。
-- **ORM 与 DDL 两处同步**：所有表、列、索引与默认值修改，必须保证 `backend/app/models/*.py` 与 [simmock_schema.sql](../simmock_schema.sql) 逐表逐列一致，由测试套件 [test_schema_sql_guards.py](../backend/tests/test_schema_sql_guards.py) 进行静态解析及真库 `information_schema` 双重校验。
-- **严禁对存量库重跑全量脚本**：[simmock_schema.sql](../simmock_schema.sql) 开头包含 `DROP TABLE IF EXISTS`，仅限首次建库或空库重建。未来版本（如 v1.1+）对存量库升级时，先全量备份，再执行对应的增量升级 SQL 脚本。
+> **升级提示**：禁止对存量生产库直接重跑 [simmock_schema.sql](../simmock_schema.sql)。升级前务必执行 `pg_dump` 全量备份；若从 `0005` 升级至 `0006+` 遇到 `http_call` 历史脏数据报错，请先按 [用户手册 §7.9](user-manual.md#79-变量与数据银行data-bank) 中的 SQL 排查并清理。
 
 ---
 
-## 3. 41 张业务表清单
+## 3. 50 张表清单（与 `simmock_schema.sql` 实测一致）
 
-### 3.1 用户、权限与系统设置（4 张）
-
-| 表名 | 说明 |
-|---|---|
-| `simmock_users` | 平台用户（含 `session_version` 会话版本控制、`locale` 语言偏好、`default_ai_config_id` 与头像指针） |
-| `simmock_user_ai_permissions` | 用户级 AI 操作权限开关（一用户一行，`user_id` 非自增主键，4 项权限默认全关） |
-| `simmock_system_settings` | 全局系统设置键值表（存储后端、出站安全策略、AI 清理参数等） |
-| `simmock_audit_logs` | 平台操作审计日志（`BIGINT` 自增主键，含操作前后快照与 `ai_step_id` 归因） |
-
-### 3.2 项目、接口与模板版本（7 张）
+### 3.1 用户、桌面令牌、权限与系统设置（6 张）
 
 | 表名 | 说明 |
 |---|---|
-| `simmock_projects` | Mock 项目（编码全局唯一，含全局响应头、项目级 CORS、Faker 语言、透传与录制配置） |
-| `simmock_project_members` | 项目成员与角色表（项目管理员 / 成员 / 访客） |
-| `simmock_project_tokens` | 项目 API 令牌（CI/自动化集成使用，仅存 `sha256` 哈希与 `read`/`write` 权限范围） |
-| `simmock_directories` | 接口目录树（支持任意层级嵌套，同父目录下名称唯一） |
-| `simmock_apis` | Mock 接口定义（方法、路径、匹配模式、优先级、接口级前置/后置步骤） |
-| `simmock_api_examples` | 响应模板 / Stub（多维匹配条件、模板内容、`asset_refs`/`upstream_refs` 派生引用、`latest_version_no` 乐观锁版本） |
-| `simmock_example_versions` | 响应模板历史版本快照（保存自动快照，支持对比与回滚） |
+| `simmock_users` | 平台用户（`Argon2id` 密码哈希、`token_version` 会话吊销、`locale`、`default_ai_config_id` 与头像指针） |
+| `simmock_user_tokens` | `smu_` 个人桌面端访问令牌（仅存 SHA-256 哈希、有效期、吊销时间；不继承平台超管特权） |
+| `simmock_desktop_auth_codes` | MengDeck 桌面端 PKCE 授权码一次性交换表（含 `code_challenge`、回调校验与过期时间） |
+| `simmock_user_ai_permissions` | 用户级 AI 操作权限开关（默认全关） |
+| `simmock_system_settings` | 全局系统设置键值表（存储后端、出站 SSRF 策略、AI 清理参数等） |
+| `simmock_audit_logs` | 平台操作审计日志（含操作前后快照、脱敏详情、`request_id` 与 `ai_step_id` 归因） |
 
-### 3.3 调用日志与上游快照（2 张）
-
-| 表名 | 说明 |
-|---|---|
-| `simmock_request_logs` | Mock 调用日志（**按月 RANGE 分区**，复合主键 `(id, created_at)`，含步骤明细、未命中诊断与脱敏/原始响应体） |
-| `simmock_upstream_snapshots` | 上游响应短期快照（按 `(project_id, session_key, api_id, example_id)` 覆盖保存，支持跨接口引用） |
-
-### 3.4 数据银行与资源库（7 张）
+### 3.2 项目、环境、接口、同步与模板版本（9 张）
 
 | 表名 | 说明 |
 |---|---|
-| `simmock_data_sources` | 项目数据源（自建源或绑定系统预设源，密码经 `secret_box` Fernet 加密存储） |
-| `simmock_datasource_presets` | 全局系统数据源预设（管理员统一维护与连通性测试） |
-| `simmock_datasource_preset_grants` | 系统数据源预设对项目的授权关系 |
-| `simmock_datasource_user_grants` | 系统数据源预设对项目内普通成员的三元个人授权 |
-| `simmock_bank_operations` | 数据银行操作资产（`db_query` 只读/受控写入 SQL、`http_request` 多种正文格式与 JSONPath 捕获规则） |
-| `simmock_bank_variables` | 变量表（`global` / `interface` 双作用域，通过 `STORED` 生成列 `api_key` 区分槽位，来源枚举为 `手动` / `自动写入`） |
-| `simmock_assets` | 项目静态资源库（本地上传文件或外部 URL 302 跳转，新上传对象关联 `simmock_storage_objects`） |
+| `simmock_projects` | Mock 项目（编码全局唯一、全局响应头、CORS 白名单、Faker 语种、透传与录制配置） |
+| `simmock_project_members` | 项目成员与 4 级 RBAC 角色（`viewer < member < admin < owner`） |
+| `simmock_project_tokens` | `smp_` 项目级令牌（仅存 SHA-256 哈希、`read`/`write` 权限范围） |
+| `simmock_environments` | 双轨环境配置（`local`/`server` 作用域、默认环境、`AES-256-GCM` 加密密文槽位） |
+| `simmock_directories` | 层级接口目录树 |
+| `simmock_apis` | Mock 接口定义（五协议、方法、路径、匹配模式、优先级、标准化 `pre_steps`/`post_steps`） |
+| `simmock_api_examples` | 响应模板 / Stub（多维匹配条件、响应正文/SSE/WS/gRPC 规范、乐观锁版本） |
+| `simmock_example_versions` | 响应模板历史版本快照（支持 diff 与回滚） |
+| `simmock_sync_revisions` | 项目级双轨三路同步修订表 |
 
-### 3.5 统一对象存储与协作评论（4 张）
-
-| 表名 | 说明 |
-|---|---|
-| `simmock_storage_objects` | 统一对象存储元数据与数据库字节后端（支持 `db`/`local`/`s3` 三后端，`(source, sha256)` 唯一去重） |
-| `simmock_ai_images` | AI 对话与工作流图片引用表（带 `expires_at` TTL 自动过期清理依据） |
-| `simmock_comments` | 协作评论（挂载到项目、接口或响应模板） |
-| `simmock_comment_images` | 评论附件图片关联表（关联统一存储对象） |
-
-### 3.6 AI 配置、会话与工作流（17 张）
+### 3.3 个人空间与增量同步（4 张）
 
 | 表名 | 说明 |
 |---|---|
-| `simmock_ai_configs` | AI 模型配置（`scope=system` 系统级与 `scope=personal` 个人级统一存储，含密文 Key、定价与思考探测元数据） |
+| `simmock_personal_requests` | 个人空间调试请求资产（按 `owner_user_id` 严格隔离） |
+| `simmock_personal_environments` | 个人空间环境（仅 `scope='server'` 参与云端同步，`local` 绝不上云） |
+| `simmock_personal_data_sources` | 个人空间数据源（密码密文存储，归属与个人变量集触发器联动校验） |
+| `simmock_personal_sync_revisions` | 个人空间增量同步修订表（`entity_kind` CHECK 约束、`deleted_at` 墓碑与按用户单调 `seq`） |
+
+### 3.4 调用日志与分区（2 张）
+
+| 表名 | 说明 |
+|---|---|
+| `simmock_request_logs` | Mock 调用日志父表（`PARTITION BY RANGE (created_at)` 按月声明式分区） |
+| `simmock_request_logs_default` | `simmock_request_logs` 默认兜底分区 |
+
+### 3.5 数据银行与资源库（8 张）
+
+| 表名 | 说明 |
+|---|---|
+| `simmock_datasource_presets` | 全局系统数据源预设（管理员维护、加密托管凭据） |
+| `simmock_datasource_preset_grants` | 系统预设对项目的授权关系 |
+| `simmock_data_sources` | 项目数据源（自建或预设物化只读占位 `<server-managed>`） |
+| `simmock_datasource_user_grants` | 系统预设对项目内普通成员的三元个人授权 |
+| `simmock_bank_variable_sets` | 命名变量集（内置 `global` 不可删/不可改 slug；支持项目集与个人集） |
+| `simmock_bank_variables` | 数据银行变量（`(set_id, key)` 与集合内名称唯一、`is_secret` 密文存储） |
+| `simmock_bank_operations` | 数据银行操作资产（`db_query` / `redis_cmd` / `http_call`，`(set_id, key)` 唯一） |
+| `simmock_assets` | 项目静态资源库（内容寻址去重、关联 `simmock_storage_objects`） |
+
+### 3.6 统一对象存储与协作评论（4 张）
+
+| 表名 | 说明 |
+|---|---|
+| `simmock_storage_objects` | 统一对象存储元数据与数据库字节后端（支持 `db`/`local`/`s3`） |
+| `simmock_ai_images` | AI 对话与工作流图片引用表（带 `expires_at` TTL） |
+| `simmock_comments` | 协作评论（挂载至项目、接口或响应模板） |
+| `simmock_comment_images` | 评论附件图片关联表 |
+
+### 3.7 AI 配置、会话、确认票据与工作流（17 张）
+
+| 表名 | 说明 |
+|---|---|
+| `simmock_ai_configs` | AI 模型配置（`scope=system` 与 `scope=personal`，密文 Key 与能力探测元数据） |
+| `simmock_ai_config_user_prefs` | 用户对系统级 AI 配置的个人启停偏好 |
 | `simmock_ai_config_user_grants` | 系统级 AI 配置对用户的个人授权表 |
-| `simmock_ai_config_user_prefs` | 用户对系统级 AI 配置的个人启用/停用偏好 |
-| `simmock_ai_conversations` | AI 助手会话（`project` 项目工作台会话与 `global` 全局助手会话） |
-| `simmock_ai_messages` | AI 会话消息记录（含页面上下文快照与实际使用配置 ID） |
-| `simmock_ai_capability_grants` | AI 会话内高风险能力的动态授权记录（通过 `scope_key` SHA256 唯一约束去重） |
+| `simmock_ai_conversations` | AI 助手会话（项目会话与全局会话） |
+| `simmock_ai_messages` | AI 会话消息与页面上下文快照 |
+| `simmock_ai_capability_grants` | AI 会话内高风险能力动态授权记录 |
 | `simmock_ai_actions` | AI 单步代办动作生命周期审计与撤销快照 |
 | `simmock_ai_usage` | AI Token 消耗与成本记账流水 |
-| `simmock_confirm_token_uses` | 写操作一次性确认票据消费防重放表 |
-| `simmock_confirm_token_bindings` | 删除确认票据的目标版本集合绑定表 |
-| `simmock_ai_workflow_tasks` | AI 工作流持久化任务主表（含租约 `lease_token`、计划版本乐观锁与重排提案） |
-| `simmock_ai_workflow_steps` | AI 工作流执行步骤表（含幂等键 `idempotency_key` 与步骤级租约 fencing） |
+| `simmock_confirm_token_bindings` | 一次性确认票据绑定表（AI 写动作与数据银行写操作两跳确认共用） |
+| `simmock_confirm_token_uses` | 确认票据消费防重放账本 |
+| `simmock_ai_workflow_tasks` | AI 工作流持久化任务主表 |
+| `simmock_ai_workflow_steps` | AI 工作流执行步骤表（含幂等键与租约 fencing） |
 | `simmock_ai_workflow_plan_history` | AI 工作流计划变更历史 |
-| `simmock_ai_workflow_approval_records` | AI 工作流关键动作审批快照记录（多摘要绑定） |
-| `simmock_ai_workflow_effect_scopes` | AI 工作流副作用作用域状态与 epoch 控制表 |
-| `simmock_ai_workflow_effects` | AI 工作流副作用账本（防重复执行与外部超时对账） |
+| `simmock_ai_workflow_approval_records` | AI 工作流关键动作 4-Digest 审批记录 |
+| `simmock_ai_workflow_effect_scopes` | AI 工作流副作用作用域锁与 `scope_epoch` |
+| `simmock_ai_workflow_effects` | AI 工作流副作用账本与超时对账 |
 | `simmock_ai_workflow_effect_generations` | AI 工作流副作用代际切换令牌记录 |
 
 ---
 
-## 4. 关键运维机制
+## 4. 关键数据库函数与触发器
 
-### 4.1 `simmock_request_logs` 按月分区维护
+### 4.1 触发器函数 `simmock_enforce_bank_set_project_match()`
 
-`simmock_request_logs` 使用 `PARTITION BY RANGE (TO_DAYS(created_at))` 按月分区，[simmock_schema.sql](../simmock_schema.sql) 预置了 `2025-01` 至 `2028-12` 的月度分区以及末尾兜底分区 `pmax`。
+绑定于 `simmock_bank_variables`（`trg_simmock_bank_variables_set_project_match`）与 `simmock_bank_operations`（`trg_simmock_bank_operations_set_project_match`）：
 
-- 若新增数据落入 `pmax` 后未及时拆分，范围查询性能会退化，且清理脚本无法直接 `DROP PARTITION` 回收历史空间。
-- 建议每月通过 cron 执行容器内维护脚本（脚本通过 MySQL `GET_LOCK` 保证互斥且幂等）：
+- 强制校验变量/操作行的 `project_id` 与所属 `simmock_bank_variable_sets.project_id` 完全一致（防止跨项目挂接或项目集与个人集混挂）；
+- 当集合属于个人空间（`project_id IS NULL`）且操作绑定了 `personal_datasource_id` 时，强制校验该个人数据源的 `owner_user_id` 等于变量集的 `owner_user_id`。
 
-```bash
-# 预览将要执行的分区变更（不写库）
-docker exec simmock-app python /app/scripts/maintain_request_log_partitions.py --dry-run
+### 4.2 分区维护函数 `simmock_ensure_monthly_partition(...)`
 
-# 自动补足未来 12 个月分区
-docker exec simmock-app python /app/scripts/maintain_request_log_partitions.py
+`simmock_request_logs` 使用声明式 `PARTITION BY RANGE (created_at)`。应用启动及定期任务通过 PostgreSQL 内置函数 `simmock_ensure_monthly_partition` 幂等创建未来月度分区，避免数据落入 `simmock_request_logs_default`。
 
-# 可选：按保留月数清理过期历史分区（永久删除）
-docker exec simmock-app python /app/scripts/maintain_request_log_partitions.py --retention-months 24
-```
+---
 
-### 4.2 统一存储与容量边界
-
-- 对象字节支持 `db`（`simmock_storage_objects.content_b64`）、`local`（`/app/data/ai-images`）与 `s3` 三种写入后端。
-- 当写入 `db` 后端时，受 `MEDIUMTEXT`（16MB）行上限限制，单文件严格限制在 **11MB** 以内（Base64 编码后约 15.4MB）。
-- 系统级图片过期与孤儿对象清理均使用后台周期任务 + `GET_LOCK` 分布式锁，支持多副本安全运行。
-
-### 4.3 备份与恢复
+## 5. 备份与恢复
 
 ```bash
-# 逻辑全量备份（推荐在低峰期或升级前执行）
-mysqldump -h MySQL-IP -P 3306 -u your-user -p \
-  --single-transaction --default-character-set=utf8mb4 \
-  simmock > simmock-backup-$(date +%F-%H%M).sql
+# 全量逻辑备份（升级或维护前必做）
+pg_dump "$SIMMOCK_DATABASE_URL" --format=custom --no-owner -f "simmock-backup-$(date +%F-%H%M).dump"
 
-# 恢复备份
-mysql -h MySQL-IP -P 3306 -u your-user -p --default-character-set=utf8mb4 simmock < simmock-backup-YYYY-MM-DD-HHMM.sql
+# 恢复至空库
+pg_restore --clean --if-exists --no-owner -d "$SIMMOCK_DATABASE_URL" simmock-backup-YYYY-MM-DD-HHMM.dump
 ```

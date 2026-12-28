@@ -9,7 +9,7 @@
 2. **`pre_steps` / `post_steps` 编排限制**
    - 仅支持标准 `ScenarioStepSpec` 数组，每项包含 `id` 与合法 `kind`（`set_var` | `bank_op` | `delay`）：
      - `set_var`：必填 `var_name` 与 `value`，求值后写入当前请求作用域变量 `${vars.<var_name>}`；
-     - `bank_op`：必填有效的 `operation_id`（新建操作时写 `$ref:<bank_step_key>.output.operation_id`）；
+     - `bank_op`：必填 `operation_key` + `operation_set_slug`（在 AI 工作流新建操作并即时绑定时兼容 `$ref:<bank_step_key>.output.operation_id`）；
      - `delay`：必填合理毫秒数 `delay_ms`（`0..=30000`）。
    - **严禁**输出 `{"type": "script", ...}`、任意脚本代码或不支持的 step 类型。
 
