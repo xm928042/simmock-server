@@ -41,6 +41,47 @@ jobs:
         with:
           workspaces: backend -> target
 
+      - name: Verify Cargo.lock matches git rev
+        run: |
+          python3 - <<'PY'
+          import sys, tomllib
+          from pathlib import Path
+
+          cargo_toml = tomllib.loads(Path("backend/Cargo.toml").read_text(encoding="utf-8"))
+          cargo_lock = tomllib.loads(Path("backend/Cargo.lock").read_text(encoding="utf-8"))
+
+          expected_git = "https://github.com/xm928042/simmock-core.git"
+          expected_revs = {}
+          for name, spec in cargo_toml.get("dependencies", {}).items():
+              if name.startswith("simmock-"):
+                  if not isinstance(spec, dict) or spec.get("git") != expected_git or "rev" not in spec:
+                      sys.exit(f"ERROR: backend/Cargo.toml dependency {name} must pin git={expected_git} with rev")
+                  expected_revs[name] = spec["rev"]
+
+          if "simmock-protocol" not in expected_revs:
+              sys.exit("ERROR: simmock-protocol missing from backend/Cargo.toml")
+
+          found = {}
+          for pkg in cargo_lock.get("package", []):
+              name = pkg.get("name", "")
+              if name.startswith("simmock-") and name != "simmock-server":
+                  src = pkg.get("source", "")
+                  if not src.startswith(f"git+{expected_git}"):
+                      sys.exit(f"ERROR: Cargo.lock package {name} has unexpected source: {src!r}")
+                  found[name] = src
+
+          for name, rev in expected_revs.items():
+              src = found.get(name, "")
+              if f"rev={rev}" not in src:
+                  sys.exit(f"ERROR: Cargo.lock {name} source {src!r} does not match Cargo.toml rev={rev}")
+
+          for unused in cargo_lock.get("patch", {}).get("unused", []):
+              if unused.get("name", "").startswith("simmock-"):
+                  sys.exit(f"ERROR: Cargo.lock contains unexpected patch.unused entry: {unused}")
+
+          print(f"OK: {len(found)} simmock-* packages locked to git+{expected_git} (simmock-protocol rev={expected_revs['simmock-protocol']})")
+          PY
+
       - name: Check backend targets
         working-directory: backend
         run: cargo check --all-targets --locked
@@ -53,7 +94,7 @@ jobs:
         working-directory: backend
         env:
           SIMMOCK_TEST_DB_URL: postgres://simmock:simmock_test_pass@127.0.0.1:15432/simmock_test
-        run: cargo test --locked -- --test-threads=1
+        run: cargo test --locked --no-fail-fast -- --test-threads=1
 
   frontend:
     name: Vue 3 Frontend & Guard Suites
