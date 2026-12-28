@@ -119,6 +119,49 @@ impl RequestContext {
         Ok((page, page_size, offset))
     }
 
+    /// Parses optional `?limit=` (default `default_limit`, clamped `1..=max_limit`) and `?offset=` (default 0, >= 0).
+    pub fn limit_offset(&self, default_limit: i64, max_limit: i64) -> Result<(i64, i64), ServerError> {
+        let limit = match self.query_param("limit") {
+            Some(raw) if !raw.trim().is_empty() => {
+                let parsed = raw.trim().parse::<i64>().map_err(|_| {
+                    ServerError::validation_failed(
+                        "分页参数 limit 必须为整数",
+                        "Pagination parameter `limit` must be an integer",
+                    )
+                })?;
+                if parsed < 1 {
+                    return Err(ServerError::validation_failed(
+                        "分页参数 limit 必须大于或等于 1",
+                        "Pagination parameter `limit` must be >= 1",
+                    ));
+                }
+                parsed.min(max_limit)
+            }
+            _ => default_limit.clamp(1, max_limit),
+        };
+
+        let offset = match self.query_param("offset") {
+            Some(raw) if !raw.trim().is_empty() => {
+                let parsed = raw.trim().parse::<i64>().map_err(|_| {
+                    ServerError::validation_failed(
+                        "分页参数 offset 必须为整数",
+                        "Pagination parameter `offset` must be an integer",
+                    )
+                })?;
+                if parsed < 0 {
+                    return Err(ServerError::validation_failed(
+                        "分页参数 offset 必须大于或等于 0",
+                        "Pagination parameter `offset` must be >= 0",
+                    ));
+                }
+                parsed
+            }
+            _ => 0,
+        };
+
+        Ok((limit, offset))
+    }
+
     /// Authenticates the caller via `Authorization: Bearer ...` (JWT or `smp_` project token).
     pub async fn authenticate(&self) -> Result<AuthPrincipal, ServerError> {
         auth_guard::authenticate_request(

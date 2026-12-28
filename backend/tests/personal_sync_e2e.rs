@@ -457,7 +457,10 @@ async fn personal_sync_auth_and_user_isolation() {
     assert!(push_res["base_hashes"].get("bank_ds:alice_pg").is_some());
     assert!(push_res["base_hashes"].get("bank_set:orders").is_some());
     assert!(push_res["base_hashes"].get("request:req-shared").is_some());
-    assert!(push_res["base_hashes"].get("env:local-dev").is_some());
+    assert!(
+        push_res["base_hashes"].get("env:local-dev").is_none(),
+        "scope='local' personal env must not be persisted or returned in base_hashes"
+    );
     assert!(push_res["base_hashes"].get("env:team-mirror").is_some());
 
     // Verify DB isolation, scopes, placeholders, `bank_ds` revision kind, and audit log
@@ -468,12 +471,9 @@ async fn personal_sync_auth_and_user_isolation() {
     .fetch_all(&db.pool)
     .await
     .unwrap();
-    assert_eq!(env_scopes.len(), 2);
-    assert_eq!(env_scopes[0].0, "local-dev");
-    assert_eq!(env_scopes[0].1, "local");
-    assert_eq!(env_scopes[0].2[1]["default_value"], Value::Null);
-    assert_eq!(env_scopes[1].0, "team-mirror");
-    assert_eq!(env_scopes[1].1, "server");
+    assert_eq!(env_scopes.len(), 1);
+    assert_eq!(env_scopes[0].0, "team-mirror");
+    assert_eq!(env_scopes[0].1, "server");
 
     let secret_bank_row: (Option<String>, Option<String>, Option<Uuid>) = sqlx::query_as(
         r#"
@@ -524,7 +524,8 @@ async fn personal_sync_auth_and_user_isolation() {
     assert!(!rev_kinds.iter().any(|(k, _)| k == "bank_datasource"));
     assert!(rev_kinds.iter().any(|(k, ek)| k == "bank_set" && ek == "bank_set:orders"));
     assert!(rev_kinds.iter().any(|(k, ek)| k == "request" && ek == "request:req-shared"));
-    assert!(rev_kinds.iter().any(|(k, ek)| k == "environment" && ek == "env:local-dev"));
+    assert!(rev_kinds.iter().any(|(k, ek)| k == "environment" && ek == "env:team-mirror"));
+    assert!(!rev_kinds.iter().any(|(k, ek)| k == "environment" && ek == "env:local-dev"));
 
     let audit_row: (Option<Uuid>, String) = sqlx::query_as(
         "SELECT project_id, action FROM simmock_audit_logs WHERE actor_id = $1 AND action = 'personal_sync.push' LIMIT 1",
@@ -1264,7 +1265,7 @@ async fn personal_sync_revision_forged_plan_global_immutability_and_forbidden_in
     )
     .await;
     assert_eq!(st, StatusCode::OK, "init pull failed: {init}");
-    let init_rev = init["revision"].as_str().unwrap().to_string();
+    let init_rev = init["revision"].as_i64().expect("revision must be integer seq");
     let init_base = init["base_hashes"].clone();
 
     // 1. expected_revision mismatch -> 409 sync.revision_mismatch; matching -> 200
@@ -1281,7 +1282,7 @@ async fn personal_sync_revision_forged_plan_global_immutability_and_forbidden_in
                 "updated_at": ""
             },
             "base_hashes": init_base,
-            "expected_revision": "0000000000000000000000000000000000000000000000000000000000000000"
+            "expected_revision": 999999
         })),
     )
     .await;
@@ -1596,8 +1597,8 @@ async fn personal_sync_entity_merges_remote_modified_dangling_ds_and_redis_move(
             {
                 "slug": "dev",
                 "name": "Dev Original",
-                "scope": "local",
-                "is_default": true,
+                "scope": "server",
+                "is_default": false,
                 "variables": [{ "key": "HOST", "default_value": "http://127.0.0.1:8080", "is_secret": false, "description": "" }]
             },
             {
@@ -1782,7 +1783,7 @@ async fn personal_sync_entity_merges_remote_modified_dangling_ds_and_redis_move(
     let env_dev = envs.iter().find(|e| e["slug"] == "dev").unwrap();
     let env_mirror = envs.iter().find(|e| e["slug"] == "mirror").unwrap();
     assert_eq!(env_dev["name"].as_str(), Some("Dev Remote Edit"));
-    assert_eq!(env_dev["scope"].as_str(), Some("local"));
+    assert_eq!(env_dev["scope"].as_str(), Some("server"));
     assert_eq!(env_mirror["scope"].as_str(), Some("server"));
     let ds_pg = merged_res["space"]["bank"]["datasources"]
         .as_array()
@@ -1892,15 +1893,15 @@ async fn personal_sync_blocks_smp_smu_pem_and_literal_auth_headers() {
         );
     };
 
-    // 1. Plaintext smp_ / smu_ tokens across request fields, non-secret env/bank vars, and pre/post steps
-    let smp_header = "smp_hdr_leaked_token_1111";
-    let smu_body = "smu_body_leaked_token_2222";
-    let smp_url = "smp_url_leaked_token_3333";
-    let smu_query = "smu_query_leaked_token_4444";
-    let smp_env = "smp_env_leaked_token_5555";
-    let smu_bank = "smu_bank_leaked_token_6666";
-    let smp_pre_step = "smp_pre_step_leaked_7777";
-    let smu_post_step = "smu_post_step_leaked_8888";
+    // 1. Plaintext smp_ / smu_ tokens (>=44 chars per simmock-protocol scanner contract) across request fields, non-secret env/bank vars, and pre/post steps
+    let smp_header = "smp_hdr_leaked_token_1111_0123456789abcdef012345";
+    let smu_body = "smu_body_leaked_token_2222_0123456789abcdef01234";
+    let smp_url = "smp_url_leaked_token_3333_0123456789abcdef012345";
+    let smu_query = "smu_query_leaked_token_4444_0123456789abcdef0123";
+    let smp_env = "smp_env_leaked_token_5555_0123456789abcdef012345";
+    let smu_bank = "smu_bank_leaked_token_6666_0123456789abcdef01234";
+    let smp_pre_step = "smp_pre_step_leaked_7777_0123456789abcdef0123456";
+    let smu_post_step = "smu_post_step_leaked_8888_0123456789abcdef012345";
 
     let mut req_smp_header = sample_request("r-smp-hdr", "SMP Header", "https://example.com/a");
     req_smp_header["headers"] = json!({ "x-custom": smp_header });
@@ -2693,6 +2694,301 @@ async fn personal_sync_prefer_local_preserves_remote_modified_request() {
         Some("server.sync_confirm_deletes_required")
     );
     assert_eq!(sole_del_err["pending_delete_keys"], json!(["request:R2"]));
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn personal_sync_incremental_tombstones_readonly_pull_and_pagination() {
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+    let users = seed_users_and_tokens(&state).await;
+
+    // 1. Health check advertises incremental-1 protocol.
+    let (st, health) = api_call(&state, Method::GET, "/api/health", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(health["personal_sync_protocol"], "incremental-1");
+
+    // 2. GET /api/personal/sync is strictly read-only (does NOT insert built-in global row).
+    let (st, pull0) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync",
+        Some(&users.alice_jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "readonly pull failed: {pull0}");
+    assert_eq!(pull0["revision"].as_i64(), Some(0));
+    assert_eq!(pull0["deleted_entity_keys"], json!([]));
+    assert!(pull0["space"]["bank"]["sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["slug"] == "global" && s["is_builtin"] == true));
+    let db_set_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_bank_variable_sets WHERE owner_user_id = $1",
+    )
+    .bind(users.alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(db_set_count, 0, "GET /api/personal/sync must NOT write DB");
+
+    // 3. Summary endpoint enforces user auth (`smp_` -> 403) and returns lightweight counts.
+    let (st, _) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync/summary",
+        Some(&users.smp_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, summary0) = api_call(
+        &state,
+        Method::GET,
+        "/api/personal/sync/summary",
+        Some(&users.alice_smu),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(summary0["revision"].as_i64(), Some(0));
+
+    // 4. Device A pushes r1 + r2 + local env + server env incrementally.
+    let (st, push_a) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_smu),
+        Some(json!({
+            "upserts": [
+                { "entity_key": "request:r1", "payload": sample_request("r1", "R1", "https://example.com/1") },
+                { "entity_key": "request:r2", "payload": sample_request("r2", "R2", "https://example.com/2") },
+                {
+                    "entity_key": "env:dev-local",
+                    "payload": {
+                        "slug": "dev-local", "name": "Dev Local", "scope": "local", "is_default": false,
+                        "variables": [{ "key": "LOCAL_ONLY", "default_value": "yes", "is_secret": false, "description": "" }]
+                    }
+                },
+                {
+                    "entity_key": "env:team-srv",
+                    "payload": {
+                        "slug": "team-srv", "name": "Team Server", "scope": "server", "is_default": false,
+                        "variables": [{ "key": "SRV_HOST", "default_value": "https://api.example.com", "is_secret": false, "description": "" }]
+                    }
+                }
+            ],
+            "deletes": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "device A incremental push failed: {push_a}");
+    let rev_a = push_a["revision"].as_i64().unwrap();
+    let base_a = push_a["base_hashes"].clone();
+    assert!(rev_a >= 3);
+
+    // Confirm `scope='local'` personal env was NEVER written to DB.
+    let env_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT slug, scope FROM simmock_personal_environments WHERE owner_user_id = $1",
+    )
+    .bind(users.alice_id)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(env_rows, vec![("team-srv".to_string(), "server".to_string())]);
+
+    // 5. Non-empty remote with missing base_revision AND empty base_hashes -> 409 server.sync_base_required.
+    let (st, no_base_err) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_smu),
+        Some(json!({
+            "upserts": [
+                { "entity_key": "request:r-unbased", "payload": sample_request("r-unbased", "Unbased", "https://example.com/u") }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(no_base_err["error"]["code"], "server.sync_base_required");
+
+    // 6. Device B incrementally upserts r3 only -> r1 and r2 remain intact!
+    let (st, push_b) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "base_revision": rev_a,
+            "base_hashes": base_a,
+            "upserts": [
+                { "entity_key": "request:r3", "payload": sample_request("r3", "R3", "https://example.com/3") }
+            ],
+            "deletes": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "device B incremental push failed: {push_b}");
+    let req_ids: Vec<String> = push_b["space"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(req_ids, vec!["r1", "r2", "r3"]);
+    let rev_b = push_b["revision"].as_i64().unwrap();
+    assert!(rev_b > rev_a);
+
+    // 7. Device B explicitly deletes r1 -> tombstone written and reported in deleted_entity_keys.
+    let (st, del_b) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_jwt),
+        Some(json!({
+            "base_revision": rev_b,
+            "base_hashes": push_b["base_hashes"],
+            "upserts": [],
+            "deletes": ["request:r1"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "device B explicit delete failed: {del_b}");
+    assert!(del_b["deleted_entity_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k == "request:r1"));
+    let rev_del = del_b["revision"].as_i64().unwrap();
+    assert!(rev_del > rev_b);
+
+    // 8. Stale Device A tries to upsert deleted r1 using old base_revision/base_hashes -> 409 (no resurrection).
+    let (st, res_conflict) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_smu),
+        Some(json!({
+            "base_revision": rev_a,
+            "base_hashes": base_a,
+            "upserts": [
+                { "entity_key": "request:r1", "payload": sample_request("r1", "Stale Revive", "https://example.com/1-stale") }
+            ],
+            "deletes": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "stale upsert of deleted entity must conflict: {res_conflict}");
+    assert_eq!(res_conflict["error"]["code"], "server.sync_conflict");
+
+    // With prefer_remote, tombstone wins and r1 stays deleted.
+    let (st, res_remote) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_smu),
+        Some(json!({
+            "base_revision": rev_a,
+            "base_hashes": base_a,
+            "conflict_strategy": "prefer_remote",
+            "upserts": [
+                { "entity_key": "request:r1", "payload": sample_request("r1", "Stale Revive", "https://example.com/1-stale") }
+            ],
+            "deletes": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "prefer_remote failed: {res_remote}");
+    let after_ids: Vec<String> = res_remote["space"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(after_ids, vec!["r2", "r3"]);
+
+    // 9. Opportunistic cleanup removes expired >1d desktop auth codes and >30d tombstones on push.
+    sqlx::query(
+        r#"
+        INSERT INTO simmock_desktop_auth_codes (
+            user_id, code_hash, code_challenge, code_challenge_method,
+            redirect_uri, token_name, token_ttl_days, expires_at
+        )
+        VALUES ($1, repeat('f', 64), 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'S256',
+                'http://127.0.0.1:4000/callback', 'old-code', 90, NOW() - INTERVAL '2 days')
+        "#,
+    )
+    .bind(users.alice_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO simmock_personal_sync_revisions (
+            owner_user_id, entity_kind, entity_key, canonical_hash, revision_no, deleted_at, seq
+        )
+        VALUES ($1, 'request', 'request:expired-tomb', repeat('0', 64), 1, NOW() - INTERVAL '31 days', 1)
+        "#,
+    )
+    .bind(users.alice_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let (st, cleanup_push) = api_call(
+        &state,
+        Method::POST,
+        "/api/personal/sync/push",
+        Some(&users.alice_smu),
+        Some(json!({
+            "base_revision": rev_del,
+            "base_hashes": del_b["base_hashes"],
+            "upserts": [
+                { "entity_key": "request:r4", "payload": sample_request("r4", "R4", "https://example.com/4") }
+            ],
+            "deletes": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "cleanup push failed: {cleanup_push}");
+
+    let old_codes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_desktop_auth_codes WHERE code_hash = repeat('f', 64)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(old_codes, 0);
+    let old_tombs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_personal_sync_revisions WHERE owner_user_id = $1 AND entity_key = 'request:expired-tomb'",
+    )
+    .bind(users.alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(old_tombs, 0);
+
+    // 10. GET /api/auth/tokens supports limit/offset and returns X-Total-Count header.
+    let mut svc = SimMockHttpService::new(state.clone());
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/auth/tokens?limit=1&offset=0")
+        .header(AUTHORIZATION, format!("Bearer {}", users.alice_jwt))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = svc.call(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let total_hdr = resp
+        .headers()
+        .get("x-total-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<i64>().ok())
+        .expect("X-Total-Count header must be present");
+    assert!(total_hdr >= 1);
 
     db.cleanup().await;
 }

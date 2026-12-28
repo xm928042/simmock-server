@@ -24,7 +24,7 @@ use crate::bank::{
     validate_port_opt, DataSourceRow, SERVER_MANAGED_SENTINEL,
 };
 use crate::error::ServerError;
-use crate::http_app::json_response;
+use crate::http_app::{json_response, json_response_with_total};
 use crate::routers::{
     deserialize_double_option, is_foreign_key_violation, parse_uuid_param,
     unique_violation_constraint, validate_max_chars, RequestContext,
@@ -1104,6 +1104,14 @@ pub async fn list_datasources(
     let _access =
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
 
+    let (limit, offset) = ctx.limit_offset(1000, 1000)?;
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_data_sources WHERE project_id = $1",
+    )
+    .bind(project.id)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+
     let rows = sqlx::query_as::<_, DataSourceListRow>(
         r#"
         SELECT
@@ -1116,14 +1124,21 @@ pub async fn list_datasources(
         LEFT JOIN simmock_datasource_presets p ON p.id = d.preset_id
         WHERE d.project_id = $1
         ORDER BY d.managed_by_server DESC, d.created_at ASC, d.key ASC
+        LIMIT $2 OFFSET $3
         "#,
     )
     .bind(project.id)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&ctx.state.pool)
     .await?;
 
     let items: Vec<DataSourceDto> = rows.into_iter().map(DataSourceDto::from).collect();
-    Ok(json_response(StatusCode::OK, &json!({ "items": items })))
+    Ok(json_response_with_total(
+        StatusCode::OK,
+        &json!({ "items": items }),
+        total,
+    ))
 }
 
 /// `POST /api/projects/{project_ref}/datasources` — `Member+`.
@@ -2044,6 +2059,14 @@ pub async fn list_bank_sets(
     let _access =
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Viewer).await?;
 
+    let (limit, offset) = ctx.limit_offset(1000, 1000)?;
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_bank_variable_sets WHERE project_id = $1 AND owner_user_id IS NULL",
+    )
+    .bind(project.id)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+
     let items = sqlx::query_as::<_, BankVariableSetDto>(
         r#"
         SELECT
@@ -2054,13 +2077,20 @@ pub async fn list_bank_sets(
         FROM simmock_bank_variable_sets s
         WHERE s.project_id = $1 AND s.owner_user_id IS NULL
         ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC
+        LIMIT $2 OFFSET $3
         "#,
     )
     .bind(project.id)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&ctx.state.pool)
     .await?;
 
-    Ok(json_response(StatusCode::OK, &json!({ "items": items })))
+    Ok(json_response_with_total(
+        StatusCode::OK,
+        &json!({ "items": items }),
+        total,
+    ))
 }
 
 /// `POST /api/projects/{project_ref}/bank/sets` — `Member+`.
@@ -2342,6 +2372,24 @@ pub async fn list_bank_variables(
         _ => None,
     };
 
+    let (limit, offset) = ctx.limit_offset(1000, 1000)?;
+    let total: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM simmock_bank_variables v
+        INNER JOIN simmock_bank_variable_sets s ON s.id = v.set_id
+        WHERE v.project_id = $1
+          AND s.owner_user_id IS NULL
+          AND ($2::uuid IS NULL OR v.set_id = $2)
+          AND ($3::text IS NULL OR s.slug = $3)
+        "#,
+    )
+    .bind(project.id)
+    .bind(set_id_filter)
+    .bind(&set_slug_filter)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+
     let rows = sqlx::query_as::<_, BankVariableRow>(
         r#"
         SELECT
@@ -2355,16 +2403,23 @@ pub async fn list_bank_variables(
           AND ($2::uuid IS NULL OR v.set_id = $2)
           AND ($3::text IS NULL OR s.slug = $3)
         ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC, v.created_at ASC, v.name ASC
+        LIMIT $4 OFFSET $5
         "#,
     )
     .bind(project.id)
     .bind(set_id_filter)
     .bind(set_slug_filter)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&ctx.state.pool)
     .await?;
 
     let items: Vec<BankVariableDto> = rows.into_iter().map(BankVariableDto::from).collect();
-    Ok(json_response(StatusCode::OK, &json!({ "items": items })))
+    Ok(json_response_with_total(
+        StatusCode::OK,
+        &json!({ "items": items }),
+        total,
+    ))
 }
 
 /// `POST /api/projects/{project_ref}/bank-variables` — `Member+`.
@@ -3136,6 +3191,24 @@ pub async fn list_bank_operations(
         _ => None,
     };
 
+    let (limit, offset) = ctx.limit_offset(1000, 1000)?;
+    let total: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM simmock_bank_operations o
+        INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+        WHERE o.project_id = $1
+          AND s.owner_user_id IS NULL
+          AND ($2::uuid IS NULL OR o.set_id = $2)
+          AND ($3::text IS NULL OR s.slug = $3)
+        "#,
+    )
+    .bind(project.id)
+    .bind(set_id_filter)
+    .bind(&set_slug_filter)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+
     let items = sqlx::query_as::<_, BankOperationDto>(
         r#"
         SELECT
@@ -3149,15 +3222,22 @@ pub async fn list_bank_operations(
           AND ($2::uuid IS NULL OR o.set_id = $2)
           AND ($3::text IS NULL OR s.slug = $3)
         ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC, o.created_at ASC, o.key ASC
+        LIMIT $4 OFFSET $5
         "#,
     )
     .bind(project.id)
     .bind(set_id_filter)
     .bind(set_slug_filter)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&ctx.state.pool)
     .await?;
 
-    Ok(json_response(StatusCode::OK, &json!({ "items": items })))
+    Ok(json_response_with_total(
+        StatusCode::OK,
+        &json!({ "items": items }),
+        total,
+    ))
 }
 
 /// `POST /api/projects/{project_ref}/bank-operations` — `Member+`.

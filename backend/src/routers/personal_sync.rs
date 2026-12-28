@@ -7,12 +7,13 @@ use http_body_util::Full;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use simmock_protocol::{
+    bank_datasource_canonical_sha256, bank_set_canonical_sha256, builtin_global_set_spec,
     compute_personal_sync_plan, environment_canonical_sha256, sanitize_personal_space_for_sync,
     saved_request_canonical_sha256, validate_bank_set_slug, validate_personal_space_json_secrets,
     validate_personal_space_secrets, BankOperationSpec, BankOperationType, BankSpec,
     BankVariableSetSpec, BankVariableSpec, DataSourceSpec, EnvironmentScope, EnvironmentSpec,
-    PersonalSpaceEnvelope, ProtocolKind, SavedRequestSpec, SyncConflictStatus, SyncEntityKind,
-    SyncPlan,
+    PersonalChange, PersonalSpaceEnvelope, ProtocolKind, SavedRequestSpec, SyncAction,
+    SyncConflictStatus, SyncEntityKind, SyncItemDiff, SyncPlan,
 };
 use sqlx::{FromRow, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
@@ -55,6 +56,25 @@ impl ConflictStrategy {
 enum ResolutionChoice {
     Local,
     Remote,
+}
+
+const TOMBSTONE_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+enum ParsedPersonalPushBody {
+    Full(ParsedPersonalPushRequest),
+    Incremental(ParsedPersonalIncrementalRequest),
+}
+
+struct ParsedPersonalIncrementalRequest {
+    base_revision: Option<i64>,
+    base_hashes: Option<BTreeMap<String, String>>,
+    upserts: Vec<PersonalChange>,
+    deletes: Vec<String>,
+    conflict_strategy: ConflictStrategy,
+    force_full_replace: bool,
+    confirm_replace: bool,
+    confirm_deletes: bool,
 }
 
 struct ParsedPersonalPushRequest {
@@ -150,6 +170,7 @@ struct ExistingPersonalBankVarRow {
     value: Option<String>,
     is_secret: bool,
     source: String,
+    description: String,
 }
 
 #[derive(Debug, FromRow)]
@@ -216,7 +237,8 @@ enum PersonalSyncPushOutcome {
     Applied {
         space: PersonalSpaceEnvelope,
         base_hashes: BTreeMap<String, String>,
-        revision: String,
+        revision: i64,
+        deleted_entity_keys: Vec<String>,
     },
 }
 
@@ -311,24 +333,69 @@ fn parse_optional_bool(obj: &serde_json::Map<String, Value>, field: &str) -> Res
     }
 }
 
-fn parse_personal_push_body(raw: Value) -> Result<ParsedPersonalPushRequest, ServerError> {
-    let Some(obj) = raw.as_object() else {
-        return Err(ServerError::bad_request(
-            "个人空间同步请求体必须为 JSON 对象",
-            "Personal space sync push request body must be a JSON object",
-        ));
-    };
+fn parse_optional_i64(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<Option<i64>, ServerError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_i64().map(Some).ok_or_else(|| {
+            ServerError::validation_failed(
+                format!("{field} 必须为整数"),
+                format!("`{field}` must be an integer"),
+            )
+        }),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed.parse::<i64>().map(Some).map_err(|_| {
+                ServerError::validation_failed(
+                    format!("{field} 必须为整数"),
+                    format!("`{field}` must be an integer"),
+                )
+            })
+        }
+        Some(_) => Err(ServerError::validation_failed(
+            format!("{field} 必须为整数"),
+            format!("`{field}` must be an integer"),
+        )),
+    }
+}
 
-    let Some(space_val) = obj.get("space").filter(|v| v.is_object()).cloned() else {
-        return Err(ServerError::bad_request(
-            "个人空间同步请求体缺少有效的 `space` 对象",
-            "Personal space sync push request body is missing a valid `space` object",
-        ));
-    };
+fn parse_conflict_strategy_field(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<ConflictStrategy, ServerError> {
+    match obj.get("conflict_strategy") {
+        None | Some(Value::Null) => Ok(ConflictStrategy::Fail),
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                ServerError::validation_failed(
+                    "conflict_strategy 必须为字符串",
+                    "`conflict_strategy` must be a string",
+                )
+            })?;
+            match s.trim().to_ascii_lowercase().as_str() {
+                "fail" => Ok(ConflictStrategy::Fail),
+                "local" | "prefer_local" => Ok(ConflictStrategy::PreferLocal),
+                "force_local" => Ok(ConflictStrategy::ForceLocal),
+                "remote" | "prefer_remote" => Ok(ConflictStrategy::PreferRemote),
+                _ => Err(ServerError::validation_failed(
+                    "conflict_strategy 仅支持 fail、local、force_local、prefer_local、remote 或 prefer_remote",
+                    "`conflict_strategy` must be one of fail, local, force_local, prefer_local, remote, or prefer_remote",
+                )),
+            }
+        }
+    }
+}
 
-    let base_hashes = match obj.get("base_hashes") {
+fn parse_base_hashes_field(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<BTreeMap<String, String>>, ServerError> {
+    match obj.get("base_hashes") {
         None | Some(Value::Null) => match obj.get("plan") {
-            None | Some(Value::Null) => None,
+            None | Some(Value::Null) => Ok(None),
             Some(plan_val) => {
                 let plan = serde_json::from_value::<SyncPlan>(plan_val.clone()).map_err(|_| {
                     ServerError::validation_failed(
@@ -342,42 +409,79 @@ fn parse_personal_push_body(raw: Value) -> Result<ParsedPersonalPushRequest, Ser
                         derived.insert(item.entity_key, base_hash);
                     }
                 }
-                Some(derived)
+                Ok(Some(derived))
             }
         },
-        Some(val) => Some(
-            serde_json::from_value::<BTreeMap<String, String>>(val.clone()).map_err(|_| {
+        Some(val) => serde_json::from_value::<BTreeMap<String, String>>(val.clone())
+            .map(Some)
+            .map_err(|_| {
                 ServerError::validation_failed(
                     "base_hashes 必须为字符串键值映射",
                     "`base_hashes` must be a string-to-string map",
                 )
-            })?,
-        ),
+            }),
+    }
+}
+
+fn parse_personal_push_body(raw: Value) -> Result<ParsedPersonalPushBody, ServerError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(ServerError::bad_request(
+            "个人空间同步请求体必须为 JSON 对象",
+            "Personal space sync push request body must be a JSON object",
+        ));
     };
 
-    let conflict_strategy = match obj.get("conflict_strategy") {
-        None | Some(Value::Null) => ConflictStrategy::Fail,
-        Some(val) => {
-            let s = val.as_str().ok_or_else(|| {
+    let has_incremental = obj.contains_key("upserts") || obj.contains_key("deletes");
+    let has_space = obj.get("space").is_some_and(Value::is_object);
+    if has_incremental && !has_space {
+        let upserts = match obj.get("upserts") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value::<Vec<PersonalChange>>(v.clone()).map_err(|_| {
                 ServerError::validation_failed(
-                    "conflict_strategy 必须为字符串",
-                    "`conflict_strategy` must be a string",
+                    "upserts 必须为 { entity_key, payload } 对象数组",
+                    "`upserts` must be an array of `{ entity_key, payload }` objects",
                 )
-            })?;
-            match s.trim().to_ascii_lowercase().as_str() {
-                "fail" => ConflictStrategy::Fail,
-                "local" | "prefer_local" => ConflictStrategy::PreferLocal,
-                "force_local" => ConflictStrategy::ForceLocal,
-                "remote" | "prefer_remote" => ConflictStrategy::PreferRemote,
-                _ => {
-                    return Err(ServerError::validation_failed(
-                        "conflict_strategy 仅支持 fail、local、force_local、prefer_local、remote 或 prefer_remote",
-                        "`conflict_strategy` must be one of fail, local, force_local, prefer_local, remote, or prefer_remote",
-                    ));
-                }
-            }
-        }
+            })?,
+        };
+        let deletes = match obj.get("deletes") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value::<Vec<String>>(v.clone()).map_err(|_| {
+                ServerError::validation_failed(
+                    "deletes 必须为字符串数组",
+                    "`deletes` must be an array of strings",
+                )
+            })?,
+        };
+        let base_revision = parse_optional_i64(obj, "base_revision")?;
+        let base_hashes = parse_base_hashes_field(obj)?;
+        let conflict_strategy = parse_conflict_strategy_field(obj)?;
+        let force_full_replace = parse_optional_bool(obj, "force_full_replace")?;
+        let confirm_replace = parse_optional_bool(obj, "confirm_replace")?;
+        let confirm_deletes = parse_optional_bool(obj, "confirm_deletes")?;
+
+        return Ok(ParsedPersonalPushBody::Incremental(
+            ParsedPersonalIncrementalRequest {
+                base_revision,
+                base_hashes,
+                upserts,
+                deletes,
+                conflict_strategy,
+                force_full_replace,
+                confirm_replace,
+                confirm_deletes,
+            },
+        ));
+    }
+
+    let Some(space_val) = obj.get("space").filter(|v| v.is_object()).cloned() else {
+        return Err(ServerError::bad_request(
+            "个人空间同步请求体缺少有效的 `space` 对象或增量 `upserts`/`deletes` 字段",
+            "Personal space sync push request body is missing a valid `space` object or incremental `upserts`/`deletes` fields",
+        ));
     };
+
+    let base_hashes = parse_base_hashes_field(obj)?;
+    let conflict_strategy = parse_conflict_strategy_field(obj)?;
 
     let mut resolutions = BTreeMap::new();
     match obj.get("resolutions") {
@@ -426,11 +530,12 @@ fn parse_personal_push_body(raw: Value) -> Result<ParsedPersonalPushRequest, Ser
 
     let expected_revision = match obj.get("expected_revision") {
         None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => n.as_i64().map(|v| v.to_string()),
         Some(val) => {
             let s = val.as_str().ok_or_else(|| {
                 ServerError::validation_failed(
-                    "expected_revision 必须为字符串",
-                    "`expected_revision` must be a string",
+                    "expected_revision 必须为整数或字符串",
+                    "`expected_revision` must be an integer or string",
                 )
             })?;
             let trimmed = s.trim();
@@ -445,7 +550,7 @@ fn parse_personal_push_body(raw: Value) -> Result<ParsedPersonalPushRequest, Ser
     let confirm_replace = parse_optional_bool(obj, "confirm_replace")?;
     let confirm_deletes = parse_optional_bool(obj, "confirm_deletes")?;
 
-    Ok(ParsedPersonalPushRequest {
+    Ok(ParsedPersonalPushBody::Full(ParsedPersonalPushRequest {
         space_val,
         base_hashes,
         conflict_strategy,
@@ -453,11 +558,15 @@ fn parse_personal_push_body(raw: Value) -> Result<ParsedPersonalPushRequest, Ser
         expected_revision,
         confirm_replace,
         confirm_deletes,
-    })
+    }))
 }
 
 fn normalize_personal_space(space: &mut PersonalSpaceEnvelope) {
     sanitize_personal_space_for_sync(space);
+    // Personal `scope='local'` environments stay strictly local and are never persisted or synced.
+    space
+        .environments
+        .retain(|env| env.scope == EnvironmentScope::Server);
 
     for req in &mut space.requests {
         req.id = req.id.trim().to_string();
@@ -752,16 +861,20 @@ async fn ensure_personal_global_set(
     conn: &mut PgConnection,
     owner_user_id: Uuid,
 ) -> Result<Uuid, ServerError> {
+    let global_tpl = builtin_global_set_spec();
     sqlx::query(
         r#"
         INSERT INTO simmock_bank_variable_sets (
             project_id, owner_user_id, slug, name, description, is_builtin, sort_order
         )
-        VALUES (NULL, $1, 'global', 'Global', 'Built-in global variable set', TRUE, 0)
+        VALUES (NULL, $1, $2, $3, $4, TRUE, 0)
         ON CONFLICT (owner_user_id, slug) WHERE owner_user_id IS NOT NULL DO NOTHING
         "#,
     )
     .bind(owner_user_id)
+    .bind(&global_tpl.slug)
+    .bind(&global_tpl.name)
+    .bind(&global_tpl.description)
     .execute(&mut *conn)
     .await?;
 
@@ -776,6 +889,201 @@ async fn ensure_personal_global_set(
     .fetch_one(&mut *conn)
     .await?;
     Ok(set_id)
+}
+
+async fn current_personal_revision_seq(
+    conn: &mut PgConnection,
+    owner_user_id: Uuid,
+) -> Result<i64, ServerError> {
+    let seq: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(seq) FROM simmock_personal_sync_revisions WHERE owner_user_id = $1",
+    )
+    .bind(owner_user_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(seq.unwrap_or(0))
+}
+
+async fn load_deleted_entity_keys(
+    conn: &mut PgConnection,
+    owner_user_id: Uuid,
+) -> Result<Vec<String>, ServerError> {
+    let keys: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT entity_key
+        FROM simmock_personal_sync_revisions
+        WHERE owner_user_id = $1
+          AND deleted_at IS NOT NULL
+          AND deleted_at >= NOW() - INTERVAL '30 days'
+        ORDER BY seq ASC NULLS LAST, entity_key ASC
+        "#,
+    )
+    .bind(owner_user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(keys)
+}
+
+#[derive(Debug, FromRow)]
+struct PersonalRevisionState {
+    canonical_hash: String,
+    deleted_at: Option<DateTime<Utc>>,
+    seq: Option<i64>,
+}
+
+async fn load_revision_state(
+    conn: &mut PgConnection,
+    owner_user_id: Uuid,
+    kind_str: &str,
+    entity_key: &str,
+) -> Result<Option<PersonalRevisionState>, ServerError> {
+    let row = sqlx::query_as::<_, PersonalRevisionState>(
+        r#"
+        SELECT canonical_hash, deleted_at, seq
+        FROM simmock_personal_sync_revisions
+        WHERE owner_user_id = $1 AND entity_kind = $2 AND entity_key = $3
+        "#,
+    )
+    .bind(owner_user_id)
+    .bind(kind_str)
+    .bind(entity_key)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row)
+}
+
+async fn upsert_personal_revision_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_user_id: Uuid,
+    kind_str: &str,
+    entity_key: &str,
+    hash: &str,
+) -> Result<(), sqlx::Error> {
+    let existing = sqlx::query_as::<_, (Uuid, String, Option<DateTime<Utc>>)>(
+        r#"
+        SELECT id, canonical_hash, deleted_at
+        FROM simmock_personal_sync_revisions
+        WHERE owner_user_id = $1 AND entity_kind = $2 AND entity_key = $3
+        FOR UPDATE
+        "#,
+    )
+    .bind(owner_user_id)
+    .bind(kind_str)
+    .bind(entity_key)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if let Some((rev_id, old_hash, old_deleted_at)) = existing {
+        if old_deleted_at.is_none() && old_hash == hash {
+            return Ok(());
+        }
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM simmock_personal_sync_revisions WHERE owner_user_id = $1",
+        )
+        .bind(owner_user_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE simmock_personal_sync_revisions
+            SET canonical_hash = $1,
+                revision_no = revision_no + 1,
+                deleted_at = NULL,
+                seq = $2,
+                updated_at = NOW()
+            WHERE id = $3 AND owner_user_id = $4
+            "#,
+        )
+        .bind(hash)
+        .bind(next_seq)
+        .bind(rev_id)
+        .bind(owner_user_id)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM simmock_personal_sync_revisions WHERE owner_user_id = $1",
+        )
+        .bind(owner_user_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO simmock_personal_sync_revisions (
+                owner_user_id, entity_kind, entity_key, canonical_hash, revision_no, deleted_at, seq
+            )
+            VALUES ($1, $2, $3, $4, 1, NULL, $5)
+            "#,
+        )
+        .bind(owner_user_id)
+        .bind(kind_str)
+        .bind(entity_key)
+        .bind(hash)
+        .bind(next_seq)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn tombstone_personal_revision_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_user_id: Uuid,
+    kind_str: &str,
+    entity_key: &str,
+) -> Result<(), sqlx::Error> {
+    let next_seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM simmock_personal_sync_revisions WHERE owner_user_id = $1",
+    )
+    .bind(owner_user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO simmock_personal_sync_revisions (
+            owner_user_id, entity_kind, entity_key, canonical_hash, revision_no, deleted_at, seq, updated_at
+        )
+        VALUES ($1, $2, $3, $4, 1, NOW(), $5, NOW())
+        ON CONFLICT (owner_user_id, entity_kind, entity_key) DO UPDATE
+            SET canonical_hash = EXCLUDED.canonical_hash,
+                revision_no = simmock_personal_sync_revisions.revision_no + 1,
+                deleted_at = NOW(),
+                seq = EXCLUDED.seq,
+                updated_at = NOW()
+        "#,
+    )
+    .bind(owner_user_id)
+    .bind(kind_str)
+    .bind(entity_key)
+    .bind(TOMBSTONE_HASH)
+    .bind(next_seq)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn cleanup_expired_sync_artifacts_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_user_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM simmock_desktop_auth_codes WHERE expires_at < NOW() - INTERVAL '1 day'",
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r#"
+        DELETE FROM simmock_personal_sync_revisions
+        WHERE owner_user_id = $1
+          AND deleted_at IS NOT NULL
+          AND deleted_at < NOW() - INTERVAL '30 days'
+        "#,
+    )
+    .bind(owner_user_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 fn derive_request_path(raw_url: &str) -> String {
@@ -812,23 +1120,11 @@ fn compute_base_hashes(
     Ok(hashes)
 }
 
-fn compute_personal_revision(base_hashes: &BTreeMap<String, String>) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"simmock:personal_rev:");
-    for (k, v) in base_hashes {
-        hasher.update(k.as_bytes());
-        hasher.update(b"=");
-        hasher.update(v.as_bytes());
-        hasher.update(b"\n");
-    }
-    hex::encode(hasher.finalize())
-}
-
 async fn load_personal_space_from_db(
     conn: &mut PgConnection,
     owner_user_id: Uuid,
 ) -> Result<PersonalSpaceEnvelope, ServerError> {
-    let _global_id = ensure_personal_global_set(conn, owner_user_id).await?;
+    // Strictly read-only snapshot: never INSERT built-in `global` during GET pull.
     let mut latest_ts: Option<DateTime<Utc>> = None;
     let mut track_ts = |ts: DateTime<Utc>| {
         if latest_ts.is_none_or(|cur| ts > cur) {
@@ -862,7 +1158,7 @@ async fn load_personal_space_from_db(
         r#"
         SELECT id, slug, name, scope, is_default, variables_json, updated_at
         FROM simmock_personal_environments
-        WHERE owner_user_id = $1
+        WHERE owner_user_id = $1 AND scope = 'server'
         ORDER BY scope ASC, is_default DESC, slug ASC
         "#,
     )
@@ -1013,7 +1309,7 @@ async fn load_personal_space_from_db(
             });
     }
 
-    let mut sets = Vec::with_capacity(set_rows.len());
+    let mut sets = Vec::with_capacity(set_rows.len().max(1));
     for row in set_rows {
         track_ts(row.updated_at);
         sets.push(BankVariableSetSpec {
@@ -1024,6 +1320,9 @@ async fn load_personal_space_from_db(
             variables: vars_by_set.remove(&row.id).unwrap_or_default(),
             operations: ops_by_set.remove(&row.id).unwrap_or_default(),
         });
+    }
+    if !sets.iter().any(|s| s.slug == "global") {
+        sets.insert(0, builtin_global_set_spec());
     }
 
     let mut space = PersonalSpaceEnvelope {
@@ -1456,19 +1755,25 @@ async fn persist_personal_space_tx(
         let sort_order = i32::try_from(idx).unwrap_or(0);
         let set_id = if let Some(existing_set) = existing_sets_by_slug.remove(&set_spec.slug) {
             if existing_set.is_builtin {
-                if set_spec.name.trim() != existing_set.name {
+                let global_tpl = builtin_global_set_spec();
+                if set_spec.name.trim() != global_tpl.name {
                     return Err(PersonalSyncTxError::Server(builtin_set_immutable_error()));
                 }
-                if set_spec.description.trim() != existing_set.description {
+                if existing_set.name != global_tpl.name
+                    || existing_set.description != global_tpl.description
+                {
                     sqlx::query(
                         r#"
                         UPDATE simmock_bank_variable_sets
-                        SET description = $1,
+                        SET name = $1,
+                            description = $2,
+                            sort_order = 0,
                             updated_at = NOW()
-                        WHERE id = $2 AND owner_user_id = $3 AND project_id IS NULL
+                        WHERE id = $3 AND owner_user_id = $4 AND project_id IS NULL
                         "#,
                     )
-                    .bind(set_spec.description.trim())
+                    .bind(&global_tpl.name)
+                    .bind(&global_tpl.description)
                     .bind(existing_set.id)
                     .bind(owner_user_id)
                     .execute(&mut **tx)
@@ -1521,7 +1826,7 @@ async fn persist_personal_space_tx(
     for (set_id, set_spec) in &incoming_set_ids {
         let existing_vars = sqlx::query_as::<_, ExistingPersonalBankVarRow>(
             r#"
-            SELECT id, key, name, value, is_secret, source
+            SELECT id, key, name, value, is_secret, source, description
             FROM simmock_bank_variables
             WHERE set_id = $1 AND project_id IS NULL
             FOR UPDATE
@@ -1558,11 +1863,20 @@ async fn persist_personal_space_tx(
                 var.source.trim().chars().take(24).collect()
             };
             let value = if var.is_secret { None } else { var.value.clone() };
+            let description = var
+                .description
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(500)
+                .collect::<String>();
             if let Some(existing_row) = existing_by_name.remove(name) {
                 let changed = existing_row.key != var.key
                     || existing_row.value != value
                     || existing_row.is_secret != var.is_secret
-                    || existing_row.source != source;
+                    || existing_row.source != source
+                    || existing_row.description != description;
                 if changed {
                     sqlx::query(
                         r#"
@@ -1572,14 +1886,16 @@ async fn persist_personal_space_tx(
                             secrets_ciphertext = NULL,
                             is_secret = $3,
                             source = $4,
+                            description = $5,
                             updated_at = NOW()
-                        WHERE id = $5 AND set_id = $6 AND project_id IS NULL
+                        WHERE id = $6 AND set_id = $7 AND project_id IS NULL
                         "#,
                     )
                     .bind(&var.key)
                     .bind(&value)
                     .bind(var.is_secret)
                     .bind(&source)
+                    .bind(&description)
                     .bind(existing_row.id)
                     .bind(*set_id)
                     .execute(&mut **tx)
@@ -1593,7 +1909,7 @@ async fn persist_personal_space_tx(
                         project_id, set_id, key, name,
                         value, secrets_ciphertext, is_secret, source, description
                     )
-                    VALUES (NULL, $1, $2, $3, $4, NULL, $5, $6, '')
+                    VALUES (NULL, $1, $2, $3, $4, NULL, $5, $6, $7)
                     "#,
                 )
                 .bind(*set_id)
@@ -1602,6 +1918,7 @@ async fn persist_personal_space_tx(
                 .bind(&value)
                 .bind(var.is_secret)
                 .bind(&source)
+                .bind(&description)
                 .execute(&mut **tx)
                 .await?;
                 mutated_set_ids.insert(*set_id);
@@ -2006,18 +2323,19 @@ async fn personal_sync_push_tx(
 
     let current_remote = load_personal_space_from_db(tx, owner_user_id).await?;
     let current_hashes = compute_base_hashes(&current_remote)?;
-    let current_revision = compute_personal_revision(&current_hashes);
+    let current_revision_seq = current_personal_revision_seq(tx, owner_user_id).await?;
+    let current_revision_str = current_revision_seq.to_string();
 
     if let Some(ref expected_rev) = parsed.expected_revision {
-        if expected_rev != &current_revision {
+        if expected_rev != &current_revision_str {
             return Err(PersonalSyncTxError::Server(ServerError::new(
                 StatusCode::CONFLICT,
                 "sync.revision_mismatch",
                 format!(
-                    "个人空间修订版本不匹配：期望 `{expected_rev}`，当前为 `{current_revision}`，请先拉取最新快照"
+                    "个人空间修订版本不匹配：期望 `{expected_rev}`，当前为 `{current_revision_str}`，请先拉取最新快照"
                 ),
                 format!(
-                    "Personal space revision mismatch: expected `{expected_rev}`, current `{current_revision}`; pull latest snapshot first"
+                    "Personal space revision mismatch: expected `{expected_rev}`, current `{current_revision_str}`; pull latest snapshot first"
                 ),
             )));
         }
@@ -2121,51 +2439,27 @@ async fn personal_sync_push_tx(
         new_base_hashes.insert(item.entity_key.clone(), hash.clone());
         current_revision_keys.insert((kind_str.to_string(), item.entity_key.clone()));
 
-        sqlx::query(
-            r#"
-            INSERT INTO simmock_personal_sync_revisions (
-                owner_user_id, entity_kind, entity_key, canonical_hash, revision_no
-            )
-            VALUES ($1, $2, $3, $4, 1)
-            ON CONFLICT (owner_user_id, entity_kind, entity_key) DO UPDATE
-                SET revision_no = CASE
-                        WHEN simmock_personal_sync_revisions.canonical_hash <> EXCLUDED.canonical_hash
-                        THEN simmock_personal_sync_revisions.revision_no + 1
-                        ELSE simmock_personal_sync_revisions.revision_no
-                    END,
-                    canonical_hash = EXCLUDED.canonical_hash,
-                    updated_at = NOW()
-            "#,
-        )
-        .bind(owner_user_id)
-        .bind(kind_str)
-        .bind(&item.entity_key)
-        .bind(hash)
-        .execute(&mut **tx)
-        .await?;
+        upsert_personal_revision_tx(tx, owner_user_id, kind_str, &item.entity_key, hash).await?;
     }
 
-    let existing_revisions: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT id, entity_kind, entity_key FROM simmock_personal_sync_revisions WHERE owner_user_id = $1",
+    let existing_revisions: Vec<(String, String)> = sqlx::query_as(
+        "SELECT entity_kind, entity_key FROM simmock_personal_sync_revisions WHERE owner_user_id = $1 AND deleted_at IS NULL",
     )
     .bind(owner_user_id)
     .fetch_all(&mut **tx)
     .await?;
-    for (rev_id, rev_kind, rev_key) in existing_revisions {
-        if !current_revision_keys.contains(&(rev_kind, rev_key)) {
-            sqlx::query(
-                "DELETE FROM simmock_personal_sync_revisions WHERE id = $1 AND owner_user_id = $2",
-            )
-            .bind(rev_id)
-            .bind(owner_user_id)
-            .execute(&mut **tx)
-            .await?;
+    for (rev_kind, rev_key) in existing_revisions {
+        if !current_revision_keys.contains(&(rev_kind.clone(), rev_key.clone())) {
+            tombstone_personal_revision_tx(tx, owner_user_id, &rev_kind, &rev_key).await?;
         }
     }
 
-    let new_revision = compute_personal_revision(&new_base_hashes);
+    cleanup_expired_sync_artifacts_tx(tx, owner_user_id).await?;
+    let new_revision = current_personal_revision_seq(tx, owner_user_id).await?;
+    let deleted_entity_keys = load_deleted_entity_keys(tx, owner_user_id).await?;
 
     let mut audit_detail = json!({
+        "mode": "full",
         "conflict_strategy": parsed.conflict_strategy.as_str(),
         "resolution_count": parsed.resolutions.len(),
         "entity_count": new_base_hashes.len(),
@@ -2194,10 +2488,797 @@ async fn personal_sync_push_tx(
         space: final_space,
         base_hashes: new_base_hashes,
         revision: new_revision,
+        deleted_entity_keys,
     })
 }
 
-/// `GET /api/personal/sync` — loads the authenticated user's isolated personal space (`UserJwt` or `smu_`).
+fn parse_entity_key(entity_key: &str) -> Result<(SyncEntityKind, &'static str, &str), ServerError> {
+    if let Some(id) = entity_key.strip_prefix("request:") {
+        if !id.trim().is_empty() {
+            return Ok((SyncEntityKind::Request, "request", id));
+        }
+    } else if let Some(slug) = entity_key.strip_prefix("env:") {
+        if !slug.trim().is_empty() {
+            return Ok((SyncEntityKind::Environment, "environment", slug));
+        }
+    } else if let Some(key) = entity_key.strip_prefix("bank_ds:") {
+        if !key.trim().is_empty() {
+            return Ok((SyncEntityKind::BankDatasource, "bank_ds", key));
+        }
+    } else if let Some(slug) = entity_key.strip_prefix("bank_set:") {
+        if !slug.trim().is_empty() {
+            return Ok((SyncEntityKind::BankSet, "bank_set", slug));
+        }
+    }
+    Err(ServerError::validation_failed(
+        format!("无效的个人空间实体键 `{entity_key}`"),
+        format!("Invalid personal-space entity key `{entity_key}`"),
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncrementalDecision {
+    Apply,
+    Skip,
+    Conflict,
+}
+
+fn decide_incremental_upsert(
+    existing_rev: Option<&PersonalRevisionState>,
+    entity_key: &str,
+    incoming_hash: &str,
+    base_hashes: Option<&BTreeMap<String, String>>,
+    base_revision: Option<i64>,
+    strategy: ConflictStrategy,
+) -> IncrementalDecision {
+    let Some(rev) = existing_rev else {
+        return IncrementalDecision::Apply;
+    };
+
+    let client_base_hash = base_hashes.and_then(|m| m.get(entity_key).map(String::as_str));
+    if rev.deleted_at.is_some() {
+        // Tombstone anti-resurrection check: client must acknowledge the tombstone hash or seq.
+        let acked_tombstone = client_base_hash == Some(TOMBSTONE_HASH)
+            || base_revision.is_some_and(|br| rev.seq.is_some_and(|s| br >= s));
+        if acked_tombstone {
+            return IncrementalDecision::Apply;
+        }
+        return match strategy {
+            ConflictStrategy::Fail => IncrementalDecision::Conflict,
+            ConflictStrategy::PreferLocal | ConflictStrategy::ForceLocal => {
+                IncrementalDecision::Apply
+            }
+            ConflictStrategy::PreferRemote => IncrementalDecision::Skip,
+        };
+    }
+
+    if rev.canonical_hash == incoming_hash {
+        return IncrementalDecision::Skip;
+    }
+
+    let matches_current = client_base_hash == Some(rev.canonical_hash.as_str())
+        || (client_base_hash.is_none()
+            && base_revision.is_some_and(|br| rev.seq.is_some_and(|s| br >= s)));
+    if matches_current {
+        return IncrementalDecision::Apply;
+    }
+
+    match strategy {
+        ConflictStrategy::Fail => IncrementalDecision::Conflict,
+        ConflictStrategy::PreferLocal | ConflictStrategy::ForceLocal => IncrementalDecision::Apply,
+        ConflictStrategy::PreferRemote => IncrementalDecision::Skip,
+    }
+}
+
+enum ParsedIncrementalEntity {
+    Datasource(DataSourceSpec),
+    BankSet(BankVariableSetSpec),
+    Request(SavedRequestSpec),
+    Environment(EnvironmentSpec),
+}
+
+impl ParsedIncrementalEntity {
+    fn kind(&self) -> SyncEntityKind {
+        match self {
+            Self::Datasource(_) => SyncEntityKind::BankDatasource,
+            Self::BankSet(_) => SyncEntityKind::BankSet,
+            Self::Request(_) => SyncEntityKind::Request,
+            Self::Environment(_) => SyncEntityKind::Environment,
+        }
+    }
+
+    fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Datasource(_) => "bank_ds",
+            Self::BankSet(_) => "bank_set",
+            Self::Request(_) => "request",
+            Self::Environment(_) => "environment",
+        }
+    }
+
+    fn order_rank(&self) -> u8 {
+        match self {
+            Self::Datasource(_) => 0,
+            Self::BankSet(_) => 1,
+            Self::Request(_) => 2,
+            Self::Environment(_) => 3,
+        }
+    }
+
+    fn canonical_hash(&self) -> Result<String, ServerError> {
+        match self {
+            Self::Datasource(ds) => bank_datasource_canonical_sha256(ds).map_err(map_protocol_err),
+            Self::BankSet(set) => bank_set_canonical_sha256(set).map_err(map_protocol_err),
+            Self::Request(req) => saved_request_canonical_sha256(req).map_err(map_protocol_err),
+            Self::Environment(env) => environment_canonical_sha256(env).map_err(map_protocol_err),
+        }
+    }
+}
+
+async fn personal_sync_incremental_push_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &RequestContext,
+    principal: &AuthPrincipal,
+    owner_user_id: Uuid,
+    parsed: &ParsedPersonalIncrementalRequest,
+) -> Result<PersonalSyncPushOutcome, PersonalSyncTxError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(advisory_lock_key_for_user(owner_user_id))
+        .execute(&mut **tx)
+        .await?;
+
+    let current_remote = load_personal_space_from_db(tx, owner_user_id).await?;
+    let base_hashes_empty = parsed.base_hashes.as_ref().is_none_or(BTreeMap::is_empty);
+
+    if (parsed.force_full_replace || parsed.conflict_strategy == ConflictStrategy::ForceLocal)
+        && !parsed.confirm_replace
+    {
+        return Err(PersonalSyncTxError::Server(ServerError::new(
+            StatusCode::CONFLICT,
+            "server.sync_confirm_replace_required",
+            "强制覆盖个人空间前必须显式传 confirm_replace: true",
+            "Explicit `confirm_replace: true` is required before force-replacing personal space",
+        )));
+    }
+
+    if base_hashes_empty
+        && parsed.base_revision.is_none()
+        && is_personal_space_non_empty(&current_remote)
+        && !(parsed.force_full_replace && parsed.confirm_replace)
+    {
+        return Err(PersonalSyncTxError::Server(ServerError::new(
+            StatusCode::CONFLICT,
+            "server.sync_base_required",
+            "检测到云端已有个人空间数据，请先拉取合并到本地后再推送",
+            "Remote personal space is not empty; pull and merge before pushing",
+        )));
+    }
+
+    // 1. Validate & parse every upsert entry (secret scan BEFORE filtering `scope='local'` envs).
+    let mut prepared_upserts: Vec<(String, ParsedIncrementalEntity, String)> = Vec::new();
+    let mut seen_upsert_keys = BTreeSet::new();
+    for change in &parsed.upserts {
+        let entity_key = change.entity_key.trim().to_string();
+        let (kind, _kind_str, suffix) = parse_entity_key(&entity_key)?;
+        if !seen_upsert_keys.insert(entity_key.clone()) {
+            return Err(PersonalSyncTxError::Server(ServerError::validation_failed(
+                format!("upserts 包含重复实体键 `{entity_key}`"),
+                format!("`upserts` contains duplicate entity key `{entity_key}`"),
+            )));
+        }
+        validate_personal_json_secrets(&change.payload)?;
+
+        let entity = match kind {
+            SyncEntityKind::Request => {
+                let mut req: SavedRequestSpec = serde_json::from_value(change.payload.clone())
+                    .map_err(|_| {
+                        ServerError::validation_failed(
+                            format!("请求实体 `{entity_key}` 反序列化失败"),
+                            format!("Failed to deserialize request entity `{entity_key}`"),
+                        )
+                    })?;
+                req.id = req.id.trim().to_string();
+                req.folder_path = req.folder_path.trim().to_string();
+                req.method = req.method.trim().to_ascii_uppercase();
+                req.url = req.url.trim().to_string();
+                req.name = req.name.trim().to_string();
+                req.binary_file_path = None;
+                if req.id != suffix {
+                    return Err(PersonalSyncTxError::Server(ServerError::validation_failed(
+                        format!("entity_key `{entity_key}` 与 payload.id `{}` 不一致", req.id),
+                        format!("`entity_key` `{entity_key}` does not match `payload.id` `{}`", req.id),
+                    )));
+                }
+                let dummy = PersonalSpaceEnvelope {
+                    requests: vec![req.clone()],
+                    environments: Vec::new(),
+                    bank: BankSpec::default(),
+                    updated_at: String::new(),
+                };
+                validate_personal_space_secrets(&dummy).map_err(map_protocol_err)?;
+                validate_personal_space(&dummy, false)?;
+                ParsedIncrementalEntity::Request(req)
+            }
+            SyncEntityKind::Environment => {
+                let mut env: EnvironmentSpec = serde_json::from_value(change.payload.clone())
+                    .map_err(|_| {
+                        ServerError::validation_failed(
+                            format!("环境实体 `{entity_key}` 反序列化失败"),
+                            format!("Failed to deserialize environment entity `{entity_key}`"),
+                        )
+                    })?;
+                env.slug = env.slug.trim().to_string();
+                env.name = env.name.trim().to_string();
+                for var in &mut env.variables {
+                    var.key = var.key.trim().to_string();
+                }
+                if env.slug != suffix {
+                    return Err(PersonalSyncTxError::Server(ServerError::validation_failed(
+                        format!("entity_key `{entity_key}` 与 payload.slug `{}` 不一致", env.slug),
+                        format!("`entity_key` `{entity_key}` does not match `payload.slug` `{}`", env.slug),
+                    )));
+                }
+                let dummy = PersonalSpaceEnvelope {
+                    requests: Vec::new(),
+                    environments: vec![env.clone()],
+                    bank: BankSpec::default(),
+                    updated_at: String::new(),
+                };
+                validate_personal_space_secrets(&dummy).map_err(map_protocol_err)?;
+                // Strictly drop `scope='local'` personal environments (never stored on Server).
+                if env.scope == EnvironmentScope::Local {
+                    continue;
+                }
+                env.variables = validate_and_sanitize_env_variables(env.variables)?;
+                validate_personal_space(&dummy, false)?;
+                ParsedIncrementalEntity::Environment(env)
+            }
+            SyncEntityKind::BankDatasource => {
+                let mut ds: DataSourceSpec = serde_json::from_value(change.payload.clone())
+                    .map_err(|_| {
+                        ServerError::validation_failed(
+                            format!("数据源实体 `{entity_key}` 反序列化失败"),
+                            format!("Failed to deserialize datasource entity `{entity_key}`"),
+                        )
+                    })?;
+                ds.key = ds.key.trim().to_string();
+                ds.name = ds.name.trim().to_string();
+                ds.host = ds.host.trim().to_string();
+                ds.database_name = ds.database_name.trim().to_string();
+                ds.username = ds.username.trim().to_string();
+                if let Some(ref mut sr) = ds.secret_ref {
+                    *sr = sr.trim().to_string();
+                }
+                if ds.key != suffix {
+                    return Err(PersonalSyncTxError::Server(ServerError::validation_failed(
+                        format!("entity_key `{entity_key}` 与 payload.key `{}` 不一致", ds.key),
+                        format!("`entity_key` `{entity_key}` does not match `payload.key` `{}`", ds.key),
+                    )));
+                }
+                let dummy = PersonalSpaceEnvelope {
+                    requests: Vec::new(),
+                    environments: Vec::new(),
+                    bank: BankSpec {
+                        datasources: vec![ds.clone()],
+                        sets: Vec::new(),
+                    },
+                    updated_at: String::new(),
+                };
+                validate_personal_space_secrets(&dummy).map_err(map_protocol_err)?;
+                validate_personal_space(&dummy, false)?;
+                ParsedIncrementalEntity::Datasource(ds)
+            }
+            SyncEntityKind::BankSet => {
+                let mut set: BankVariableSetSpec = serde_json::from_value(change.payload.clone())
+                    .map_err(|_| {
+                        ServerError::validation_failed(
+                            format!("变量集实体 `{entity_key}` 反序列化失败"),
+                            format!("Failed to deserialize bank set entity `{entity_key}`"),
+                        )
+                    })?;
+                set.slug = set.slug.trim().to_string();
+                set.name = set.name.trim().to_string();
+                for bv in &mut set.variables {
+                    bv.key = bv.key.trim().to_string();
+                    bv.name = bv.name.trim().to_string();
+                    bv.source = bv.source.trim().to_string();
+                    if bv.is_secret {
+                        bv.value = None;
+                    }
+                }
+                for op in &mut set.operations {
+                    op.key = op.key.trim().to_string();
+                    op.name = op.name.trim().to_string();
+                    op.datasource_key = op.datasource_key.trim().to_string();
+                    if let Some(ref mut cmd) = op.redis_command {
+                        *cmd = cmd.trim().to_string();
+                    }
+                    for rule in &mut op.capture_rules {
+                        if let Some(ref mut slug) = rule.target_set_slug {
+                            *slug = slug.trim().to_string();
+                        }
+                    }
+                }
+                if set.slug != suffix {
+                    return Err(PersonalSyncTxError::Server(ServerError::validation_failed(
+                        format!("entity_key `{entity_key}` 与 payload.slug `{}` 不一致", set.slug),
+                        format!("`entity_key` `{entity_key}` does not match `payload.slug` `{}`", set.slug),
+                    )));
+                }
+                if set.slug == "global" {
+                    let global_tpl = builtin_global_set_spec();
+                    if !set.is_builtin {
+                        return Err(PersonalSyncTxError::Server(ServerError::validation_failed(
+                            "内置 global 变量集的 is_builtin 必须为 true",
+                            "Built-in `global` variable set must keep `is_builtin=true`",
+                        )));
+                    }
+                    if set.name != global_tpl.name {
+                        return Err(PersonalSyncTxError::Server(builtin_set_immutable_error()));
+                    }
+                    set.description = global_tpl.description;
+                }
+                let dummy = PersonalSpaceEnvelope {
+                    requests: Vec::new(),
+                    environments: Vec::new(),
+                    bank: BankSpec {
+                        datasources: Vec::new(),
+                        sets: vec![set.clone()],
+                    },
+                    updated_at: String::new(),
+                };
+                validate_personal_space_secrets(&dummy).map_err(map_protocol_err)?;
+                validate_personal_space(&dummy, false)?;
+                ParsedIncrementalEntity::BankSet(set)
+            }
+            _ => {
+                return Err(PersonalSyncTxError::Server(ServerError::validation_failed(
+                    format!("个人空间不支持的实体键 `{entity_key}`"),
+                    format!("Unsupported personal-space entity key `{entity_key}`"),
+                )));
+            }
+        };
+
+        let hash = entity.canonical_hash()?;
+        prepared_upserts.push((entity_key, entity, hash));
+    }
+
+    // Order by dependency: bank_ds -> bank_set -> request -> env.
+    prepared_upserts.sort_by_key(|(k, e, _)| (e.order_rank(), k.clone()));
+
+    // 2. Validate explicit deletes.
+    let mut delete_targets: Vec<(String, SyncEntityKind, &'static str, String)> = Vec::new();
+    let mut seen_delete_keys = BTreeSet::new();
+    for raw_key in &parsed.deletes {
+        let key = raw_key.trim().to_string();
+        if !seen_delete_keys.insert(key.clone()) {
+            continue;
+        }
+        let (kind, kind_str, suffix) = parse_entity_key(&key)?;
+        if kind == SyncEntityKind::BankSet && suffix == "global" {
+            return Err(PersonalSyncTxError::Server(builtin_set_immutable_error()));
+        }
+        let suffix_owned = suffix.to_string();
+        delete_targets.push((key, kind, kind_str, suffix_owned));
+    }
+
+    // 3. Conflict detection pass (atomic: fail before applying any writes).
+    let mut conflict_items = Vec::new();
+    let mut apply_upserts = Vec::new();
+    for (entity_key, entity, hash) in prepared_upserts {
+        let existing_rev =
+            load_revision_state(tx, owner_user_id, entity.kind_str(), &entity_key).await?;
+        let decision = decide_incremental_upsert(
+            existing_rev.as_ref(),
+            &entity_key,
+            &hash,
+            parsed.base_hashes.as_ref(),
+            parsed.base_revision,
+            parsed.conflict_strategy,
+        );
+        match decision {
+            IncrementalDecision::Apply => apply_upserts.push((entity_key, entity, hash)),
+            IncrementalDecision::Skip => {}
+            IncrementalDecision::Conflict => {
+                conflict_items.push(SyncItemDiff {
+                    kind: entity.kind(),
+                    entity_key: entity_key.clone(),
+                    status: SyncConflictStatus::Conflict,
+                    action: SyncAction::ResolveConflict,
+                    base_hash: parsed
+                        .base_hashes
+                        .as_ref()
+                        .and_then(|m| m.get(&entity_key).cloned()),
+                    local_hash: Some(hash),
+                    remote_hash: existing_rev.map(|r| r.canonical_hash),
+                    readonly_server_managed: false,
+                });
+            }
+        }
+    }
+
+    if !conflict_items.is_empty() {
+        let count = conflict_items.len();
+        let plan = SyncPlan {
+            items: conflict_items,
+            unchanged_count: 0,
+            push_count: 0,
+            pull_count: 0,
+            converged_count: 0,
+            conflict_count: count,
+            skipped_local_envs: Vec::new(),
+        };
+        return Ok(PersonalSyncPushOutcome::Conflict(Box::new(plan)));
+    }
+
+    // 4. Apply upserts without touching any omitted remote entity.
+    let mut mutated_keys: Vec<String> = Vec::new();
+    for (entity_key, entity, hash) in apply_upserts {
+        let kind_str = entity.kind_str();
+        match entity {
+            ParsedIncrementalEntity::Datasource(ds) => {
+                let port_opt = validate_port_opt(ds.port.map(i32::from), ds.db_type)?;
+                let (host, database_name) =
+                    validate_and_normalize_connection_target(ds.db_type, &ds.host, &ds.database_name)?;
+                let scope_s = env_scope_str(ds.scope);
+                let db_type_s = db_type_str(ds.db_type);
+                let secret_ref = ds
+                    .secret_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                sqlx::query(
+                    r#"
+                    INSERT INTO simmock_personal_data_sources (
+                        owner_user_id, key, name, scope, managed_by_server,
+                        db_type, host, port, database_name, username,
+                        secret_ref, description, is_enabled
+                    )
+                    VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7, $8, $9, $10, '', $11)
+                    ON CONFLICT (owner_user_id, key) DO UPDATE
+                        SET name = EXCLUDED.name,
+                            scope = EXCLUDED.scope,
+                            managed_by_server = FALSE,
+                            db_type = EXCLUDED.db_type,
+                            host = EXCLUDED.host,
+                            port = EXCLUDED.port,
+                            database_name = EXCLUDED.database_name,
+                            username = EXCLUDED.username,
+                            secret_ref = EXCLUDED.secret_ref,
+                            is_enabled = EXCLUDED.is_enabled,
+                            updated_at = NOW()
+                    "#,
+                )
+                .bind(owner_user_id)
+                .bind(&ds.key)
+                .bind(ds.name.trim())
+                .bind(scope_s)
+                .bind(db_type_s)
+                .bind(&host)
+                .bind(port_opt)
+                .bind(&database_name)
+                .bind(ds.username.trim())
+                .bind(secret_ref)
+                .bind(ds.is_enabled)
+                .execute(&mut **tx)
+                .await?;
+            }
+            ParsedIncrementalEntity::BankSet(set_spec) => {
+                let set_id = if set_spec.slug == "global" {
+                    let id = ensure_personal_global_set(tx, owner_user_id).await?;
+                    let global_tpl = builtin_global_set_spec();
+                    sqlx::query(
+                        r#"
+                        UPDATE simmock_bank_variable_sets
+                        SET name = $1, description = $2, sort_order = 0, updated_at = NOW()
+                        WHERE id = $3 AND owner_user_id = $4 AND project_id IS NULL
+                        "#,
+                    )
+                    .bind(&global_tpl.name)
+                    .bind(&global_tpl.description)
+                    .bind(id)
+                    .bind(owner_user_id)
+                    .execute(&mut **tx)
+                    .await?;
+                    id
+                } else {
+                    sqlx::query_scalar::<_, Uuid>(
+                        r#"
+                        INSERT INTO simmock_bank_variable_sets (
+                            project_id, owner_user_id, slug, name, description, is_builtin, sort_order
+                        )
+                        VALUES (NULL, $1, $2, $3, $4, FALSE, 1)
+                        ON CONFLICT (owner_user_id, slug) WHERE owner_user_id IS NOT NULL DO UPDATE
+                            SET name = EXCLUDED.name,
+                                description = EXCLUDED.description,
+                                updated_at = NOW()
+                        RETURNING id
+                        "#,
+                    )
+                    .bind(owner_user_id)
+                    .bind(&set_spec.slug)
+                    .bind(set_spec.name.trim())
+                    .bind(set_spec.description.trim())
+                    .fetch_one(&mut **tx)
+                    .await?
+                };
+
+                // Replace variables inside this explicitly upserted set.
+                sqlx::query(
+                    "DELETE FROM simmock_bank_variables WHERE set_id = $1 AND project_id IS NULL",
+                )
+                .bind(set_id)
+                .execute(&mut **tx)
+                .await?;
+                for var in &set_spec.variables {
+                    let source = if var.source.trim().is_empty() {
+                        "manual".to_string()
+                    } else {
+                        var.source.trim().chars().take(24).collect()
+                    };
+                    let val = if var.is_secret { None } else { var.value.clone() };
+                    let desc = var
+                        .description
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(500)
+                        .collect::<String>();
+                    sqlx::query(
+                        r#"
+                        INSERT INTO simmock_bank_variables (
+                            project_id, set_id, key, name,
+                            value, secrets_ciphertext, is_secret, source, description
+                        )
+                        VALUES (NULL, $1, $2, $3, $4, NULL, $5, $6, $7)
+                        "#,
+                    )
+                    .bind(set_id)
+                    .bind(&var.key)
+                    .bind(var.name.trim())
+                    .bind(&val)
+                    .bind(var.is_secret)
+                    .bind(&source)
+                    .bind(&desc)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+
+                // Replace operations inside this explicitly upserted set.
+                sqlx::query(
+                    "DELETE FROM simmock_bank_operations WHERE set_id = $1 AND project_id IS NULL",
+                )
+                .bind(set_id)
+                .execute(&mut **tx)
+                .await?;
+                for op in &set_spec.operations {
+                    let (op_type_s, personal_ds_id, sql_text, redis_command, redis_args_json, http_config_json) =
+                        match op.op_type {
+                            BankOperationType::HttpCall => {
+                                let http_cfg = op.http_config.as_ref().ok_or_else(|| {
+                                    PersonalSyncTxError::Server(ServerError::validation_failed(
+                                        format!("http_call 操作 `{}` 缺少 http_config", op.key),
+                                        format!("`http_call` operation `{}` is missing `http_config`", op.key),
+                                    ))
+                                })?;
+                                let cfg_json = serde_json::to_value(http_cfg)
+                                    .map_err(|_| ServerError::internal_error())?;
+                                validate_http_config(&cfg_json)?;
+                                ("http_call", None, None, None, None, Some(cfg_json))
+                            }
+                            BankOperationType::DbQuery | BankOperationType::RedisCmd => {
+                                let ds_id = resolve_owned_personal_datasource_id(
+                                    tx,
+                                    owner_user_id,
+                                    op.datasource_key.trim(),
+                                )
+                                .await?;
+                                let redis_args_json = op
+                                    .redis_args
+                                    .as_ref()
+                                    .map(serde_json::to_value)
+                                    .transpose()
+                                    .map_err(|_| ServerError::internal_error())?;
+                                let op_t = if op.op_type == BankOperationType::DbQuery {
+                                    "db_query"
+                                } else {
+                                    "redis_cmd"
+                                };
+                                (
+                                    op_t,
+                                    Some(ds_id),
+                                    op.sql_text.clone(),
+                                    op.redis_command.clone(),
+                                    redis_args_json,
+                                    None,
+                                )
+                            }
+                        };
+                    let capture_rules_json = serde_json::to_value(&op.capture_rules)
+                        .map_err(|_| ServerError::internal_error())?;
+                    let timeout_ms = if op.timeout_ms == 0 {
+                        5000
+                    } else {
+                        i32::try_from(op.timeout_ms.min(i32::MAX as u64)).unwrap_or(5000)
+                    };
+                    let max_rows = i32::try_from(op.max_rows.unwrap_or(100).max(1).min(i32::MAX as u32))
+                        .unwrap_or(100);
+                    sqlx::query(
+                        r#"
+                        INSERT INTO simmock_bank_operations (
+                            project_id, set_id, key, name, op_type, datasource_id,
+                            personal_datasource_id, sql_text, redis_command, redis_args,
+                            http_config, capture_rules, timeout_ms, max_rows, is_write, description
+                        )
+                        VALUES (NULL, $1, $2, $3, $4, NULL, $5, $6, $7, $8, $9, $10, $11, $12, $13, '')
+                        "#,
+                    )
+                    .bind(set_id)
+                    .bind(&op.key)
+                    .bind(op.name.trim())
+                    .bind(op_type_s)
+                    .bind(personal_ds_id)
+                    .bind(&sql_text)
+                    .bind(&redis_command)
+                    .bind(&redis_args_json)
+                    .bind(&http_config_json)
+                    .bind(&capture_rules_json)
+                    .bind(timeout_ms)
+                    .bind(max_rows)
+                    .bind(op.is_write)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+            }
+            ParsedIncrementalEntity::Request(mut req) => {
+                req.binary_file_path = None;
+                let payload_json =
+                    serde_json::to_value(&req).map_err(|_| ServerError::internal_error())?;
+                let derived_path = derive_request_path(&req.url);
+                let protocol_s = protocol_str(req.protocol);
+                sqlx::query(
+                    r#"
+                    INSERT INTO simmock_personal_requests (
+                        owner_user_id, request_key, directory_path, protocol,
+                        method, path, payload_json, canonical_hash
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    ON CONFLICT (owner_user_id, request_key) DO UPDATE
+                        SET directory_path = EXCLUDED.directory_path,
+                            protocol = EXCLUDED.protocol,
+                            method = EXCLUDED.method,
+                            path = EXCLUDED.path,
+                            payload_json = EXCLUDED.payload_json,
+                            canonical_hash = EXCLUDED.canonical_hash,
+                            updated_at = NOW()
+                    "#,
+                )
+                .bind(owner_user_id)
+                .bind(&req.id)
+                .bind(&req.folder_path)
+                .bind(protocol_s)
+                .bind(&req.method)
+                .bind(&derived_path)
+                .bind(&payload_json)
+                .bind(&hash)
+                .execute(&mut **tx)
+                .await?;
+            }
+            ParsedIncrementalEntity::Environment(env) => {
+                let variables_json = serde_json::to_value(&env.variables)
+                    .map_err(|_| ServerError::internal_error())?;
+                let scope_s = env_scope_str(env.scope);
+                sqlx::query(
+                    r#"
+                    INSERT INTO simmock_personal_environments (
+                        owner_user_id, slug, name, scope, is_default, variables_json, canonical_hash
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    ON CONFLICT (owner_user_id, slug) DO UPDATE
+                        SET name = EXCLUDED.name,
+                            scope = EXCLUDED.scope,
+                            is_default = EXCLUDED.is_default,
+                            variables_json = EXCLUDED.variables_json,
+                            canonical_hash = EXCLUDED.canonical_hash,
+                            updated_at = NOW()
+                    "#,
+                )
+                .bind(owner_user_id)
+                .bind(&env.slug)
+                .bind(&env.name)
+                .bind(scope_s)
+                .bind(env.is_default)
+                .bind(&variables_json)
+                .bind(&hash)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+        upsert_personal_revision_tx(tx, owner_user_id, kind_str, &entity_key, &hash).await?;
+        mutated_keys.push(entity_key);
+    }
+
+    // 5. Apply explicit deletes and write tombstones.
+    let mut deleted_keys = Vec::new();
+    for (entity_key, kind, kind_str, suffix) in delete_targets {
+        match kind {
+            SyncEntityKind::Request => {
+                sqlx::query(
+                    "DELETE FROM simmock_personal_requests WHERE owner_user_id = $1 AND request_key = $2",
+                )
+                .bind(owner_user_id)
+                .bind(&suffix)
+                .execute(&mut **tx)
+                .await?;
+            }
+            SyncEntityKind::Environment => {
+                sqlx::query(
+                    "DELETE FROM simmock_personal_environments WHERE owner_user_id = $1 AND slug = $2",
+                )
+                .bind(owner_user_id)
+                .bind(&suffix)
+                .execute(&mut **tx)
+                .await?;
+            }
+            SyncEntityKind::BankDatasource => {
+                sqlx::query(
+                    "DELETE FROM simmock_personal_data_sources WHERE owner_user_id = $1 AND key = $2",
+                )
+                .bind(owner_user_id)
+                .bind(&suffix)
+                .execute(&mut **tx)
+                .await?;
+            }
+            SyncEntityKind::BankSet => {
+                sqlx::query(
+                    "DELETE FROM simmock_bank_variable_sets WHERE owner_user_id = $1 AND project_id IS NULL AND slug = $2 AND is_builtin = FALSE",
+                )
+                .bind(owner_user_id)
+                .bind(&suffix)
+                .execute(&mut **tx)
+                .await?;
+            }
+            _ => continue,
+        }
+        tombstone_personal_revision_tx(tx, owner_user_id, kind_str, &entity_key).await?;
+        deleted_keys.push(entity_key);
+    }
+
+    cleanup_expired_sync_artifacts_tx(tx, owner_user_id).await?;
+
+    let final_space = load_personal_space_from_db(tx, owner_user_id).await?;
+    let new_base_hashes = compute_base_hashes(&final_space)?;
+    let new_revision = current_personal_revision_seq(tx, owner_user_id).await?;
+    let deleted_entity_keys = load_deleted_entity_keys(tx, owner_user_id).await?;
+
+    record_audit_log(
+        &mut **tx,
+        AuditLogEntry::from_principal(principal, "personal_sync.push", "personal_space")
+            .with_project_id(None)
+            .with_target_id(owner_user_id.to_string())
+            .with_detail(json!({
+                "mode": "incremental",
+                "conflict_strategy": parsed.conflict_strategy.as_str(),
+                "upserted_keys": mutated_keys,
+                "deleted_keys": deleted_keys,
+                "confirm_deletes": parsed.confirm_deletes,
+                "revision": new_revision
+            }))
+            .with_request_id(Some(ctx.request_id.clone()))
+            .with_client_ip(ctx.client_ip.clone()),
+    )
+    .await?;
+
+    Ok(PersonalSyncPushOutcome::Applied {
+        space: final_space,
+        base_hashes: new_base_hashes,
+        revision: new_revision,
+        deleted_entity_keys,
+    })
+}
+
+/// `GET /api/personal/sync` — read-only snapshot of the authenticated user's personal space (`UserJwt` or `smu_`).
 pub async fn personal_sync_pull(
     ctx: &RequestContext,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
@@ -2205,28 +3286,101 @@ pub async fn personal_sync_pull(
     let user = principal.require_user_auth()?;
     let owner_user_id = user.user_id;
 
-    let mut tx = ctx.state.pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(advisory_lock_key_for_user(owner_user_id))
-        .execute(&mut *tx)
-        .await?;
-    let space = load_personal_space_from_db(&mut tx, owner_user_id).await?;
-    tx.commit().await?;
+    let mut conn = ctx.state.pool.acquire().await?;
+    let space = load_personal_space_from_db(&mut conn, owner_user_id).await?;
+    let revision = current_personal_revision_seq(&mut conn, owner_user_id).await?;
+    let deleted_entity_keys = load_deleted_entity_keys(&mut conn, owner_user_id).await?;
+    drop(conn);
 
     let base_hashes = compute_base_hashes(&space)?;
-    let revision = compute_personal_revision(&base_hashes);
 
     Ok(json_response(
         StatusCode::OK,
         &json!({
             "space": space,
             "base_hashes": base_hashes,
-            "revision": revision
+            "revision": revision,
+            "deleted_entity_keys": deleted_entity_keys
         }),
     ))
 }
 
-/// `POST /api/personal/sync/push` — applies three-way validated personal space sync (`UserJwt` or `smu_`).
+/// `GET /api/personal/sync/summary` — lightweight read-only personal space sync summary (`UserJwt` or `smu_`).
+pub async fn personal_sync_summary(
+    ctx: &RequestContext,
+) -> Result<Response<Full<Bytes>>, ServerError> {
+    let principal = ctx.authenticate().await?;
+    let user = principal.require_user_auth()?;
+    let owner_user_id = user.user_id;
+
+    let revision = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT MAX(seq) FROM simmock_personal_sync_revisions WHERE owner_user_id = $1",
+    )
+    .bind(owner_user_id)
+    .fetch_one(&ctx.state.pool)
+    .await?
+    .unwrap_or(0);
+    let request_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_personal_requests WHERE owner_user_id = $1",
+    )
+    .bind(owner_user_id)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+    let env_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_personal_environments WHERE owner_user_id = $1 AND scope = 'server'",
+    )
+    .bind(owner_user_id)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+    let ds_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_personal_data_sources WHERE owner_user_id = $1",
+    )
+    .bind(owner_user_id)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+    let set_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_bank_variable_sets WHERE owner_user_id = $1 AND project_id IS NULL",
+    )
+    .bind(owner_user_id)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+    let deleted_count: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM simmock_personal_sync_revisions
+        WHERE owner_user_id = $1
+          AND deleted_at IS NOT NULL
+          AND deleted_at >= NOW() - INTERVAL '30 days'
+        "#,
+    )
+    .bind(owner_user_id)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+    let updated_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT MAX(updated_at) FROM simmock_personal_sync_revisions WHERE owner_user_id = $1",
+    )
+    .bind(owner_user_id)
+    .fetch_one(&ctx.state.pool)
+    .await?;
+
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({
+            "revision": revision,
+            "entity_count": request_count + env_count + ds_count + set_count,
+            "counts": {
+                "requests": request_count,
+                "environments": env_count,
+                "datasources": ds_count,
+                "bank_sets": set_count
+            },
+            "deleted_count": deleted_count,
+            "updated_at": updated_at.map(|t| t.to_rfc3339())
+        }),
+    ))
+}
+
+/// `POST /api/personal/sync/push` — applies incremental or legacy three-way full personal space sync (`UserJwt` or `smu_`).
 pub async fn personal_sync_push(
     ctx: &RequestContext,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
@@ -2235,26 +3389,35 @@ pub async fn personal_sync_push(
     let owner_user_id = user.user_id;
 
     let raw_body: Value = ctx.parse_json()?;
-    let parsed = parse_personal_push_body(raw_body)?;
-
-    // Reject plaintext credential fields before typed deserialization so Serde cannot drop them silently.
-    validate_personal_json_secrets(&parsed.space_val)?;
-    let mut incoming: PersonalSpaceEnvelope =
-        serde_json::from_value(parsed.space_val.clone()).map_err(|_| {
-            ServerError::validation_failed(
-                "个人空间契约反序列化失败，请检查字段类型与格式",
-                "Failed to deserialize PersonalSpaceEnvelope payload",
-            )
-        })?;
-
-    normalize_personal_space(&mut incoming);
-    validate_personal_space_secrets(&incoming).map_err(map_protocol_err)?;
-    validate_personal_space(&incoming, false)?;
+    let parsed_body = parse_personal_push_body(raw_body)?;
 
     let mut tx = ctx.state.pool.begin().await?;
-    let outcome = personal_sync_push_tx(&mut tx, ctx, &principal, owner_user_id, &incoming, &parsed)
-        .await
-        .map_err(map_personal_sync_tx_error)?;
+    let outcome = match parsed_body {
+        ParsedPersonalPushBody::Incremental(parsed) => {
+            personal_sync_incremental_push_tx(&mut tx, ctx, &principal, owner_user_id, &parsed)
+                .await
+                .map_err(map_personal_sync_tx_error)?
+        }
+        ParsedPersonalPushBody::Full(parsed) => {
+            // Reject plaintext credential fields before typed deserialization so Serde cannot drop them silently.
+            validate_personal_json_secrets(&parsed.space_val)?;
+            let mut incoming: PersonalSpaceEnvelope =
+                serde_json::from_value(parsed.space_val.clone()).map_err(|_| {
+                    ServerError::validation_failed(
+                        "个人空间契约反序列化失败，请检查字段类型与格式",
+                        "Failed to deserialize PersonalSpaceEnvelope payload",
+                    )
+                })?;
+
+            normalize_personal_space(&mut incoming);
+            validate_personal_space_secrets(&incoming).map_err(map_protocol_err)?;
+            validate_personal_space(&incoming, false)?;
+
+            personal_sync_push_tx(&mut tx, ctx, &principal, owner_user_id, &incoming, &parsed)
+                .await
+                .map_err(map_personal_sync_tx_error)?
+        }
+    };
 
     match outcome {
         PersonalSyncPushOutcome::Conflict(plan) => Ok(conflict_response(&plan, &ctx.request_id)),
@@ -2270,6 +3433,7 @@ pub async fn personal_sync_push(
             space,
             base_hashes,
             revision,
+            deleted_entity_keys,
         } => {
             tx.commit()
                 .await
@@ -2281,7 +3445,8 @@ pub async fn personal_sync_push(
                     "synced": true,
                     "space": space,
                     "base_hashes": base_hashes,
-                    "revision": revision
+                    "revision": revision,
+                    "deleted_entity_keys": deleted_entity_keys
                 }),
             ))
         }

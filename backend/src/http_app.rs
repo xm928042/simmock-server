@@ -38,6 +38,7 @@ pub const MAX_AVATAR_BODY_BYTES: usize = 2_097_152;
 pub const MAX_BLOB_BODY_BYTES: usize = 33_554_432;
 
 static X_REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+static X_TOTAL_COUNT_HEADER: HeaderName = HeaderName::from_static("x-total-count");
 
 /// Serializes any JSON value into a standard UTF-8 HTTP response.
 #[must_use]
@@ -49,6 +50,20 @@ pub fn json_response(status: StatusCode, payload: &Value) -> Response<Full<Bytes
         CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
+    resp
+}
+
+/// Serializes any JSON value with an `X-Total-Count` pagination header.
+#[must_use]
+pub fn json_response_with_total(
+    status: StatusCode,
+    payload: &Value,
+    total: i64,
+) -> Response<Full<Bytes>> {
+    let mut resp = json_response(status, payload);
+    if let Ok(val) = HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut().insert(X_TOTAL_COUNT_HEADER.clone(), val);
+    }
     resp
 }
 
@@ -862,6 +877,10 @@ async fn route_request(
         },
         ["api", "personal", "sync"] => match *method {
             Method::GET => Box::pin(personal_sync::personal_sync_pull(ctx)).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "personal", "sync", "summary"] => match *method {
+            Method::GET => Box::pin(personal_sync::personal_sync_summary(ctx)).await,
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "personal", "sync", "push"] => match *method {
