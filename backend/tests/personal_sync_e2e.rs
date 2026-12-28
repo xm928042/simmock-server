@@ -2150,6 +2150,57 @@ async fn personal_sync_blocks_smp_smu_pem_and_literal_auth_headers() {
                 }]
             }),
         ),
+        (
+            "Authorization Bearer Jinja string literal bypass",
+            "sk_live_REAL_SECRET",
+            json!({ "headers": { "Authorization": "Bearer {{ 'sk_live_REAL_SECRET' }}" } }),
+        ),
+        (
+            "X-Api-Key Jinja string literal bypass",
+            "secret123",
+            json!({ "headers": { "X-Api-Key": "{{ 'secret123' }}" } }),
+        ),
+        (
+            "Authorization bare dollar-brace secret bypass",
+            "sk_live_REAL_SECRET",
+            json!({ "headers": { "Authorization": "Bearer ${sk_live_REAL_SECRET}" } }),
+        ),
+        (
+            "X-Api-Key fallback syntax bypass",
+            "sk_live_fallback",
+            json!({ "headers": { "X-Api-Key": "${env.API_KEY:sk_live_fallback}" } }),
+        ),
+        (
+            "request body Bearer Jinja string literal bypass",
+            "sk_live_12345",
+            json!({ "body_mode": "json", "body": r#"{"auth":"Bearer {{ 'sk_live_12345' }}"}"# }),
+        ),
+        (
+            "request url Bearer Jinja string literal bypass",
+            "sk_live_12345",
+            json!({ "url": "https://example.com/hook?auth=Bearer {{ 'sk_live_12345' }}" }),
+        ),
+        (
+            "pre_steps Bearer Jinja string literal bypass",
+            "sk_live_12345",
+            json!({
+                "pre_steps": [{
+                    "id": "s-jinja-bypass",
+                    "kind": "set_var",
+                    "var_name": "hdr",
+                    "value": "Bearer {{ 'sk_live_12345' }}"
+                }]
+            }),
+        ),
+        (
+            "PEM private key inside header key never echoes",
+            "MII_KEY_IN_HEADER_NAME",
+            json!({
+                "headers": {
+                    "X-Api-Key------BEGIN PRIVATE KEY-----MII_KEY_IN_HEADER_NAME": "placeholder"
+                }
+            }),
+        ),
     ];
 
     for (idx, (label, secret, patch)) in literal_cases.into_iter().enumerate() {
@@ -2194,7 +2245,33 @@ async fn personal_sync_blocks_smp_smu_pem_and_literal_auth_headers() {
         "/api/personal/sync/push",
         Some(&users.alice_jwt),
         Some(json!({
-            "space": { "requests": [templated_req], "environments": [], "bank": { "datasources": [], "sets": [] }, "updated_at": "" },
+            "space": {
+                "requests": [
+                    templated_req,
+                    {
+                        "id": "r-ok-tpl-jinja",
+                        "folder_path": "/orders",
+                        "protocol": "http",
+                        "method": "GET",
+                        "url": "https://example.com/ok2",
+                        "name": "Templated Auth Jinja",
+                        "description": "",
+                        "headers": {
+                            "X-Api-Key": "{{ vars.auth.key }}"
+                        },
+                        "query": {},
+                        "body_mode": "none",
+                        "auth": { "kind": "none" },
+                        "pre_steps": [],
+                        "post_steps": [],
+                        "assertions": [],
+                        "sort_order": 0
+                    }
+                ],
+                "environments": [],
+                "bank": { "datasources": [], "sets": [] },
+                "updated_at": ""
+            },
             "base_hashes": base_hashes
         })),
     )
@@ -2227,6 +2304,10 @@ async fn personal_sync_blocks_smp_smu_pem_and_literal_auth_headers() {
         "sk_live_body_999",
         "sk_live_url_888",
         "sk_live_step_777",
+        "sk_live_REAL_SECRET",
+        "sk_live_fallback",
+        "sk_live_12345",
+        "MII_KEY_IN_HEADER_NAME",
     ] {
         for detail in &audit_texts {
             assert!(!detail.contains(forbidden), "audit log leaked {forbidden}");

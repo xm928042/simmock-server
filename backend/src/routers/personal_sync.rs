@@ -360,43 +360,89 @@ fn is_sensitive_request_key(key: &str) -> bool {
             .any(|needle| lower.contains(needle))
 }
 
-fn strip_template_placeholders(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while !rest.is_empty() {
-        if rest.starts_with("${") {
-            let after_prefix = &rest[2..];
-            let mut depth = 1usize;
-            let mut consumed = None;
-            for (idx, ch) in after_prefix.char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            consumed = Some(2 + idx + 1);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(len) = consumed {
-                rest = &rest[len..];
-                continue;
-            }
-        } else if rest.starts_with("{{") {
-            if let Some(end_idx) = rest[2..].find("}}") {
-                rest = &rest[2 + end_idx + 2..];
-                continue;
-            }
+fn is_template_ident(ident: &str) -> bool {
+    let bytes = ident.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn is_safe_var_ref_expr(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split('.');
+    let Some(root) = parts.next() else {
+        return false;
+    };
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let second = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    match (root, second) {
+        ("env", None) | ("vars", None) | ("secrets", None) => is_template_ident(first),
+        ("vars", Some(key)) | ("secrets", Some(key)) => {
+            is_template_ident(first) && is_template_ident(key)
         }
-        let Some(ch) = rest.chars().next() else {
+        _ => false,
+    }
+}
+
+fn strip_template_placeholders(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        if i + 1 < len && bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            let mut j = i + 2;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'.')) {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'}' && is_safe_var_ref_expr(&input[i + 2..j]) {
+                i = j + 1;
+                continue;
+            }
+            // Advance straight to the stop index without backtracking so repeated `${` stays O(n).
+            out.push_str(&input[i..j]);
+            i = j;
+            continue;
+        }
+
+        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            let mut j = i + 2;
+            while j < len
+                && (bytes[j].is_ascii_alphanumeric()
+                    || matches!(bytes[j], b'_' | b'.')
+                    || bytes[j].is_ascii_whitespace())
+            {
+                j += 1;
+            }
+            if j + 1 < len
+                && bytes[j] == b'}'
+                && bytes[j + 1] == b'}'
+                && is_safe_var_ref_expr(&input[i + 2..j])
+            {
+                i = j + 2;
+                continue;
+            }
+            // Advance straight to the stop index without backtracking so repeated `{{` stays O(n).
+            out.push_str(&input[i..j]);
+            i = j;
+            continue;
+        }
+
+        let Some(ch) = input[i..].chars().next() else {
             break;
         };
         out.push(ch);
-        rest = &rest[ch.len_utf8()..];
+        i += ch.len_utf8();
     }
+
     out
 }
 
@@ -616,6 +662,14 @@ fn validate_personal_json_secrets(raw: &Value) -> Result<(), ServerError> {
         ));
     }
 
+    // Run global PEM scan before per-key validation so a PEM key placed inside a header key cannot echo.
+    if contains_pem_private_key_in_json(raw) {
+        return Err(forbidden_plaintext_err(
+            "个人空间同步数据中检测到 PEM 私钥明文",
+            "Plaintext PEM private key detected in personal space payload",
+        ));
+    }
+
     if let Some(envs) = raw.get("environments").and_then(Value::as_array) {
         for (idx, item) in envs.iter().enumerate() {
             let Some(obj) = item.as_object() else {
@@ -778,14 +832,6 @@ fn validate_personal_json_secrets(raw: &Value) -> Result<(), ServerError> {
                 ("post_steps", "后置步骤", "post_steps"),
             ] {
                 if let Some(steps_val) = req_val.get(field) {
-                    if contains_pem_private_key_in_json(steps_val) {
-                        return Err(forbidden_plaintext_err(
-                            &format!("个人请求 `{req_id}` 的{field_zh}包含 PEM 私钥明文"),
-                            &format!(
-                                "Plaintext PEM private key detected in {field_en} of personal request `{req_id}`"
-                            ),
-                        ));
-                    }
                     if contains_bearer_literal_in_json(steps_val) {
                         return Err(forbidden_plaintext_err(
                             &format!(
@@ -799,13 +845,6 @@ fn validate_personal_json_secrets(raw: &Value) -> Result<(), ServerError> {
                 }
             }
         }
-    }
-
-    if contains_pem_private_key_in_json(raw) {
-        return Err(forbidden_plaintext_err(
-            "个人空间同步数据中检测到 PEM 私钥明文",
-            "Plaintext PEM private key detected in personal space payload",
-        ));
     }
 
     Ok(())
@@ -2645,5 +2684,84 @@ pub async fn personal_sync_push(
                 }),
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{is_safe_var_ref_expr, strip_template_placeholders};
+
+    #[test]
+    fn strip_template_placeholders_only_strips_safe_var_refs() {
+        assert!(is_safe_var_ref_expr("env.API_TOKEN"));
+        assert!(is_safe_var_ref_expr("vars.tok"));
+        assert!(is_safe_var_ref_expr("vars.auth.key"));
+        assert!(is_safe_var_ref_expr("secrets.api_key"));
+        assert!(is_safe_var_ref_expr("secrets.prod.key"));
+        assert!(is_safe_var_ref_expr("  vars.auth.key  "));
+
+        for unsafe_expr in [
+            "'sk_live_REAL_SECRET'",
+            "sk_live_REAL_SECRET",
+            "env.API_KEY:sk_live_fallback",
+            "env.a.b",
+            "vars.a.b.c",
+            "foo.bar",
+            "env.1bad",
+            "vars.",
+            "env.API_KEY + 'x'",
+        ] {
+            assert!(
+                !is_safe_var_ref_expr(unsafe_expr),
+                "expected unsafe expr to be rejected: {unsafe_expr}"
+            );
+        }
+
+        assert_eq!(strip_template_placeholders("Bearer ${env.API_TOKEN}"), "Bearer ");
+        assert_eq!(strip_template_placeholders("${vars.auth.key}"), "");
+        assert_eq!(strip_template_placeholders("{{ vars.auth.key }}"), "");
+        assert_eq!(strip_template_placeholders("Bearer ${secrets.prod.token}"), "Bearer ");
+        assert_eq!(strip_template_placeholders("${${vars.x}"), "${");
+        assert_eq!(
+            strip_template_placeholders("Bearer {{ 'sk_live_REAL_SECRET' }}"),
+            "Bearer {{ 'sk_live_REAL_SECRET' }}"
+        );
+        assert_eq!(
+            strip_template_placeholders("Bearer ${sk_live_REAL_SECRET}"),
+            "Bearer ${sk_live_REAL_SECRET}"
+        );
+        assert_eq!(
+            strip_template_placeholders("${env.API_KEY:sk_live_fallback}"),
+            "${env.API_KEY:sk_live_fallback}"
+        );
+        assert_eq!(
+            strip_template_placeholders("{{ env.API_KEY:sk_live_fallback }}"),
+            "{{ env.API_KEY:sk_live_fallback }}"
+        );
+    }
+
+    #[test]
+    fn strip_template_placeholders_is_linear_on_unclosed_prefixes() {
+        let dollar_payload = format!("{}{}", "${".repeat(500_000), "}");
+        let start = Instant::now();
+        let out = strip_template_placeholders(&dollar_payload);
+        let elapsed = start.elapsed();
+        assert_eq!(out, dollar_payload);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "unclosed `${{` scan took too long: {elapsed:?}"
+        );
+
+        let brace_payload = format!("{}{}", "{{".repeat(500_000), "}}");
+        let start = Instant::now();
+        let out = strip_template_placeholders(&brace_payload);
+        let elapsed = start.elapsed();
+        assert_eq!(out, brace_payload);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "unclosed `{{{{` scan took too long: {elapsed:?}"
+        );
     }
 }
