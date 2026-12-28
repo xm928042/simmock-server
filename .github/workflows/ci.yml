@@ -125,3 +125,17 @@ jobs:
       - name: Run frontend verification guards
         working-directory: frontend
         run: npm test
+
+  docker-build:
+    name: Docker Production Image Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build production Docker image
+        run: docker build --tag simmock-server:ci .
+
+      - name: Smoke-check image contents
+        run: |
+          docker run --rm --entrypoint /bin/sh simmock-server:ci -c 'test -x /usr/local/bin/simmock-server && test -f /app/static/index.html && test -f /app/docs/user-manual.md && test -d /app/docs/ai-guide && echo DOCKER_IMAGE_OK'
