@@ -254,25 +254,30 @@ pub async fn build_action_plan(
                             ));
                         }
                         let mut step_vals = Vec::with_capacity(steps.len());
-                        for st in steps {
-                            let op_exists: Option<(Uuid, String)> = sqlx::query_as(
-                                "SELECT id, name FROM simmock_bank_operations
-                                 WHERE id = $1 AND project_id = $2",
+                        for (idx, st) in steps.iter().enumerate() {
+                            let op_exists: Option<(String, String)> = sqlx::query_as(
+                                "SELECT o.key, s.slug
+                                 FROM simmock_bank_operations o
+                                 INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+                                 WHERE o.id = $1 AND o.project_id = $2 AND s.owner_user_id IS NULL",
                             )
                             .bind(st.op_id)
                             .bind(proj.id)
                             .fetch_optional(pool)
                             .await?;
-                            let Some((op_uuid, _)) = op_exists else {
+                            let Some((op_key, set_slug)) = op_exists else {
                                 return Err(ServerError::not_found(
                                     format!("前置步骤引用的数据银行操作 `{}` 不属于当前项目", st.op_id),
                                     format!("Bank operation `{}` not found in target project", st.op_id),
                                 ));
                             };
                             step_vals.push(json!({
+                                "id": format!("step_{}", idx + 1),
                                 "kind": "bank_op",
-                                "op_id": op_uuid,
-                                "required": st.required
+                                "operation_key": op_key,
+                                "operation_set_slug": set_slug,
+                                "extract": [],
+                                "assertions": []
                             }));
                         }
                         let after_json = Value::Array(step_vals);

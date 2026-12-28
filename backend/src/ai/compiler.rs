@@ -380,7 +380,19 @@ fn validate_pre_steps(
                     );
                 }
             }
-            ScenarioStepKind::BankOp | ScenarioStepKind::Delay => {}
+            ScenarioStepKind::BankOp => {
+                let op_key = spec.operation_key.as_deref().map(str::trim).unwrap_or("");
+                if op_key.is_empty() {
+                    push_issue(
+                        issues,
+                        Some(key),
+                        format!("{item_field}.operation_key"),
+                        "kind=bank_op 必须提供非空 operation_key",
+                        "`bank_op` step requires non-empty `operation_key`",
+                    );
+                }
+            }
+            ScenarioStepKind::Delay => {}
             ScenarioStepKind::ApiCall => {
                 push_issue(
                     issues,

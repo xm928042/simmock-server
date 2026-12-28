@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -10,7 +10,8 @@ use regex::RegexBuilder;
 use serde_json::{json, Map, Value};
 use simmock_matcher::{compile_linear_regex, eval_jsonpath, JsonPathResult};
 use simmock_protocol::{
-    validate_bank_set_slug, CaptureRuleSpec, DataSourceSpec, DataSourceType, EnvironmentScope,
+    validate_bank_set_slug, BankHttpConfigSpec, CaptureRuleSpec, DataSourceSpec, DataSourceType,
+    EnvironmentScope, ScenarioStepKind, ScenarioStepSpec,
 };
 use simmock_runner::{
     clamp_bank_timeout_ms, parse_redis_db_index, RunnerHttpClient, RunnerHttpRequest,
@@ -1263,9 +1264,14 @@ pub async fn execute_http_bank_call(
         }
     }
 
+    let body_format = obj
+        .get("body_format")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
     let body_bytes = match obj.get("body") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => {
+        Some(Value::String(s)) if !s.is_empty() || (body_format != "urlencoded" && body_format != "form" && body_format != "multipart") => {
             let rendered = engine
                 .render_text(s, template_ctx)
                 .map_err(|err| map_core_error(err, None))?;
@@ -1283,6 +1289,70 @@ pub async fn execute_http_bank_call(
             }
             let bytes = serde_json::to_vec(&rendered).map_err(|_| ServerError::internal_error())?;
             Some(bytes)
+        }
+        Some(Value::Null) | None | Some(Value::String(_)) => {
+            if body_format == "urlencoded" {
+                if let Some(map) = obj.get("urlencoded").and_then(Value::as_object) {
+                    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                    for (k, v) in map {
+                        let rk = engine
+                            .render_text(k, template_ctx)
+                            .map_err(|err| map_core_error(err, None))?;
+                        let rv = render_scalar_value(&mut engine, v, template_ctx)?;
+                        ser.append_pair(&rk, &rv);
+                    }
+                    if !headers_map
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("content-type"))
+                    {
+                        headers_map.insert(
+                            "content-type".to_string(),
+                            "application/x-www-form-urlencoded".to_string(),
+                        );
+                    }
+                    Some(ser.finish().into_bytes())
+                } else {
+                    None
+                }
+            } else if body_format == "form" || body_format == "multipart" {
+                if let Some(fields) = obj.get("form_data").and_then(Value::as_array) {
+                    let boundary = format!("----simmock-bank-{}", Uuid::new_v4().simple());
+                    let mut out = String::new();
+                    for item in fields {
+                        let Some(fobj) = item.as_object() else {
+                            continue;
+                        };
+                        let name = fobj.get("key").and_then(Value::as_str).unwrap_or_default();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let rv = fobj
+                            .get("value")
+                            .map(|v| render_scalar_value(&mut engine, v, template_ctx))
+                            .transpose()?
+                            .unwrap_or_default();
+                        out.push_str(&format!(
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{rv}\r\n",
+                            name.replace(['\r', '\n', '"'], "")
+                        ));
+                    }
+                    out.push_str(&format!("--{boundary}--\r\n"));
+                    if !headers_map
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("content-type"))
+                    {
+                        headers_map.insert(
+                            "content-type".to_string(),
+                            format!("multipart/form-data; boundary={boundary}"),
+                        );
+                    }
+                    Some(out.into_bytes())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         }
         Some(other) => Some(other.to_string().into_bytes()),
     };
@@ -1319,14 +1389,8 @@ pub async fn execute_http_bank_call(
 
     let mut captured_vars: Map<String, Value> = Map::new();
     for rule in capture_rules {
-        if rule.path.trim().is_empty() {
-            continue;
-        }
-        match eval_jsonpath(&result_json, &rule.path).map_err(|err| map_core_error(err, None))? {
-            JsonPathResult::Present(val) => {
-                captured_vars.insert(rule.var.clone(), val.into_owned());
-            }
-            JsonPathResult::Absent => {}
+        if let Some(val) = evaluate_capture_rule_spec(rule, &result_json)? {
+            captured_vars.insert(rule.var.clone(), val);
         }
     }
 
@@ -1341,6 +1405,360 @@ pub async fn execute_http_bank_call(
         "captured_vars": captured_vars,
         "duration_ms": resp.timings.total_ms,
     }))
+}
+
+fn value_to_capture_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn capture_regex_single(re: &regex::Regex, text: &str) -> Option<Value> {
+    re.captures(text).and_then(|caps| {
+        caps.get(1)
+            .or_else(|| caps.get(0))
+            .map(|m| Value::String(m.as_str().to_string()))
+    })
+}
+
+/// Evaluates a [`CaptureRuleSpec`] supporting JSONPath, JSONPath+regex, and regex-only rules.
+pub fn evaluate_capture_rule_spec(
+    rule: &CaptureRuleSpec,
+    result_json: &Value,
+) -> Result<Option<Value>, ServerError> {
+    let re = match rule
+        .regex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(pattern) => {
+            Some(compile_linear_regex(pattern).map_err(|err| map_core_error(err, None))?)
+        }
+        None => None,
+    };
+
+    if !rule.path.trim().is_empty() {
+        let value = match eval_jsonpath(result_json, rule.path.trim())
+            .map_err(|err| map_core_error(err, None))?
+        {
+            JsonPathResult::Present(v) => v.into_owned(),
+            JsonPathResult::Absent => return Ok(None),
+        };
+        if let Some(re) = re.as_ref() {
+            return match value {
+                Value::Null => Ok(None),
+                Value::Array(items) => {
+                    let vals: Vec<Value> = items
+                        .iter()
+                        .filter_map(|item| capture_regex_single(re, &value_to_capture_text(item)))
+                        .collect();
+                    Ok(match vals.len() {
+                        0 => None,
+                        1 => vals.into_iter().next(),
+                        _ => Some(Value::Array(vals)),
+                    })
+                }
+                other => Ok(capture_regex_single(re, &value_to_capture_text(&other))),
+            };
+        }
+        return Ok(Some(value));
+    }
+
+    let Some(re) = re else {
+        return Ok(None);
+    };
+    const MAX_REGEX_CAPTURE_MATCHES: usize = 256;
+    const MAX_CAPTURE_BYTES: usize = 65_535;
+    let text = match result_json {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    let mut vals: Vec<Value> = Vec::new();
+    let mut approx_bytes: usize = 0;
+    for caps in re.captures_iter(&text) {
+        if vals.len() >= MAX_REGEX_CAPTURE_MATCHES {
+            break;
+        }
+        let Some(m) = caps.get(1).or_else(|| caps.get(0)) else {
+            continue;
+        };
+        let s = m.as_str().to_string();
+        approx_bytes = approx_bytes.saturating_add(s.len());
+        if approx_bytes > MAX_CAPTURE_BYTES + 1024 {
+            break;
+        }
+        vals.push(Value::String(s));
+    }
+    Ok(match vals.len() {
+        0 => None,
+        1 => vals.into_iter().next(),
+        _ => Some(Value::Array(vals)),
+    })
+}
+
+/// Losslessly deserializes `BankHttpConfigSpec`, preserving `query`/`body_format`/`form_data`/`urlencoded`
+/// and adapting legacy structured JSON `body` objects/arrays into JSON strings.
+#[must_use]
+pub fn deserialize_bank_http_config(raw: Value) -> Option<BankHttpConfigSpec> {
+    let mut obj = match raw {
+        Value::Object(m) => m,
+        _ => return None,
+    };
+    if let Some(body_val) = obj.get("body").cloned() {
+        match body_val {
+            Value::Null | Value::String(_) => {}
+            other => {
+                let as_str = serde_json::to_string(&other).ok()?;
+                obj.insert("body".to_string(), Value::String(as_str));
+                obj.entry("body_format".to_string())
+                    .or_insert_with(|| Value::String("json".to_string()));
+            }
+        }
+    }
+    serde_json::from_value(Value::Object(obj)).ok()
+}
+
+/// Leniently deserializes `capture_rules` preserving regex-only entries where `path` is empty/omitted.
+#[must_use]
+pub fn deserialize_capture_rules_preserving_regex(raw: &Value) -> Vec<CaptureRuleSpec> {
+    let Some(arr) = raw.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let var = obj
+            .get("var")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if var.is_empty() {
+            continue;
+        }
+        let path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let regex = obj
+            .get("regex")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if path.is_empty() && regex.is_none() {
+            continue;
+        }
+        let target_set_slug = obj
+            .get("target_set_slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        out.push(CaptureRuleSpec {
+            var: var.to_string(),
+            path,
+            regex,
+            target_set_slug,
+        });
+    }
+    out
+}
+
+fn invalid_step_spec_error(zh: impl Into<String>, en: impl Into<String>) -> ServerError {
+    ServerError::new(
+        StatusCode::BAD_REQUEST,
+        "server.invalid_step_spec",
+        zh.into(),
+        en.into(),
+    )
+}
+
+fn validate_single_scenario_step(spec: &ScenarioStepSpec, idx: usize) -> Result<(), ServerError> {
+    if spec.id.trim().is_empty() {
+        return Err(invalid_step_spec_error(
+            format!("步骤 [{idx}] 缺少非空 id"),
+            format!("Step [{idx}] requires a non-empty `id`"),
+        ));
+    }
+    match spec.kind {
+        ScenarioStepKind::BankOp => {
+            if spec
+                .operation_key
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(invalid_step_spec_error(
+                    format!("步骤 [{idx}] (bank_op) 缺少非空 operation_key"),
+                    format!("Step [{idx}] (`bank_op`) requires a non-empty `operation_key`"),
+                ));
+            }
+        }
+        ScenarioStepKind::SetVar => {
+            if spec
+                .var_name
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(invalid_step_spec_error(
+                    format!("步骤 [{idx}] (set_var) 缺少非空 var_name"),
+                    format!("Step [{idx}] (`set_var`) requires a non-empty `var_name`"),
+                ));
+            }
+        }
+        ScenarioStepKind::Delay | ScenarioStepKind::ApiCall => {}
+    }
+    Ok(())
+}
+
+/// In-memory step list normalizer converting legacy `{ op_id: "<uuid>" }` entries into
+/// canonical [`ScenarioStepSpec`] values using `ops_by_id: op_id -> (op_key, set_slug)`.
+pub fn normalize_step_list_with_ops(
+    raw: &Value,
+    ops_by_id: &HashMap<Uuid, (String, String)>,
+) -> Result<Vec<ScenarioStepSpec>, ServerError> {
+    let arr = raw.as_array().ok_or_else(|| {
+        invalid_step_spec_error("步骤列表必须为 JSON 数组", "Step list must be a JSON array")
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| {
+            invalid_step_spec_error(
+                format!("步骤 [{idx}] 必须为 JSON 对象"),
+                format!("Step [{idx}] must be a JSON object"),
+            )
+        })?;
+        let is_legacy_op_id = obj.contains_key("op_id")
+            && obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(|k| k.eq_ignore_ascii_case("bank_op"));
+        if is_legacy_op_id {
+            let raw_id = obj
+                .get("op_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let op_uuid = Uuid::parse_str(raw_id).map_err(|_| {
+                invalid_step_spec_error(
+                    format!("步骤 [{idx}] 的历史 op_id `{raw_id}` 不是有效 UUID"),
+                    format!("Step [{idx}] legacy `op_id` `{raw_id}` is not a valid UUID"),
+                )
+            })?;
+            let (op_key, set_slug) = ops_by_id.get(&op_uuid).ok_or_else(|| {
+                invalid_step_spec_error(
+                    format!("步骤 [{idx}] 引用的历史 op_id `{op_uuid}` 不存在或不属于当前项目"),
+                    format!(
+                        "Step [{idx}] referenced legacy `op_id` `{op_uuid}` does not exist in this project"
+                    ),
+                )
+            })?;
+            let step_id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("step_{}", idx + 1));
+            out.push(ScenarioStepSpec {
+                id: step_id,
+                kind: ScenarioStepKind::BankOp,
+                api_key: None,
+                operation_key: Some(op_key.clone()),
+                operation_set_slug: Some(set_slug.clone()),
+                override_body: None,
+                var_name: None,
+                value: None,
+                target_set_slug: None,
+                delay_ms: None,
+                extract: Vec::new(),
+                assertions: Vec::new(),
+            });
+            continue;
+        }
+        let spec: ScenarioStepSpec = serde_json::from_value(item.clone()).map_err(|err| {
+            invalid_step_spec_error(
+                format!("步骤 [{idx}] 不符合 ScenarioStepSpec 规范：{err}"),
+                format!("Step [{idx}] is not a valid `ScenarioStepSpec`: {err}"),
+            )
+        })?;
+        validate_single_scenario_step(&spec, idx)?;
+        out.push(spec);
+    }
+    Ok(out)
+}
+
+/// Validates and normalizes an API/example step list against PostgreSQL `simmock_bank_operations`.
+pub async fn normalize_step_list(
+    pool: &PgPool,
+    project_id: Uuid,
+    raw: &Value,
+) -> Result<Value, ServerError> {
+    let arr = raw.as_array().ok_or_else(|| {
+        invalid_step_spec_error("步骤列表必须为 JSON 数组", "Step list must be a JSON array")
+    })?;
+    let mut legacy_ids = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| {
+            invalid_step_spec_error(
+                format!("步骤 [{idx}] 必须为 JSON 对象"),
+                format!("Step [{idx}] must be a JSON object"),
+            )
+        })?;
+        let is_legacy_op_id = obj.contains_key("op_id")
+            && obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(|k| k.eq_ignore_ascii_case("bank_op"));
+        if is_legacy_op_id {
+            let raw_id = obj
+                .get("op_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let op_uuid = Uuid::parse_str(raw_id).map_err(|_| {
+                invalid_step_spec_error(
+                    format!("步骤 [{idx}] 的历史 op_id `{raw_id}` 不是有效 UUID"),
+                    format!("Step [{idx}] legacy `op_id` `{raw_id}` is not a valid UUID"),
+                )
+            })?;
+            legacy_ids.push(op_uuid);
+        }
+    }
+
+    let mut ops_by_id = HashMap::new();
+    if !legacy_ids.is_empty() {
+        let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+            r#"
+            SELECT o.id, o.key, s.slug
+            FROM simmock_bank_operations o
+            INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+            WHERE o.project_id = $1
+              AND s.owner_user_id IS NULL
+              AND o.id = ANY($2)
+            "#,
+        )
+        .bind(project_id)
+        .bind(&legacy_ids)
+        .fetch_all(pool)
+        .await?;
+        for (id, key, slug) in rows {
+            ops_by_id.insert(id, (key, slug));
+        }
+    }
+
+    let normalized = normalize_step_list_with_ops(raw, &ops_by_id)?;
+    serde_json::to_value(normalized).map_err(|_| ServerError::internal_error())
 }
 
 #[cfg(test)]

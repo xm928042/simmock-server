@@ -21,7 +21,8 @@ use crate::state::AppState;
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
     AiGatewayAttribution, attach_request_id_box, build_template_context, compute_delay_ms_capped, elapsed_ms_i32,
-    execute_pre_steps, get_or_compile_proto_registry, gateway_error_status,
+    execute_gateway_steps, execute_post_steps_isolated, get_or_compile_proto_registry,
+    gateway_error_status,
     grpc_api_normalized_path, clone_project_vars, merge_headers, non_empty_owned,
     render_json_value_async, render_response_headers_async, scrub_bilingual_error,
     scrub_headers_map, BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData,
@@ -262,8 +263,8 @@ pub async fn handle_grpc_request(
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
-    let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
-        match execute_pre_steps(
+    let mut steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
+        match execute_gateway_steps(
             &state,
             data.project.id,
             &api_entry.spec.pre_steps,
@@ -362,7 +363,7 @@ pub async fn handle_grpc_request(
             request_body_json.as_ref(),
             &data.env_vars,
             &vars,
-            faker_locale,
+            faker_locale.clone(),
             Arc::clone(&state.outbound_policy),
             Arc::clone(&state.template_render_semaphore),
         )
@@ -430,6 +431,19 @@ pub async fn handle_grpc_request(
 
     let response_preview =
         serde_json::to_string(&rendered_messages_for_preview).unwrap_or_default();
+    if !api_entry.spec.post_steps.is_empty() {
+        execute_post_steps_isolated(
+            &state,
+            data.project.id,
+            &api_entry.spec.post_steps,
+            &vars,
+            &pre_ctx,
+            faker_locale.as_deref(),
+            Some(&headers),
+            &mut steps_detail,
+        )
+        .await;
+    }
     let total_ms = elapsed_ms_i32(started_at);
     let delay_i32 = i32::try_from(delay_ms).unwrap_or(i32::MAX);
 

@@ -3890,10 +3890,7 @@ async fn run_bank_operation_core(
             })?
     };
     let explicit_params = input.params.map(|p| p.to_vec()).unwrap_or_default();
-    let capture_rules: Vec<_> = parse_capture_rules(input.capture_rules_json)?
-        .into_iter()
-        .filter(|r| !r.path.trim().is_empty())
-        .collect();
+    let capture_rules = parse_capture_rules(input.capture_rules_json)?;
 
     let mut response_payload = match input.op_type {
         "db_query" | "redis_cmd" => {

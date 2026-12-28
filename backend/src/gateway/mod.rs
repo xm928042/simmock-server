@@ -690,9 +690,25 @@ pub async fn load_gateway_project_data(
     .fetch_all(&state.pool)
     .await?;
 
+    let bank_op_id_rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        r#"
+        SELECT o.id, o.key, s.slug
+        FROM simmock_bank_operations o
+        INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+        WHERE o.project_id = $1 AND s.owner_user_id IS NULL
+        "#,
+    )
+    .bind(project.id)
+    .fetch_all(&state.pool)
+    .await?;
+    let ops_by_id: HashMap<Uuid, (String, String)> = bank_op_id_rows
+        .into_iter()
+        .map(|(id, k, slug)| (id, (k, slug)))
+        .collect();
+
     let mut examples_by_api: HashMap<Uuid, Vec<GatewayExampleEntry>> = HashMap::new();
     for ex in example_rows {
-        let entry = example_record_to_entry(ex);
+        let entry = example_record_to_entry(ex, &ops_by_id);
         examples_by_api.entry(entry.1).or_default().push(entry.0);
     }
 
@@ -700,7 +716,7 @@ pub async fn load_gateway_project_data(
     for row in api_rows {
         let api_id = row.id;
         let examples = examples_by_api.remove(&api_id).unwrap_or_default();
-        let spec = api_record_to_spec(row, &examples);
+        let spec = api_record_to_spec(row, &examples, &ops_by_id);
         apis.push(GatewayApiEntry {
             id: api_id,
             spec,
@@ -910,7 +926,10 @@ fn json_object_to_value_map(val: &Value) -> BTreeMap<String, Value> {
     map
 }
 
-fn example_record_to_entry(ex: ExampleRecord) -> (GatewayExampleEntry, Uuid) {
+fn example_record_to_entry(
+    ex: ExampleRecord,
+    ops_by_id: &HashMap<Uuid, (String, String)>,
+) -> (GatewayExampleEntry, Uuid) {
     let asset_refs: Vec<String> = ex
         .asset_refs
         .as_array()
@@ -943,7 +962,15 @@ fn example_record_to_entry(ex: ExampleRecord) -> (GatewayExampleEntry, Uuid) {
         match_body: json_object_to_value_map(&ex.match_body),
         match_mode,
         match_path_params: json_object_to_value_map(&ex.match_path_params),
-        pre_steps: serde_json::from_value(ex.pre_steps).unwrap_or_default(),
+        pre_steps: crate::bank::normalize_step_list_with_ops(&ex.pre_steps, ops_by_id)
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    example_id = %ex.id,
+                    code = %err.code,
+                    "Ignoring invalid example pre_steps while loading gateway cache"
+                );
+                Vec::new()
+            }),
         status_code: u16::try_from(ex.status_code).unwrap_or(200),
         response_headers: json_object_to_string_map(&ex.response_headers),
         response_body: ex.response_body,
@@ -970,7 +997,11 @@ fn example_record_to_entry(ex: ExampleRecord) -> (GatewayExampleEntry, Uuid) {
     )
 }
 
-fn api_record_to_spec(row: ApiRecord, examples: &[GatewayExampleEntry]) -> ApiSpec {
+fn api_record_to_spec(
+    row: ApiRecord,
+    examples: &[GatewayExampleEntry],
+    ops_by_id: &HashMap<Uuid, (String, String)>,
+) -> ApiSpec {
     let protocol = match row.protocol.trim().to_ascii_lowercase().as_str() {
         "graphql" => ProtocolKind::Graphql,
         "sse" => ProtocolKind::Sse,
@@ -998,8 +1029,24 @@ fn api_record_to_spec(row: ApiRecord, examples: &[GatewayExampleEntry]) -> ApiSp
         name: row.name,
         description: row.description,
         sort_order: row.sort_order,
-        pre_steps: serde_json::from_value(row.pre_steps).unwrap_or_default(),
-        post_steps: serde_json::from_value(row.post_steps).unwrap_or_default(),
+        pre_steps: crate::bank::normalize_step_list_with_ops(&row.pre_steps, ops_by_id)
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    api_id = %row.id,
+                    code = %err.code,
+                    "Ignoring invalid API pre_steps while loading gateway cache"
+                );
+                Vec::new()
+            }),
+        post_steps: crate::bank::normalize_step_list_with_ops(&row.post_steps, ops_by_id)
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    api_id = %row.id,
+                    code = %err.code,
+                    "Ignoring invalid API post_steps while loading gateway cache"
+                );
+                Vec::new()
+            }),
         grpc,
         assertions: serde_json::from_value(row.assertions).unwrap_or_default(),
         examples: examples.iter().map(|e| e.stub.clone()).collect(),
@@ -1118,23 +1165,131 @@ async fn verify_mock_write_step_authorization(
     }
 }
 
-/// Executes API and stub `pre_steps` (`set_var`, `bank_op`, `delay`) for a matched mock request.
+async fn lookup_gateway_bank_op(
+    pool: &sqlx::PgPool,
+    project_id: Uuid,
+    op_key: &str,
+    explicit_set_slug: Option<&str>,
+) -> Result<BankOperationDto, BilingualError> {
+    if let Some(slug) = explicit_set_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        return sqlx::query_as::<_, BankOperationDto>(
+            r#"
+            SELECT
+                o.id, o.project_id, o.set_id, s.slug AS set_slug, o.key, o.name, o.op_type, o.datasource_id,
+                o.sql_text, o.redis_command, o.redis_args, o.http_config, o.capture_rules,
+                o.timeout_ms, o.max_rows, o.is_write, o.description, o.created_at, o.updated_at
+            FROM simmock_bank_operations o
+            INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+            WHERE o.project_id = $1 AND s.slug = $2 AND o.key = $3 AND s.owner_user_id IS NULL
+            "#,
+        )
+        .bind(project_id)
+        .bind(slug)
+        .bind(op_key)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| {
+            BilingualError::new(
+                "gateway.bank_op_error",
+                "查询数据银行操作失败",
+                "Failed to load data bank operation",
+            )
+        })?
+        .ok_or_else(|| {
+            BilingualError::new(
+                "gateway.bank_op_not_found",
+                format!("变量集 `{slug}` 中未找到数据银行操作 `{op_key}`"),
+                format!("Data bank operation `{op_key}` not found in variable set `{slug}`"),
+            )
+        });
+    }
+
+    // Priority: `global` set first, then unique match across project sets.
+    if let Some(global_op) = sqlx::query_as::<_, BankOperationDto>(
+        r#"
+        SELECT
+            o.id, o.project_id, o.set_id, s.slug AS set_slug, o.key, o.name, o.op_type, o.datasource_id,
+            o.sql_text, o.redis_command, o.redis_args, o.http_config, o.capture_rules,
+            o.timeout_ms, o.max_rows, o.is_write, o.description, o.created_at, o.updated_at
+        FROM simmock_bank_operations o
+        INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+        WHERE o.project_id = $1 AND s.slug = 'global' AND o.key = $2 AND s.owner_user_id IS NULL
+        "#,
+    )
+    .bind(project_id)
+    .bind(op_key)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| {
+        BilingualError::new(
+            "gateway.bank_op_error",
+            "查询数据银行操作失败",
+            "Failed to load data bank operation",
+        )
+    })? {
+        return Ok(global_op);
+    }
+
+    let matches = sqlx::query_as::<_, BankOperationDto>(
+        r#"
+        SELECT
+            o.id, o.project_id, o.set_id, s.slug AS set_slug, o.key, o.name, o.op_type, o.datasource_id,
+            o.sql_text, o.redis_command, o.redis_args, o.http_config, o.capture_rules,
+            o.timeout_ms, o.max_rows, o.is_write, o.description, o.created_at, o.updated_at
+        FROM simmock_bank_operations o
+        INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+        WHERE o.project_id = $1 AND o.key = $2 AND s.owner_user_id IS NULL
+        ORDER BY s.is_builtin DESC, s.sort_order ASC, s.slug ASC
+        "#,
+    )
+    .bind(project_id)
+    .bind(op_key)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| {
+        BilingualError::new(
+            "gateway.bank_op_error",
+            "查询数据银行操作失败",
+            "Failed to load data bank operation",
+        )
+    })?;
+
+    match matches.len() {
+        0 => Err(BilingualError::new(
+            "gateway.bank_op_not_found",
+            format!("未找到数据银行操作 `{op_key}`"),
+            format!("Data bank operation `{op_key}` not found"),
+        )),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => {
+            let sets = matches
+                .iter()
+                .map(|m| m.set_slug.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(BilingualError::new(
+                "gateway.bank_op_ambiguous",
+                format!("多个变量集 ({sets}) 均包含操作 `{op_key}`，请在步骤中显式指定 operation_set_slug"),
+                format!("Multiple variable sets ({sets}) contain operation `{op_key}`; specify `operation_set_slug` on the step"),
+            ))
+        }
+    }
+}
+
+/// Executes API and stub steps (`set_var`, `bank_op`, `delay`) for a matched mock request.
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_pre_steps(
+pub async fn execute_gateway_steps(
     state: &AppState,
     project_id: Uuid,
-    api_pre_steps: &[ScenarioStepSpec],
-    stub_pre_steps: &[ScenarioStepSpec],
+    api_steps: &[ScenarioStepSpec],
+    stub_steps: &[ScenarioStepSpec],
     vars: &mut BTreeMap<String, Value>,
     base_request_ctx: &Value,
     faker_locale: Option<&str>,
     request_headers: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<Value>, BilingualError> {
     let mut trace = Vec::new();
-    let all_steps: Vec<&ScenarioStepSpec> = api_pre_steps
-        .iter()
-        .chain(stub_pre_steps.iter())
-        .collect();
+    let all_steps: Vec<&ScenarioStepSpec> = api_steps.iter().chain(stub_steps.iter()).collect();
 
     for step in all_steps {
         match step.kind {
@@ -1147,20 +1302,24 @@ pub async fn execute_pre_steps(
                 if var_name.is_empty() {
                     return Err(BilingualError::new(
                         "gateway.pre_step_invalid",
-                        format!("前置步骤 `{}` 缺少 var_name", step.id),
-                        format!("Pre-step `{}` requires non-empty var_name", step.id),
+                        format!("步骤 `{}` 缺少 var_name", step.id),
+                        format!("Step `{}` requires non-empty var_name", step.id),
                     ));
                 }
                 let mut ctx = base_request_ctx.clone();
                 if let Value::Object(map) = &mut ctx {
-                    map.insert("vars".to_string(), serde_json::to_value(&*vars).unwrap_or_else(|_| json!({})));
+                    map.insert(
+                        "vars".to_string(),
+                        serde_json::to_value(&*vars).unwrap_or_else(|_| json!({})),
+                    );
                 }
                 let tpl_val = step.value.clone().unwrap_or(Value::Null);
                 let locale_owned = faker_locale.map(str::to_owned);
                 let policy = Arc::clone(&state.outbound_policy);
-                let _permit = state.acquire_template_render_permit().await.map_err(|e| {
-                    BilingualError::new(e.code, e.message_zh, e.message_en)
-                })?;
+                let _permit = state
+                    .acquire_template_render_permit()
+                    .await
+                    .map_err(|e| BilingualError::new(e.code, e.message_zh, e.message_en))?;
                 let rendered = tokio::task::spawn_blocking(move || {
                     let mut engine = build_template_engine(locale_owned.as_deref(), policy);
                     let expanded = engine.expand_context_vars(
@@ -1173,18 +1332,23 @@ pub async fn execute_pre_steps(
                 .map_err(|e| {
                     BilingualError::new(
                         "gateway.pre_step_failed",
-                        format!("前置步骤模板任务异常: {e}"),
-                        format!("Pre-step template task failed: {e}"),
+                        format!("步骤模板任务异常: {e}"),
+                        format!("Step template task failed: {e}"),
                     )
                 })??;
 
-                if !matches!(vars.get(var_name), Some(Value::Object(_))) && var_name != "global" {
-                    vars.insert(var_name.to_string(), rendered);
-                }
+                let dest_slug = step
+                    .target_set_slug
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("global");
+                insert_captured_var_in_memory(vars, dest_slug, var_name, rendered);
                 trace.push(json!({
                     "step_id": step.id,
                     "kind": "set_var",
                     "var_name": var_name,
+                    "target_set_slug": dest_slug,
                     "ok": true
                 }));
             }
@@ -1209,53 +1373,44 @@ pub async fn execute_pre_steps(
                 if op_key.is_empty() {
                     return Err(BilingualError::new(
                         "gateway.pre_step_invalid",
-                        format!("前置步骤 `{}` 缺少 operation_key", step.id),
-                        format!("Pre-step `{}` requires non-empty operation_key", step.id),
+                        format!("步骤 `{}` 缺少 operation_key", step.id),
+                        format!("Step `{}` requires non-empty operation_key", step.id),
                     ));
                 }
 
-                let op = sqlx::query_as::<_, BankOperationDto>(
-                    r#"
-                    SELECT
-                        o.id, o.project_id, o.set_id, s.slug AS set_slug, o.key, o.name, o.op_type, o.datasource_id,
-                        o.sql_text, o.redis_command, o.redis_args, o.http_config, o.capture_rules,
-                        o.timeout_ms, o.max_rows, o.is_write, o.description, o.created_at, o.updated_at
-                    FROM simmock_bank_operations o
-                    INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
-                    WHERE o.project_id = $1 AND o.key = $2 AND s.owner_user_id IS NULL
-                    "#,
-                )
-                .bind(project_id)
-                .bind(op_key)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(|_| {
-                    BilingualError::new(
-                        "gateway.bank_op_error",
-                        "查询数据银行操作失败",
-                        "Failed to load data bank operation",
-                    )
-                })?
-                .ok_or_else(|| {
-                    BilingualError::new(
-                        "gateway.bank_op_not_found",
-                        format!("未找到数据银行操作 `{op_key}`"),
-                        format!("Data bank operation `{op_key}` not found"),
-                    )
-                })?;
+                let explicit_set = step
+                    .operation_set_slug
+                    .as_deref()
+                    .or(step.target_set_slug.as_deref());
+                let op = lookup_gateway_bank_op(&state.pool, project_id, op_key, explicit_set)
+                    .await?;
 
-                if op.is_write {
+                let is_non_idempotent_http = op.op_type == "http_call"
+                    && op
+                        .http_config
+                        .as_ref()
+                        .and_then(|c| c.get("method"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| {
+                            !matches!(
+                                m.trim().to_ascii_uppercase().as_str(),
+                                "GET" | "HEAD" | "OPTIONS"
+                            )
+                        });
+                if op.is_write || is_non_idempotent_http {
                     verify_mock_write_step_authorization(state, project_id, request_headers)
                         .await?;
                 }
 
-                let capture_rules = parse_capture_rules(&op.capture_rules).map_err(|e| {
-                    BilingualError::new(e.code, e.message_zh, e.message_en)
-                })?;
+                let capture_rules = parse_capture_rules(&op.capture_rules)
+                    .map_err(|e| BilingualError::new(e.code, e.message_zh, e.message_en))?;
 
                 let mut ctx = base_request_ctx.clone();
                 if let Value::Object(map) = &mut ctx {
-                    map.insert("vars".to_string(), serde_json::to_value(&*vars).unwrap_or_else(|_| json!({})));
+                    map.insert(
+                        "vars".to_string(),
+                        serde_json::to_value(&*vars).unwrap_or_else(|_| json!({})),
+                    );
                 }
 
                 // Public Mock Gateway strictly runs with allow_persistent_writeback = false (memory-only).
@@ -1271,6 +1426,7 @@ pub async fn execute_pre_steps(
                     })
                     .collect();
 
+                let mut response_view = simmock_runner::StepResponseView::default();
                 match op.op_type.as_str() {
                     "http_call" => {
                         let http_cfg = op.http_config.as_ref().ok_or_else(|| {
@@ -1291,7 +1447,8 @@ pub async fn execute_pre_steps(
                         )
                         .await
                         .map_err(|e| BilingualError::new(e.code, e.message_zh, e.message_en))?;
-                        if let Some(captured) = res.get("captured_vars").and_then(Value::as_object) {
+                        if let Some(captured) = res.get("captured_vars").and_then(Value::as_object)
+                        {
                             for (k, v) in captured {
                                 let dest_slug = capture_targets
                                     .get(k)
@@ -1299,6 +1456,29 @@ pub async fn execute_pre_steps(
                                     .unwrap_or(&op.set_slug);
                                 insert_captured_var_in_memory(vars, dest_slug, k, v.clone());
                             }
+                        }
+                        response_view.status_code = res
+                            .get("status_code")
+                            .and_then(Value::as_u64)
+                            .and_then(|s| u16::try_from(s).ok());
+                        response_view.latency_ms = res
+                            .get("duration_ms")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        if let Some(hdrs) = res.get("headers").and_then(Value::as_object) {
+                            for (hk, hv) in hdrs {
+                                if let Some(s) = hv.as_str() {
+                                    response_view.headers.insert(hk.clone(), s.to_string());
+                                }
+                            }
+                        }
+                        if let Some(body) = res.get("body") {
+                            response_view.body_text = match body {
+                                Value::String(s) => s.clone(),
+                                Value::Null => String::new(),
+                                other => serde_json::to_string(other).unwrap_or_default(),
+                            };
+                            response_view.body_json = Some(body.clone());
                         }
                     }
                     "db_query" | "redis_cmd" => {
@@ -1427,6 +1607,10 @@ pub async fn execute_pre_steps(
                                 .unwrap_or(&op.set_slug);
                             insert_captured_var_in_memory(vars, dest_slug, &k, v);
                         }
+                        response_view.latency_ms = res.duration_ms as f64;
+                        response_view.body_text =
+                            serde_json::to_string(&res.result_json).unwrap_or_default();
+                        response_view.body_json = Some(res.result_json);
                     }
                     other => {
                         return Err(BilingualError::new(
@@ -1436,10 +1620,32 @@ pub async fn execute_pre_steps(
                         ));
                     }
                 }
+
+                if !step.extract.is_empty() {
+                    let extracted = simmock_runner::evaluate_extract_rules(
+                        &step.extract,
+                        &response_view,
+                    )
+                    .map_err(|e| BilingualError::new(e.code, e.zh, e.en))?;
+                    for rule in &step.extract {
+                        let var_name = rule.var.trim();
+                        if let Some(val) = extracted.get(var_name) {
+                            let dest_slug = rule
+                                .target_set_slug
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&op.set_slug);
+                            insert_captured_var_in_memory(vars, dest_slug, var_name, val.clone());
+                        }
+                    }
+                }
+
                 trace.push(json!({
                     "step_id": step.id,
                     "kind": "bank_op",
                     "operation_key": op_key,
+                    "operation_set_slug": op.set_slug,
                     "db_type": db_type_str_opt(op.op_type.as_str()),
                     "ok": true
                 }));
@@ -1455,6 +1661,78 @@ pub async fn execute_pre_steps(
     }
 
     Ok(trace)
+}
+
+/// Executes API `post_steps` on an isolated per-request clone of `vars`.
+/// Errors are logged as warnings and appended to `steps_detail` without affecting the mock response.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_post_steps_isolated(
+    state: &AppState,
+    project_id: Uuid,
+    api_post_steps: &[ScenarioStepSpec],
+    vars: &BTreeMap<String, Value>,
+    base_request_ctx: &Value,
+    faker_locale: Option<&str>,
+    request_headers: Option<&BTreeMap<String, String>>,
+    steps_detail: &mut Option<Value>,
+) {
+    if api_post_steps.is_empty() {
+        return;
+    }
+    let mut isolated_vars = vars.clone();
+    let entry = match execute_gateway_steps(
+        state,
+        project_id,
+        api_post_steps,
+        &[],
+        &mut isolated_vars,
+        base_request_ctx,
+        faker_locale,
+        request_headers,
+    )
+    .await
+    {
+        Ok(trace) => trace,
+        Err(err) => {
+            tracing::warn!(
+                project_id = %project_id,
+                error_code = %err.code,
+                error_en = %err.en,
+                "Gateway post_steps failed (ignored so response is unaffected)"
+            );
+            vec![json!({
+                "phase": "post_steps",
+                "ok": false,
+                "code": err.code,
+                "message_en": err.en
+            })]
+        }
+    };
+    match steps_detail {
+        Some(Value::Array(arr)) => {
+            for item in entry {
+                let mut tagged = item;
+                if let Value::Object(ref mut m) = tagged {
+                    m.entry("phase".to_string())
+                        .or_insert_with(|| Value::String("post_steps".to_string()));
+                }
+                arr.push(tagged);
+            }
+        }
+        _ => {
+            let tagged: Vec<Value> = entry
+                .into_iter()
+                .map(|mut item| {
+                    if let Value::Object(ref mut m) = item {
+                        m.entry("phase".to_string())
+                            .or_insert_with(|| Value::String("post_steps".to_string()));
+                    }
+                    item
+                })
+                .collect();
+            *steps_detail = Some(Value::Array(tagged));
+        }
+    }
 }
 
 fn db_type_str_opt(op_type: &str) -> &str {

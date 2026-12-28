@@ -474,6 +474,22 @@ async fn load_project_envelope_from_db(
     .fetch_all(&mut *conn)
     .await?;
 
+    let bank_op_id_rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        r#"
+        SELECT o.id, o.key, s.slug
+        FROM simmock_bank_operations o
+        INNER JOIN simmock_bank_variable_sets s ON s.id = o.set_id
+        WHERE o.project_id = $1 AND s.owner_user_id IS NULL
+        "#,
+    )
+    .bind(project.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let ops_by_id: HashMap<Uuid, (String, String)> = bank_op_id_rows
+        .into_iter()
+        .map(|(id, k, slug)| (id, (k, slug)))
+        .collect();
+
     let mut examples_by_api: HashMap<Uuid, Vec<ExampleStub>> = HashMap::new();
     for ex in example_rows {
         let match_mode = if ex.match_mode.eq_ignore_ascii_case("any") {
@@ -488,7 +504,16 @@ async fn load_project_envelope_from_db(
             match_body: json_object_to_value_map(&ex.match_body),
             match_mode,
             match_path_params: json_object_to_value_map(&ex.match_path_params),
-            pre_steps: serde_json::from_value(ex.pre_steps).unwrap_or_default(),
+            pre_steps: crate::bank::normalize_step_list_with_ops(&ex.pre_steps, &ops_by_id)
+                .unwrap_or_else(|err| {
+                    tracing::warn!(
+                        project_id = %project.id,
+                        example_id = %ex.id,
+                        code = %err.code,
+                        "Skipping invalid example pre_steps during project sync export"
+                    );
+                    Vec::new()
+                }),
             status_code: u16::try_from(ex.status_code).unwrap_or(200),
             response_headers: json_object_to_string_map(&ex.response_headers),
             response_body: ex.response_body,
@@ -541,8 +566,26 @@ async fn load_project_envelope_from_db(
             name: row.name,
             description: row.description,
             sort_order: row.sort_order,
-            pre_steps: serde_json::from_value(row.pre_steps).unwrap_or_default(),
-            post_steps: serde_json::from_value(row.post_steps).unwrap_or_default(),
+            pre_steps: crate::bank::normalize_step_list_with_ops(&row.pre_steps, &ops_by_id)
+                .unwrap_or_else(|err| {
+                    tracing::warn!(
+                        project_id = %project.id,
+                        api_id = %row.id,
+                        code = %err.code,
+                        "Skipping invalid API pre_steps during project sync export"
+                    );
+                    Vec::new()
+                }),
+            post_steps: crate::bank::normalize_step_list_with_ops(&row.post_steps, &ops_by_id)
+                .unwrap_or_else(|err| {
+                    tracing::warn!(
+                        project_id = %project.id,
+                        api_id = %row.id,
+                        code = %err.code,
+                        "Skipping invalid API post_steps during project sync export"
+                    );
+                    Vec::new()
+                }),
             grpc,
             assertions: serde_json::from_value(row.assertions).unwrap_or_default(),
             examples,
@@ -688,11 +731,15 @@ async fn load_project_envelope_from_db(
                 sql_text: row.sql_text,
                 redis_command: row.redis_command,
                 redis_args: row.redis_args.and_then(|v| serde_json::from_value(v).ok()),
-                http_config: row.http_config.and_then(|v| serde_json::from_value(v).ok()),
+                http_config: row
+                    .http_config
+                    .and_then(crate::bank::deserialize_bank_http_config),
                 timeout_ms: u64::try_from(row.timeout_ms.max(0)).unwrap_or(5000),
                 max_rows: u32::try_from(row.max_rows.max(1)).ok(),
                 is_write: row.is_write,
-                capture_rules: serde_json::from_value(row.capture_rules).unwrap_or_default(),
+                capture_rules: crate::bank::deserialize_capture_rules_preserving_regex(
+                    &row.capture_rules,
+                ),
             });
     }
 
@@ -2202,10 +2249,14 @@ async fn sync_push_tx(
             let norm = normalize_directory_path_for_sync(&api.directory_path)?;
             dir_path_to_id.get(&norm).copied()
         };
-        let pre_steps_json =
+        let pre_steps_raw =
             serde_json::to_value(&api.pre_steps).map_err(|_| ServerError::internal_error())?;
-        let post_steps_json =
+        let pre_steps_json =
+            crate::bank::normalize_step_list(&ctx.state.pool, project.id, &pre_steps_raw).await?;
+        let post_steps_raw =
             serde_json::to_value(&api.post_steps).map_err(|_| ServerError::internal_error())?;
+        let post_steps_json =
+            crate::bank::normalize_step_list(&ctx.state.pool, project.id, &post_steps_raw).await?;
         let grpc_spec_json = api
             .grpc
             .as_ref()
@@ -2334,8 +2385,11 @@ async fn sync_push_tx(
             };
             let match_path_params = serde_json::to_value(&ex.match_path_params)
                 .map_err(|_| ServerError::internal_error())?;
-            let ex_pre_steps =
+            let ex_pre_steps_raw =
                 serde_json::to_value(&ex.pre_steps).map_err(|_| ServerError::internal_error())?;
+            let ex_pre_steps =
+                crate::bank::normalize_step_list(&ctx.state.pool, project.id, &ex_pre_steps_raw)
+                    .await?;
             let response_headers = serde_json::to_value(&ex.response_headers)
                 .map_err(|_| ServerError::internal_error())?;
             let response_format = if ex.response_format.trim().is_empty() {

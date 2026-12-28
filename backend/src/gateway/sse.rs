@@ -22,7 +22,8 @@ use crate::state::AppState;
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
     AiGatewayAttribution, build_full_response, build_streaming_response, build_template_context,
-    compute_delay_ms_capped, elapsed_ms_i32, execute_pre_steps, gateway_error_headers,
+    compute_delay_ms_capped, elapsed_ms_i32, execute_gateway_steps, execute_post_steps_isolated,
+    gateway_error_headers,
     gateway_error_json, gateway_error_status, match_protocol_table, clone_project_vars, merge_headers,
     non_empty_owned, render_response_headers_async, render_text_async, scrub_bilingual_error,
     scrub_headers_map, select_stub_example, BoxBody, GatewayProjectData, MAX_GATEWAY_DELAY_MS,
@@ -167,8 +168,8 @@ pub async fn handle_sse_request(
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
-    let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
-        match execute_pre_steps(
+    let mut steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
+        match execute_gateway_steps(
             &state,
             data.project.id,
             &api_entry.spec.pre_steps,
@@ -295,6 +296,7 @@ pub async fn handle_sse_request(
     let render_semaphore = Arc::clone(&state.template_render_semaphore);
     let secret_values = data.secret_values.clone();
     let event_count = events.len();
+    let faker_locale_stream = faker_locale.clone();
 
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(32);
     tokio::spawn(async move {
@@ -315,7 +317,7 @@ pub async fn handle_sse_request(
             let rendered_data = match render_text_async(
                 ev.data.clone(),
                 template_ctx.clone(),
-                faker_locale.clone(),
+                faker_locale_stream.clone(),
                 Arc::clone(&outbound_policy),
                 Arc::clone(&render_semaphore),
             )
@@ -344,6 +346,19 @@ pub async fn handle_sse_request(
         total_event_count,
         &data.secret_values,
     );
+    if !api_entry.spec.post_steps.is_empty() {
+        execute_post_steps_isolated(
+            &state,
+            data.project.id,
+            &api_entry.spec.post_steps,
+            &vars,
+            &pre_ctx,
+            faker_locale.as_deref(),
+            Some(&headers),
+            &mut steps_detail,
+        )
+        .await;
+    }
     persist_gateway_log(
         &state,
         GatewayLogEntry {
