@@ -3250,8 +3250,8 @@ pub async fn create_bank_operation(
         Err(err) => {
             if unique_violation_constraint(&err).is_some() {
                 return Err(ServerError::conflict(
-                    "项目内已存在相同 key 的数据银行操作",
-                    "Bank operation key already exists in this project",
+                    "该变量集合内已存在相同 key 的操作",
+                    "Bank operation key already exists in this variable set",
                 ));
             }
             if is_foreign_key_violation(&err) {
@@ -3532,8 +3532,8 @@ pub async fn patch_bank_operation(
         Err(err) => {
             if unique_violation_constraint(&err).is_some() {
                 return Err(ServerError::conflict(
-                    "项目内已存在相同 key 的数据银行操作",
-                    "Bank operation key already exists in this project",
+                    "该变量集合内已存在相同 key 的操作",
+                    "Bank operation key already exists in this variable set",
                 ));
             }
             if is_foreign_key_violation(&err) {
