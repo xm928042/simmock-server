@@ -2010,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "simmock-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
