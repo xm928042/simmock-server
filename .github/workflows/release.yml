@@ -1,0 +1,222 @@
+name: Release Server & Docker
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_as_draft:
+        description: Create a Draft Release instead of publishing immediately
+        type: boolean
+        default: false
+      release_tag:
+        description: Override release tag (defaults to pushed tag or v<app_version>)
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+  REGISTRY: ghcr.io
+
+jobs:
+  prepare:
+    name: Resolve & verify release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check version & Cargo.lock consistency
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || '' }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const { execFileSync } = require("node:child_process");
+
+          const toml = fs.readFileSync("backend/Cargo.toml", "utf8");
+          const pkg = toml.slice(toml.indexOf("[package]"), toml.indexOf("\n[", toml.indexOf("[package]") + 9));
+          const match = /^version\s*=\s*"([^"]+)"/m.exec(pkg);
+          if (!match) throw new Error("Missing backend/Cargo.toml version");
+          const version = match[1];
+
+          const releaseTag =
+            (process.env.INPUT_TAG || "").trim() ||
+            (process.env.EVENT_NAME === "push" && process.env.REF_NAME.startsWith("v")
+              ? process.env.REF_NAME
+              : `v${version}`);
+
+          if (process.env.EVENT_NAME === "push" && process.env.REF_NAME.startsWith("v")) {
+            execFileSync("node", ["scripts/release.mjs", "--check", "--tag", releaseTag], { stdio: "inherit" });
+          } else {
+            execFileSync("node", ["scripts/release.mjs", "--check"], { stdio: "inherit" });
+          }
+
+          const out = process.env.GITHUB_OUTPUT;
+          fs.appendFileSync(out, `version=${version}\n`);
+          fs.appendFileSync(out, `release_tag=${releaseTag}\n`);
+          fs.appendFileSync(out, `is_prerelease=${releaseTag.includes("-")}\n`);
+          EOF
+
+  publish-docker:
+    name: Build & Push GHCR Docker Image
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}
+          tags: |
+            type=raw,value=${{ needs.prepare.outputs.release_tag }}
+            type=raw,value=${{ needs.prepare.outputs.version }}
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.is_prerelease == 'false' }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  build-bundle:
+    name: Build Linux Server Bundle
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend -> target
+
+      - name: Build Frontend SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Rust Server binary
+        working-directory: backend
+        run: cargo build --release --locked --bin simmock-server
+
+      - name: Package versionless Linux server bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="dist/simmock-server-linux-x64"
+          mkdir -p "$stage/docs" release-assets
+          cp backend/target/release/simmock-server "$stage/simmock-server"
+          chmod +x "$stage/simmock-server"
+          cp -r frontend/dist "$stage/static"
+          cp docs/user-manual.md docs/user-manual.en.md "$stage/docs/"
+          cp -r docs/ai-guide "$stage/docs/ai-guide"
+          cp -r backend/migrations "$stage/migrations"
+          if [[ -f simmock_schema.sql ]]; then
+            cp simmock_schema.sql "$stage/simmock_schema.sql"
+          fi
+          tar -C dist -czf release-assets/simmock-server-linux-x64.tar.gz simmock-server-linux-x64
+          ls -lh release-assets/
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: simmock-server-linux-x64
+          path: release-assets/simmock-server-linux-x64.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, publish-docker, build-bundle]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate release notes from Git history
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: node scripts/release.mjs --generate-notes --version "$VERSION" --tag "$RELEASE_TAG" --out release-notes.md
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum simmock-server-linux-x64.tar.gz > SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_as_draft || false }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: "SimMock Server ${{ needs.prepare.outputs.release_tag }}"
+          body_path: release-notes.md
+          append_body: false
+          files: |
+            release-assets/simmock-server-linux-x64.tar.gz
+            release-assets/SHA256SUMS.txt
