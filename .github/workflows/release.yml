@@ -190,8 +190,8 @@ jobs:
       - name: Download bundle artifact
         uses: actions/download-artifact@v4
         with:
+          name: simmock-server-linux-x64
           path: release-assets
-          merge-multiple: true
 
       - name: Generate release notes from Git history
         env:
