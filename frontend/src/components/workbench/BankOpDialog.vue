@@ -1052,7 +1052,6 @@ function newRule(patch: Partial<FormCaptureRule> = {}): RuleRow {
   return { var: '', path: '', regex: '', target_set_slug: undefined, uid: uidSeq, ...patch }
 }
 
-const opForm = ref<OpForm>(blankForm())
 /** 打开时按 id 拉到的**未脱敏**那一份（列表行的 Header 值是掩码 "***"）。
  *  重置表单也读它，否则点一下重置就把密钥打回掩码值。 */
 const editRow = ref<BankOperation | null>(null)
@@ -1081,6 +1080,8 @@ const availableSets = computed<BankVariableSet[]>(() => {
     updated_at: '',
   }]
 })
+
+const opForm = ref<OpForm>(blankForm())
 const dbDatasources = computed(() => datasources.value.filter((d) => d.db_type !== 'redis'))
 const redisDatasources = computed(() => datasources.value.filter((d) => d.db_type === 'redis'))
 

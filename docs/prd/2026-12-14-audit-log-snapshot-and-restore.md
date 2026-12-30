@@ -30,7 +30,7 @@
 5. **前端双视图打通与手册同步**：完善全局审计页（`AuditLogsView.vue`）与项目变更历史页（`ProjectSettingsView.vue`）的环境变量资源类型、操作筛选、字段级 `AuditDiff`、一键还原及双语警告展示，并同步更新中英文用户手册。
 
 ### 2.2 明确非目标（Non-Goals）
-- 不涉及 `simmock-core` 契约结构改动与 `simmock-desktop` 本地工作区改动；
+- 不涉及 `simmock-core` 契约结构改动与 `mengdeck` 本地工作区改动；
 - 不对历史已落库且 `snapshot_before IS NULL` 的旧审计日志做回溯补全（旧记录继续安全显示 `—` 不可还原）；
 - 不支持成员变更（`member`）、Token、数据银行连接器或 `*.create` 动作的一键还原；
 - 环境变量密钥值**绝不**写入审计快照，因此不提供“历史密钥明文回滚”（仅保留当前有效密文并对缺失密钥给出双语补填提醒）。
@@ -77,7 +77,7 @@ flowchart TD
 | `FR-08` | 审计查询筛选增强 | `GET /api/audit-logs` 与 `GET /api/projects/{project_ref}/audit-logs` 返回 `snapshot_before`、`snapshot_after`、`can_restore`。`action` 含 `.` 时精确匹配，不含 `.` 时匹配 `action = $x OR action LIKE '%.<x>'`；支持可选 RFC3339 `since`/`until`；`keyword` 覆盖 `detail`、`snapshot_before`、`snapshot_after`。 |
 | `FR-09` | 还原留痕与二次还原 | 每次还原在同一事务内记录 `{target_type}.restore` 新审计日志；`update` 还原记录还原前后快照，支持用户再次点击还原撤回误还原；`delete` 还原的 `snapshot_before = NULL`，表现为重建资源。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`）
+### 4.1 桌面端交互规格（`mengdeck`）
 - 本期不涉及桌面端变更。
 
 ### 4.2 服务端与团队协作规格（`simmock-server`）
@@ -97,7 +97,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 本期无变更，继续复用 `simmock-protocol` 的 `canonical_sha256` 与 `environment_canonical_sha256`。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - 本期无变更。
 
 ### 5.3 服务端存储与接口（`simmock-server`）

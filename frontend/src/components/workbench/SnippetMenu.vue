@@ -82,10 +82,10 @@ const SNIPPETS: Snippet[] = [
       `  "data": [\n` +
       `    "\${repeat(random_int(3, 5))}",\n` +
       `    {\n` +
-      `      "id": "\${uuid_v4()}",\n` +
+      `      "id": "\${uuid()}",\n` +
       `      "name": "\${faker.name()}",\n` +
       `      "created_at": "\${now_iso()}",\n` +
-      `      "index": "\${index}"\n` +
+      `      "index": "\${loop.index0}"\n` +
       `    }\n` +
       `  ]\n` +
       `}`,
@@ -108,7 +108,7 @@ const SNIPPETS: Snippet[] = [
       `  "total": "\${random_int(50, 200)}",\n` +
       `  "data": [\n` +
       `    "\${repeat(request.query.size | default(10) | int)}",\n` +
-      `    { "id": "\${uuid_v4()}", "name": "\${faker.name()}" }\n` +
+      `    { "id": "\${uuid()}", "name": "\${faker.name()}" }\n` +
       `  ]\n` +
       `}`,
   },
@@ -118,7 +118,7 @@ const SNIPPETS: Snippet[] = [
     descriptionKey: 'snippetMenu.branch.description',
     snippet:
       `{\n` +
-      `  "$if": "request.headers['X-User-Role'] == 'admin'",\n` +
+      `  "$if": "\${default(request.headers['X-User-Role'], '') == 'admin'}",\n` +
       `  "$then": { "code": 0, "data": "admin payload" },\n` +
       `  "$else": { "code": 403, "msg": "forbidden" }\n` +
       `}`,
@@ -127,18 +127,15 @@ const SNIPPETS: Snippet[] = [
     key: 'switch',
     labelKey: 'snippetMenu.switch.label',
     descriptionKey: 'snippetMenu.switch.description',
-    // 这里原来插的是 `{"$switch": "<expr>", "branches": {...},
-    // "$default": {...}}` —— 而引擎要求 `$switch` 的值是**数组**（分支形如
-    // `{"$if": ..., "$then": ...}`，末尾可加 `{"$else": ...}`），实测一键插入后
-    // 直接报 `switch_invalid`。`branches` / `$default` 两个名字在任何实现里都不存在。
-    // 守卫：后端 `test_frontend_snippet_menu_snippets_all_render`（逐个真渲染）。
+    // 引擎要求 `$switch` 为标量表达式并配合 `cases` 对象映射（可选 `$default` 兜底）。
     snippet:
       `{\n` +
-      `  "$switch": [\n` +
-      `    { "$if": "request.query.type == 'a'", "$then": { "kind": "alpha" } },\n` +
-      `    { "$if": "request.query.type == 'b'", "$then": { "kind": "beta" } },\n` +
-      `    { "$else": { "kind": "unknown" } }\n` +
-      `  ]\n` +
+      `  "$switch": "\${default(request.query.type, '')}",\n` +
+      `  "cases": {\n` +
+      `    "a": { "kind": "alpha" },\n` +
+      `    "b": { "kind": "beta" }\n` +
+      `  },\n` +
+      `  "$default": { "kind": "unknown" }\n` +
       `}`,
   },
   {
@@ -147,7 +144,7 @@ const SNIPPETS: Snippet[] = [
     descriptionKey: 'snippetMenu.set.description',
     snippet:
       `{\n` +
-      `  "$set": { "uid": "\${uuid_v4()}", "ts": "\${now_ms()}" },\n` +
+      `  "$set": { "uid": "\${uuid()}", "ts": "\${now_ms()}" },\n` +
       `  "user_id": "\${uid}",\n` +
       `  "timestamp": "\${ts}"\n` +
       `}`,
@@ -172,7 +169,7 @@ const SNIPPETS: Snippet[] = [
       `  <code>0</code>\n` +
       `  <msg>ok</msg>\n` +
       `  <data>\n` +
-      `    <id>\${uuid_v4()}</id>\n` +
+      `    <id>\${uuid()}</id>\n` +
       `    <name>\${faker.name()}</name>\n` +
       `    <created_at>\${now_iso()}</created_at>\n` +
       `  </data>\n` +

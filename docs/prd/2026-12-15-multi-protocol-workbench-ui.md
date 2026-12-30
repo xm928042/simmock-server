@@ -53,7 +53,7 @@
 
 ### 2.2 明确非目标（Non-Goals）
 - **不做浏览器原生 gRPC HTTP/2 二进制发包调试**：受限于浏览器 Fetch/XHR 无法控制底层 HTTP/2 Trailer 与 `application/grpc` 帧直连，本期 gRPC 仅提供完整配置态与 `grpcurl` 命令生成，不引入额外的 gRPC-Web 转换代理。
-- **不改动 `simmock-core` 与 `simmock-desktop`**：本期所有协议结构均复用 `simmock-core` 已锁定的 `ApiSpec` / `ExampleStub` / `SseEventSpec` / `WsRulesSpec` / `GrpcMethodSpec` 契约，不改变跨端协议格式。
+- **不改动 `simmock-core` 与 `mengdeck`**：本期所有协议结构均复用 `simmock-core` 已锁定的 `ApiSpec` / `ExampleStub` / `SseEventSpec` / `WsRulesSpec` / `GrpcMethodSpec` 契约，不改变跨端协议格式。
 - **不做服务端数据库 DDL 变更**：PostgreSQL 表结构（`simmock_apis`、`simmock_api_examples`、`simmock_logs`）已包含全部所需字段，本期不新增迁移脚本。
 - **不改动 AI 工作流执行引擎后端**：仅保持接口与模板页面对 AI 刷新后的协议字段正确回填。
 
@@ -106,7 +106,7 @@ flowchart TD
 | `FR-10` | TryRunner 多协议调试 | `TryRunner.vue` & `TryRequestCard.vue` 根据当前接口 `protocol` 自适应：<br>- **GraphQL**：展示 Query（GraphQL 文本）+ Variables（JSON）+ OperationName 输入并组装请求体发向网关；<br>- **SSE**：支持 `GET`/`POST`，发请求时强制带上 `Accept: text/event-stream`，用 `fetch + ReadableStream` 增量解析 `event`/`id`/`data` 帧渲染带相对耗时（`+ms`）的事件时间线，展示连接状态与「停止」按钮（`AbortController`）；<br>- **WebSocket**：地址使用 `ws://`/`wss://`，支持输入可选 `Sec-WebSocket-Protocol`、点击「连接/断开」、发送 `Text`/`Binary` 消息，实时渲染带方向标记（`↑ 发送` / `↓ 接收` / `● 系统`）与时间戳的消息流；顶部给出浏览器不支持自定义握手 Header 的提示；<br>- **gRPC**：禁用不可用的浏览器发包并展示引导说明卡 + `grpcurl` 一键复制按钮。 |
 | `FR-11` | 调用日志协议维度补齐 | `LogBrief` 与 `LogDetail` 接口补齐 `protocol?: string`；`LogListView.vue` 筛选区增加「协议（Protocol）」下拉（`http`/`graphql`/`sse`/`websocket`/`grpc`），表格新增协议徽标渲染（HTTP 显示 Method，非 HTTP 同步显示协议标识或协议+状态）；`LogDetailDrawer.vue` 头部请求行展示协议徽标。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`）
+### 4.1 桌面端交互规格（`mengdeck`）
 - 本期不涉及桌面端变更（服务端 UI 对齐多协议能力，保持与桌面端相同的协议语义与核心字段名）。
 
 ### 4.2 服务端与团队协作规格（`simmock-server`）
@@ -130,7 +130,7 @@ flowchart TD
   - `SseEventSpec`: `{ event: string; id?: string | null; delay_ms: number; data: string }`
   - `WsRulesSpec`: `{ on_connect: WsFrameSpec[]; on_message: WsOnMessageRule[]; interval_push?: WsIntervalPushSpec | null }`
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - 本期无变更。
 
 ### 5.3 服务端存储与接口（`simmock-server`）

@@ -522,6 +522,7 @@ import { copyToClipboard } from '@/utils/clipboard'
 import { shortId } from '@/utils/shortId'
 import { importFormatLabel, parseImport } from '@/utils/importRequest'
 import { pathForParamExtraction } from '@/utils/tryRequestCard'
+import { buildSamplePath } from '@/utils/smartRequest'
 import { ctxEquals } from '@/utils/requestCtxSync'
 import { sanitizeClientHeaders } from '@/utils/lastCallContext'
 import { queryPairsFromUrl, serializeUrlencoded } from '@/utils/httpBodyFormat'
@@ -815,7 +816,7 @@ watch(
 function cloneCtx(src: RequestCtx | undefined): RequestCtx {
   // 唯一克隆口径在 utils/tryResolve.ts：保留 body_format / body_rows /
   // body_raw_type（旧实现只复制七个 UI 字段，发送路径会丢正文）。
-  return cloneRequestCtx(src, props.apiPath)
+  return cloneRequestCtx(src, buildSamplePath(props.apiPath, props.apiMatchType))
 }
 
 /* 测试发送：用模拟请求真打一次 mock 端点，展示完整响应 */

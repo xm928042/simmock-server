@@ -84,7 +84,7 @@
   },
   "status": "${status}",
   "result": {
-    "$if": "status == 'CANCELLED'",
+    "$if": "${status == 'CANCELLED'}",
     "$then": { "allowRetry": false, "reason": "订单已取消" },
     "$else": { "allowRetry": true, "reason": "正常处理中" }
   }
@@ -682,7 +682,7 @@ username=alice&password=123
   才算已知项：
   - 命名空间：`request` / `faker` / `path` / `path_params` / `upstream`（`path.id` 与 `path_params.id` 等价）、
     `env.`（环境变量：公开 Mock 网关仅注入非敏感变量）、`vars.global.`（内置全局集合）、`vars.<set_slug>.`（命名变量集）
-  - 函数库名字：`${random_str(10)}`、`${faker_ar.name()}`、`${faker("en_US").ein()}` 都算
+  - 函数库名字：`${random_str(10)}`、`${faker_ja.name()}`、`${faker("en_US").email()}` 都算
   - **裸名不算**：`${now}` 不渲染（必须带括号或点号，如 `${now()}`）
   其余 `${...}` 原样透出，不求值不报错。规则与编辑器着色一致。
   裸表达式、字符串或 dict 字面量、未知函数都属其余项。
@@ -714,7 +714,7 @@ username=alice&password=123
   实际响应每次都变。
 - **`${vars.<set_slug>.*}` 来自数据银行变量集或前置步骤捕获**：`set_var` 与 `bank_op` 按序执行，捕获结果按 `target_set_slug`（默认归属操作所在变量集）写入当前请求内存上下文，详见 §7.9。`${env.*}` 来自当前默认环境（公开 Mock 网关仅暴露非敏感项）。
 - **写法差异**：响应头里以「已知命名空间名」或「函数库名字」开头、紧跟 `.` 或 `(` 的表达式都会渲染
-  （含 `faker.name()`、`faker_ar.name()`、`faker("en_US").name()`、`path_params.id`）——
+  （含 `faker.name()`、`faker_ja.name()`、`faker("en_US").name()`、`path_params.id`）——
   与上面的名单一致。响应体模板支持完整表达式语义，头内**只**支持这些形态（裸表达式、字面量、未知函数不渲染）。
 - **非 latin-1 的值会被跳过**：HTTP 头只能承载 latin-1。渲染结果含中文 / 阿拉伯文 / 日文等
   （例如 `${faker_zh.name()}`）时，该头会被**跳过**并记 warning —— 不会 500，也不会发出乱码。
@@ -742,10 +742,10 @@ username=alice&password=123
   希腊 `ο` 等与拉丁字母长得一样的）、去首尾空白、大小写折叠。所以 `" $if"`（前导空格）、
   `"\ufeff$if"`（BOM）、`"$ＩＦ"`（全角）、`"$іf"`（西里尔 і）都会**按 `$if` 处理并报错**，
   而不是静默当数据输出。非拉丁语的真实业务键（`$цена` / `$ім'я`）不受影响。
-  ⚠️ 几个容易踩的静默错值（前几条会**报错**；重复键与 `$else` 死分支只给 warning，
-  因为它们语法合法、引擎照常 200）：
-  - `$then` / `$else` **孤零零出现**（同一对象里没有 `$if` / `$switch`）→ 引擎把它当未知指令
-    直接跳过：`{"$then": {"secret": 1}}` 会渲染成 `{}`（**整个对象消失**）
+  ⚠️ 几个容易踩的静默错值（前几条会**报错**；重复键只给 warning，
+  因为语法合法、引擎照常 200）：
+  - `$then` / `$else` **孤零零出现**（同一对象里没有 `$if`）→ 引擎直接报
+    `template.invalid_argument`（`$then` / `$else` 必须与 `$if` 配合使用）
   - `$set` **不是对象的第一个键** → 引擎只在 `$set` 是第一个键时才声明局部变量，否则静默忽略
     （后面的 `${变量名}` 会报“变量未定义”这种指向错误位置的错）
   - 另外：指令与普通键**并列**时，引擎遇到 `$if`+`$then` / `$switch` / `$raw` 会**直接返回
@@ -753,8 +753,7 @@ username=alice&password=123
   - **同一对象内重复的键**只保留最后一个（JSON 解析器语义），前面的值是死内容 ——
     编辑器校验给 warning（`json_duplicate_key`）；`$set` 里的重复变量名同理。
     不同对象里的同名键是合法的，不受影响
-  - **`$switch` 的 `$else` 分支不是最后一个**时，它后面的分支永远不会生效（引擎遇到
-    `$else` 立刻返回）—— 编辑器校验给 warning（`unreachable_switch_branch`）
+  - **`$default` 脱离 `$switch` 单独出现**时，引擎会报 `template.invalid_argument`（`$switch` 使用 `cases` 对象映射 + 可选 `$default` 兜底，不是 `$else` 分支数组）
   ⚠️ body 以 `{` / `[` 开头但不是合法 JSON 时：回退文本模式插值后**仍是非法 JSON** → 报错（不再静默原样发出）；
   回退后是**合法 JSON**（如 `{"a": ${request.body.n}}` 这种值位置没引号的写法）→ 正常输出。
   但**模板里写了指令键**（`$if` / `$set` / `$switch` / `$raw`，含笔误写法，含用 unicode 转义
@@ -770,8 +769,7 @@ username=alice&password=123
 > 引擎改用字符串插值，这些指令只是普通键/普通文字，会被**原样输出**
 > （HTTP 200 + 错值，例如 `{"$if": ...}` 整段发出）。平台现在会拦下这种组合：
 > 编辑器校验、实时预览和真跑都会报 `directives_require_json_format`。
-> 文本 / XML / HTML 里的条件请写成 `${条件 ? A : B}`（表达式是 Python 语法，
-> 等价于 `${A if 条件 else B}`），条件里可能缺失的变量先用 `default()` 兜底
+> 文本 / XML / HTML 里的条件请写成 `${A if 条件 else B}`，条件里可能缺失的变量先用 `default()` 兜底
 > （见 §7.2b），否则会报「变量未定义」。
 
 ### 7.1 表达式 `${...}`（expressions）
@@ -898,7 +896,7 @@ username=alice&password=123
 {
   "$set": {"n": "${random_int(1, 5)}"},
   "count": "${n}",
-  "list": ["${repeat(n)}", {"index": "${index}"}]
+  "list": ["${repeat(n)}", {"index": "${loop.index0}"}]
 }
 ```
 
@@ -913,14 +911,14 @@ username=alice&password=123
 ### 7.4 `$if` / `$then` / `$else`（if-then-else）
 
 > ⚠️ **仅 JSON 模式**：XML / HTML / 文本格式不解析本指令。那些格式里的条件请写
-> `${条件 ? A : B}`（如 `${request.query.vip == '1' ? 'vip' : 'normal'}`），
+> `${A if 条件 else B}`（如 `${'vip' if default(request.query.vip, '') == '1' else 'normal'}`），
 > 条件里可能缺失的变量先用 `default()` 兜底。
 
-**写法**（注意：`$if` 的值是**表达式本身**，不要再包 `${...}`）：
+**写法**（注意：`$if` 的条件表达式**必须用 `"${...}"` 包裹**，否则非空字符串会按字面量真值恒为 `true`）：
 
 ```json
 {
-  "$if": "request.headers['X-Vip'] == 'true'",
+  "$if": "${default(request.headers['X-Vip'], '') == 'true'}",
   "$then": {"tier": "vip", "discount": 0.2},
   "$else": {"tier": "normal", "discount": 0}
 }
@@ -940,22 +938,22 @@ username=alice&password=123
 
 **要点**：
 
-- `$if` 里写 `${request.headers['X-Vip'] == 'true'}` 是**错误写法**，会报“表达式语法错误”。`${}` 只用在“值”的位置。
+- `$if` 的条件表达式**必须用 `"${...}"` 包裹**；裸写 `"request.headers['X-Vip'] == 'true'"` 会被当成非空字面量字符串恒为真，永远进入 `$then`。
 - 条件引用的字段缺失（如请求没带 `X-Vip`）时报“变量未定义”，不会走 `$else`。用 `default()` 给缺省，
-  如 `$if` 写 `default(request.headers['X-Vip'], '') == 'true'`。
-- 条件为假且没有 `$else` 时，整个对象被移除（不出现在输出里）
+  如 `$if` 写 `"${default(request.headers['X-Vip'], '') == 'true'}"`。
+- 条件为假且没有 `$else` 时，`$if` 求值为 `null`。
 - ⚠️ **`$if` 不能与普通键并列**。下面这种写法**不报错但结果是错的**——`status` 与 `pay_time`
   会被静默丢掉，只剩 `$then` 的内容：
 
   ```json
   {"status": "paid", "pay_time": "${now_iso()}",
-   "$if": "request.body.invoice == true", "$then": {"invoice": {"url": "u"}}}
+   "$if": "${default(request.body, {}).get('invoice', false) == true}", "$then": {"invoice": {"url": "u"}}}
   ```
 
   要保留字段就把它分别写进两个分支（`$if` 必须是整个对象）：
 
   ```json
-  {"$if": "request.body.invoice == true",
+  {"$if": "${default(request.body, {}).get('invoice', false) == true}",
    "$then": {"status": "paid", "pay_time": "${now_iso()}", "invoice": {"url": "u"}},
    "$else": {"status": "paid", "pay_time": "${now_iso()}"}}
   ```
@@ -970,10 +968,10 @@ username=alice&password=123
 
 ```json
 {
-  "$if": "request.headers['X-Region'] == 'cn'",
-  "$then": {"currency": "CNY",
-            "$if": "request.headers['X-Vip'] == 'true'",
-            "$then": {"discount": 0.8}, "$else": {}},
+  "$if": "${default(request.headers['X-Region'], '') == 'cn'}",
+  "$then": {"$if": "${default(request.headers['X-Vip'], '') == 'true'}",
+            "$then": {"currency": "CNY", "discount": 0.8},
+            "$else": {"currency": "CNY"}},
   "$else": {"currency": "USD"}
 }
 ```
@@ -1034,21 +1032,21 @@ username=alice&password=123
 ### 7.6 `$switch`（switch）
 
 > ⚠️ **仅 JSON 模式**：XML / HTML / 文本格式不解析本指令；多分支条件请改用嵌套的
-> `${条件 ? A : B}`（条件里可能缺失的变量先 `default()` 兜底）。
+> `${A if 条件 else B}`（条件里可能缺失的变量先 `default()` 兜底）。
 
-`$switch` 的值必须是**数组**。每个分支是 `{"$if": 条件, "$then": 结果}`，最后可加一个 `{"$else": 结果}` 兜底。
-从上到下取第一个命中的分支。
+`$switch` 使用**对象映射语法**：`$switch` 表达式需用 `"${...}"` 包裹并求值为标量，在 `cases` 中按键值映射分支，并可用可选的 `$default` 兜底。
 
 **写法**：
 
 ```json
 {
-  "$switch": [
-    {"$if": "request.query.plan == 'free'", "$then": {"limit": 10}},
-    {"$if": "request.query.plan == 'pro'",  "$then": {"limit": 100}},
-    {"$if": "request.query.plan == 'vip'",  "$then": {"limit": 1000}},
-    {"$else": {"limit": 0}}
-  ]
+  "$switch": "${default(request.query.plan, '')}",
+  "cases": {
+    "free": {"limit": 10},
+    "pro":  {"limit": 100},
+    "vip":  {"limit": 1000}
+  },
+  "$default": {"limit": 0}
 }
 ```
 
@@ -1058,7 +1056,7 @@ username=alice&password=123
 {"limit": 100}
 ```
 
-**输入 `?plan=enterprise`**（无分支命中）→ 走 `$else`：**输出**：
+**输入 `?plan=enterprise`**（无分支命中）→ 走 `$default`：**输出**：
 
 ```json
 {"limit": 0}
@@ -1066,12 +1064,11 @@ username=alice&password=123
 
 **要点**：
 
-- `$if` 里直接写表达式**内容**（不包 `${...}`），与 7.4 相同
-- `$then` 可以是任意 JSON 节点（对象 / 数组 / 字符串 / 数字都行）
-- 所有分支都不命中且**没有** `$else` 时，`$switch` 所在的对象整体被移除
-- 不传 `plan` 时报“变量未定义”，不会走 `$else`。用 `default()` 给缺省，
-  如 `$if` 写 `default(request.query.plan, '') == 'free'`。
-- `{"$switch": "xxx", "$cases": {...}}` 这种**对象写法是错误的**，校验器报 `switch_must_be_list`。
+- `$switch` 的条件表达式需用 `"${...}"` 包裹，且必须求值为标量（字符串 / 数字 / 布尔 / null），按字符串键匹配 `cases`。
+- `cases` 的每个值可以是任意 JSON 节点（对象 / 数组 / 字符串 / 数字 / 布尔 / null）。
+- 所有分支都不命中且未提供 `$default` 时，`$switch` 求值为 `null`。
+- 可能缺失的字段须先用 `default()` 兜底，如 `"${default(request.query.plan, '')}"`。
+- 旧数组写法 `{"$switch": [...]}` 已不支持，请统一使用 `cases` 对象映射与可选 `$default`。
 
 ### 7.7 `$raw`（raw）
 
@@ -1268,7 +1265,7 @@ username=alice&password=123
 
 ### 7.9b 上游响应引用（upstream-response）
 
-接口 A 的响应是随机生成的（`uuid_short()`、`random_int()`），接口 B 又要按
+接口 A 的响应是随机生成的（`uuid_short()`、`random_int(1, 100)`），接口 B 又要按
 「用户实际调用到的那一次 A」来判断。A 每次**渲染成功**的响应会按项目 + 会话
 留 30 分钟，B 用 `upstream` 命名空间直接引用它。
 
@@ -1294,8 +1291,8 @@ username=alice&password=123
   `${default(upstream.api[12].body.x, '兜底')}` 或
   `${upstream.api[12].body.x | default('兜底')}` 兜底，
   `${upstream.api[12] is defined}` 为 `false`；不兜底直接渲染会报「变量未定义」
-- `$if` / `$switch` 的条件是**裸表达式**（不要包 `${}`），条件里引用可能缺失的
-  字段时同样要用 `default()` 包住，否则条件求值就报错，走不到 `$else`
+- `$if` / `$switch` 的条件表达式**必须用 `"${...}"` 包裹**（裸写非空字符串会按字面量真值恒为 `true`），条件里引用可能缺失的
+  字段时同样要用 `default()` 包住，否则条件求值就报错，走不到 `$else` / `$default`
 
 **模板引用**（`${...}` 表达式、`$if` / `$switch` 条件、`$set` 里都能用）：
 
@@ -1408,7 +1405,7 @@ B（API id=13）的响应模板：先调 A、再调 B，两次请求带**同一�
 
 ```json
 {
-  "$if": "default(upstream.api[12].body.pay_status, '') == 'paid'",
+  "$if": "${default(upstream.api[12].body.pay_status, '') == 'paid'}",
   "$then": {
     "code": 0,
     "order_id": "${upstream.api[12].body.order_id}",
@@ -1712,65 +1709,53 @@ signature、说明和示例调用。运行结果带行号与折叠，见 §7.10�
 > 「假数据语言」在 §8.5 内，「上下文变量」「控制指令」是 §8.8 / §8.9。
 > 编号顺序按讲解顺序排，与面板页签的排列顺序不完全一致，按名字找即可。
 
-函数卡片右上角有两个按钮，行为不同：
-
-| 按钮 | 行为 |
-|------|------|
-| 「试运行」 | 把示例填进抽屉底部的「运行表达式」框并立刻真实执行一次，**抽屉保持打开**，方便直接看输出、再调参数重跑 |
-| 「插入」 | 把示例片段插到响应体模板编辑器当前光标处，随即**自动关闭抽屉**并把焦点交还编辑器，可直接接着写模板 |
-
 ### 8.1 随机（random）
 
 | 函数 | 说明 | 示例调用 | 输出示例 |
 |------|------|---------|---------|
-| `random_int(min, max)` | 返回 [min, max] 闭区间的随机整数 | `${random_int(1, 100)}` | `42` |
-| `random_float(min, max, precision=2)` | [min, max] 区间随机浮点，保留 precision 位小数 | `${random_float(0, 1, 4)}` | `0.4823` |
-| `random_str(length, charset='A-Za-z0-9')` | 随机字符串，可自定义字符集 | `${random_str(8)}` | `Kd8fJ2xQ` |
-
-> ⚠️ **第二个参数是「字符集」不是「范围」**：`random_str(10, '0-9')` 不会生成 10 位数字，
-> 而是从 `0`、`-`、`9` 三个字符里随机取——`-` 被当成一个普通字符，会产出 `199-00090--` 这类值。
-> 要纯数字写 `'0123456789'`，要十六进制写 `'0123456789abcdef'`；随机手机号直接用 `faker.mobile()`。
-> （默认字符集 `'A-Za-z0-9'` 同样含 `-`，所以不传 charset 时输出里也可能出现 `-`。）
-| `random_choice(items)` | 从列表中随机取一个 | `${random_choice(['A','B','C'])}` | `"B"` |
-| `random_sample(items, n)` | 无重复随机抽取 n 个 | `${random_sample([1,2,3,4,5], 3)}` | `[2, 5, 1]` |
-| `random_bool(true_prob=0.5)` | 按概率返回 true/false | `${random_bool(0.8)}` | `true` |
-| `random_weighted(items, weights)` | 按权重抽取一个 | `${random_weighted(['vip','free'], [1, 9])}` | `"free"` |
+| `random_int(min, max)` | 返回 [min, max] 闭区间的随机整数（必填 2 个参数） | `${random_int(1, 100)}` | `42` |
+| `random_float(min, max)` | 返回 [min, max] 区间内的随机浮点数（必填 2 个参数，无 precision 参数） | `${random_float(0, 1)}` | `0.4823` |
+| `random_str(length)` | 生成指定长度的字母数字随机字符串（字符集固定为 `A-Za-z0-9`，仅 1 个参数） | `${random_str(8)}` | `Kd8fJ2xQ` |
+| `random_choice(items)` | 从非空列表中随机取一个 | `${random_choice(['A','B','C'])}` | `"B"` |
+| `random_sample(items, k)` | 无放回随机抽取 k 个不重复元素 | `${random_sample([1,2,3,4,5], 3)}` | `[2, 5, 1]` |
+| `random_bool()` | 随机返回布尔值 `true` 或 `false`（无参数） | `${random_bool()}` | `true` |
+| `random_weighted(items)` | 按 `{value, weight}` 对象数组加权随机选取一个值（仅 1 个数组参数） | `${random_weighted([{'value': 'vip', 'weight': 1}, {'value': 'free', 'weight': 9}])}` | `"free"` |
 
 ### 8.2 标识（id）
 
 | 函数 | 说明 | 示例调用 | 输出示例 |
 |------|------|---------|---------|
-| `uuid_v4()` | 生成 UUID v4 | `${uuid_v4()}` | `"550e8400-e29b-41d4-a716-446655440000"` |
-| `uuid_short()` | UUID v4 去横线后取前 **8 位**（短 id） | `${uuid_short()}` | `"4c32bed0"` |
-| `snowflake()` | 64 位雪花 ID | `${snowflake()}` | `1523456789012345678` |
-| `incr(key='default')` | 进程内自增计数器 | `${incr('order')}` | `1`（下一次 `2`） |
+| `uuid()` | 生成标准 36 位带连字符的 UUID v4 字符串 | `${uuid()}` | `"550e8400-e29b-41d4-a716-446655440000"` |
+| `uuid_short()` | 生成 32 位无连字符的小写十六进制 UUID 字符串 | `${uuid_short()}` | `"550e8400e29b41d4a716446655440000"` |
+| `snowflake()` | 生成引擎实例内严格单调递增的 64 位数字 ID 字符串 | `${snowflake()}` | `"7543164638125363200"` |
+| `incr(key, step?)` | 按 `key` 维护作用域自增计数器（`key` 必填，默认步长为 1） | `${incr('order')}` | `1`（下一次 `2`） |
 
 ### 8.3 时间（time）
 
 | 函数 | 说明 | 示例调用 | 输出示例 |
 |------|------|---------|---------|
-| `now()` | 当前 UTC datetime | `${now()}` | `2026-06-23T10:00:00Z` |
-| `now_ms()` | Unix 毫秒时间戳 | `${now_ms()}` | `1750670400123` |
-| `now_iso()` | ISO-8601 字符串 | `${now_iso()}` | `"2026-06-23T10:00:00Z"` |
-| `date_format(value, fmt)` | 时间格式化 | `${date_format(now(), '%Y/%m/%d')}` | `"2026/06/23"` |
-| `date_parse(text, fmt)` | 字符串→datetime | `${date_parse('2026-01-01', '%Y-%m-%d')}` | datetime 对象 |
-| `date_add(value, days=0, hours=0, minutes=0, seconds=0)` | 时间加减 | `${date_add(now(), days=7)}` | 7 天后的 datetime |
+| `now()` | 返回当前 UTC Unix 秒级时间戳（整数） | `${now()}` | `1782208800` |
+| `now_ms()` | 返回当前 UTC Unix 毫秒级时间戳（整数） | `${now_ms()}` | `1782208800123` |
+| `now_iso()` | 返回当前 UTC RFC3339 / ISO-8601 时间字符串 | `${now_iso()}` | `"2026-06-23T10:00:00Z"` |
+| `date_format(ts, fmt)` | 将 Unix 秒级时间戳按 strftime 格式格式化为 UTC 字符串 | `${date_format(now(), '%Y/%m/%d')}` | `"2026/06/23"` |
+| `date_parse(str, fmt)` | 按 strftime 格式解析 UTC 时间字符串并返回 Unix 秒级时间戳 | `${date_parse('2026-01-01', '%Y-%m-%d')}` | `1767225600` |
+| `date_add(ts, delta_secs)` | 在 Unix 秒级时间戳基础上增减指定秒数（2 个位置参数，不支持关键字参数） | `${date_add(now(), 3600)}` | 1 小时后的 Unix 秒级时间戳 |
 
 ### 8.4 编解码（encode）
 
 | 函数 | 说明 | 示例调用 | 输出示例 |
 |------|------|---------|---------|
-| `md5(value)` | MD5 摘要 hex | `${md5('hello')}` | `"5d41402abc4b2a76b9719d911017c592"` |
-| `sha1(value)` | SHA1 摘要 hex | `${sha1('hello')}` | `"aaf4c61d..."` |
-| `sha256(value)` | SHA256 摘要 hex | `${sha256('hello')}` | `"2cf24dba..."` |
-| `base64_encode(value)` | Base64 编码 | `${base64_encode('hello')}` | `"aGVsbG8="` |
-| `base64_decode(text)` | Base64 解码 | `${base64_decode('aGVsbG8=')}` | `"hello"` |
-| `url_encode(value)` | URL 编码 | `${url_encode('a b')}` | `"a%20b"` |
-| `url_decode(text)` | URL 解码 | `${url_decode('a%20b')}` | `"a b"` |
-| `hex_encode(value)` | 十六进制编码 | `${hex_encode('hello')}` | `"68656c6c6f"` |
-| `hex_decode(text)` | 十六进制解码 | `${hex_decode('68656c6c6f')}` | `"hello"` |
-| `jwt_encode(payload, secret, algorithm='HS256')` | 生成 JWT | `${jwt_encode({'sub':1}, 'k')}` | `"eyJhbGciOi..."` |
-| `jwt_decode(token, secret, algorithm='HS256')` | 解析 JWT | `${jwt_decode(token, 'k')}` | dict |
+| `md5(str)` | MD5 摘要 hex | `${md5('hello')}` | `"5d41402abc4b2a76b9719d911017c592"` |
+| `sha1(str)` | SHA1 摘要 hex | `${sha1('hello')}` | `"aaf4c61d..."` |
+| `sha256(str)` | SHA256 摘要 hex | `${sha256('hello')}` | `"2cf24dba..."` |
+| `base64_encode(str)` | Base64 编码 | `${base64_encode('hello')}` | `"aGVsbG8="` |
+| `base64_decode(str)` | Base64 解码 | `${base64_decode('aGVsbG8=')}` | `"hello"` |
+| `url_encode(str)` | URL 编码（RFC 3986） | `${url_encode('a b')}` | `"a%20b"` |
+| `url_decode(str)` | URL 解码 | `${url_decode('a%20b')}` | `"a b"` |
+| `hex_encode(str)` | 十六进制编码 | `${hex_encode('hello')}` | `"68656c6c6f"` |
+| `hex_decode(str)` | 十六进制解码 | `${hex_decode('68656c6c6f')}` | `"hello"` |
+| `jwt_sign(payload, secret, alg?)` | 使用密钥签发 JWT（默认 `HS256`，支持 `HS256`/`HS384`/`HS512`） | `${jwt_sign({'sub': '1'}, 'secret')}` | `"eyJhbGciOi..."` |
+| `jwt_decode(token)` | 解析 JWT 的 Payload Claims 为 JSON 对象（仅 1 个参数，不校验签名） | `${jwt_decode(token)}` | `{"sub": "1"}` |
 
 ### 8.5 Faker 假数据（faker）
 
@@ -1821,24 +1806,24 @@ SimMock 内置假数据生成器（`simmock-faker`），支持中国大陆常见
 
 | 函数 | 说明 | 示例调用 | 输出示例 |
 |------|------|---------|---------|
-| `http_get(url, headers=None, timeout=3)` | GET 请求，返回 `{status, headers, text, json}`；请求失败返回 None；内网地址会被拦截 | `${http_get('https://example.com')}` | `{"status": 200, ...}` |
-| `http_post(url, json=None, data=None, headers=None, timeout=3)` | POST 请求，返回同上；请求失败返回 None | `${http_post('https://example.com', json={'a':1})}` | 同上 |
-| `http_request(method, url, json=None, data=None, headers=None, timeout=3)` | 通用 HTTP 请求，返回同上；请求失败返回 None | `${http_request('PUT', 'https://example.com')}` | 同上 |
-| `http_try(url, headers=None, timeout=3, method='GET', json=None, data=None)` | 非抛出式请求：成功与失败都返回 `{ok, status, headers, text, json, error}`；`ok=false` 时 `error` 是 typed 原因（如 `invalid_url` / `ssrf_blocked` / `http_status`），不抛错；`text` 是响应原文，`json` 仅 JSON 响应时是解析对象 | `${http_try('https://example.com')}` | `{"ok": true, "status": 200, ...}` |
-| `http_require(url, headers=None, timeout=3, method='GET', json=None, data=None)` | 严格请求：成功返回 `{status, headers, text, json}`；任何失败（含 status>=400）抛 `template_effect_failed`；`text` 是响应原文，`json` 仅 JSON 响应时是解析对象 | `${http_require('https://example.com')}` | `{"status": 200, ...}` |
+| `http_get(url, opts?)` | 受出站策略保护的 GET 请求，可选 `opts` 为 `{'headers': {...}, 'timeout_ms': 3000}`；返回 `{status, headers, body, json}`；内网地址会被拦截 | `${http_get('https://example.com')}` | `{"status": 200, ...}` |
+| `http_post(url, body?, opts?)` | 受出站策略保护的 POST 请求，第 2 参为请求体、第 3 参为可选 `opts`；返回 `{status, headers, body, json}` | `${http_post('https://example.com', {'a': 1})}` | 同上 |
+| `http_request(opts)` | 通用 HTTP 请求（单对象参数，含 `method`/`url`/`headers`/`body`/`timeout_ms`）；返回 `{status, headers, body, json}` | `${http_request({'method': 'PUT', 'url': 'https://example.com'})}` | 同上 |
+| `http_try(url_or_opts, opts?)` | 非抛出式请求，支持传入 URL 或选项对象；2xx / 非 2xx / 传输异常均返回 `{ok, status, headers, body, json, error}`（SSRF 等出站策略拒绝仍会直接报错） | `${http_try({'method': 'GET', 'url': 'https://example.com'})}` | `{"ok": true, "status": 200, ...}` |
+| `http_require(url_or_opts, opts?)` | 严格请求，支持传入 URL 或选项对象；成功返回 `{status, headers, body, json}`，非 2xx 响应抛出 `template.http_failed` | `${http_require({'method': 'GET', 'url': 'https://example.com'})}` | `{"status": 200, ...}` |
 
 ### 8.7 工具（utils）
 
 | 函数 | 说明 | 示例调用 | 输出示例 |
 |------|------|---------|---------|
-| `json_dumps(obj, ensure_ascii=False)` | 对象→JSON 字符串 | `${json_dumps({'a':1})}` | `'{"a":1}'` |
-| `json_parse(text)` | JSON 字符串→对象 | `${json_parse(request.raw_body).x}` | 从 raw_body 取字段 |
-| `default(value, fallback)` | 空值兜底 | `${default(request.query.x, 'N/A')}` | `"N/A"` |
-| `len(x)` | 长度 | `${len([1,2,3])}` | `3` |
-| `range(start, stop, step=1)` | 整数序列 | `${range(1, 5)}` | `[1,2,3,4]` |
-| `sum(iterable)` | 求和 | `${sum([1,2,3])}` | `6` |
-| `max(iterable)` | 最大值 | `${max([3,1,2])}` | `3` |
-| `min(iterable)` | 最小值 | `${min([3,1,2])}` | `1` |
+| `json_dumps(val)` | 将任意 JSON 值序列化为紧凑 JSON 字符串（仅 1 个参数） | `${json_dumps({'a': 1})}` | `'{"a":1}'` |
+| `json_parse(str)` | JSON 字符串→对象 | `${json_parse(request.raw_body).x}` | 从 raw_body 取字段 |
+| `default(val, fallback)` | 空值兜底（必填 2 个参数） | `${default(request.query.x, 'N/A')}` | `"N/A"` |
+| `len(val)` | 数组、对象或字符串的成员/字符数量 | `${len([1,2,3])}` | `3` |
+| `range(start, end, step?)` | 半开区间 `[start, end)` 的整数序列 | `${range(1, 5)}` | `[1,2,3,4]` |
+| `sum(arr)` | 数值数组求和 | `${sum([1,2,3])}` | `6` |
+| `max(arr)` | 非空数值数组最大值 | `${max([3,1,2])}` | `3` |
+| `min(arr)` | 非空数值数组最小值 | `${min([3,1,2])}` | `1` |
 
 ### 8.8 上下文变量（context）
 
@@ -1994,7 +1979,7 @@ grpcurl -plaintext -proto 'chat.proto' -H 'x-simmock-project:demo' -d '{}' 'loca
 ```
 
 - 「复制 grpcurl 命令」会按当前 `service` / `method_name` 与接口地址生成命令，自动附加当前项目路由头 `-H 'x-simmock-project:<code>'`、`-d '{}'`，并在能解析到所选 `.proto` 资产时附加 `-proto '<filename>'`；地址解析不到 host 时回退 `127.0.0.1:8000`，未填写配置时回退 `pkg.Service/Method`。接口开启「允许服务端反射」后，`grpcurl` 也可省略 `-proto` 通过反射发现服务（仍需 `-H 'x-simmock-project:<code>'` 项目路由头或 `<project_code>.grpc.<domain>` authority）。
-- **SimMock 桌面端 / gRPC 客户端调试**（本地运行 `./dev-start.sh` 后 `:5173` 同时承接 HTTP/1.1 与 gRPC h2c，Docker 单容器部署直接连 `:8000`）：
+- **MengDeck 桌面端 / gRPC 客户端调试**（本地运行 `./dev-start.sh` 后 `:5173` 同时承接 HTTP/1.1 与 gRPC h2c，Docker 单容器部署直接连 `:8000`）：
   1. 新建 gRPC 请求，地址填 `localhost:5173`（或后端 `localhost:8000`），关闭 TLS/SSL（明文 h2c）；
   2. 方法选择处可用 `Use server reflection` 自动发现（需先在接口 gRPC 配置勾选「允许服务端反射」并保存，Metadata 先加好 `x-simmock-project`，且 `call_type` 设为 Server streaming），或 `Import a .proto file` 导入项目 `.proto`，选择 `demo.Greeter/StreamHello`；
   3. Metadata 添加 `x-simmock-project` = `<项目编码>`（键和值都不要带前导/尾随空格）；
@@ -2016,7 +2001,7 @@ grpcurl -plaintext -proto 'chat.proto' -H 'x-simmock-project:demo' -d '{}' 'loca
     "${repeat(n)}",
     {
       "id":     "${uuid_short()}",
-      "amount": "${random_float(10, 999, 2)}",
+      "amount": "${random_float(10, 999)}",
       "who":    "${faker.name()}",
       "at":     "${now_iso()}"
     }
@@ -2089,7 +2074,7 @@ grpcurl -plaintext -proto 'chat.proto' -H 'x-simmock-project:demo' -d '{}' 'loca
      - 其余按字段名猜测：`page`→`1`、`num/count/total`→`3`、
        `size/limit`→`10`、`*id`→`"1"`、`name/user`→`"demo"`
 
-例如模板是 `["${repeat(request.body.num)}", {"i": "${index}"}]`，匹配条件带 header `num` 等于 1。
+例如模板是 `["${repeat(request.body.num)}", {"i": "${loop.index0}"}]`，匹配条件带 header `num` 等于 1。
 打开试一试即预填：method 和 path 就绪，header 带 `num=1`，body 为 `{"num": 3}`。
 直接点「测试发送」就能验证。
 

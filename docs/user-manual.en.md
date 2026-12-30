@@ -84,7 +84,7 @@ Switch response branches by request `status` (empty requests fall back to `PICKE
   },
   "status": "${status}",
   "result": {
-    "$if": "status == 'CANCELLED'",
+    "$if": "${status == 'CANCELLED'}",
     "$then": { "allowRetry": false, "reason": "Order cancelled" },
     "$else": { "allowRetry": true, "reason": "Processing" }
   }
@@ -679,7 +679,7 @@ A template's own response header values support `${...}` template expressions, r
   only then is it a known item:
   - Namespaces: `request` / `faker` / `path` / `path_params` / `upstream` (`path.id` and `path_params.id` are equivalent),
     `env.` (environment variables: non-secret only on the public Mock gateway), `vars.global.` (built-in global set), `vars.<set_slug>.` (named variable sets)
-  - Function-library names: `${random_str(10)}`, `${faker_ar.name()}`, `${faker("en_US").ein()}` all count
+  - Function-library names: `${random_str(10)}`, `${faker_ja.name()}`, `${faker("en_US").email()}` all count
   - **A bare name does not count**: `${now}` is not rendered (it needs parentheses or a dot, e.g. `${now()}`)
   Everything else in `${...}` passes through as-is, without evaluation or error. The rule matches editor coloring.
   Bare expressions, string or dict literals and unknown functions all fall under everything else.
@@ -711,7 +711,7 @@ A template's own response header values support `${...}` template expressions, r
   the actual response changes every time.
 - **`${vars.<set_slug>.*}` comes from Data Bank variable sets or pre-steps**: `set_var` and `bank_op` run in order, writing captured values into the in-memory request context under `target_set_slug` (defaulting to the operation's owning set). See §7.9. `${env.*}` comes from the active/default environment (non-secret only on the public Mock gateway).
 - **Write-form differences**: expressions in response headers that start with a "known namespace name" or "function-library name" immediately followed by `.` or `(` are rendered
-  (including `faker.name()`, `faker_ar.name()`, `faker("en_US").name()`, `path_params.id`) —
+  (including `faker.name()`, `faker_ja.name()`, `faker("en_US").name()`, `path_params.id`) —
   consistent with the list above. Response body templates support full expression semantics, while headers **only** support these forms (bare expressions, literals and unknown functions are not rendered).
 - **Non-latin-1 values are skipped**: HTTP headers can only carry latin-1. When the rendered result contains Chinese / Arabic / Japanese and so on
   (e.g. `${faker_zh.name()}`), that header is **skipped** and a warning is logged — no 500 and no mojibake.
@@ -739,9 +739,9 @@ The response body is a "template" with two modes:
   Greek `ο` etc. that look like Latin letters), then trims whitespace and folds case. So `" $if"` (leading space),
   `"\ufeff$if"` (BOM), `"$ＩＦ"` (full-width), `"$іf"` (Cyrillic і) are all **treated as `$if` and rejected**,
   instead of silently being output as data. Real non-Latin business keys (`$цена` / `$ім'я`) are unaffected.
-  ⚠️ Several silent wrong-value traps that are easy to hit (the first few **error out**; duplicate keys and dead `$else` branches only warn, because the syntax is legal and the engine still returns 200):
-  - `$then` / `$else` **appearing alone** (no `$if` / `$switch` in the same object) → the engine treats it as an unknown directive
-    and skips it: `{"$then": {"secret": 1}}` renders as `{}` (**the whole object disappears**)
+  ⚠️ Several silent wrong-value traps that are easy to hit (the first few **error out**; duplicate keys only warn, because the syntax is legal and the engine still returns 200):
+  - `$then` / `$else` **appearing alone** (no `$if` in the same object) → the engine rejects it with
+    `template.invalid_argument` (`$then` / `$else` must be paired with `$if`)
   - `$set` **not being the first key of the object** → the engine only declares local variables when `$set` is the first key, otherwise it silently ignores it
     (a later `${varName}` then reports "variable undefined", an error that points at the wrong place)
   - Also: when a directive **sits side by side** with normal keys, the engine **returns the directive's result directly** on hitting `$if`+`$then` / `$switch` / `$raw`,
@@ -749,8 +749,7 @@ The response body is a "template" with two modes:
   - **Duplicate keys in the same object** keep only the last value (JSON parser semantics); the earlier values are dead content —
     the editor shows a warning (`json_duplicate_key`), and duplicate variable names inside `$set` behave the same way.
     The same key in different objects is valid and unaffected
-  - When the **`$else` branch of `$switch` is not last**, every branch after it can never take effect (the engine returns
-    immediately on `$else`) — the editor shows a warning (`unreachable_switch_branch`)
+  - When **`$default` is used without `$switch`**, the engine rejects it with `template.invalid_argument` (`$switch` uses a `cases` object map plus an optional `$default` fallback, not an array of `$else` branches)
   ⚠️ When the body starts with `{` / `[` but is not valid JSON: after falling back to text-mode interpolation it is **still invalid JSON** → error (no more silent pass-through);
   if the fallback result **is valid JSON** (e.g. `{"a": ${request.body.n}}` with an unquoted value), it is output normally.
   But when **the template contains a directive key** (`$if` / `$set` / `$switch` / `$raw`, including typos and keys written with unicode escapes),
@@ -883,7 +882,7 @@ Fields that **may not be sent** in a request (query parameters, optional body fi
 {
   "$set": {"n": "${random_int(1, 5)}"},
   "count": "${n}",
-  "list": ["${repeat(n)}", {"index": "${index}"}]
+  "list": ["${repeat(n)}", {"index": "${loop.index0}"}]
 }
 ```
 
@@ -897,11 +896,11 @@ Fields that **may not be sent** in a request (query parameters, optional body fi
 
 ### 7.4 `$if` / `$then` / `$else` (if-then-else)
 
-**Syntax** (note: the value of `$if` is **the expression itself**, do not wrap it in `${...}` again):
+**Syntax** (note: wrap the condition expression in `"${...}"`; a bare non-empty string evaluates as truthy literal):
 
 ```json
 {
-  "$if": "request.headers['X-Vip'] == 'true'",
+  "$if": "${default(request.headers['X-Vip'], '') == 'true'}",
   "$then": {"tier": "vip", "discount": 0.2},
   "$else": {"tier": "normal", "discount": 0}
 }
@@ -921,22 +920,22 @@ Fields that **may not be sent** in a request (query parameters, optional body fi
 
 **Key points**:
 
-- Writing `${request.headers['X-Vip'] == 'true'}` in `$if` is **wrong**; it reports "expression syntax error". `${}` is only used in "value" positions.
+- The condition in `$if` **must be wrapped in `"${...}"`**; a bare non-empty string like `"request.headers['X-Vip'] == 'true'"` is treated as a literal truthy value and always enters `$then`.
 - When a field referenced by the condition is missing (e.g. no `X-Vip`), it reports "variable undefined" and does **not** go to `$else`. Give a default with `default()`,
-  e.g. write `default(request.headers['X-Vip'], '') == 'true'` in `$if`.
-- When the condition is false and there is no `$else`, the whole object is removed (it does not appear in the output)
+  e.g. write `"${default(request.headers['X-Vip'], '') == 'true'}"` in `$if`.
+- When the condition is false and there is no `$else`, `$if` evaluates to `null`.
 - ⚠️ **`$if` cannot sit side by side with normal keys**. The form below **does not error but is wrong** — `status` and `pay_time`
   are silently dropped, leaving only the contents of `$then`:
 
   ```json
   {"status": "paid", "pay_time": "${now_iso()}",
-   "$if": "request.body.invoice == true", "$then": {"invoice": {"url": "u"}}}
+   "$if": "${default(request.body, {}).get('invoice', false) == true}", "$then": {"invoice": {"url": "u"}}}
   ```
 
   To keep those fields, write them into both branches separately (`$if` must be the whole object):
 
   ```json
-  {"$if": "request.body.invoice == true",
+  {"$if": "${default(request.body, {}).get('invoice', false) == true}",
    "$then": {"status": "paid", "pay_time": "${now_iso()}", "invoice": {"url": "u"}},
    "$else": {"status": "paid", "pay_time": "${now_iso()}"}}
   ```
@@ -951,10 +950,10 @@ checking one header then another, tier then channel and similar combinations all
 
 ```json
 {
-  "$if": "request.headers['X-Region'] == 'cn'",
-  "$then": {"currency": "CNY",
-            "$if": "request.headers['X-Vip'] == 'true'",
-            "$then": {"discount": 0.8}, "$else": {}},
+  "$if": "${default(request.headers['X-Region'], '') == 'cn'}",
+  "$then": {"$if": "${default(request.headers['X-Vip'], '') == 'true'}",
+            "$then": {"currency": "CNY", "discount": 0.8},
+            "$else": {"currency": "CNY"}},
   "$else": {"currency": "USD"}
 }
 ```
@@ -1012,19 +1011,19 @@ checking one header then another, tier then channel and similar combinations all
 
 ### 7.6 `$switch` (switch)
 
-The value of `$switch` must be an **array**. Each branch is `{"$if": condition, "$then": result}`, with an optional final `{"$else": result}` fallback.
-The first matching branch from top to bottom is taken.
+`$switch` uses an **object map**: wrap the scalar expression in `"${...}"`, map keys in `cases`, and add an optional `$default` fallback.
 
 **Syntax**:
 
 ```json
 {
-  "$switch": [
-    {"$if": "request.query.plan == 'free'", "$then": {"limit": 10}},
-    {"$if": "request.query.plan == 'pro'",  "$then": {"limit": 100}},
-    {"$if": "request.query.plan == 'vip'",  "$then": {"limit": 1000}},
-    {"$else": {"limit": 0}}
-  ]
+  "$switch": "${default(request.query.plan, '')}",
+  "cases": {
+    "free": {"limit": 10},
+    "pro":  {"limit": 100},
+    "vip":  {"limit": 1000}
+  },
+  "$default": {"limit": 0}
 }
 ```
 
@@ -1034,7 +1033,7 @@ The first matching branch from top to bottom is taken.
 {"limit": 100}
 ```
 
-**Input `?plan=enterprise`** (no branch matches) → the `$else` branch: **Output**:
+**Input `?plan=enterprise`** (no key matches) → the `$default` branch: **Output**:
 
 ```json
 {"limit": 0}
@@ -1042,12 +1041,11 @@ The first matching branch from top to bottom is taken.
 
 **Key points**:
 
-- Write the expression **contents** directly in `$if` (no `${...}` wrapper), same as 7.4
-- `$then` can be any JSON node (object / array / string / number)
-- When no branch matches and there is **no** `$else`, the object containing `$switch` is removed entirely
-- When `plan` is not sent it reports "variable undefined" and does not go to `$else`. Give a default with `default()`,
-  e.g. write `default(request.query.plan, '') == 'free'` in `$if`.
-- `{"$switch": "xxx", "$cases": {...}}` — this **object form is wrong**; the validator reports `switch_must_be_list`.
+- Wrap the `$switch` expression in `"${...}"`; it must evaluate to a scalar (string / number / boolean / null) and is matched against `cases` keys.
+- Each value in `cases` can be any JSON node (object / array / string / number / boolean / null).
+- When no key matches and `$default` is omitted, `$switch` evaluates to `null`.
+- Guard possibly missing fields with `default()`, e.g. `"${default(request.query.plan, '')}"`.
+- Legacy array syntax `{"$switch": [...]}` is no longer supported; always use `cases` plus optional `$default`.
 
 ### 7.7 `$raw` (raw)
 
@@ -1237,7 +1235,7 @@ Right below it, "Asset library" is the media entry point, storing images/files f
 
 ### 7.9b Referencing upstream responses (upstream-response)
 
-API A's response is randomly generated (`uuid_short()`, `random_int()`), and API B needs to decide based on
+API A's response is randomly generated (`uuid_short()`, `random_int(1, 100)`), and API B needs to decide based on
 "the one A the user actually called". Every time A **renders successfully**, its response is kept per project + session
 for 30 minutes, and B references it directly through the `upstream` namespace.
 
@@ -1265,8 +1263,8 @@ bank SQL "Test run" is not included: it still has no upstream context (see below
   `${default(upstream.api[12].body.x, 'fallback')}` or
   `${upstream.api[12].body.x | default('fallback')}`, and
   `${upstream.api[12] is defined}` is `false`; rendering without a fallback reports "variable undefined"
-- The conditions of `$if` / `$switch` are **bare expressions** (do not wrap them in `${}`); when a condition references a possibly missing
-  field it must likewise be wrapped in `default()`, otherwise condition evaluation errors and `$else` is never reached
+- The conditions of `$if` / `$switch` **must be wrapped in `"${...}"`** (a bare non-empty string evaluates as a truthy literal); when a condition references a possibly missing
+  field it must likewise be wrapped in `default()`, otherwise condition evaluation errors and `$else` / `$default` is never reached
 
 **Template references** (usable in `${...}` expressions, `$if` / `$switch` conditions and `$set`):
 
@@ -1379,7 +1377,7 @@ on both requests (e.g. `s-1`), and only then does B see **this** A:
 
 ```json
 {
-  "$if": "default(upstream.api[12].body.pay_status, '') == 'paid'",
+  "$if": "${default(upstream.api[12].body.pay_status, '') == 'paid'}",
   "$then": {
     "code": 0,
     "order_id": "${upstream.api[12].body.order_id}",
@@ -1690,54 +1688,49 @@ The two buttons on an expression card behave differently:
 
 | Function | Description | Example call | Example output |
 |------|------|---------|---------|
-| `random_int(min, max)` | Returns a random integer in the closed interval [min, max] | `${random_int(1, 100)}` | `42` |
-| `random_float(min, max, precision=2)` | Random float in [min, max], keeping `precision` decimal places | `${random_float(0, 1, 4)}` | `0.4823` |
-| `random_str(length, charset='A-Za-z0-9')` | Random string with a customizable character set | `${random_str(8)}` | `Kd8fJ2xQ` |
-
-> ⚠️ **The second parameter is a “character set”, not a “range”**: `random_str(10, '0-9')` does not generate 10 digits,
-> it picks randomly from the three characters `0`, `-`, and `9` — `-` is treated as an ordinary character and yields values like `199-00090--`.
-> For digits only write `'0123456789'`; for hexadecimal write `'0123456789abcdef'`; for random mobile numbers use `faker.mobile()` directly.
-> (The default character set `'A-Za-z0-9'` also contains `-`, so output can contain `-` even when you do not pass `charset`.)
-| `random_choice(items)` | Picks one item at random from the list | `${random_choice(['A','B','C'])}` | `"B"` |
-| `random_sample(items, n)` | Draws n items at random without replacement | `${random_sample([1,2,3,4,5], 3)}` | `[2, 5, 1]` |
-| `random_bool(true_prob=0.5)` | Returns true/false by probability | `${random_bool(0.8)}` | `true` |
-| `random_weighted(items, weights)` | Picks one item by weight | `${random_weighted(['vip','free'], [1, 9])}` | `"free"` |
+| `random_int(min, max)` | Returns a random integer in the closed interval [min, max] (2 required arguments) | `${random_int(1, 100)}` | `42` |
+| `random_float(min, max)` | Random float in [min, max] (2 required arguments, no precision argument) | `${random_float(0, 1)}` | `0.4823` |
+| `random_str(length)` | Alphanumeric random string of the given length (fixed charset `A-Za-z0-9`, 1 argument) | `${random_str(8)}` | `Kd8fJ2xQ` |
+| `random_choice(items)` | Picks one item at random from a non-empty list | `${random_choice(['A','B','C'])}` | `"B"` |
+| `random_sample(items, k)` | Draws k distinct items at random without replacement | `${random_sample([1,2,3,4,5], 3)}` | `[2, 5, 1]` |
+| `random_bool()` | Returns a random boolean `true` or `false` (no arguments) | `${random_bool()}` | `true` |
+| `random_weighted(items)` | Picks a value randomly by weight from `{value, weight}` objects (1 array argument) | `${random_weighted([{'value': 'vip', 'weight': 1}, {'value': 'free', 'weight': 9}])}` | `"free"` |
 
 ### 8.2 Identifiers (id)
 
 | Function | Description | Example call | Example output |
 |------|------|---------|---------|
-| `uuid_v4()` | Generates a UUID v4 | `${uuid_v4()}` | `"550e8400-e29b-41d4-a716-446655440000"` |
-| `uuid_short()` | UUID v4 without dashes, first **8 characters** (short id) | `${uuid_short()}` | `"4c32bed0"` |
-| `snowflake()` | 64-bit Snowflake ID | `${snowflake()}` | `1523456789012345678` |
-| `incr(key='default')` | In-process auto-increment counter | `${incr('order')}` | `1` (next call `2`) |
+| `uuid()` | Generates a canonical 36-character hyphenated UUID v4 string | `${uuid()}` | `"550e8400-e29b-41d4-a716-446655440000"` |
+| `uuid_short()` | Generates a 32-character lowercase hex UUID string without hyphens | `${uuid_short()}` | `"550e8400e29b41d4a716446655440000"` |
+| `snowflake()` | Generates a strictly monotonic 64-bit numeric ID string within the engine instance | `${snowflake()}` | `"7543164638125363200"` |
+| `incr(key, step?)` | Key-scoped auto-increment counter (`key` required, default step 1) | `${incr('order')}` | `1` (next call `2`) |
 
 ### 8.3 Time (time)
 
 | Function | Description | Example call | Example output |
 |------|------|---------|---------|
-| `now()` | Current UTC datetime | `${now()}` | `2026-06-23T10:00:00Z` |
-| `now_ms()` | Unix timestamp in milliseconds | `${now_ms()}` | `1750670400123` |
-| `now_iso()` | ISO-8601 string | `${now_iso()}` | `"2026-06-23T10:00:00Z"` |
-| `date_format(value, fmt)` | Formats a time value | `${date_format(now(), '%Y/%m/%d')}` | `"2026/06/23"` |
-| `date_parse(text, fmt)` | String → datetime | `${date_parse('2026-01-01', '%Y-%m-%d')}` | datetime object |
-| `date_add(value, days=0, hours=0, minutes=0, seconds=0)` | Adds or subtracts time | `${date_add(now(), days=7)}` | datetime 7 days later |
+| `now()` | Current UTC Unix timestamp in seconds (integer) | `${now()}` | `1782208800` |
+| `now_ms()` | Current UTC Unix timestamp in milliseconds (integer) | `${now_ms()}` | `1782208800123` |
+| `now_iso()` | Current UTC RFC3339 / ISO-8601 string | `${now_iso()}` | `"2026-06-23T10:00:00Z"` |
+| `date_format(ts, fmt)` | Formats a Unix seconds timestamp as a UTC string using strftime | `${date_format(now(), '%Y/%m/%d')}` | `"2026/06/23"` |
+| `date_parse(str, fmt)` | Parses a UTC datetime string using strftime and returns Unix epoch seconds | `${date_parse('2026-01-01', '%Y-%m-%d')}` | `1767225600` |
+| `date_add(ts, delta_secs)` | Adds a signed second offset to a Unix timestamp (2 positional args, no keyword args) | `${date_add(now(), 3600)}` | Unix seconds 1 hour later |
 
 ### 8.4 Encoding and decoding (encode)
 
 | Function | Description | Example call | Example output |
 |------|------|---------|---------|
-| `md5(value)` | MD5 digest in hex | `${md5('hello')}` | `"5d41402abc4b2a76b9719d911017c592"` |
-| `sha1(value)` | SHA1 digest in hex | `${sha1('hello')}` | `"aaf4c61d..."` |
-| `sha256(value)` | SHA256 digest in hex | `${sha256('hello')}` | `"2cf24dba..."` |
-| `base64_encode(value)` | Base64 encoding | `${base64_encode('hello')}` | `"aGVsbG8="` |
-| `base64_decode(text)` | Base64 decoding | `${base64_decode('aGVsbG8=')}` | `"hello"` |
-| `url_encode(value)` | URL encoding | `${url_encode('a b')}` | `"a%20b"` |
-| `url_decode(text)` | URL decoding | `${url_decode('a%20b')}` | `"a b"` |
-| `hex_encode(value)` | Hex encoding | `${hex_encode('hello')}` | `"68656c6c6f"` |
-| `hex_decode(text)` | Hex decoding | `${hex_decode('68656c6c6f')}` | `"hello"` |
-| `jwt_encode(payload, secret, algorithm='HS256')` | Generates a JWT | `${jwt_encode({'sub':1}, 'k')}` | `"eyJhbGciOi..."` |
-| `jwt_decode(token, secret, algorithm='HS256')` | Decodes a JWT | `${jwt_decode(token, 'k')}` | dict |
+| `md5(str)` | MD5 digest in hex | `${md5('hello')}` | `"5d41402abc4b2a76b9719d911017c592"` |
+| `sha1(str)` | SHA1 digest in hex | `${sha1('hello')}` | `"aaf4c61d..."` |
+| `sha256(str)` | SHA256 digest in hex | `${sha256('hello')}` | `"2cf24dba..."` |
+| `base64_encode(str)` | Base64 encoding | `${base64_encode('hello')}` | `"aGVsbG8="` |
+| `base64_decode(str)` | Base64 decoding | `${base64_decode('aGVsbG8=')}` | `"hello"` |
+| `url_encode(str)` | URL encoding (RFC 3986) | `${url_encode('a b')}` | `"a%20b"` |
+| `url_decode(str)` | URL decoding | `${url_decode('a%20b')}` | `"a b"` |
+| `hex_encode(str)` | Hex encoding | `${hex_encode('hello')}` | `"68656c6c6f"` |
+| `hex_decode(str)` | Hex decoding | `${hex_decode('68656c6c6f')}` | `"hello"` |
+| `jwt_sign(payload, secret, alg?)` | Signs a JSON payload into a JWT (default `HS256`; supports `HS256`/`HS384`/`HS512`) | `${jwt_sign({'sub': '1'}, 'secret')}` | `"eyJhbGciOi..."` |
+| `jwt_decode(token)` | Decodes the JWT payload claims object (1 argument; does not verify signature) | `${jwt_decode(token)}` | `{"sub": "1"}` |
 
 ### 8.5 Faker fake data (faker)
 
@@ -1788,24 +1781,24 @@ Inspect the active locale with `${faker.locale}`. Open the **"Function library"*
 
 | Function | Description | Example call | Example output |
 |------|------|---------|---------|
-| `http_get(url, headers=None, timeout=3)` | GET request, returns `{status, headers, text, json}`; returns None when the request fails; intranet addresses are blocked | `${http_get('https://example.com')}` | `{"status": 200, ...}` |
-| `http_post(url, json=None, data=None, headers=None, timeout=3)` | POST request, returns the same shape; returns None when the request fails | `${http_post('https://example.com', json={'a':1})}` | Same as above |
-| `http_request(method, url, json=None, data=None, headers=None, timeout=3)` | Generic HTTP request, returns the same shape; returns None when the request fails | `${http_request('PUT', 'https://example.com')}` | Same as above |
-| `http_try(url, headers=None, timeout=3, method='GET', json=None, data=None)` | Non-throwing request: both success and failure return `{ok, status, headers, text, json, error}`; when `ok=false`, `error` is a typed reason (such as `invalid_url` / `ssrf_blocked` / `http_status`) and nothing is raised; `text` is the raw response payload and `json` is the parsed object only for JSON responses | `${http_try('https://example.com')}` | `{"ok": true, "status": 200, ...}` |
-| `http_require(url, headers=None, timeout=3, method='GET', json=None, data=None)` | Strict request: success returns `{status, headers, text, json}`; any failure (including status>=400) raises `template_effect_failed`; `text` is the raw response payload and `json` is the parsed object only for JSON responses | `${http_require('https://example.com')}` | `{"status": 200, ...}` |
+| `http_get(url, opts?)` | Policy-checked GET request; optional `opts` accepts `{'headers': {...}, 'timeout_ms': 3000}`; returns `{status, headers, body, json}`; intranet addresses are blocked | `${http_get('https://example.com')}` | `{"status": 200, ...}` |
+| `http_post(url, body?, opts?)` | Policy-checked POST request with optional body and `opts`; returns `{status, headers, body, json}` | `${http_post('https://example.com', {'a': 1})}` | Same as above |
+| `http_request(opts)` | Generic HTTP request taking a single options object (`method`/`url`/`headers`/`body`/`timeout_ms`); returns `{status, headers, body, json}` | `${http_request({'method': 'PUT', 'url': 'https://example.com'})}` | Same as above |
+| `http_try(url_or_opts, opts?)` | Non-throwing request accepting a URL or options object; returns `{ok, status, headers, body, json, error}` for 2xx, non-2xx, and transport errors (outbound policy rejections such as SSRF still fail) | `${http_try({'method': 'GET', 'url': 'https://example.com'})}` | `{"ok": true, "status": 200, ...}` |
+| `http_require(url_or_opts, opts?)` | Strict request accepting a URL or options object; returns `{status, headers, body, json}` on 2xx and fails with `template.http_failed` on non-2xx | `${http_require({'method': 'GET', 'url': 'https://example.com'})}` | `{"status": 200, ...}` |
 
 ### 8.7 Utilities (utils)
 
 | Function | Description | Example call | Example output |
 |------|------|---------|---------|
-| `json_dumps(obj, ensure_ascii=False)` | Object → JSON string | `${json_dumps({'a':1})}` | `'{"a":1}'` |
-| `json_parse(text)` | JSON string → object | `${json_parse(request.raw_body).x}` | Reads a field from `raw_body` |
-| `default(value, fallback)` | Fallback for empty values | `${default(request.query.x, 'N/A')}` | `"N/A"` |
-| `len(x)` | Length | `${len([1,2,3])}` | `3` |
-| `range(start, stop, step=1)` | Integer sequence | `${range(1, 5)}` | `[1,2,3,4]` |
-| `sum(iterable)` | Sum | `${sum([1,2,3])}` | `6` |
-| `max(iterable)` | Maximum | `${max([3,1,2])}` | `3` |
-| `min(iterable)` | Minimum | `${min([3,1,2])}` | `1` |
+| `json_dumps(val)` | Serializes any JSON value into a compact JSON string (1 argument) | `${json_dumps({'a': 1})}` | `'{"a":1}'` |
+| `json_parse(str)` | JSON string → object | `${json_parse(request.raw_body).x}` | Reads a field from `raw_body` |
+| `default(val, fallback)` | Fallback for empty values (2 required arguments) | `${default(request.query.x, 'N/A')}` | `"N/A"` |
+| `len(val)` | Element or character count of an array, object, or string | `${len([1,2,3])}` | `3` |
+| `range(start, end, step?)` | Exclusive-end integer sequence `[start, end)` | `${range(1, 5)}` | `[1,2,3,4]` |
+| `sum(arr)` | Sum of numeric array elements | `${sum([1,2,3])}` | `6` |
+| `max(arr)` | Maximum value in a non-empty numeric array | `${max([3,1,2])}` | `3` |
+| `min(arr)` | Minimum value in a non-empty numeric array | `${min([3,1,2])}` | `1` |
 
 ### 8.8 Context variables (context)
 
@@ -1962,7 +1955,7 @@ grpcurl -plaintext -proto 'chat.proto' -H 'x-simmock-project:demo' -d '{}' 'loca
 ```
 
 - "Copy grpcurl command" generates the command from the current `service` / `method_name` and API address, automatically adding the project routing header `-H 'x-simmock-project:<code>'`, `-d '{}'`, and `-proto '<filename>'` when the selected `.proto` asset can be resolved; when no host can be parsed from the address it falls back to `127.0.0.1:8000`, and when no configuration is filled it falls back to `pkg.Service/Method`. When "Allow server reflection" is enabled for the API, `grpcurl` can omit `-proto` and discover services via reflection (the project routing header `-H 'x-simmock-project:<code>'` or `<project_code>.grpc.<domain>` authority is still required).
-- **SimMock Desktop / gRPC client debugging** (in local development, after `./dev-start.sh`, `:5173` serves both HTTP/1.1 and gRPC h2c; in a single-container Docker deployment connect directly to `:8000`):
+- **MengDeck / gRPC client debugging** (in local development, after `./dev-start.sh`, `:5173` serves both HTTP/1.1 and gRPC h2c; in a single-container Docker deployment connect directly to `:8000`):
   1. Create a gRPC request, set the address to `localhost:5173` (or backend `localhost:8000`), and turn TLS/SSL off (plaintext h2c);
   2. At method selection, use `Use server reflection` to auto-discover (first enable "Allow server reflection" on the API and save, add `x-simmock-project` metadata first, and set `call_type` to Server streaming), or use `Import a .proto file` to import the project `.proto` and select `demo.Greeter/StreamHello`;
   3. Add metadata `x-simmock-project` = `<project code>` (no leading or trailing spaces in key or value);
@@ -1984,7 +1977,7 @@ Full example: VIP branching, a random order list, and a trace header.
     "${repeat(n)}",
     {
       "id":     "${uuid_short()}",
-      "amount": "${random_float(10, 999, 2)}",
+      "amount": "${random_float(10, 999)}",
       "who":    "${faker.name()}",
       "at":     "${now_iso()}"
     }
@@ -2057,7 +2050,7 @@ When you click “Try It” to open the drawer, the platform **automatically pre
      - everything else is guessed from the field name: `page`→`1`, `num/count/total`→`3`,
        `size/limit`→`10`, `*id`→`"1"`, `name/user`→`"demo"`
 
-For example, if the template is `["${repeat(request.body.num)}", {"i": "${index}"}]` and the match conditions include header `num` equals 1.
+For example, if the template is `["${repeat(request.body.num)}", {"i": "${loop.index0}"}]` and the match conditions include header `num` equals 1.
 Opening Try It prefills: method and path ready, header carries `num=1`, body is `{"num": 3}`.
 Click “Send test request” to verify.
 

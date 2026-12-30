@@ -87,7 +87,7 @@
   --mp-chip-proto-ws-solid: #553894;
   --mp-chip-proto-grpc-solid: #2b4c7e;
 
-  /* 变量联想弹窗（与 simmock-desktop 深色主题保持同源，叠底对比度均 ≥ 4.5:1） */
+  /* 变量联想弹窗（与 mengdeck 深色主题保持同源，叠底对比度均 ≥ 4.5:1） */
   --mp-suggest-bg: #2a2d34;
   --mp-suggest-border: var(--mp-color-border-strong);
   --mp-suggest-shadow: 0 10px 28px rgba(0, 0, 0, 0.44);

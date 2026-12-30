@@ -65,7 +65,7 @@
 
 ### 2.2 明确非目标（Non-Goals）
 
-- **不修改 `simmock-core` 与 `simmock-desktop`**：本期不改动 `simmock-core` 任何 crate、Schema 或 100+ Golden Tests；不涉及桌面端变更。
+- **不修改 `simmock-core` 与 `mengdeck`**：本期不改动 `simmock-core` 任何 crate、Schema 或 100+ Golden Tests；不涉及桌面端变更。
 - **不做 PostgreSQL DDL 迁移**：本期完全复用现有 Domain 6（19 张 AI 表）、`simmock_request_logs`（含 `protocol`、`ai_step_id`、`ai_actor`）与 `simmock_audit_logs`（通过 `detail` JSONB 承载 AI 归因字段），不新增或改动数据库表结构。
 - **不引入 JS 沙箱**：严守零 JS 沙箱红线，前后置步骤与响应模板全线使用 `simmock-template` 原生语法与数据银行步骤。
 - **AI 不代传本地二进制文件**：`.proto` 与二进制资源文件仍须用户在资源库上传，AI 通过人工检查点引导跳转并在用户完成后继续编排。
@@ -133,7 +133,7 @@ flowchart TD
 | `FR-13` | 调用日志聚合分析与异常排查引擎 | 在后端构建纯 Rust 确定性调用日志分析引擎（严禁靠大模型猜数字）：<br>1. **权限与时间范围**：跨当前用户有权查看的项目聚合（或按用户明确指定的当前项目/接口收窄），默认最近 `24` 小时；按天统计上限 `14` 天（超出截断并明确声明）。<br>2. **核心指标**：总调用量、成功率、5xx 错误率、平均延迟、最大延迟、**最近秩法计算的 P95 / P99 延迟与有效样本数**（无样本时明确声明无法计算，绝不拿 `0` 或平均值冒充）；按服务端 UTC 自然日与 UTC 小时汇总（跨日说明累计口径）。<br>3. **维度切片与归因**：支持按 `protocol`（`http`/`graphql`/`sse`/`websocket`/`grpc`）与状态码（如 `401`/`500`/`504`/`4xx`/`5xx`）过滤；统计 Top 10 客户端 IP（优先取受信任代理链解析结果，声明去重上限 `1000` 个及可伪造线索属性）；将异常精确归为 **6+ 类证据分类**（未匹配到接口、执行失败、上游依赖失败区分 `504 X-Mock-Fallback: timeout` 超时与 `502` 连接失败、示例配置的状态码、未记录失败规则的状态码、慢请求等），给出每类计数、占比、Top 3 集中接口及与紧邻上一等长窗口的环比/新出现异常变化（上窗 0 调用时不计算倍数）。<br>4. **无模型降级**：未配置可用 AI 模型时，仍通过 SSE 直接流式输出结构化事实摘要。 |
 | `FR-14` | 前端协同升级与守卫兼容 | 1. 保持既有前端面板体验、瑞士图纸双主题与全部既有用户习惯；同步补齐与修复 `aiAssistantV2.ts` / `AiAssistantDock.vue` / `TaskStepCard.vue` / `StepInputForm.vue` 中的多协议字段渲染（SSE 帧列表、WS 规则摘要、gRPC 契约展示）、服务端异步重排状态收敛、`cancel` 取消流与后台任务同步取消。<br>2. 若因消除双请求或状态名对齐微调前端交互逻辑，必须同步更新并保证 `simmock-server/frontend/scripts/` 中所有活跃 AI 守卫脚本全绿。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`）
+### 4.1 桌面端交互规格（`mengdeck`）
 - 本期不涉及桌面端变更。
 
 ### 4.2 服务端与团队协作规格（`simmock-server`）
@@ -161,7 +161,7 @@ flowchart TD
   - **模板与 Faker 校验**（`simmock-template`、`simmock-faker`）：模板 AST 解析、内置函数签名与 `$set`/`$if`/`$switch`/`repeat()` 指令静态校验；
   - **匹配规则与只读 SQL 门禁**（`simmock-matcher`、`simmock-runner`）：运算符校验、`validate_sql_access(..., false)` 词法级防写检查、`RunnerHttpClient` + `ServerStrictPolicy` 出站防护。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - 本期无变更。
 
 ### 5.3 服务端存储与接口（`simmock-server`）

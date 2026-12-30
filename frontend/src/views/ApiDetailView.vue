@@ -91,6 +91,21 @@
           <div class="ad-url-box">
             <code class="mock-url-text" @click="onCopyMockUrl" :title="mockCallCopyTip">
               <span class="mock-url-value" :title="mockCallTitle">{{ mockCallDisplay }}</span>
+              <el-tooltip
+                v-if="isRegexMockCall"
+                placement="top"
+                :show-after="150"
+                :content="t('apiDetail.regexMockTip')"
+              >
+                <button
+                  type="button"
+                  class="mock-url-regex-tip"
+                  :aria-label="t('apiDetail.regexMockTip')"
+                  @click.stop
+                >
+                  <el-icon><warning-circle /></el-icon>
+                </button>
+              </el-tooltip>
               <el-icon class="mock-url-copy-icon"><document-copy /></el-icon>
             </code>
             <el-tooltip :content="copyCommandTip" placement="top">
@@ -370,7 +385,7 @@ import PaneHandle from '@/components/workbench/PaneHandle.vue'
 import { panesOverlay, usePaneCollapse } from '@/composables/usePaneCollapse'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type Ref } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
-import { Check, CopyDocument, Delete, DocumentCopy, Expand, Finished, MoreFilled, Operation, Pin, Plus, Promotion, Star } from '@/components/icons'
+import { Check, CopyDocument, Delete, DocumentCopy, Expand, Finished, MoreFilled, Operation, Pin, Plus, Promotion, Star, WarningCircle } from '@/components/icons'
 import { ElMessage, ElMessageBox, ElNotification } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 
@@ -412,6 +427,7 @@ import GrpcSpecBar from '@/components/workbench/GrpcSpecBar.vue'
 import { isCanceledError } from '@/utils/errorText'
 import { clearOtherDefaults, effectiveDefaultId as resolveEffectiveDefaultId } from '@/utils/effectiveDefault'
 import { buildGrpcEndpointUrl, buildMockBaseUrl, buildProtocolMockUrl } from '@/utils/mockUrl'
+import { samplePathFromRegex } from '@/utils/smartRequest'
 import {
   PROTOCOL_OPTIONS,
   buildMatchBodyPayload,
@@ -787,7 +803,28 @@ async function onBatchDeleteStubs() {
  * - 不强制 origin，使用 location.origin 让本地 / 测试 / 生产环境通用
  * - 路径里的 {param} 不替换，让测试工程师自己改成具体值
  */
-const mockUrl = computed(() => buildProtocolMockUrl(workbenchProject?.value, form.path, currentProtocol.value))
+const isRegexMockCall = computed(() => currentProtocol.value !== 'grpc' && form.match_type === 'regex')
+const regexSamplePath = ref('')
+
+watch(
+  [() => form.path, () => form.match_type, currentProtocol],
+  ([path]) => {
+    if (isRegexMockCall.value && path) {
+      regexSamplePath.value = samplePathFromRegex(path, undefined, { random: true })
+    } else {
+      regexSamplePath.value = ''
+    }
+  },
+  { immediate: true },
+)
+
+const mockUrl = computed(() => {
+  if (isRegexMockCall.value) {
+    const sample = regexSamplePath.value || samplePathFromRegex(form.path || '')
+    return buildProtocolMockUrl(workbenchProject?.value, sample, currentProtocol.value)
+  }
+  return buildProtocolMockUrl(workbenchProject?.value, form.path, currentProtocol.value)
+})
 const workbenchProjectCode = computed(() => workbenchProject?.value?.code || '')
 /* 复制用 URL——{param} 占位替换为示例值 1，直接 curl 可调通 */
 const mockUrlForCopy = computed(() => mockUrl.value.replace(/\{[^/]+\}/g, '1'))
@@ -876,6 +913,14 @@ async function onCopyMockUrl() {
           project: workbenchProject?.value?.code || '',
         }),
       )
+      return
+    }
+    if (isRegexMockCall.value) {
+      const nextPath = samplePathFromRegex(form.path || '', undefined, { random: true })
+      regexSamplePath.value = nextPath
+      const url = buildProtocolMockUrl(workbenchProject?.value, nextPath, currentProtocol.value)
+      await copyToClipboard(url)
+      ElMessage.success(t('apiDetail.copyMockRegex', { path: nextPath }))
       return
     }
     await copyToClipboard(mockUrlForCopy.value)
@@ -2102,6 +2147,32 @@ watch(apiId, load, { immediate: true })
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.mock-url-regex-tip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--el-color-primary, #409eff);
+  font-size: 14px;
+  line-height: 1;
+  cursor: help;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.mock-url-regex-tip:hover {
+  background: var(--mp-color-primary-soft);
+  color: var(--el-color-primary);
+}
+.mock-url-regex-tip:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 1px;
+}
+.mock-url-regex-tip :deep(.el-icon) { font-size: 14px; }
 .mock-url-copy-icon {
   flex: 0 0 auto;
   font-size: 12px;

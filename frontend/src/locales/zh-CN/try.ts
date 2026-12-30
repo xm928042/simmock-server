@@ -44,7 +44,7 @@ export default {
   copiedPath: '路径已复制',
   expandPath: '路径',
 
-  send: '测试发送',
+  send: '发送',
   bodyNoneHint: '该请求不带 Body。切回其它格式时，之前填的正文/字段还在。',
 
   drawerTitle: '试一试',

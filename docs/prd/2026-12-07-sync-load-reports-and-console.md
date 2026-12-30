@@ -3,14 +3,14 @@
 > **功能标识**：`sync-load-reports-and-console`（干净命名，禁止附带任何数字版本后缀）  
 > **创建日期**：`2026-12-07`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-server`（锁定上游共享内核 `simmock-core` 提交 `5c5f40e76239f9c724d425bcb2c7837937b89258`，协议无缝对接 `simmock-desktop` 与 `simmock-cli`）  
+> **涉及仓库**：`simmock-server`（锁定上游共享内核 `simmock-core` 提交 `5c5f40e76239f9c724d425bcb2c7837937b89258`，协议无缝对接 `mengdeck` 与 `simmock-cli`）  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)
 
 ---
 
 ## 1. 背景与问题定义
 
-- **要解决的真实痛点**：`simmock-core` 与 `simmock-desktop` 已实现了双轨环境（`local` vs `server`）契约、`compute_project_sync_plan` 三路双向同步计算、`assets_manifest` 大文件分离机制以及 `simmock-cli load --push-server` 压测报告推送客户端，但 `simmock-server` 尚未暴露对应的 `/environments`、`/sync/pull`、`/sync/push`、`/assets/blobs/{sha256}` 与 `/load-reports` 服务端真源接口，团队协作台前端也缺少双轨环境、场景/压测计划与压测报告趋势看板。
+- **要解决的真实痛点**：`simmock-core` 与 `mengdeck` 已实现了双轨环境（`local` vs `server`）契约、`compute_project_sync_plan` 三路双向同步计算、`assets_manifest` 大文件分离机制以及 `simmock-cli load --push-server` 压测报告推送客户端，但 `simmock-server` 尚未暴露对应的 `/environments`、`/sync/pull`、`/sync/push`、`/assets/blobs/{sha256}` 与 `/load-reports` 服务端真源接口，团队协作台前端也缺少双轨环境、场景/压测计划与压测报告趋势看板。
 - **目标用户与使用场景**：
   - **开发者（Desktop / CLI）**：在本地调试与版本化管理 `local` 环境与 API/Scenario 资产，并安全地与团队 Server 拉取 `server` 环境和系统预设数据源（只读占位）、通过三路哈希比对解决冲突后增量推送；将百万行 CSV、`.proto` 与大附件通过内容寻址流式接口独立传至服务端。
   - **CI 流水线 / 性能测试工程师**：通过 `simmock-cli load --push-server` 或桌面工作台将 `LoadReportEnvelope`（含 `hdr_histogram_b64` 与 1 秒分辨率时序）自动推送至服务端按月分区归档，并在团队控制台回看历次延迟分布趋势与 SLA 通过率。
@@ -26,13 +26,13 @@
 
 ### 2.1 本期目标（Goals）
 1. **双轨环境 CRUD**：完整支持 `local` / `server` 双轨环境管理，敏感变量 `default_value = null` 强制校验、HKDF+AES-256-GCM AAD 加密槽位及读响应脱敏。
-2. **三路双向同步引擎**：提供 `GET /api/projects/{ref}/sync/pull` 与 `POST /api/projects/{ref}/sync/push`，兼容 `simmock-desktop` 包裹报文与 `simmock-cli` 裸 `SimMockProjectEnvelope`；基于 `compute_project_sync_plan` 与 `simmock_sync_revisions` 实现三路冲突检测（409 返回完整冲突计划）、不可变系统预设保护与已有密文保留。
+2. **三路双向同步引擎**：提供 `GET /api/projects/{ref}/sync/pull` 与 `POST /api/projects/{ref}/sync/push`，兼容 `mengdeck` 包裹报文与 `simmock-cli` 裸 `SimMockProjectEnvelope`；基于 `compute_project_sync_plan` 与 `simmock_sync_revisions` 实现三路冲突检测（409 返回完整冲突计划）、不可变系统预设保护与已有密文保留。
 3. **内容寻址大文件流式传输**：提供 `HEAD/PUT/GET /api/projects/{ref}/assets/blobs/{sha256}`，支持最高 32 MiB 实体上传与 SHA-256 强校验、去重入库及防跨项目 IDOR 读取隔离。
 4. **压测报告分区归档与无损趋势聚合**：提供 `POST/GET/DELETE /api/projects/{ref}/load-reports` 与 `GET .../load-reports/trends`，按月自动维护 `simmock_load_reports` 分区，校验并存储 `hdr_histogram_b64`，并在趋势接口无损合并多份直方图计算真实全局分位数。
 5. **Vue 3 团队协作台增量页面**：在 `simmock-server/frontend` 新增双轨环境、场景与压测计划、压测报告趋势三个子页面及无版本 `/api/...` 客户端，保持双语 i18n 全绿。
 
 ### 2.2 明确非目标（Non-Goals）
-- 本期不修改 `simmock-core` 与 `simmock-desktop` 代码，仅通过集成测试直接校验其既有契约格式的 100% 互通；
+- 本期不修改 `simmock-core` 与 `mengdeck` 代码，仅通过集成测试直接校验其既有契约格式的 100% 互通；
 - 本期不实现 AI 助手全套多供应商规划/审批引擎（归属后续 AI 工作流迭代）。
 
 ---
@@ -68,7 +68,7 @@ flowchart LR
 ## 5. 协议、数据契约与三仓职责分工
 
 - **`simmock-core`**：锁定 `rev = "5c5f40e76239f9c724d425bcb2c7837937b89258"`，复用 `SimMockProjectEnvelope`、`compute_project_sync_plan`、`validate_project_secrets`、`LoadReportEnvelope`、`decode_hdr_histogram_b64`、`merge_hdr_histograms_b64`、`histogram_to_latency_summary`。
-- **`simmock-desktop` / `simmock-cli`**：保持现有同步与 `--push-server` 协议不变，由服务端兼容其请求与响应格式。
+- **`mengdeck` / `simmock-cli`**：保持现有同步与 `--push-server` 协议不变，由服务端兼容其请求与响应格式。
 - **`simmock-server`**：复用 `0001_initial_schema.sql` 中已有表（`simmock_environments`、`simmock_sync_revisions`、`simmock_load_reports`、`simmock_assets`、`simmock_storage_objects` 等）与 `simmock_ensure_monthly_partition(TEXT, DATE)`，无 DDL 变更。
 
 ---

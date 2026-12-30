@@ -169,7 +169,7 @@
   --mp-chip-proto-ws-solid: var(--mp-chip-proto-ws);
   --mp-chip-proto-grpc-solid: var(--mp-chip-proto-grpc);
 
-  /* 变量联想弹窗（与 simmock-desktop workbench.css 保持同源配色，浅色对比度均 ≥ 4.5:1） */
+  /* 变量联想弹窗（与 mengdeck workbench.css 保持同源配色，浅色对比度均 ≥ 4.5:1） */
   --mp-suggest-bg: #ffffff;
   --mp-suggest-border: var(--mp-color-border-strong);
   --mp-suggest-shadow: 0 10px 26px rgba(15, 23, 42, 0.14);

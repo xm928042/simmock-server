@@ -11,11 +11,11 @@
 ## 1. 背景与问题定义
 
 - **要解决的真实痛点**：
-  - `simmock-core`（共享内核）与 `simmock-desktop`（Tauri + Vue 原生桌面端）已全面完成 Rust 化落地与三路同步协议契约锁定；但 `simmock-server` 仍停留在旧版 Python/FastAPI + MySQL 架构上，存在数据库方言分裂、同步模型不匹配、缺乏原生 `JSONB`/`GIN`/`pg_trgm` 索引与时间分区能力、且无法直嵌 `simmock-core` 执行引擎等问题。
+  - `simmock-core`（共享内核）与 `mengdeck`（Tauri + Vue 原生桌面端）已全面完成 Rust 化落地与三路同步协议契约锁定；但 `simmock-server` 仍停留在旧版 Python/FastAPI + MySQL 架构上，存在数据库方言分裂、同步模型不匹配、缺乏原生 `JSONB`/`GIN`/`pg_trgm` 索引与时间分区能力、且无法直嵌 `simmock-core` 执行引擎等问题。
   - 在接入全协议 Mock 网关、双轨双向同步及 AI 工作流之前，必须先确立纯 Rust（Axum + SQLx + PostgreSQL 16 唯一方言）的核心存储底座、密码学基础组件、认证/RBAC 权限模型、项目 API 令牌与审计日志闭环。
 - **目标用户与使用场景**：
   - **平台超级管理员 (`super_admin`)**：初始化平台首账户（`POST /api/auth/setup`）、管理平台用户与启停状态、维护加密系统设置、审计跨项目全局操作记录。
-  - **项目负责人 / 管理员 (`owner` / `admin`)**：创建与管理团队项目、维护项目成员与角色分级、签发与吊销用于 `simmock-desktop` / `simmock-cli` / CI 的 `smp_` 项目令牌、查阅项目级审计日志。
+  - **项目负责人 / 管理员 (`owner` / `admin`)**：创建与管理团队项目、维护项目成员与角色分级、签发与吊销用于 `mengdeck` / `simmock-cli` / CI 的 `smp_` 项目令牌、查阅项目级审计日志。
   - **项目成员与访客 (`member` / `viewer`)**：登录个人工作台、切换会话、修改个人密码、只读/读写查看授权项目及成员结构。
 - **核心价值与成功指标**：
   - 完成 **6 大核心数据域共 43 张 PostgreSQL 16 规范化表** 的迁移脚本（`sqlx::migrate!`）与全量 DDL（`simmock_schema.sql`）100% 一致性校准；

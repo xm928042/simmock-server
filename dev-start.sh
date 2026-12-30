@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SimMock Server 本地开发启动脚本：PostgreSQL(Docker) + Rust 后端(Axum) + Vue 前端(Vite)。
-# 用法：./dev-start.sh            （前台运行，Ctrl+C 一并停止后端/前端，PG 容器保留）
+# 用法：./dev-start.sh            （启动前自动关闭本项目已有前后端/代理服务再重启；Ctrl+C 一并停止，PG 容器保留）
 #       STOP_PG=1 ./dev-start.sh  （退出时同时停止 PG 容器）
 #
 # 可用环境变量覆盖：
@@ -103,7 +103,209 @@ alive() {
   [ -n "$stat" ] && [ "${stat#Z}" = "$stat" ]
 }
 
-echo "=== 1. 端口预检 ==="
+PROTECTED_PIDS=" "
+collect_ancestor_pids() {
+  local cur="$$"
+  local next
+  local depth=0
+  PROTECTED_PIDS=" "
+  while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null && [ "$depth" -lt 64 ]; do
+    PROTECTED_PIDS="${PROTECTED_PIDS}${cur} "
+    next="$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [ -z "$next" ] || [ "$next" = "$cur" ]; then
+      break
+    fi
+    cur="$next"
+    depth=$((depth + 1))
+  done
+}
+
+is_protected_pid() {
+  case "$PROTECTED_PIDS" in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+pid_cwd() {
+  lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true
+}
+
+is_pid_in_root() {
+  local cwd
+  cwd="$(pid_cwd "$1")"
+  [ -n "$cwd" ] && { [ "$cwd" = "$ROOT" ] || [ "${cwd#"$ROOT"/}" != "$cwd" ]; }
+}
+
+is_own_server_script() {
+  local pid="$1" cmd="$2"
+  case "$cmd" in
+    *"$ROOT/dev-start.sh"|*"$ROOT/dev-start.sh "*) return 0 ;;
+    *"/dev-start.sh"|*"/dev-start.sh "*|"dev-start.sh"|"dev-start.sh "*)
+      is_pid_in_root "$pid" && return 0
+      ;;
+  esac
+  return 1
+}
+
+is_own_server_cmd() {
+  local pid="$1" cmd="$2"
+  case "$cmd" in
+    *"$ROOT/scripts/dev-proxy.mjs"*|*"$ROOT/frontend/node_modules/.bin/vite"*|*"$ROOT/frontend/"*"vite"*) return 0 ;;
+    *"$ROOT/backend/target/debug/simmock-server"|*"$ROOT/backend/target/debug/simmock-server "*) return 0 ;;
+    *"$ROOT/backend/target/release/simmock-server"|*"$ROOT/backend/target/release/simmock-server "*) return 0 ;;
+    *"scripts/dev-proxy.mjs"*|*"dev-proxy.mjs"*)
+      is_pid_in_root "$pid" && return 0
+      ;;
+    *"target/debug/simmock-server"|*"target/debug/simmock-server "*|*"target/release/simmock-server"|*"target/release/simmock-server "*)
+      is_pid_in_root "$pid" && return 0
+      ;;
+    *"cargo run --bin simmock-server"*)
+      is_pid_in_root "$pid" && return 0
+      ;;
+    *"vite"*)
+      is_pid_in_root "$pid" && return 0
+      ;;
+  esac
+  return 1
+}
+
+stop_pids() {
+  local label="$1"
+  shift
+  local targets=""
+  local pid cmd i any
+  for pid in "$@"; do
+    [ -n "$pid" ] || continue
+    is_protected_pid "$pid" && continue
+    alive "$pid" || continue
+    case " $targets " in
+      *" $pid "*) continue ;;
+    esac
+    targets="${targets:+$targets }$pid"
+    cmd="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+    echo "Stopping existing $label (PID $pid): $cmd"
+  done
+  [ -n "$targets" ] || return 0
+  for pid in $targets; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  i=0
+  while [ "$i" -lt 25 ]; do
+    any=0
+    for pid in $targets; do
+      if alive "$pid"; then
+        any=1
+      fi
+    done
+    [ "$any" = 0 ] && return 0
+    sleep 0.2
+    i=$((i + 1))
+  done
+  for pid in $targets; do
+    if alive "$pid"; then
+      echo "Force killing $label (PID $pid)"
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  done
+  sleep 0.2
+}
+
+check_port_ownership() {
+  local port="$1" name="$2" port_pids pid cmd
+  port_pids="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true)"
+  for pid in $port_pids; do
+    [ -n "$pid" ] || continue
+    is_protected_pid "$pid" && continue
+    cmd="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+    if ! is_own_server_cmd "$pid" "$cmd"; then
+      echo "ERROR: $name 端口 $port 已被其他进程占用（PID ${pid}）：" >&2
+      echo "  $cmd" >&2
+      exit 1
+    fi
+  done
+}
+
+stop_existing_services() {
+  collect_ancestor_pids
+
+  # Fail fast before killing anything if any target port belongs to an unrelated process.
+  check_port_ownership "$BACKEND_PORT" backend
+  check_port_ownership "$FRONTEND_PORT" frontend
+  check_port_ownership "$FRONTEND_INTERNAL_PORT" vite-internal
+
+  local script_pids="" orphan_pids="" pid cmd line
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    pid="$(printf '%s\n' "$line" | awk '{print $1}')"
+    cmd="$(printf '%s\n' "$line" | sed 's/^[[:space:]]*[0-9][0-9]*[[:space:]]*//')"
+    [ -n "$pid" ] || continue
+    is_protected_pid "$pid" && continue
+    if is_own_server_script "$pid" "$cmd"; then
+      script_pids="${script_pids:+$script_pids }$pid"
+    fi
+  done <<EOF
+$(ps -eo pid=,command= 2>/dev/null || true)
+EOF
+
+  if [ -n "$script_pids" ]; then
+    # shellcheck disable=SC2086
+    stop_pids "dev-start.sh" $script_pids
+  fi
+
+  local port port_pids own_port_pids=""
+  for port in "$BACKEND_PORT" "$FRONTEND_PORT" "$FRONTEND_INTERNAL_PORT"; do
+    port_pids="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true)"
+    for pid in $port_pids; do
+      [ -n "$pid" ] || continue
+      is_protected_pid "$pid" && continue
+      cmd="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+      if is_own_server_cmd "$pid" "$cmd"; then
+        own_port_pids="${own_port_pids:+$own_port_pids }$pid"
+      else
+        echo "ERROR: 端口 $port 已被其他进程占用（PID ${pid}）：" >&2
+        echo "  $cmd" >&2
+        exit 1
+      fi
+    done
+  done
+  if [ -n "$own_port_pids" ]; then
+    # shellcheck disable=SC2086
+    stop_pids "simmock-server service" $own_port_pids
+  fi
+
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    pid="$(printf '%s\n' "$line" | awk '{print $1}')"
+    cmd="$(printf '%s\n' "$line" | sed 's/^[[:space:]]*[0-9][0-9]*[[:space:]]*//')"
+    [ -n "$pid" ] || continue
+    is_protected_pid "$pid" && continue
+    if is_own_server_cmd "$pid" "$cmd"; then
+      orphan_pids="${orphan_pids:+$orphan_pids }$pid"
+    fi
+  done <<EOF
+$(ps -eo pid=,command= 2>/dev/null || true)
+EOF
+
+  if [ -n "$orphan_pids" ]; then
+    # shellcheck disable=SC2086
+    stop_pids "simmock-server orphan" $orphan_pids
+  fi
+
+  local wait_i=0
+  while [ "$wait_i" -lt 25 ]; do
+    if ! lsof -nP -iTCP:"$BACKEND_PORT" -sTCP:LISTEN >/dev/null 2>&1 \
+      && ! lsof -nP -iTCP:"$FRONTEND_PORT" -sTCP:LISTEN >/dev/null 2>&1 \
+      && ! lsof -nP -iTCP:"$FRONTEND_INTERNAL_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.2
+    wait_i=$((wait_i + 1))
+  done
+}
+
+echo "=== 1. 端口预检（自动重启已有本项目服务） ==="
+stop_existing_services
 require_free_port "$BACKEND_PORT" backend
 require_free_port "$FRONTEND_PORT" frontend
 require_free_port "$FRONTEND_INTERNAL_PORT" vite-internal

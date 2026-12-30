@@ -650,7 +650,7 @@ fn json_value_has_directive(val: &Value) -> bool {
 }
 
 fn find_json_only_directive_pos(template: &str) -> Option<(usize, usize)> {
-    let trimmed = template.trim_start();
+    let trimmed = template.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
         return None;
     }
@@ -945,9 +945,47 @@ fn is_undefined_runtime_var(err: &simmock_template::BilingualError) -> bool {
 
 fn directives_require_json_messages() -> (&'static str, &'static str) {
     (
-        "当前响应格式不是 JSON：JSON 指令（$if / $switch / $set / $raw）不会被解析，会原样输出。请把响应格式改回 JSON，或改用 ${条件 ? A : B} 表达式。",
-        "The response format is not JSON: JSON directives ($if / $switch / $set / $raw) are not interpreted and will be emitted as-is. Switch the response format back to JSON, or use a ${condition ? A : B} expression instead.",
+        "当前响应格式不是 JSON：JSON 指令（$if / $switch / $set / $raw）不会被解析，会原样输出。请把响应格式改回 JSON，或改用 ${A if 条件 else B} 表达式。",
+        "The response format is not JSON: JSON directives ($if / $switch / $set / $raw) are not interpreted and will be emitted as-is. Switch the response format back to JSON, or use an ${A if condition else B} expression instead.",
     )
+}
+
+fn render_preview_template(
+    engine: &mut simmock_template::TemplateEngine,
+    prefer_json: bool,
+    template_str: &str,
+    expanded_ctx: &Value,
+) -> Result<(Value, String, &'static str), simmock_template::BilingualError> {
+    if prefer_json {
+        match serde_json::from_str::<Value>(template_str) {
+            Ok(parsed) => {
+                let val = engine.render_json(&parsed, expanded_ctx)?;
+                let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                return Ok((val, text, "json"));
+            }
+            Err(parse_err) => {
+                if find_json_only_directive_pos(template_str).is_some() {
+                    return Err(simmock_template::BilingualError::new(
+                        "template.json_directive_invalid_json",
+                        format!(
+                            "模板含 JSON 指令（$set / $if / $switch / $raw / ${{repeat(...)}}），但 JSON 语法不合法（第 {} 行第 {} 列：{}）；请先修复 JSON 语法（例如将裸写的 ${{...}} 占位符用双引号包裹）",
+                            parse_err.line(),
+                            parse_err.column(),
+                            parse_err
+                        ),
+                        format!(
+                            "Template contains JSON directives ($set / $if / $switch / $raw / ${{repeat(...)}}), but JSON syntax is invalid (line {}, column {}: {}); fix the JSON syntax first (e.g. wrap bare ${{...}} placeholders in double quotes)",
+                            parse_err.line(),
+                            parse_err.column(),
+                            parse_err
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let text = engine.render_text(template_str, expanded_ctx)?;
+    Ok((Value::String(text.clone()), text, "text"))
 }
 
 fn invalid_asset_body_messages() -> (&'static str, &'static str) {
@@ -1107,17 +1145,7 @@ pub async fn preview(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serv
         let mut engine = build_template_engine(Some(engine_locale.as_str()), outbound);
         let expanded_ctx =
             engine.expand_context_vars(&eval_ctx, simmock_template::VarExpandOptions::default())?;
-        if prefer_json {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&template_str) {
-                let val = engine.render_json(&parsed, &expanded_ctx)?;
-                let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
-                return Ok::<(Value, String, &'static str), simmock_template::BilingualError>((
-                    val, text, "json",
-                ));
-            }
-        }
-        let text = engine.render_text(&template_str, &expanded_ctx)?;
-        Ok((Value::String(text.clone()), text, "text"))
+        render_preview_template(&mut engine, prefer_json, &template_str, &expanded_ctx)
     })
     .await
     .map_err(|_| ServerError::internal_error())?;
@@ -2582,5 +2610,59 @@ mod tests {
                 .expect("faker name")
                 .starts_with("faker."));
         }
+    }
+
+    #[test]
+    fn preview_blocks_invalid_json_with_directives_and_keeps_plain_fallback() {
+        let outbound: Arc<dyn simmock_template::OutboundPolicy> =
+            Arc::new(crate::settings_registry::DynamicServerOutboundPolicy::new());
+        let mut engine = build_template_engine(Some("zh_CN"), outbound);
+        let ctx = build_ctx_value(None, &Map::new(), &BTreeMap::new());
+
+        // 1. $set + unquoted ${uuid()} must fail with template.json_directive_invalid_json
+        let set_unquoted = "{\n  \"$set\": {\"req_body\": \"${default(request.body, {})}\"},\n  \"code\": ${uuid()},\n  \"no\": \"${req_body.get('no', 'RK1')}\"\n}";
+        let err = render_preview_template(&mut engine, true, set_unquoted, &ctx)
+            .expect_err("$set with unquoted placeholder must not silently fall back to text");
+        assert_eq!(err.code, "template.json_directive_invalid_json");
+        assert!(err.zh.contains("第 3 行") && err.zh.contains("双引号"), "unexpected zh: {}", err.zh);
+        assert!(err.en.contains("line 3") && err.en.contains("double quotes"), "unexpected en: {}", err.en);
+
+        // 2. repeat() + unquoted ${uuid()} must fail with template.json_directive_invalid_json
+        let repeat_unquoted = "[\"${repeat(2)}\", {\"code\": ${uuid()}}]";
+        let err2 = render_preview_template(&mut engine, true, repeat_unquoted, &ctx)
+            .expect_err("repeat with unquoted placeholder must not silently fall back to text");
+        assert_eq!(err2.code, "template.json_directive_invalid_json");
+
+        // 2b. Leading UTF-8 BOM must not bypass directive detection
+        let bom_set_unquoted = "\u{feff}{\n  \"$set\": {\"x\": 1},\n  \"code\": ${uuid()}\n}";
+        let err_bom = render_preview_template(&mut engine, true, bom_set_unquoted, &ctx)
+            .expect_err("leading BOM with $set and invalid JSON must be rejected");
+        assert_eq!(err_bom.code, "template.json_directive_invalid_json");
+
+        // 3. Plain template without JSON directives keeps text fallback
+        let plain_unquoted = "{\"a\": ${random_int(1, 5)}}";
+        let (_val, text, mode) = render_preview_template(&mut engine, true, plain_unquoted, &ctx)
+            .expect("plain unquoted placeholder should still fall back to text");
+        assert_eq!(mode, "text");
+        let parsed: Value = serde_json::from_str(&text).expect("fallback renders valid JSON");
+        let n = parsed["a"].as_i64().expect("integer value");
+        assert!((1..=5).contains(&n));
+
+        // 4. Valid JSON with $set + quoted "${uuid()}" renders via JSON AST
+        let valid_set = "{\"$set\": {\"req_body\": \"${default(request.body, {})}\"}, \"code\": \"${uuid()}\", \"no\": \"${req_body.get('no', 'RK1')}\"}";
+        let (val, _text, mode) = render_preview_template(&mut engine, true, valid_set, &ctx)
+            .expect("valid JSON with $set should render");
+        assert_eq!(mode, "json");
+        assert_eq!(val["no"], "RK1");
+        assert!(val["code"].as_str().is_some_and(|s| s.len() == 36));
+    }
+
+    #[test]
+    fn directives_require_json_messages_use_minijinja_ternary() {
+        let (zh, en) = directives_require_json_messages();
+        assert!(zh.contains("${A if 条件 else B}"), "unexpected zh: {zh}");
+        assert!(en.contains("${A if condition else B}"), "unexpected en: {en}");
+        assert!(!zh.contains("? A : B"));
+        assert!(!en.contains("? A : B"));
     }
 }

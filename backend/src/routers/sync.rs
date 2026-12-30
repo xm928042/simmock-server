@@ -120,6 +120,8 @@ struct SyncAssetRow {
     kind: String,
     name: String,
     relative_path: String,
+    #[sqlx(default)]
+    filename: String,
     mime_type: String,
     sha256: String,
     size_bytes: i64,
@@ -720,7 +722,7 @@ async fn load_project_envelope_from_db(
 
     let asset_rows = sqlx::query_as::<_, SyncAssetRow>(
         r#"
-        SELECT id, asset_key, kind, name, relative_path, mime_type, sha256, size_bytes, object_id
+        SELECT id, asset_key, kind, name, relative_path, filename, mime_type, sha256, size_bytes, object_id
         FROM simmock_assets
         WHERE project_id = $1 AND kind IN ('proto', 'dataset_csv', 'mock_attachment')
         ORDER BY created_at ASC, asset_key ASC
@@ -737,10 +739,12 @@ async fn load_project_envelope_from_db(
             "dataset_csv" => AssetKind::DatasetCsv,
             _ => AssetKind::MockAttachment,
         };
+        let relative_path =
+            effective_sync_asset_relative_path(kind, &row.relative_path, &row.filename, &row.asset_key);
         assets_manifest.push(AssetManifestEntry {
             asset_key: row.asset_key,
             kind,
-            relative_path: row.relative_path,
+            relative_path,
             sha256: row.sha256,
             size_bytes: u64::try_from(row.size_bytes.max(0)).unwrap_or(0),
             mime_type: row.mime_type,
@@ -1319,13 +1323,7 @@ fn validate_incoming_envelope(incoming: &SimMockProjectEnvelope) -> Result<(), S
             ));
         }
         validate_sha256_hex(&asset.sha256)?;
-        validate_max_chars(&asset.relative_path, 512, "relative_path", "relative_path")?;
-        if asset.relative_path.contains('\0') || asset.relative_path.contains('\\') {
-            return Err(ServerError::validation_failed(
-                "relative_path 包含非法字符",
-                "`relative_path` contains invalid characters",
-            ));
-        }
+        validate_sync_asset_relative_path(&asset.relative_path)?;
         validate_max_chars(&asset.mime_type, 120, "mime_type", "mime_type")?;
     }
 
@@ -1381,6 +1379,73 @@ fn conflict_response(plan: &SyncPlan, request_id: &str) -> Response<Full<Bytes>>
             "plan": plan
         }),
     )
+}
+
+/// Validates a sync manifest asset `relative_path`: non-empty, relative, no `\`/NUL, and no
+/// empty, `.` or `..` segments.
+fn validate_sync_asset_relative_path(raw: &str) -> Result<(), ServerError> {
+    let trimmed = raw.trim();
+    validate_max_chars(trimmed, 512, "relative_path", "relative_path")?;
+    let invalid = trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.starts_with('/')
+        || trimmed.chars().any(char::is_control)
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..");
+    if invalid {
+        return Err(ServerError::validation_failed(
+            format!("资源 relative_path `{trimmed}` 非法：不能为空、以 `/` 开头或包含 `\\`、空字符、`.`/`..`/空片段"),
+            "`relative_path` must be a non-empty relative path without `\\`, NUL, `.`, `..`, or empty segments",
+        ));
+    }
+    Ok(())
+}
+
+/// Computes the effective workspace-relative path exported in `sync/pull` so legacy assets
+/// created without `relative_path` never produce an empty (unmaterializable) path for clients.
+fn effective_sync_asset_relative_path(
+    kind: AssetKind,
+    relative_path: &str,
+    filename: &str,
+    asset_key: &str,
+) -> String {
+    let trimmed = relative_path.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let prefix = match kind {
+        AssetKind::Proto => "protos",
+        AssetKind::DatasetCsv => "datasets",
+        AssetKind::MockAttachment => "assets",
+    };
+    let clean = |raw: &str| -> String {
+        raw.trim()
+            .chars()
+            .map(|c| {
+                if c.is_control() || matches!(c, '/' | '\\' | '"') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .take(200)
+            .collect::<String>()
+    };
+    let mut name = clean(filename);
+    if name.is_empty() || name.chars().all(|c| c == '.') {
+        name = clean(asset_key);
+    }
+    if name.is_empty() || name.chars().all(|c| c == '.') {
+        name = "asset.bin".to_string();
+    }
+    let candidate = format!("{prefix}/{name}");
+    if candidate.eq_ignore_ascii_case("assets/assets.json") {
+        format!("assets/{}-assets.json", clean(asset_key))
+    } else {
+        candidate
+    }
 }
 
 fn derive_asset_filename(relative_path: &str, asset_key: &str) -> String {
@@ -3277,4 +3342,47 @@ async fn sync_push_tx(
         missing_asset_blobs,
         pending_storage_cleanups,
     })
+}
+
+#[cfg(test)]
+mod asset_path_tests {
+    use super::*;
+
+    #[test]
+    fn effective_path_keeps_explicit_and_fills_empty_by_kind() {
+        assert_eq!(
+            effective_sync_asset_relative_path(AssetKind::Proto, " demo/greeter.proto ", "x.proto", "k"),
+            "demo/greeter.proto"
+        );
+        assert_eq!(
+            effective_sync_asset_relative_path(AssetKind::Proto, "", "greeter.proto", "k"),
+            "protos/greeter.proto"
+        );
+        assert_eq!(
+            effective_sync_asset_relative_path(AssetKind::DatasetCsv, "  ", "a/b.csv", "k"),
+            "datasets/a_b.csv"
+        );
+        assert_eq!(
+            effective_sync_asset_relative_path(AssetKind::MockAttachment, "", "..", "invoice"),
+            "assets/invoice"
+        );
+        assert_eq!(
+            effective_sync_asset_relative_path(AssetKind::MockAttachment, "", "assets.json", "cfg"),
+            "assets/cfg-assets.json"
+        );
+        for kind in [AssetKind::Proto, AssetKind::DatasetCsv, AssetKind::MockAttachment] {
+            let p = effective_sync_asset_relative_path(kind, "", "", "");
+            assert!(validate_sync_asset_relative_path(&p).is_ok(), "{p}");
+        }
+    }
+
+    #[test]
+    fn validate_sync_asset_relative_path_rejects_unsafe_paths() {
+        for bad in ["", "   ", "/abs.proto", "a/../b.proto", "./a.proto", "a//b", "a\\b", "a\0b"] {
+            assert!(validate_sync_asset_relative_path(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["demo/greeter.proto", "data/products.csv", "files/invoice.txt"] {
+            assert!(validate_sync_asset_relative_path(ok).is_ok(), "{ok}");
+        }
+    }
 }

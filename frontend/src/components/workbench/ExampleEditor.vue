@@ -1213,7 +1213,7 @@ import FunctionLibrary from './FunctionLibrary.vue'
 import TryRunner from './TryRunner.vue'
 import PreviewCallSource from './PreviewCallSource.vue'
 import { fetchAssetBlob, formatBytes, listAssets, type Asset } from '@/api/assets'
-import { smartFillCtx } from '@/utils/smartRequest'
+import { buildSamplePath, smartFillCtx } from '@/utils/smartRequest'
 import { filterMarkersForDisplay, resolveEffectiveIsJson } from '@/utils/previewMarkers'
 import {
   ctxFromLastCall,
@@ -2597,7 +2597,9 @@ let lastSyncedMethod = requestCtx.value.method
 let lastSyncedPath = requestCtx.value.path
 function resetRequestCtxToApi() {
   const m = (props.apiMethod || 'GET').toUpperCase()
-  const p = props.apiPath && props.apiPath !== '/' ? props.apiPath : '/demo'
+  const p = props.apiPath && props.apiPath !== '/'
+    ? buildSamplePath(props.apiPath, props.apiMatchType)
+    : '/demo'
   requestCtx.value = {
     method: m,
     path: p,
@@ -2610,9 +2612,9 @@ function resetRequestCtxToApi() {
   lastSyncedMethod = m
   lastSyncedPath = p
 }
-watch([() => props.apiMethod, () => props.apiPath], ([m, p]) => {
+watch([() => props.apiMethod, () => props.apiPath, () => props.apiMatchType], ([m, p, mt]) => {
   const nm = (m || 'GET').toUpperCase()
-  const np = p && p !== '/' ? p : '/demo'
+  const np = p && p !== '/' ? buildSamplePath(p, mt) : '/demo'
   if (requestCtx.value.method === lastSyncedMethod) {
     requestCtx.value.method = nm
     lastSyncedMethod = nm
@@ -2645,7 +2647,7 @@ let lastCallPending = false
 function applyLastCallContext(ctx: LastRequestContext) {
   const next = ctxFromLastCall(ctx, {
     method: props.apiMethod,
-    path: props.apiPath,
+    path: buildSamplePath(props.apiPath, props.apiMatchType),
   })
   requestCtx.value = next
   // 与 method/path 的「用户在试一试里改过就不再覆盖」口径对齐：
@@ -2855,6 +2857,7 @@ function makeFillInput() {
   return {
     apiMethod: props.apiMethod,
     apiPath: props.apiPath,
+    apiMatchType: props.apiMatchType,
     matchHeaders: (form.match_headers as any) || null,
     matchQuery: (form.match_query as any) || null,
     matchBody: (form.match_body as any) || null,

@@ -3,7 +3,7 @@
 > **功能标识**：`manual-preview-and-faker-locale-unification`  
 > **创建日期**：`2026-12-21`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-server`（不涉及 `simmock-core` 与 `simmock-desktop`，零 DDL 变动）  
+> **涉及仓库**：`simmock-server`（不涉及 `simmock-core` 与 `mengdeck`，零 DDL 变动）  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)
 
 ---
@@ -36,7 +36,7 @@
 
 ### 2.2 明确非目标（Non-Goals）
 - 不修改 `simmock-core` 共享内核或既有 100+ Golden Tests。
-- 不修改 `simmock-desktop` 桌面端项目创建与默认语种逻辑（留作后续独立迭代）。
+- 不修改 `mengdeck` 桌面端项目创建与默认语种逻辑（留作后续独立迭代）。
 - 不调整 `simmock_projects` 或其他 PostgreSQL 表结构 DDL。
 - 手册试跑不经过真实 Mock 网关路由，不模拟网关鉴权、限流、真实网络延迟或持久变量读写。
 - 不改变既有英文默认 `en`（中性英语）约定为 `en_US`。
@@ -91,7 +91,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - **本期无改动**：直接复用现有 `simmock_faker::locales::{EMBEDDED_LOCALES, resolve_locale}`。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - **本期无改动**。
 
 ### 5.3 服务端存储与接口（`simmock-server`）

@@ -1359,7 +1359,7 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
             "response_headers": {
                 "X-Request-Id": "${uuid()}",
                 "X-Mock-At": "${now_iso()}",
-                "X-Tier": "${vars.tier_label}",
+                "X-Tier": "${default(vars.tier_label, 'normal')}",
             },
             "response_body": json_tpl(
                 {
@@ -1367,12 +1367,12 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
                         "stock": "${random_int(1, 99)}",
                         "tier": "${default(request.headers['x-vip'], 'false') == 'true' and 'vip' or 'normal'}",
                     },
-                    "id": "${path_params.id}",
+                    "id": "${default(path_params.id, '1001')}",
                     "name": "${faker.name()} 的商品",
                     "price": "${random_float(9.9, 999.9)}",
                     "currency": "${vars.global.currency}",
                     "greeting": "${vars.global.greeting}",
-                    "rendered_at": "${vars.now_label}",
+                    "rendered_at": "${default(vars.now_label, now_iso())}",
                     "stock": "${stock}",
                     "tier": "${tier}",
                     "tags": [
@@ -1674,9 +1674,9 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
             },
             "response_body": json_tpl(
                 {
-                    "$set": {"op": "${request.body.operationName}"},
+                    "$set": {"op": "${default(request.body.operationName, 'GetUser')}"},
                     "data": {
-                        "$if": "${request.body.operationName == 'GetUser'}",
+                        "$if": "${default(request.body.operationName, 'GetUser') == 'GetUser'}",
                         "$then": {
                             "user": {
                                 "id": "${default(request.body.variables, {}).get('id', '0')}",
@@ -1708,9 +1708,9 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
             "match_body": {"operationName": "ListOrders"},
             "response_body": json_tpl(
                 {
-                    "$set": {"op": "${request.body.operationName}"},
+                    "$set": {"op": "${default(request.body.operationName, 'ListOrders')}"},
                     "data": {
-                        "$if": "${request.body.operationName == 'GetUser'}",
+                        "$if": "${default(request.body.operationName, 'ListOrders') == 'GetUser'}",
                         "$then": {"user": {}},
                         "$else": {"error": "unsupported operation"},
                     },
@@ -1843,7 +1843,7 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
             "response_format": "json",
             "response_body": json_tpl(
                 {
-                    "message": "Hello ${request.body.name} via ${default(request.metadata['x-caller'], 'anonymous')}"
+                    "message": "Hello ${default(request.body.name, 'World')} via ${default(request.metadata['x-caller'], 'anonymous')}"
                 }
             ),
         },
@@ -1881,8 +1881,8 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
             "response_format": "json",
             "response_body": json_tpl(
                 [
-                    {"message": "Part1 ${request.body.name}"},
-                    {"message": "Part2 ${request.body.name}"},
+                    {"message": "Part1 ${default(request.body.name, 'World')}"},
+                    {"message": "Part2 ${default(request.body.name, 'World')}"},
                 ]
             ),
         },
@@ -2071,7 +2071,7 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
             "match_path_params": {
                 "id": {"operator": "equalTo", "value": "1001"}
             },
-            "response_body": json_tpl({"season": "winter", "id": "${path_params.id}"}),
+            "response_body": json_tpl({"season": "winter", "id": "${default(path_params.id, '1001')}"}),
         },
     )
     ensure_example_versions(
@@ -2081,8 +2081,8 @@ def stage_content(api: Api, token: str, args: argparse.Namespace) -> None:
         products_api["id"],
         seasonal,
         [
-            json_tpl({"season": "spring", "id": "${path_params.id}"}),
-            json_tpl({"season": "summer", "id": "${path_params.id}"}),
+            json_tpl({"season": "spring", "id": "${default(path_params.id, '1001')}"}),
+            json_tpl({"season": "summer", "id": "${default(path_params.id, '1001')}"}),
         ],
     )
 
@@ -2732,7 +2732,7 @@ def stage_traffic(api: Api, token: str, args: argparse.Namespace) -> None:
             "headers": {},
             "body": None,
             "expected": 404,
-            "contains": ["not_found"],
+            "contains": ['"code":404'],
         },
         {
             "project": PAYMENT_CODE,

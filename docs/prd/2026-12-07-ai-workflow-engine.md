@@ -32,7 +32,7 @@
 5. **Vue 3 团队协作台 AI 工作流工作区**：新增无版本前端 API 客户端（`aiWorkflow.ts`）、状态辅助函数（`aiWorkflowState.ts`）、双语词条与 `AiWorkflowView.vue` 三标签工作台，100% 通过 `vue-tsc`、`vite build` 与前端守卫门禁（保持既有组件回归测试兼容）。
 
 ### 2.2 明确非目标（Non-Goals）
-- 本期不修改 `simmock-core`、`simmock-desktop` 或 PostgreSQL DDL（全部表与索引已在 `0001_initial_schema.sql` Domain 6 就绪）；
+- 本期不修改 `simmock-core`、`mengdeck` 或 PostgreSQL DDL（全部表与索引已在 `0001_initial_schema.sql` Domain 6 就绪）；
 - 不启用 JS 沙箱，前置/后置 SQL 操作仍受 `simmock_runner` 只读词法防写门禁与项目级 RBAC 约束；
 - 不在本期删改旧前端 `AiAssistantDock.vue` 系列历史回归脚本赖以检验的静态锚点文件，新团队控制台视图以独立无版本路由增量交付。
 

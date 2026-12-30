@@ -1,6 +1,9 @@
 import {
+  buildSamplePath,
   buildSmartRequest,
   normalizeMatchBodyPath,
+  pathMatchesApiRoute,
+  samplePathFromRegex,
   scanTemplateBodyRefs,
   scanTemplateHeaderRefs,
   scanTemplateQueryRefs,
@@ -111,6 +114,132 @@ function eq(actual: unknown, expected: unknown, label: string) {
     { apiMethod: 'POST', apiPath: '/x', template: '{"message":"Hello ${request.body.name}"}' },
   )
   eq(JSON.parse(existing.body), { name: 'alice' }, '最近调用已有的 name 不被默认 demo 覆盖')
+}
+
+// 6. 正则 / 模板 / 包含路由示例路径生成与合法路径保留
+{
+  const cases: Array<{ pattern: string; expected: string; params?: Record<string, string>; jsRe: RegExp }> = [
+    { pattern: '^/refund/[0-9]+$', expected: '/refund/123', jsRe: /^\/refund\/[0-9]+$/ },
+    {
+      pattern: '^/api/v\\d+/orders/(?P<id>[a-z0-9-]+)$',
+      expected: '/api/v123/orders/a',
+      jsRe: /^\/api\/v\d+\/orders\/(?<id>[a-z0-9-]+)$/,
+    },
+    {
+      pattern: '^/api/v\\d+/orders/(?P<id>[a-z0-9-]+)$',
+      expected: '/api/v123/orders/ord-9',
+      params: { id: 'ord-9' },
+      jsRe: /^\/api\/v\d+\/orders\/(?<id>[a-z0-9-]+)$/,
+    },
+    { pattern: '^/items/(foo|bar)/\\d{4}$', expected: '/items/foo/1111', jsRe: /^\/items\/(foo|bar)\/\d{4}$/ },
+    { pattern: '^/files/.*\\.png$', expected: '/files/demo.png', jsRe: /^\/files\/.*\.png$/ },
+    { pattern: '^/users/[a-z]+/?$', expected: '/users/a', jsRe: /^\/users\/[a-z]+\/?$/ },
+  ]
+  for (const c of cases) {
+    const out = samplePathFromRegex(c.pattern, c.params)
+    eq(out, c.expected, `samplePathFromRegex(${c.pattern}${c.params ? ', params' : ''})`)
+    eq(c.jsRe.test(out), true, `生成的示例路径 ${out} 必须命中正则 ${c.pattern}`)
+    eq(pathMatchesApiRoute(out, c.pattern, 'regex'), true, `pathMatchesApiRoute(${out}) 应为 true`)
+  }
+
+  eq(
+    buildSmartRequest({ apiMethod: 'GET', apiPath: '^/refund/[0-9]+$', apiMatchType: 'regex' }).path,
+    '/refund/123',
+    'buildSmartRequest regex 生成可命中路径',
+  )
+  eq(
+    buildSmartRequest({
+      apiMethod: 'GET',
+      apiPath: '/products/{id}',
+      apiMatchType: 'template',
+      matchPathParams: { id: { operator: 'equalTo', value: 'sku-42' } },
+    }).path,
+    '/products/sku-42',
+    'buildSmartRequest template 展开占位符并优先使用 matchPathParams',
+  )
+  eq(
+    buildSmartRequest({ apiMethod: 'GET', apiPath: 'orders/list', apiMatchType: 'contains' }).path,
+    '/orders/list',
+    'buildSmartRequest contains 补前导 /',
+  )
+
+  eq(
+    smartFillCtx(
+      { method: 'GET', path: '/refund/1001', headers: {}, query: {}, path_params: {}, body: '', client_ip: '' },
+      { apiMethod: 'GET', apiPath: '^/refund/[0-9]+$', apiMatchType: 'regex' },
+    ).path,
+    '/refund/1001',
+    'smartFillCtx 保留已命中正则路由的真实路径',
+  )
+  eq(
+    smartFillCtx(
+      { method: 'GET', path: '^/refund/[0-9]+$', headers: {}, query: {}, path_params: {}, body: '', client_ip: '' },
+      { apiMethod: 'GET', apiPath: '^/refund/[0-9]+$', apiMatchType: 'regex' },
+    ).path,
+    '/refund/123',
+    'smartFillCtx 替换残留的原始正则路径',
+  )
+  eq(
+    smartFillCtx(
+      { method: 'GET', path: '/', headers: {}, query: {}, path_params: {}, body: '', client_ip: '' },
+      { apiMethod: 'GET', apiPath: '^/refund/[0-9]+$', apiMatchType: 'regex' },
+    ).path,
+    '/refund/123',
+    'smartFillCtx 覆盖重填（path=/）时填入示例路径',
+  )
+  eq(
+    smartFillCtx(
+      { method: 'GET', path: '/products/{id}', headers: {}, query: {}, path_params: {}, body: '', client_ip: '' },
+      {
+        apiMethod: 'GET',
+        apiPath: '/products/{id}',
+        apiMatchType: 'template',
+        matchPathParams: { id: { operator: 'equalTo', value: 'sku-42' } },
+      },
+    ).path,
+    '/products/sku-42',
+    'smartFillCtx template 路由下替换未展开的占位路径',
+  )
+  eq(
+    smartFillCtx(
+      { method: 'GET', path: '/products/999', headers: {}, query: {}, path_params: {}, body: '', client_ip: '' },
+      {
+        apiMethod: 'GET',
+        apiPath: '/products/{id}',
+        apiMatchType: 'template',
+        matchPathParams: { id: { operator: 'equalTo', value: 'sku-42' } },
+      },
+    ).path,
+    '/products/999',
+    'smartFillCtx template 路由下保留已展开的合法路径',
+  )
+}
+
+// 7. 随机正则示例采样：不同种子产出不同合法路径且全部命中原正则
+{
+  const makeRng = (seed: number) => {
+    let s = seed >>> 0
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0
+      return s / 0x100000000
+    }
+  }
+  const randCases: Array<{ pattern: string; jsRe: RegExp }> = [
+    { pattern: '^/refund/[0-9]+$', jsRe: /^\/refund\/[0-9]+$/ },
+    { pattern: '^/items/(foo|bar)/\\d{4}$', jsRe: /^\/items\/(foo|bar)\/\d{4}$/ },
+    { pattern: '^/api/v\\d+/orders/(?P<id>[a-z0-9-]+)$', jsRe: /^\/api\/v\d+\/orders\/(?<id>[a-z0-9-]+)$/ },
+    { pattern: '^/files/.*\\.png$', jsRe: /^\/files\/.*\.png$/ },
+    { pattern: '^/users/[a-z]+/?$', jsRe: /^\/users\/[a-z]+\/?$/ },
+  ]
+  for (const c of randCases) {
+    const seen = new Set<string>()
+    for (let seed = 1; seed <= 12; seed++) {
+      const out = samplePathFromRegex(c.pattern, undefined, { random: true, rng: makeRng(seed * 97) })
+      eq(c.jsRe.test(out), true, `随机路径 ${out} 必须命中正则 ${c.pattern}`)
+      seen.add(out)
+    }
+    eq(seen.size > 1, true, `正则 ${c.pattern} 多次随机采样应产出不同地址（实际 ${Array.from(seen).join(', ')}）`)
+  }
 }
 
 if (fails) {

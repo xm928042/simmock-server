@@ -44,7 +44,7 @@ export default {
   copiedPath: 'Path copied',
   expandPath: 'Path',
 
-  send: 'Send test request',
+  send: 'Send',
   bodyNoneHint: 'This request has no body. Switching back to another format keeps what you typed.',
 
   drawerTitle: 'Try It',

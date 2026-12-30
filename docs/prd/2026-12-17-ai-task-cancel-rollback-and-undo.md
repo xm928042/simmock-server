@@ -37,7 +37,7 @@
 - **删除会话不自动回滚项目资产**：`DELETE /api/ai/assistant/conversations/{id}` 仅删除会话消息与关联上下文记录，不触发自动资产回滚（避免误删早已投产或团队协作中的接口）。
 - **已完全结束（`completed`）或已取消（`cancelled`）的任务不支持「取消并回滚」**：已完成任务应通过任务卡内各步骤的「撤回此步」按 LIFO 倒序回退；已取消任务不可再次回滚。
 - **外部不可逆副作用不伪造撤回**：`try_send` 产生的调用日志、`workflow.manual_checkpoint` 人工确认与 `bank_operation_prefill` 未落库代填在整任务回滚中透明跳过并扣减作用域 epoch，记录在 `rollback.skipped` 中，不删除历史调用日志。
-- **不跨仓改动**：不涉及 `simmock-core` 或 `simmock-desktop`，不修改 PostgreSQL 表结构 DDL。
+- **不跨仓改动**：不涉及 `simmock-core` 或 `mengdeck`，不修改 PostgreSQL 表结构 DDL。
 
 ---
 
@@ -86,8 +86,8 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 本期不涉及 `simmock-core` 任何修改。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
-- 本期不涉及 `simmock-desktop` 任何修改。
+### 5.2 桌面端宿主与存储（`mengdeck`）
+- 本期不涉及 `mengdeck` 任何修改。
 
 ### 5.3 服务端存储与接口（`simmock-server`）
 - **PostgreSQL 表结构**：零 DDL 变更；完全复用现有 `simmock_ai_workflow_tasks`、`simmock_ai_workflow_steps`（步骤回滚态写入 `'undone'`，原字段为 `VARCHAR(32)` 无收窄 CHECK 限制）、`simmock_ai_workflow_effects`（`state = 'undone'`）、`simmock_ai_workflow_effect_scopes`（`epoch` 递减、`state_version` 递增）与 `simmock_ai_actions`（`status = 'undone', action_type = 'undone', undone_at = NOW()`）。

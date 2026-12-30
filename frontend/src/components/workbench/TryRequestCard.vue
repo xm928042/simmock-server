@@ -85,9 +85,9 @@
              改的那版生效了（改 token 场景下就是 401 且原因不明）。禁用态要包一层
              span，EP 对 disabled 的 el-button 不派发鼠标事件，不包看不到原因。 -->
         <el-tooltip :content="sendTip" placement="top">
-          <span>
+          <span class="trc-run-wrap">
             <el-button
-              size="small" class="trc-run" :loading="sending"
+              class="trc-run" :loading="sending"
               :disabled="!mockBaseUrl || !!headersErr" @click="emit('send')"
             >
               <el-icon><video-play /></el-icon>{{ t('try.send') }}
@@ -925,14 +925,17 @@ function applyExpand() {
   outline-offset: 1px;
 }
 
-/* 第一行：方法 + 路径 + 测试发送。flex + min-width:0 让路径吃掉剩余宽度，窄屏换行。 */
-.trc-req-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.trc-req-row .trc-method { flex: 0 0 auto; width: 104px; }
-.trc-path-field { position: relative; flex: 1 1 auto; min-width: 160px; }
+/* 第一行：方法 + 路径 + 发送。固定单行不折行，避免 hover 弹出 {x} 触发跳屏。 */
+.trc-req-row { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; min-width: 0; }
+.trc-req-row .trc-method { flex: 0 0 auto; width: 92px; height: 32px; }
+.trc-path-field { position: relative; flex: 1 1 0; min-width: 0; }
+.trc-run-wrap { flex: 0 0 auto; display: inline-flex; }
 .trc-path-field > .trc-native-input { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding-right: 64px; }
 /* 路径框换成 VarInput 后要继承深色卡皮肤（EP 的 plain 输入框默认浅底），
-   右侧给复制/放大按钮留出 64px。 */
+   右侧给复制/放大按钮与 {x} 固定预留空间，避免 hover 改 padding-right 引起抖动。 */
 .trc-path-field :deep(.el-input__wrapper) {
+  height: 32px;
+  padding-right: 11px !important;
   background: var(--code-bg-soft);
   box-shadow: 0 0 0 1px var(--code-border) inset;
 }
@@ -945,7 +948,7 @@ function applyExpand() {
 }
 .trc-path-field :deep(.var-input-plain-wrap.has-var-trigger:hover .el-input__wrapper),
 .trc-path-field :deep(.var-input-plain-wrap.has-var-trigger:focus-within .el-input__wrapper) {
-  padding-right: 11px;
+  padding-right: 11px !important;
 }
 .trc-hdr-toolbar {
   display: flex;
@@ -956,19 +959,44 @@ function applyExpand() {
 .trc-path-field :deep(.el-input__inner::placeholder) { color: var(--code-placeholder); }
 .trc-path-acts { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: flex; gap: 2px; }
 
-/* 深色卡上的中性主操作：刻意不用 EP 的蓝（那一块蓝在 #1e1e1e 上格外跳），
-   也不用 plain（浅蓝底浅天蓝字，实测对比度 1.37:1）。按「更亮 + hover 才出底色」
-   表达主次：常态 #ffffff vs #1e1e1e = 16.67:1，旁边的图标按钮是 #d4d4d4（11.25:1）。 */
+/* 主操作发送按钮：参照 MengDeck 采用实底主色，固定单行、与方法/路径等高 32px。 */
 .trc-card :deep(.trc-run.el-button) {
-  color: var(--code-text);
-  background: transparent;
-  border: 1px solid transparent;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
   flex: 0 0 auto;
+  gap: 4px;
+  color: #ffffff;
+  background: var(--mp-color-primary);
+  border: 1px solid var(--mp-color-primary);
 }
-.trc-card :deep(.trc-run.el-button:hover:not(.is-disabled)) { background: var(--code-bg-hover); }
-.trc-card :deep(.trc-run.el-button:active:not(.is-disabled)) { background: rgba(255, 255, 255, 0.2); }
-.trc-card :deep(.trc-run.el-button.is-disabled) { color: #6b6b6b; background: transparent; }
+.trc-card :deep(.trc-run.el-button:hover:not(.is-disabled)) {
+  color: #ffffff;
+  background: var(--mp-color-primary-hover);
+  border-color: var(--mp-color-primary-hover);
+}
+.trc-card :deep(.trc-run.el-button:active:not(.is-disabled)) {
+  color: #ffffff;
+  background: var(--mp-color-primary-active);
+  border-color: var(--mp-color-primary-active);
+}
+.trc-card :deep(.trc-run.el-button.is-disabled) {
+  color: #ffffff;
+  background: var(--mp-color-primary);
+  border-color: var(--mp-color-primary);
+  opacity: 0.48;
+  cursor: not-allowed;
+}
 .trc-card :deep(.trc-run.el-button:focus-visible) { outline: 2px solid var(--code-text-secondary); outline-offset: 1px; }
+:global(:root[data-theme="dark"]) .trc-card :deep(.trc-run.el-button),
+:global(:root[data-theme="dark"]) .trc-card :deep(.trc-run.el-button:hover:not(.is-disabled)),
+:global(:root[data-theme="dark"]) .trc-card :deep(.trc-run.el-button:active:not(.is-disabled)),
+:global(:root[data-theme="dark"]) .trc-card :deep(.trc-run.el-button.is-disabled) {
+  color: var(--mp-color-bg-page);
+}
 
 /* path_params 只读回显 */
 .trc-echo { margin: 7px 0 0; font-size: 11.5px; line-height: 1.6; color: var(--code-text-secondary); }

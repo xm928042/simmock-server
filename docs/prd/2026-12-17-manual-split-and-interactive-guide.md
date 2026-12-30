@@ -3,7 +3,7 @@
 > **功能标识**：`manual-split-and-interactive-guide`  
 > **创建日期**：`2026-12-17`  
 > **状态**：`已锁版`  
-> **涉及仓库**：`simmock-server`（严格复用 `simmock-core` 既有契约，预留 `simmock-desktop` Markdown 标记兼容；本期不改动 `simmock-core` 与 `simmock-desktop` 代码）  
+> **涉及仓库**：`simmock-server`（严格复用 `simmock-core` 既有契约，预留 `mengdeck` Markdown 标记兼容；本期不改动 `simmock-core` 与 `mengdeck` 代码）  
 > **关联架构章节**：[simmock-architecture.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/docs/architecture/simmock-architecture.md)
 
 ---
@@ -45,7 +45,7 @@
 
 ### 2.2 明确非目标（Non-Goals）
 
-- 本期**不修改** `simmock-core` 与 `simmock-desktop` 仓库的任何代码（桌面端仅在文档标记规范层面保持纯标准 Markdown 向下兼容；未来桌面端如需接入 AI 语法规范，应直接由 `simmock-core` 下发，不通过 HTTP 调用服务端 `/llms.txt`）；
+- 本期**不修改** `simmock-core` 与 `mengdeck` 仓库的任何代码（桌面端仅在文档标记规范层面保持纯标准 Markdown 向下兼容；未来桌面端如需接入 AI 语法规范，应直接由 `simmock-core` 下发，不通过 HTTP 调用服务端 `/llms.txt`）；
 - 本期**不新增或修改** PostgreSQL 数据库表结构与 DDL 迁移；
 - 不在用户手册抽屉内实现完整接口/变量编辑器或请求调试器（轻量内联预览仅针对文档代码块本身，不替代 `ExampleEditor` 与 `TryRunner`）；
 - 点击菜谱中的「发给 AI 助手」**只预填输入框草稿**，严禁自动发出请求或越过人工方案确认与操作权限门禁；
@@ -103,9 +103,9 @@ flowchart TD
 | `FR-09` | **外部 LLM / Agent 动态规范端点（`/llms.txt` 系列）** | 提供面向外部 Coding Agent（Cursor / Claude Code / Codex / OpenAPI 工具等）的只读规范端点，响应 `Content-Type: text/markdown; charset=utf-8`：<br>- `GET /llms.txt`：精简索引（遵循 `llmstxt.org` 约定），包含 SimMock 定位简介、最核心 5 条语法铁律、12 语种提示，以及 `/llms-full.txt` 和 5 份单卡直链；<br>- `GET /llms-full.txt`：由 `guide.rs` 实时动态拼装：**`template-syntax.md` + `simmock-core` 代码实时派生目录（遍历 `builtin_function_catalog()`、`EMBEDDED_LOCALES`、`faker` 方法清单）+ 4 张协议卡（`protocol-{graphql,sse,ws,grpc}.md`）**；内核增减函数/Faker 方法时零手写自动同步；<br>- `GET /llms/guides/{slug}.md`：仅白名单放行 `template-syntax`、`protocol-graphql`、`protocol-sse`、`protocol-ws`、`protocol-grpc`；其余内部名（如 `log-diagnosis`、`workflow-orchestration`、`data-bank-and-steps`）或路径穿越字符一律返回 `404`；<br>- 环境开关 `SIMMOCK_PUBLIC_LLMS_TXT`（默认 `true`；设为 `false` 时上述 3 个路由统一返回 `404` 以便高敏内网一键关闭）。 |
 | `FR-10` | **`AGENTS.md` 无 CI 本地文档同步硬规约** | 鉴于本项目已停用 CI、全部校验由 Agent 在本地执行 DoD 门禁，必须同步更新 [simmock-server/AGENTS.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-server/AGENTS.md) 的「用户手册同步」章节（替换掉历史遗留的 `app/services/ai_knowledge.py` 陈旧描述），固化为强制执行条款：<br>1. **改动映射矩阵**：① 改模板函数 / Faker 方法 → 只改 `simmock-core`，函数目录与 `/llms-full.txt` 自动派生；② 改模板语法 / 多协议字段 / AI 约束 → 只改 `docs/ai-guide/*.md` 对应卡片（内置 AI 与 `/llms.txt` 同源复用）；③ 改页面交互 / 新增功能 / 改界面示例 → 同步更新 `docs/user-manual.md` 与 `docs/user-manual.en.md` 对应章节；<br>2. **本地必跑验证清单**：凡涉及上述任意改动，DoD 审验必跑后端手册/AI 指南单测（`guide` + `live-template` 真引擎校验）、前端手册测试集（`user-manual-i18n` / `markdown` / `vars-semantics` / `manual-drawer-nav`）及 `scripts/audit_manual.py`；仅改代码未同步对应文件或未附实测通过输出，DoD 判定为未完成。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`，SimMock 五区工作台布局）
+### 4.1 桌面端交互规格（`mengdeck`，SimMock 五区工作台布局）
 
-- 本期 `simmock-desktop` **不涉及代码修改**；
+- 本期 `mengdeck` **不涉及代码修改**；
 - `live-template`、`ai-prompt`、`live-ctx` HTML 注释及 `<details>` 折叠块均遵循**纯标准 CommonMark / GFM 向下兼容约定**：在尚未升级交互渲染器的桌面端或 GitHub Markdown 预览中，仍能正常渲染为清晰可读的代码块与折叠区，不出现专有 JSX 或失效语法，方便后续桌面端按相同协议复用。
 
 ### 4.2 服务端与团队协作规格（`simmock-server`）
@@ -127,7 +127,7 @@ flowchart TD
 - 涉及 crate：`simmock-template`、`simmock-faker`（**仅作为运行时函数目录与引擎真源只读消费，本期零代码改动**）。
 - `schemas/simmock-project.schema.json`、`contracts.ts`、Canonical Hash 与双向同步逻辑均**无变更**。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 
 - 本期**零代码改动**；纯文本工作区、应用私有 SQLite (WAL) 与 OS 钥匙串凭据槽位均无变动。
 
@@ -217,6 +217,6 @@ flowchart TD
 ### 9.3 已锁版决议记录（Locked Decisions）
 
 1. **多协议 AI Playbook 组织粒度**：拆成 **4 个独立协议文件**（`protocol-graphql.md`、`protocol-sse.md`、`protocol-ws.md`、`protocol-grpc.md`）并配合「用户语义 + 探查/页面协议」双信号按需注入；Phase 1 完成后用当前模型做一次按需 vs 全量的真实 `prompt_tokens` 与一次通过率实测对照。
-2. **外部 LLM 规范导出（`/llms.txt` 系列）**：本期一并交付 `GET /llms.txt`、`GET /llms-full.txt`、`GET /llms/guides/{slug}.md`（支持 `SIMMOCK_PUBLIC_LLMS_TXT` 开关），严格只导出通用模板语法、4 协议卡与 `simmock-core` 实时派生目录，不暴露服务端内部工作流/日志规则；`simmock-desktop` 未来不跨端调用服务端，需用时由 `simmock-core` 直接内置。
+2. **外部 LLM 规范导出（`/llms.txt` 系列）**：本期一并交付 `GET /llms.txt`、`GET /llms-full.txt`、`GET /llms/guides/{slug}.md`（支持 `SIMMOCK_PUBLIC_LLMS_TXT` 开关），严格只导出通用模板语法、4 协议卡与 `simmock-core` 实时派生目录，不暴露服务端内部工作流/日志规则；`mengdeck` 未来不跨端调用服务端，需用时由 `simmock-core` 直接内置。
 3. **已有草稿时「发给 AI 助手」交互**：采用**弹窗确认**（提供「替换草稿」「追加到末尾」「取消」），只预填草稿不自动提交。
 4. **无 CI 环境下的长期文档同步机制**：不依赖 CI，将「三层唯一编辑点映射矩阵 + 本地必跑同步验证命令」写入 [simmock-server/AGENTS.md](file:///Users/zhouxiongwang/Documents/SimMock-Workspace/simmock-server/AGENTS.md) 作为后续所有改动强制执行的 DoD 规范。

@@ -176,6 +176,10 @@ export const ICON_PATHS = {
     '<circle cx="12" cy="12" r="7.6"/>' +
     '<path d="M12 11v5" fill="none"/>' +
     '<circle cx="12" cy="8.4" r="1" fill="currentColor" fill-opacity="1" stroke="none"/>',
+  'alert-circle':
+    '<circle cx="12" cy="12" r="7.6"/>' +
+    '<path d="M12 8.2v4.8" fill="none"/>' +
+    '<circle cx="12" cy="16.2" r="1" fill="currentColor" fill-opacity="1" stroke="none"/>',
   target:
     '<circle cx="12" cy="12" r="7.6"/><circle cx="12" cy="12" r="3.4" fill="none"/>' +
     '<circle cx="12" cy="12" r="1" fill="currentColor" fill-opacity="1" stroke="none"/>',

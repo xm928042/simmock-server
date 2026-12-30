@@ -40,7 +40,7 @@
 ### 2.2 明确非目标（Non-Goals）
 - 不提供免登录/匿名的公开 `.proto` 下载链接；
 - 不在服务端新增专门的 `.proto` 依赖打包接口；单文件依赖内联在浏览器端词法级完成，仅覆盖同语法（`proto3`/`proto2`）无 `extend` 与无顶层枚举值冲突的安全场景（其余情况自动回退为保留原始目录结构的 ZIP）；
-- 不修改 `simmock-core` 共享契约结构体、不修改 PostgreSQL 数据库 Schema DDL、不改动 `simmock-desktop`。
+- 不修改 `simmock-core` 共享契约结构体、不修改 PostgreSQL 数据库 Schema DDL、不改动 `mengdeck`。
 
 ---
 
@@ -81,8 +81,8 @@ flowchart TD
 | `FR-05` | 动态裁剪、单/批量依赖内联与 ZIP | 行内快捷下载或批量勾选下载时，均会通过 `prepareProtoDownloadBundle` 按每个主选文件独立执行裁剪与传递 `import` 依赖解析（即使「全选」同时包含 `common.proto` 等被依赖文件，每个主文件仍独立内联其依赖）。单文件与批量输出中可安全内联的 `.proto` 均自动合并为自包含文件（免配置 Postman `Add import paths`）；仅当某文件无法安全内联（如 `proto2`/`proto3` 混用、`edition`、`extend`、顶层枚举值冲突或存在缺失依赖）时，保留原始 `import` 并将其非主选本地依赖纳入 `fallbackDeps`。最终仅 1 个输出文件时直接下载 `<project_code>-<api_name>-<time>.proto`（整文件多 RPC 或无绑定接口回退原文件名主干）；涉及 ≥2 个输出文件时通过标准 PKZIP（STORE + CRC32 + UTF-8 `0x0800`）以 `<project_id>-<time>-protos/` 顶层根目录打包下载 `<project_id>-<time>-protos.zip`（时间戳格式均为本地 14 位 `YYYYMMDDHHmmss`）。 |
 | `FR-06` | 未开启反射强化引导 | `TryGrpcCard.vue` 根据 `grpcSpec?.use_reflection === true` 动态切换说明文案：开启反射时说明可免 `-proto` 自动发现也可随时下载；关闭反射时明确提示当前未开启反射，建议点击「下载 `.proto`」供调试工具或 `grpcurl -proto` 使用。 |
 
-### 4.1 桌面端交互规格（`simmock-desktop`）
-- 本期不涉及 `simmock-desktop` 改动。
+### 4.1 桌面端交互规格（`mengdeck`）
+- 本期不涉及 `mengdeck` 改动。
 
 ### 4.2 服务端与团队协作规格（`simmock-server`）
 - **接口与权限可见性**：完全复用现有 `GET /api/projects/{project_ref}/assets` 与 `GET /api/projects/{project_ref}/assets/{id}?download=true`；任何具备 `ProjectRole::Viewer` 及以上权限的已登录成员均可下载。
@@ -98,7 +98,7 @@ flowchart TD
 ### 5.1 上游共享内核（`simmock-core`）
 - 无改动；不涉及 `schemas/simmock-project.schema.json`、`contracts.ts`、Canonical Hash 或三路双向同步逻辑。
 
-### 5.2 桌面端宿主与存储（`simmock-desktop`）
+### 5.2 桌面端宿主与存储（`mengdeck`）
 - 无改动。
 
 ### 5.3 服务端存储与接口（`simmock-server`）
