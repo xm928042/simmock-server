@@ -14,6 +14,7 @@ import axios, { type AxiosRequestConfig } from 'axios'
 import { ElMessage } from 'element-plus'
 import { isCanceledError, userFacingErrorText } from '@/utils/errorText'
 import { sweepUiStateForLogout } from '@/utils/logoutSweep'
+import { safePostLoginRedirect } from '@/utils/desktopAuth'
 import { i18n } from '../locales/index.ts'
 
 declare module 'axios' {
@@ -111,9 +112,10 @@ api.interceptors.response.use(
       // 与 authStore.logout() 同口径清 UI 状态：只 removeItem token 会让
       // simmock.workbench.sel.* 等跨账号残留
       sweepUiStateForLogout()
-      // reason=expired：登录页据此回填一条「登录已失效」提示（含被单点登录
-      // 挤下线的情形——后端文案刻意中性，不透露别处登录）
-      window.location.href = '/login?reason=expired'
+      // reason=expired：登录页据此回填一条「登录已失效」提示；redirect 保留原路径与查询参数
+      const currentTarget = `${window.location.pathname}${window.location.search}${window.location.hash}`
+      const safeTarget = safePostLoginRedirect(currentTarget)
+      window.location.href = `/login?reason=expired&redirect=${encodeURIComponent(safeTarget)}`
       return Promise.reject(error)
     }
 

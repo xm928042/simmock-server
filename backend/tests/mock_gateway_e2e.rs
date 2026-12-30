@@ -2032,3 +2032,310 @@ async fn e2e_full_protocol_gateway_cors_and_ssrf() {
     upstream_task.abort();
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn w13_gateway_steps_legacy_op_id_post_steps_and_http_config_sync() {
+    let db = TempPgDb::create().await;
+    let state = build_loopback_allowed_state(&db);
+    let (addr, handle) = start_live_server(state.clone()).await;
+
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_count_srv = Arc::clone(&hit_count);
+    let cb_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind callback");
+    let cb_addr = cb_listener.local_addr().expect("callback addr");
+    let cb_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = cb_listener.accept().await else {
+                break;
+            };
+            let cnt = hit_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = format!(r#"{{"cb_count":{cnt}}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Bootstrap admin and project
+    let (st, setup) = api_call(
+        &state,
+        Method::POST,
+        "/api/auth/setup",
+        None,
+        Some(json!({ "username": "w13admin", "password": "AdminPassword!2026" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "setup: {setup}");
+    let jwt = setup["access_token"].as_str().unwrap().to_string();
+
+    let (st, proj) = api_call(
+        &state,
+        Method::POST,
+        "/api/projects",
+        Some(&jwt),
+        Some(json!({ "code": "w13-gw", "name": "W13 Gateway" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create project: {proj}");
+
+    // Create custom variable set `hooks`
+    let (st, set_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/projects/w13-gw/bank/sets",
+        Some(&jwt),
+        Some(json!({ "slug": "hooks", "name": "Hooks Set" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create set: {set_res}");
+
+    // 1. Create http_call op with extended fields (query, body_format, form_data, urlencoded) and verify sync round-trip
+    let (st, op_res) = api_call(
+        &state,
+        Method::POST,
+        "/api/projects/w13-gw/bank-operations",
+        Some(&jwt),
+        Some(json!({
+            "set_slug": "hooks",
+            "key": "cb_ping",
+            "name": "Callback Ping",
+            "op_type": "http_call",
+            "http_config": {
+                "method": "GET",
+                "url": format!("http://127.0.0.1:{}/hook", cb_addr.port()),
+                "query": { "from": "gateway" },
+                "headers": { "x-cb": "yes" },
+                "body_format": "urlencoded",
+                "urlencoded": { "a": "1", "b": "2" },
+                "form_data": [{ "key": "f1", "value": "v1", "is_file": false }]
+            },
+            "capture_rules": [{ "var": "cb_count_regex", "regex": "\"cb_count\":([0-9]+)" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create http_call op: {op_res}");
+    let op_id = op_res["operation"]["id"].as_str().unwrap().to_string();
+
+    // Verify sync export keeps extended http_config fields and regex-only capture_rule
+    let (st, synced) = api_call(
+        &state,
+        Method::GET,
+        "/api/projects/w13-gw/sync/pull",
+        Some(&jwt),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sync pull: {synced}");
+    let auth_set_sync = synced["project"]["bank"]["sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slug"] == "hooks")
+        .expect("hooks set in sync");
+    let op_sync = auth_set_sync["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["key"] == "cb_ping")
+        .expect("cb_ping op in sync");
+    assert_eq!(op_sync["http_config"]["query"]["from"], "gateway");
+    assert_eq!(op_sync["http_config"]["body_format"], "urlencoded");
+    assert_eq!(op_sync["http_config"]["urlencoded"]["a"], "1");
+    assert_eq!(op_sync["http_config"]["form_data"][0]["key"], "f1");
+    assert_eq!(op_sync["capture_rules"][0]["var"], "cb_count_regex");
+    assert_eq!(op_sync["capture_rules"][0]["regex"], "\"cb_count\":([0-9]+)");
+
+    // 2. Legacy `{ op_id: "<uuid>", timeout_ms }` normalizes into ScenarioStepSpec; invalid op_id -> 400
+    let (st, legacy_api) = api_call(
+        &state,
+        Method::POST,
+        "/api/projects/w13-gw/apis",
+        Some(&jwt),
+        Some(json!({
+            "protocol": "http",
+            "method": "GET",
+            "path": "/legacy",
+            "name": "Legacy Step API",
+            "pre_steps": [{ "op_id": op_id, "timeout_ms": 2000 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "legacy op_id API: {legacy_api}");
+    let norm_step = &legacy_api["api"]["pre_steps"][0];
+    assert_eq!(norm_step["kind"], "bank_op");
+    assert_eq!(norm_step["operation_key"], "cb_ping");
+    assert_eq!(norm_step["operation_set_slug"], "hooks");
+
+    for bad_step in [
+        json!([{ "op_id": "not-a-uuid", "timeout_ms": 1000 }]),
+        json!([{ "op_id": Uuid::new_v4().to_string(), "timeout_ms": 1000 }]),
+        json!([{ "kind": "unknown_kind", "id": "bad" }]),
+    ] {
+        let (st, bad_res) = api_call(
+            &state,
+            Method::POST,
+            "/api/projects/w13-gw/apis",
+            Some(&jwt),
+            Some(json!({
+                "protocol": "http",
+                "method": "GET",
+                "path": format!("/bad-{}", Uuid::new_v4().simple()),
+                "name": "Bad Step API",
+                "pre_steps": bad_step
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bad step must return 400: {bad_res}");
+        assert_eq!(bad_res["error"]["code"], "server.invalid_step_spec");
+    }
+
+    // 3. SetVar `target_set_slug` + `post_steps` execution & per-request isolation
+    let (st, iso_api) = api_call(
+        &state,
+        Method::POST,
+        "/api/projects/w13-gw/apis",
+        Some(&jwt),
+        Some(json!({
+            "protocol": "http",
+            "method": "GET",
+            "path": "/isolated",
+            "name": "Isolated Steps API",
+            "pre_steps": [
+                {
+                    "id": "set-tag",
+                    "kind": "set_var",
+                    "var_name": "req_tag",
+                    "target_set_slug": "hooks",
+                    "value": "${req.headers['x-tag'] | default('')}"
+                }
+            ],
+            "post_steps": [
+                {
+                    "id": "pollute-tag",
+                    "kind": "set_var",
+                    "var_name": "req_tag",
+                    "target_set_slug": "hooks",
+                    "value": "polluted"
+                },
+                {
+                    "id": "fire-cb",
+                    "kind": "bank_op",
+                    "operation_key": "cb_ping",
+                    "operation_set_slug": "hooks"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "iso API: {iso_api}");
+    let iso_api_id = iso_api["api"]["id"].as_str().unwrap();
+
+    let (st, _) = api_call(
+        &state,
+        Method::POST,
+        &format!("/api/projects/w13-gw/apis/{iso_api_id}/examples"),
+        Some(&jwt),
+        Some(json!({
+            "name": "default",
+            "is_default": true,
+            "status_code": 200,
+            "response_body": r#"{"tag":"${vars.hooks.req_tag}"}"#
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, body1) = http1_call(
+        addr,
+        Method::GET,
+        "/mock/w13-gw/isolated",
+        &[("x-tag", "alpha")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let j1: Value = serde_json::from_slice(&body1).expect("json 1");
+    assert_eq!(j1["tag"], "alpha");
+    assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+
+    let (st, _, body2) = http1_call(addr, Method::GET, "/mock/w13-gw/isolated", &[], None).await;
+    assert_eq!(st, StatusCode::OK, "body2: {}", String::from_utf8_lossy(&body2));
+    let j2: Value = serde_json::from_slice(&body2).expect("json 2");
+    assert_eq!(j2["tag"], "");
+    assert_eq!(hit_count.load(Ordering::SeqCst), 2);
+
+    // 4. Non-idempotent POST http_call in public gateway is blocked when mock_allow_write_steps is false
+    let (st, post_op) = api_call(
+        &state,
+        Method::POST,
+        "/api/projects/w13-gw/bank-operations",
+        Some(&jwt),
+        Some(json!({
+            "set_slug": "hooks",
+            "key": "cb_write_post",
+            "name": "Write POST Hook",
+            "op_type": "http_call",
+            "http_config": {
+                "method": "POST",
+                "url": format!("http://127.0.0.1:{}/hook", cb_addr.port())
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create post op: {post_op}");
+
+    let (st, write_api) = api_call(
+        &state,
+        Method::POST,
+        "/api/projects/w13-gw/apis",
+        Some(&jwt),
+        Some(json!({
+            "protocol": "http",
+            "method": "GET",
+            "path": "/blocked-post-step",
+            "name": "Blocked Write Step",
+            "pre_steps": [{
+                "id": "w1",
+                "kind": "bank_op",
+                "operation_key": "cb_write_post",
+                "operation_set_slug": "hooks"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "write api: {write_api}");
+    let write_api_id = write_api["api"]["id"].as_str().unwrap();
+    let (st, _) = api_call(
+        &state,
+        Method::POST,
+        &format!("/api/projects/w13-gw/apis/{write_api_id}/examples"),
+        Some(&jwt),
+        Some(json!({ "name": "default", "is_default": true, "status_code": 200, "response_body": "{}" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, blocked_body) = http1_call(
+        addr,
+        Method::GET,
+        "/mock/w13-gw/blocked-post-step",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "non-idempotent http_call must be blocked when mock_allow_write_steps=false: {}",
+        String::from_utf8_lossy(&blocked_body)
+    );
+    assert_eq!(hit_count.load(Ordering::SeqCst), 2, "blocked POST hook must not fire");
+
+    cb_task.abort();
+    handle.abort();
+    db.cleanup().await;
+}

@@ -1102,3 +1102,289 @@ async fn migration_0006_resolves_bank_var_collisions_and_splits_sync_revisions()
         std::panic::resume_unwind(join_err.into_panic());
     }
 }
+
+#[tokio::test]
+async fn migration_0006_to_0007_remediation_and_invariants() {
+    let base_url_str = std::env::var("SIMMOCK_TEST_DB_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_TEST_DB_URL.to_string());
+    let base_url = validate_postgres_url(&base_url_str).expect("valid PostgreSQL test URL");
+
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&base_url_str)
+        .await
+        .expect("connect to base PostgreSQL test database");
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let db_name = format!("simmock_mig0007_{}", &suffix[..12]);
+    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
+        .execute(&admin_pool)
+        .await
+        .expect("create temp 0007 migration db");
+
+    let db_url = replace_db_name(&base_url, &db_name);
+
+    let test_handle = tokio::spawn(async move {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&db_url)
+            .await
+            .expect("connect to temp db");
+
+        // Apply only migrations 0001..=0006 first
+        let mut migrator = sqlx::migrate!("./migrations");
+        migrator.migrations.to_mut().retain(|m| m.version <= 6);
+        migrator
+            .run(&pool)
+            .await
+            .expect("run baseline migrations 0001..=0006");
+
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let project_id = Uuid::new_v4();
+
+        sqlx::query(
+            "INSERT INTO simmock_users (id, username, password_hash) VALUES ($1, 'u_a', 'hash'), ($2, 'u_b', 'hash')",
+        )
+        .bind(user_a)
+        .bind(user_b)
+        .execute(&pool)
+        .await
+        .expect("seed users");
+
+        sqlx::query(
+            "INSERT INTO simmock_projects (id, code, name, owner_id) VALUES ($1, 'p_0007', 'P 0007', $2)",
+        )
+        .bind(project_id)
+        .bind(user_a)
+        .execute(&pool)
+        .await
+        .expect("seed project");
+
+        let set_global: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_bank_variable_sets (project_id, slug, name, is_builtin) VALUES ($1, 'global', 'Global', TRUE) RETURNING id",
+        )
+        .bind(project_id)
+        .fetch_one(&pool)
+        .await
+        .expect("seed global set");
+
+        let set_custom: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_bank_variable_sets (project_id, slug, name, is_builtin) VALUES ($1, 'auth_set', 'Auth Set', FALSE) RETURNING id",
+        )
+        .bind(project_id)
+        .fetch_one(&pool)
+        .await
+        .expect("seed custom set");
+
+        let personal_set_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_bank_variable_sets (owner_user_id, slug, name, is_builtin) VALUES ($1, 'global', 'Global', TRUE) RETURNING id",
+        )
+        .bind(user_a)
+        .fetch_one(&pool)
+        .await
+        .expect("seed personal set A");
+
+        let ds_a: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_personal_data_sources (owner_user_id, key, name) VALUES ($1, 'ds_a', 'DS A') RETURNING id",
+        )
+        .bind(user_a)
+        .fetch_one(&pool)
+        .await
+        .expect("seed personal ds A");
+
+        let ds_b: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_personal_data_sources (owner_user_id, key, name) VALUES ($1, 'ds_b', 'DS B') RETURNING id",
+        )
+        .bind(user_b)
+        .fetch_one(&pool)
+        .await
+        .expect("seed personal ds B");
+
+        // Seed colliding (set_id, key) rows including chained `_k2` and max 128-char key
+        let long_key = "k".repeat(128);
+        let v1 = Uuid::new_v4();
+        let v2 = Uuid::new_v4();
+        let v3 = Uuid::new_v4();
+        let vl1 = Uuid::new_v4();
+        let vl2 = Uuid::new_v4();
+        sqlx::query(
+            r#"
+            INSERT INTO simmock_bank_variables
+                (id, project_id, set_id, key, name, value, is_secret, created_at)
+            VALUES
+                ($1, $6, $7, 'dup_k', 'n1', 'v1', FALSE, '2026-01-01T00:00:01Z'),
+                ($2, $6, $7, 'dup_k_k2', 'n2', 'v2', FALSE, '2026-01-01T00:00:02Z'),
+                ($3, $6, $7, 'dup_k', 'n3', 'v3', FALSE, '2026-01-01T00:00:03Z'),
+                ($4, $6, $7, $8, 'nl1', 'vl1', FALSE, '2026-01-01T00:00:04Z'),
+                ($5, $6, $7, $8, 'nl2', 'vl2', FALSE, '2026-01-01T00:00:05Z')
+            "#,
+        )
+        .bind(v1)
+        .bind(v2)
+        .bind(v3)
+        .bind(vl1)
+        .bind(vl2)
+        .bind(project_id)
+        .bind(set_global)
+        .bind(&long_key)
+        .execute(&pool)
+        .await
+        .expect("seed colliding variable keys");
+
+        // Seed legacy personal sync revisions including obsolete entity kinds
+        sqlx::query(
+            r#"
+            INSERT INTO simmock_personal_sync_revisions
+                (owner_user_id, entity_kind, entity_key, canonical_hash, updated_at)
+            VALUES
+                ($1, 'directory', 'dir:old', repeat('a', 64), '2026-01-01T00:00:01Z'),
+                ($1, 'request', 'request:r1', repeat('b', 64), '2026-01-01T00:00:02Z'),
+                ($1, 'environment', 'env:prod', repeat('c', 64), '2026-01-01T00:00:03Z')
+            "#,
+        )
+        .bind(user_a)
+        .execute(&pool)
+        .await
+        .expect("seed personal sync revisions");
+
+        // Apply migration 0007
+        run_migrations(&pool)
+            .await
+            .expect("apply migration 0007");
+
+        // 1. Duplicate keys in same set were disambiguated deterministically and <= 128 chars
+        let rows = sqlx::query("SELECT id, key FROM simmock_bank_variables WHERE set_id = $1")
+            .bind(set_global)
+            .fetch_all(&pool)
+            .await
+            .expect("fetch migrated bank vars");
+        let keys: std::collections::HashMap<Uuid, String> =
+            rows.into_iter().map(|r| (r.get("id"), r.get("key"))).collect();
+        assert_eq!(keys[&v1], "dup_k");
+        assert_eq!(keys[&v2], "dup_k_k2");
+        assert_eq!(keys[&v3], "dup_k_k3");
+        assert_eq!(keys[&vl1], long_key);
+        assert_ne!(keys[&vl2], long_key);
+        assert!(keys[&vl2].chars().count() <= 128);
+
+        // uq_simmock_bank_variables_set_key rejects duplicate key in same set
+        let dup_var_key = sqlx::query(
+            "INSERT INTO simmock_bank_variables (project_id, set_id, key, name, value) VALUES ($1, $2, 'dup_k', 'n_new', 'x')",
+        )
+        .bind(project_id)
+        .bind(set_global)
+        .execute(&pool)
+        .await;
+        assert!(dup_var_key.is_err(), "uq_simmock_bank_variables_set_key must reject duplicate");
+
+        // 2. Operations allow same key across sets, reject duplicate key within same set
+        sqlx::query(
+            "INSERT INTO simmock_bank_operations (project_id, set_id, key, name, op_type) VALUES ($1, $2, 'shared_op', 'Global Op', 'http_call')",
+        )
+        .bind(project_id)
+        .bind(set_global)
+        .execute(&pool)
+        .await
+        .expect("insert op in global set");
+
+        sqlx::query(
+            "INSERT INTO simmock_bank_operations (project_id, set_id, key, name, op_type) VALUES ($1, $2, 'shared_op', 'Auth Op', 'http_call')",
+        )
+        .bind(project_id)
+        .bind(set_custom)
+        .execute(&pool)
+        .await
+        .expect("same op key in another set must succeed after 0007");
+
+        let dup_same_set = sqlx::query(
+            "INSERT INTO simmock_bank_operations (project_id, set_id, key, name, op_type) VALUES ($1, $2, 'shared_op', 'Dup Auth Op', 'http_call')",
+        )
+        .bind(project_id)
+        .bind(set_custom)
+        .execute(&pool)
+        .await;
+        assert!(dup_same_set.is_err(), "same op key within same set must fail");
+
+        // 3. Trigger rejects cross-user personal_datasource_id on INSERT and UPDATE
+        let own_op_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO simmock_bank_operations (project_id, set_id, key, name, op_type, personal_datasource_id) VALUES (NULL, $1, 'own_db', 'Own DB', 'db_query', $2) RETURNING id",
+        )
+        .bind(personal_set_a)
+        .bind(ds_a)
+        .fetch_one(&pool)
+        .await
+        .expect("owned personal datasource must succeed");
+
+        let cross_insert = sqlx::query(
+            "INSERT INTO simmock_bank_operations (project_id, set_id, key, name, op_type, personal_datasource_id) VALUES (NULL, $1, 'cross_db', 'Cross DB', 'db_query', $2)",
+        )
+        .bind(personal_set_a)
+        .bind(ds_b)
+        .execute(&pool)
+        .await
+        .expect_err("trigger must reject cross-user personal_datasource_id INSERT");
+        assert_eq!(
+            cross_insert.as_database_error().and_then(|e| e.code().map(|c| c.into_owned())).as_deref(),
+            Some("23514")
+        );
+
+        let cross_update = sqlx::query(
+            "UPDATE simmock_bank_operations SET personal_datasource_id = $1 WHERE id = $2",
+        )
+        .bind(ds_b)
+        .bind(own_op_id)
+        .execute(&pool)
+        .await
+        .expect_err("trigger must reject cross-user personal_datasource_id UPDATE");
+        assert_eq!(
+            cross_update.as_database_error().and_then(|e| e.code().map(|c| c.into_owned())).as_deref(),
+            Some("23514")
+        );
+
+        // 4. simmock_personal_sync_revisions cleaned obsolete kinds, backfilled seq, enforces CHECK
+        let revs = sqlx::query(
+            "SELECT entity_kind, entity_key, seq, deleted_at FROM simmock_personal_sync_revisions WHERE owner_user_id = $1 ORDER BY seq ASC",
+        )
+        .bind(user_a)
+        .fetch_all(&pool)
+        .await
+        .expect("fetch personal sync revisions");
+        assert_eq!(revs.len(), 2);
+        assert_eq!(revs[0].get::<String, _>("entity_kind"), "request");
+        assert_eq!(revs[0].get::<Option<i64>, _>("seq"), Some(1));
+        assert!(revs[0].get::<Option<chrono::DateTime<chrono::Utc>>, _>("deleted_at").is_none());
+        assert_eq!(revs[1].get::<String, _>("entity_kind"), "environment");
+        assert_eq!(revs[1].get::<Option<i64>, _>("seq"), Some(2));
+
+        let bad_kind = sqlx::query(
+            "INSERT INTO simmock_personal_sync_revisions (owner_user_id, entity_kind, entity_key, canonical_hash, seq) VALUES ($1, 'directory', 'dir:x', repeat('0', 64), 3)",
+        )
+        .bind(user_a)
+        .execute(&pool)
+        .await;
+        assert!(bad_kind.is_err(), "entity_kind CHECK must reject 'directory'");
+
+        let bad_kind_asset = sqlx::query(
+            "INSERT INTO simmock_personal_sync_revisions (owner_user_id, entity_kind, entity_key, canonical_hash, seq) VALUES ($1, 'asset', 'asset:x', repeat('0', 64), 3)",
+        )
+        .bind(user_a)
+        .execute(&pool)
+        .await;
+        assert!(bad_kind_asset.is_err(), "entity_kind CHECK must reject 'asset'");
+
+        pool.close().await;
+    });
+
+    let test_result = test_handle.await;
+    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"))
+        .execute(&admin_pool)
+        .await;
+    admin_pool.close().await;
+
+    if let Err(join_err) = test_result {
+        std::panic::resume_unwind(join_err.into_panic());
+    }
+}

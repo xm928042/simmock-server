@@ -10,7 +10,13 @@ use crate::routers::RequestContext;
 
 /// `GET /api/health` — public liveness probe.
 pub async fn get_health(_ctx: &RequestContext) -> Response<Full<Bytes>> {
-    json_response(StatusCode::OK, &json!({ "status": "ok" }))
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "status": "ok",
+            "personal_sync_protocol": "incremental-1"
+        }),
+    )
 }
 
 /// `GET /api/health/ready` — public PostgreSQL readiness probe.

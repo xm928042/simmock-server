@@ -137,7 +137,7 @@ let selEnd = caret
 
 /*
  * 变量名册 ----------------
- * 自加载项目级与接口级变量元数据（含 description / source / isSecret，绝不含 value）。
+ * 自加载项目变量集元数据（含 description / source / isSecret，绝不含 value）。
  */
 const cachedGlobalVars = ref<BankVarMeta[]>([])
 const cachedVarSets = ref<VarSuggestSetEntry[]>([])

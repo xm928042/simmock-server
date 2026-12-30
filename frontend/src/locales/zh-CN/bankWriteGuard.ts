@@ -28,10 +28,12 @@ export default {
   ctxDuplicateSep: '、',
 
   countUnavailable: '未知（该语句不支持行数预览，如 INSERT）',
+  rowsAfterExec: '影响行数将在执行后返回',
   countRows: '{count} 行',
   countByParam: '（按你给的参数预览）',
 
   confirmText: '该操作将写入表 {table}，预估影响 {count}{noWhere}，确认执行？',
+  confirmNonSqlText: '即将执行写入操作：{summary}（{count}），确认执行？',
   noWhere: '（无 WHERE 条件）',
   confirmTitle: '写入确认',
   confirmOk: '确认执行',

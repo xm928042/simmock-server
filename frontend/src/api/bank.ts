@@ -10,6 +10,12 @@
  */
 import type { AxiosResponse } from 'axios'
 import type { BodyFormRowWire } from '@/utils/httpBodyFormat'
+import {
+  buildNormalizedHttpConfig,
+  normalizeOperationResult,
+  urlencodedFromBackend,
+  type NormalizedOperationResult,
+} from '@/utils/bankOperationResult'
 import type { VarSuggestSetEntry } from '@/utils/templateSuggestEngine'
 import api from './client'
 import { listApis } from './apis'
@@ -143,6 +149,7 @@ export interface BankOperation {
   redis_args?: string[] | null
   http_method?: string | null
   http_url?: string | null
+  http_query?: Record<string, string> | null
   http_headers?: Record<string, string> | null
   http_body?: string | null
   http_body_format?: 'none' | 'urlencoded' | 'raw' | 'form_data' | 'binary' | null
@@ -199,11 +206,12 @@ function normalizeBankOperation(raw: BackendBankOperation): BankOperation {
     redis_args: Array.isArray(raw.redis_args) ? raw.redis_args : null,
     http_method: hc.method ?? null,
     http_url: hc.url ?? null,
+    http_query: hc.query && typeof hc.query === 'object' && !Array.isArray(hc.query) ? hc.query : null,
     http_headers: hc.headers ?? null,
     http_body: hc.body ?? null,
     http_body_format: hc.body_format ?? null,
     http_raw_type: hc.raw_type ?? null,
-    http_urlencoded: hc.urlencoded ?? null,
+    http_urlencoded: urlencodedFromBackend(hc.urlencoded),
     http_form_data: hc.form_data ?? null,
     http_body_asset_id: hc.body_asset_id ?? null,
     http_follow_redirects: typeof hc.follow_redirects === 'boolean' ? hc.follow_redirects : null,
@@ -216,31 +224,7 @@ function normalizeBankOperation(raw: BackendBankOperation): BankOperation {
 }
 
 function buildHttpConfig(payload: Partial<BankOperation>): Record<string, unknown> | undefined {
-  const hasHttpFields = payload.http_method !== undefined
-    || payload.http_url !== undefined
-    || payload.http_headers !== undefined
-    || payload.http_body !== undefined
-    || payload.http_body_format !== undefined
-    || payload.http_raw_type !== undefined
-    || payload.http_urlencoded !== undefined
-    || payload.http_form_data !== undefined
-    || payload.http_body_asset_id !== undefined
-    || payload.http_follow_redirects !== undefined
-  if (!hasHttpFields) return undefined
-  return {
-    method: payload.http_method || 'GET',
-    url: payload.http_url || '',
-    headers: payload.http_headers ?? {},
-    body: payload.http_body ?? null,
-    body_format: payload.http_body_format ?? null,
-    raw_type: payload.http_raw_type ?? null,
-    urlencoded: payload.http_urlencoded ?? null,
-    form_data: payload.http_form_data ?? null,
-    body_asset_id: payload.http_body_asset_id ?? null,
-    ...(payload.http_follow_redirects !== undefined && payload.http_follow_redirects !== null
-      ? { follow_redirects: Boolean(payload.http_follow_redirects) }
-      : {}),
-  }
+  return buildNormalizedHttpConfig(payload)
 }
 
 function serializeOperationPayload(
@@ -274,14 +258,7 @@ function serializeOperationPayload(
   return out
 }
 
-export interface OperationRunResult {
-  op_type: string
-  result: unknown
-  capture: Record<string, unknown>
-  capture_skipped?: number
-  written_vars?: Record<string, unknown>
-  skipped_vars?: { name: string; set_slug?: string; reason: string }[]
-}
+export type OperationRunResult = NormalizedOperationResult
 
 export interface BankVariable {
   id: string
@@ -293,6 +270,7 @@ export interface BankVariable {
   value?: string | null
   is_secret?: boolean
   has_secret?: boolean
+  clear_secret?: boolean
   description?: string | null
   source?: string | null
   updated_at?: string | null
@@ -535,8 +513,10 @@ export function runOperation(
     target_set_slug?: string
     variables?: Record<string, unknown>
     params?: unknown[]
+    confirm_token?: string | null
+    confirm_write?: boolean
   },
-) {
+): Promise<AxiosResponse<OperationRunResult>> {
   const body: Record<string, unknown> = {}
   if (options?.variables) body.variables = options.variables
   if (options?.params) body.params = options.params
@@ -544,19 +524,58 @@ export function runOperation(
   if (options?.write_project_vars) body.write_project_vars = true
   if (options?.target_var) body.target_var = options.target_var
   if (options?.target_set_slug) body.target_set_slug = options.target_set_slug
-  return api.post<OperationRunResult>(
+  if (options?.confirm_token) body.confirm_token = options.confirm_token
+  if (options?.confirm_write !== undefined) body.confirm_write = options.confirm_write
+  return api.post<unknown>(
     `/api/projects/${projectId}/bank-operations/${id}/execute`,
     Object.keys(body).length ? body : {},
-  )
+  ).then((res) => ({ ...res, data: normalizeOperationResult(res.data) }))
 }
 
 export async function countBankOperation(
-  _projectId: string,
-  _opId: string,
-  _requestCtx?: Record<string, unknown> | null,
+  projectId: string,
+  opId: string,
+  requestCtx?: Record<string, unknown> | null,
   _apiId?: string | null,
-) {
-  return { data: { count: 0 } }
+): Promise<{
+  data: {
+    count: number | null
+    count_unavailable: boolean
+    confirm_token: string | null
+    preview_sql: string | null
+  }
+}> {
+  const res = await runOperation(projectId, opId, {
+    ...(requestCtx ? { request_ctx: requestCtx } : {}),
+  })
+  const d = res.data
+  if (d.need_confirm || d.preview_only) {
+    const est = typeof d.estimated_rows === 'number' && Number.isFinite(d.estimated_rows)
+      ? d.estimated_rows
+      : null
+    return {
+      data: {
+        count: est,
+        count_unavailable: est === null,
+        confirm_token: d.confirm_token ?? null,
+        preview_sql: d.preview_sql ?? null,
+      },
+    }
+  }
+  const obj = d.result && typeof d.result === 'object' ? (d.result as Record<string, unknown>) : null
+  const rc = typeof obj?.row_count === 'number' && Number.isFinite(obj.row_count)
+    ? obj.row_count
+    : Array.isArray(obj?.rows)
+      ? obj.rows.length
+      : null
+  return {
+    data: {
+      count: rc,
+      count_unavailable: rc === null,
+      confirm_token: null,
+      preview_sql: null,
+    },
+  }
 }
 
 export function testJsonPath(
@@ -579,6 +598,7 @@ export interface OperationPreviewPayload {
   redis_args?: string[] | null
   http_method?: string | null
   http_url?: string | null
+  http_query?: Record<string, string> | null
   http_headers?: Record<string, string> | null
   http_body?: string | null
   http_body_format?: 'none' | 'urlencoded' | 'raw' | 'form_data' | 'binary' | null
@@ -597,18 +617,12 @@ export interface OperationPreviewPayload {
   op_name?: string | null
 }
 
-export interface OperationPreviewResult {
-  op_type: string
-  result: unknown
-  capture: Record<string, unknown>
-  capture_skipped?: number
-  need_confirm?: boolean
-  affected_rows?: number | null
-  count_unavailable?: boolean
-  confirm_token?: string | null
-}
+export type OperationPreviewResult = NormalizedOperationResult
 
-export function previewOperation(projectId: string, payload: OperationPreviewPayload) {
+export function previewOperation(
+  projectId: string,
+  payload: OperationPreviewPayload,
+): Promise<AxiosResponse<OperationPreviewResult>> {
   const opType = payload.op_type === 'http_request' ? 'http_call' : payload.op_type
   const httpConfig = opType === 'http_call' ? buildHttpConfig(payload) : undefined
   const wirePayload: Record<string, unknown> = {
@@ -616,11 +630,11 @@ export function previewOperation(projectId: string, payload: OperationPreviewPay
     op_type: opType,
     ...(httpConfig ? { http_config: httpConfig } : {}),
   }
-  return api.post<OperationPreviewResult>(
+  return api.post<unknown>(
     `/api/projects/${projectId}/bank-operations/preview`,
     wirePayload,
     { silent: true },
-  )
+  ).then((res) => ({ ...res, data: normalizeOperationResult(res.data) }))
 }
 
 export interface BankUsage {
@@ -630,18 +644,33 @@ export interface BankUsage {
 
 export async function getBankUsage(projectId: string): Promise<{ data: BankUsage }> {
   try {
-    const apisRes = await listApis(projectId, 200)
+    const [apisRes, opsRes] = await Promise.all([
+      listApis(projectId, 200),
+      listOperations(projectId, { page: 1, pageSize: MAX_PAGE_SIZE }),
+    ])
+    const opIdByRef = new Map<string, string>()
+    for (const op of opsRes.data?.items ?? []) {
+      if (op.key) {
+        opIdByRef.set(`${op.set_slug || 'global'}::${op.key}`, op.id)
+        if (!opIdByRef.has(`::${op.key}`)) opIdByRef.set(`::${op.key}`, op.id)
+      }
+    }
     const opUsageMap = new Map<string, { api_id: string; example_id: string; name: string }[]>()
     for (const item of apisRes.data?.items ?? []) {
       for (const step of [...(item.pre_steps ?? []), ...(item.post_steps ?? [])]) {
-        if (!step?.op_id) continue
-        const list = opUsageMap.get(step.op_id) ?? []
+        const resolvedId = step?.op_id
+          || (step?.operation_key
+            ? (opIdByRef.get(`${step.operation_set_slug || 'global'}::${step.operation_key}`)
+              ?? opIdByRef.get(`::${step.operation_key}`))
+            : undefined)
+        if (!resolvedId) continue
+        const list = opUsageMap.get(resolvedId) ?? []
         list.push({
           api_id: item.id,
           example_id: '',
           name: item.name || item.path,
         })
-        opUsageMap.set(step.op_id, list)
+        opUsageMap.set(resolvedId, list)
       }
     }
     return {
@@ -876,6 +905,7 @@ export async function updateVariable(
   if (payload.set_slug !== undefined) body.set_slug = payload.set_slug
   if (payload.value !== undefined) body.value = payload.value
   if (payload.is_secret !== undefined) body.is_secret = payload.is_secret
+  if (payload.clear_secret === true) body.clear_secret = true
   if (payload.source !== undefined) body.source = payload.source
   if (payload.description !== undefined) body.description = payload.description
   const res = await api.patch<{ variable: BackendBankVariable }>(

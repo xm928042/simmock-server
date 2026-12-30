@@ -24,10 +24,12 @@ export default {
   ctxDuplicateSep: ', ',
 
   countUnavailable: 'Unknown (this statement does not support a row-count preview, e.g. INSERT)',
+  rowsAfterExec: 'affected rows will be returned after execution',
   countRows: '{count} row(s)',
   countByParam: ' (previewed with your parameters)',
 
   confirmText: 'This operation writes to table {table}, affecting about {count}{noWhere}. Run it?',
+  confirmNonSqlText: 'Execute write operation: {summary} ({count})?',
   noWhere: ' (no WHERE clause)',
   confirmTitle: 'Confirm Write',
   confirmOk: 'Run it',

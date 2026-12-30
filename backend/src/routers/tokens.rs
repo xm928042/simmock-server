@@ -13,7 +13,7 @@ use crate::audit::{record_audit_log, AuditLogEntry};
 use crate::auth::{authorize_project_access, resolve_project, ProjectRole, TokenScope};
 use crate::crypto;
 use crate::error::ServerError;
-use crate::http_app::json_response;
+use crate::http_app::{json_response, json_response_with_total};
 use crate::routers::{parse_uuid_param, validate_max_chars, RequestContext};
 
 /// Sanitized project token metadata (NEVER contains `token_hash` or `plaintext_token`).
@@ -267,6 +267,14 @@ pub async fn list_user_tokens(
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
     let user = principal.require_user_jwt()?;
+    let (limit, offset) = ctx.limit_offset(1000, 1000)?;
+
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_user_tokens WHERE user_id = $1",
+    )
+    .bind(user.user_id)
+    .fetch_one(&ctx.state.pool)
+    .await?;
 
     let rows = sqlx::query_as::<_, UserTokenRow>(
         r#"
@@ -275,16 +283,23 @@ pub async fn list_user_tokens(
         FROM simmock_user_tokens
         WHERE user_id = $1
         ORDER BY created_at DESC, id ASC
+        LIMIT $2 OFFSET $3
         "#,
     )
     .bind(user.user_id)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&ctx.state.pool)
     .await?;
 
     let now = Utc::now();
     let items: Vec<UserTokenMetadata> = rows.into_iter().map(|r| r.into_metadata(now)).collect();
 
-    Ok(json_response(StatusCode::OK, &json!({ "items": items })))
+    Ok(json_response_with_total(
+        StatusCode::OK,
+        &json!({ "items": items }),
+        total,
+    ))
 }
 
 /// `POST /api/auth/tokens` — `UserJwt` only; creates a named `smu_` token and returns plaintext ONCE.

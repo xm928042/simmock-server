@@ -30,8 +30,28 @@ export type HttpMethod =
   | 'HEAD'
   | 'OPTIONS'
 
+export type ScenarioStepKind = 'api_call' | 'bank_op' | 'set_var' | 'delay'
+
+/**
+ * Canonical `ScenarioStepSpec` shape aligned with `simmock-core` and Rust backend.
+ * Legacy `op_id` is retained optional solely for read-side compatibility when resolving
+ * older step payloads; editors emit `operation_key` + `operation_set_slug`.
+ */
 export interface ApiStep {
-  op_id: string
+  id: string
+  kind: ScenarioStepKind
+  operation_key?: string
+  operation_set_slug?: string
+  var_name?: string
+  value?: unknown
+  target_set_slug?: string
+  delay_ms?: number
+  override_body?: unknown
+  api_key?: string
+  extract?: unknown[]
+  assertions?: unknown[]
+  /** Optional legacy reference field */
+  op_id?: string
   required?: boolean
   fallback?: Record<string, unknown> | null
   /** 本步超时（毫秒）：缺省 10000，后端区间 100~30000 */

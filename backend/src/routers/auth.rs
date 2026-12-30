@@ -374,7 +374,7 @@ pub async fn login(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Server
     ))
 }
 
-/// `POST /api/auth/logout` — increments `token_version` and revokes active `smu_` tokens for the user.
+/// `POST /api/auth/logout` — increments `token_version` to revoke browser JWTs (leaves `smu_` tokens active).
 pub async fn logout(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
     let user = principal.require_user_jwt()?;
@@ -382,18 +382,6 @@ pub async fn logout(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, Serve
     let mut tx = ctx.state.pool.begin().await?;
     sqlx::query(
         "UPDATE simmock_users SET token_version = token_version + 1, updated_at = NOW() WHERE id = $1",
-    )
-    .bind(user.user_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE simmock_user_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(user.user_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "UPDATE simmock_desktop_auth_codes SET consumed_at = COALESCE(consumed_at, NOW()) WHERE user_id = $1 AND consumed_at IS NULL",
     )
     .bind(user.user_id)
     .execute(&mut *tx)
@@ -877,10 +865,50 @@ fn validate_desktop_redirect_uri(raw: &str) -> Result<Url, &'static str> {
 }
 
 fn is_valid_pkce_challenge(raw: &str) -> bool {
-    (43..=128).contains(&raw.len())
+    raw.len() == 43
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+async fn record_desktop_auth_failure(
+    ctx: &RequestContext,
+    principal: Option<&crate::auth::AuthPrincipal>,
+    user_id: Option<Uuid>,
+    actor_label: Option<&str>,
+    action: &str,
+    target_type: &str,
+    reason: &str,
+) {
+    let entry = if let Some(p) = principal {
+        AuditLogEntry::from_principal(p, action, target_type)
+    } else {
+        AuditLogEntry {
+            project_id: None,
+            actor_type: crate::audit::AuditActorType::User,
+            actor_id: user_id,
+            actor_label: actor_label.unwrap_or("anonymous").to_string(),
+            action: action.to_string(),
+            target_type: target_type.to_string(),
+            target_id: user_id.map(|id| id.to_string()),
+            detail: json!({}),
+            request_id: Some(ctx.request_id.clone()),
+            client_ip: ctx.client_ip.clone(),
+            snapshot_before: None,
+            snapshot_after: None,
+            snapshot_master_key: None,
+        }
+    }
+    .with_detail(json!({
+        "outcome": "failed",
+        "reason": reason
+    }))
+    .with_request_id(Some(ctx.request_id.clone()))
+    .with_client_ip(ctx.client_ip.clone());
+
+    if let Err(err) = record_audit_log(&ctx.state.pool, entry).await {
+        tracing::warn!(action = action, reason = reason, "Failed to persist desktop auth failure audit log: {}", err.code);
+    }
 }
 
 fn is_valid_pkce_verifier(raw: &str) -> bool {
@@ -923,20 +951,50 @@ pub async fn desktop_authorize(
     };
 
     if body.code_challenge_method != "S256" {
+        record_desktop_auth_failure(
+            ctx,
+            Some(&principal),
+            None,
+            None,
+            "auth.desktop_authorize",
+            "desktop_auth_code",
+            "invalid_challenge_method",
+        )
+        .await;
         return Err(ServerError::validation_failed(
             "PKCE code_challenge_method 仅支持 S256",
             "PKCE `code_challenge_method` must be `S256`",
         ));
     }
     if !is_valid_pkce_challenge(&body.code_challenge) {
+        record_desktop_auth_failure(
+            ctx,
+            Some(&principal),
+            None,
+            None,
+            "auth.desktop_authorize",
+            "desktop_auth_code",
+            "invalid_code_challenge",
+        )
+        .await;
         return Err(ServerError::validation_failed(
-            "PKCE code_challenge 格式无效（需为 43~128 位 base64url 字符）",
-            "Invalid PKCE `code_challenge` (must be 43..=128 base64url characters)",
+            "PKCE code_challenge 格式无效（需为 43 位 base64url 字符）",
+            "Invalid PKCE `code_challenge` (must be exact 43 base64url characters)",
         ));
     }
 
     let state = body.state.trim();
     if state.is_empty() || state.len() > 256 || state.chars().any(char::is_control) {
+        record_desktop_auth_failure(
+            ctx,
+            Some(&principal),
+            None,
+            None,
+            "auth.desktop_authorize",
+            "desktop_auth_code",
+            "invalid_state",
+        )
+        .await;
         return Err(ServerError::validation_failed(
             "授权 state 参数无效（不能为空且长度不超过 256 字符）",
             "Invalid `state` parameter (must be non-empty, <= 256 chars, no control characters)",
@@ -1007,17 +1065,76 @@ pub async fn desktop_authorize(
 pub async fn desktop_exchange(
     ctx: &RequestContext,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
+    if let Err(retry_after) = ctx
+        .state
+        .settings_runtime
+        .check_desktop_exchange_rate_limit(ctx.client_ip.as_deref())
+    {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            None,
+            None,
+            "auth.desktop_exchange",
+            "desktop_auth_code",
+            "rate_limited",
+        )
+        .await;
+        let err = ServerError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "server.login_rate_limited",
+            format!("授权兑换尝试过于频繁，请在 {retry_after} 秒后重试"),
+            format!("Too many exchange attempts, please retry after {retry_after} seconds"),
+        )
+        .with_request_id(&ctx.request_id);
+        let mut resp = err.into_http_response();
+        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(http::header::RETRY_AFTER, v);
+        }
+        return Ok(resp);
+    }
+
     let body: DesktopExchangeRequest = ctx.parse_json()?;
 
     let raw_code = body.code.trim();
     if raw_code.is_empty() || raw_code.len() > 256 {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            None,
+            None,
+            "auth.desktop_exchange",
+            "desktop_auth_code",
+            "invalid_code_format",
+        )
+        .await;
         return Err(ServerError::desktop_auth_code_invalid());
     }
     if !is_valid_pkce_verifier(&body.code_verifier) {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            None,
+            None,
+            "auth.desktop_exchange",
+            "desktop_auth_code",
+            "invalid_code_verifier",
+        )
+        .await;
         return Err(ServerError::desktop_auth_code_invalid());
     }
     let supplied_redirect_uri = body.redirect_uri.trim();
     if supplied_redirect_uri.is_empty() {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            None,
+            None,
+            "auth.desktop_exchange",
+            "desktop_auth_code",
+            "missing_redirect_uri",
+        )
+        .await;
         return Err(ServerError::bad_request(
             "缺少必填字段 redirect_uri",
             "Missing required field `redirect_uri`",
@@ -1026,7 +1143,7 @@ pub async fn desktop_exchange(
 
     let code_hash = crypto::hash_token_sha256(raw_code);
     let mut tx = ctx.state.pool.begin().await?;
-    let row = sqlx::query_as::<_, DesktopExchangeRow>(
+    let row_opt = sqlx::query_as::<_, DesktopExchangeRow>(
         r#"
         SELECT
             c.id,
@@ -1057,26 +1174,95 @@ pub async fn desktop_exchange(
     )
     .bind(&code_hash)
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(ServerError::desktop_auth_code_invalid)?;
+    .await?;
+
+    let Some(row) = row_opt else {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            None,
+            None,
+            "auth.desktop_exchange",
+            "desktop_auth_code",
+            "code_not_found",
+        )
+        .await;
+        return Err(ServerError::desktop_auth_code_invalid());
+    };
 
     let now = Utc::now();
     if row.consumed_at.is_some()
         || row.expires_at <= now
         || row.code_challenge_method != "S256"
     {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            Some(row.user_id),
+            Some(&row.username),
+            "auth.desktop_exchange",
+            "desktop_auth_code",
+            if row.consumed_at.is_some() {
+                "code_already_consumed"
+            } else if row.expires_at <= now {
+                "code_expired"
+            } else {
+                "invalid_challenge_method"
+            },
+        )
+        .await;
         return Err(ServerError::desktop_auth_code_invalid());
     }
     if !crypto::constant_time_eq_str(supplied_redirect_uri, &row.redirect_uri) {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            Some(row.user_id),
+            Some(&row.username),
+            "auth.desktop_exchange",
+            "desktop_auth_code",
+            "redirect_uri_mismatch",
+        )
+        .await;
         return Err(ServerError::desktop_auth_code_invalid());
     }
     if !crypto::verify_pkce_s256(&body.code_verifier, &row.code_challenge) {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            Some(row.user_id),
+            Some(&row.username),
+            "auth.desktop_exchange",
+            "desktop_auth_code",
+            "pkce_verification_failed",
+        )
+        .await;
         return Err(ServerError::desktop_auth_code_invalid());
     }
     if row.is_disabled {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            Some(row.user_id),
+            Some(&row.username),
+            "auth.desktop_exchange",
+            "desktop_auth_code",
+            "user_disabled",
+        )
+        .await;
         return Err(ServerError::user_disabled());
     }
     if row.must_change_password {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            Some(row.user_id),
+            Some(&row.username),
+            "auth.desktop_exchange",
+            "desktop_auth_code",
+            "password_change_required",
+        )
+        .await;
         return Err(ServerError::password_change_required());
     }
 
@@ -1091,6 +1277,16 @@ pub async fn desktop_exchange(
     .execute(&mut *tx)
     .await?;
     if consumed.rows_affected() != 1 {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            Some(row.user_id),
+            Some(&row.username),
+            "auth.desktop_exchange",
+            "desktop_auth_code",
+            "code_already_consumed",
+        )
+        .await;
         return Err(ServerError::desktop_auth_code_invalid());
     }
 
@@ -1176,6 +1372,16 @@ pub async fn desktop_login(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
         .settings_runtime
         .check_login_rate_limit(ctx.client_ip.as_deref())
     {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            None,
+            None,
+            "auth.desktop_login",
+            "user",
+            "rate_limited",
+        )
+        .await;
         let err = ServerError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "server.login_rate_limited",
@@ -1192,6 +1398,16 @@ pub async fn desktop_login(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
 
     let username = body.username.trim();
     if username.is_empty() || body.password.is_empty() {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            None,
+            (!username.is_empty()).then_some(username),
+            "auth.desktop_login",
+            "user",
+            "missing_credentials",
+        )
+        .await;
         return Err(ServerError::invalid_credentials());
     }
     let token_name = validate_desktop_token_name(body.token_name.as_deref())?;
@@ -1212,6 +1428,16 @@ pub async fn desktop_login(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
     .await?;
 
     let Some(user_row) = user_opt else {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            None,
+            Some(username),
+            "auth.desktop_login",
+            "user",
+            "user_not_found",
+        )
+        .await;
         return Err(ServerError::invalid_credentials());
     };
 
@@ -1219,12 +1445,42 @@ pub async fn desktop_login(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
     let valid_pw = crypto::verify_password(&body.password, &user_row.password_hash)
         .map_err(|_| ServerError::invalid_credentials())?;
     if !valid_pw {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            Some(user_row.id),
+            Some(&user_row.username),
+            "auth.desktop_login",
+            "user",
+            "invalid_password",
+        )
+        .await;
         return Err(ServerError::invalid_credentials());
     }
     if user_row.is_disabled {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            Some(user_row.id),
+            Some(&user_row.username),
+            "auth.desktop_login",
+            "user",
+            "user_disabled",
+        )
+        .await;
         return Err(ServerError::user_disabled());
     }
     if user_row.must_change_password {
+        record_desktop_auth_failure(
+            ctx,
+            None,
+            Some(user_row.id),
+            Some(&user_row.username),
+            "auth.desktop_login",
+            "user",
+            "password_change_required",
+        )
+        .await;
         return Err(ServerError::password_change_required());
     }
 

@@ -38,6 +38,7 @@ pub const MAX_AVATAR_BODY_BYTES: usize = 2_097_152;
 pub const MAX_BLOB_BODY_BYTES: usize = 33_554_432;
 
 static X_REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+static X_TOTAL_COUNT_HEADER: HeaderName = HeaderName::from_static("x-total-count");
 
 /// Serializes any JSON value into a standard UTF-8 HTTP response.
 #[must_use]
@@ -49,6 +50,20 @@ pub fn json_response(status: StatusCode, payload: &Value) -> Response<Full<Bytes
         CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
+    resp
+}
+
+/// Serializes any JSON value with an `X-Total-Count` pagination header.
+#[must_use]
+pub fn json_response_with_total(
+    status: StatusCode,
+    payload: &Value,
+    total: i64,
+) -> Response<Full<Bytes>> {
+    let mut resp = json_response(status, payload);
+    if let Ok(val) = HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut().insert(X_TOTAL_COUNT_HEADER.clone(), val);
+    }
     resp
 }
 
@@ -469,14 +484,14 @@ impl SimMockHttpService {
         }
 
         let mut resp = if let Some(route) = match_ai_stream_route(&method, &raw_path) {
-            let box_resp = dispatch_ai_stream_route(
+            let box_resp = Box::pin(dispatch_ai_stream_route(
                 state,
                 peer_addr,
                 parts,
                 body_bytes,
                 request_id.clone(),
                 route,
-            )
+            ))
             .await;
             collect_box_body_to_full(box_resp).await
         } else {
@@ -498,7 +513,7 @@ impl SimMockHttpService {
             };
             match tokio::time::timeout(
                 Duration::from_secs(timeout_secs),
-                route_request(&ctx, &method, &raw_path),
+                Box::pin(route_request(&ctx, &method, &raw_path)),
             )
             .await
             {
@@ -579,14 +594,14 @@ impl Service<Request<Full<Bytes>>> for SimMockHttpService {
             }
 
             if gateway::is_gateway_request(&parts.method, parts.uri.path(), &parts.headers) {
-                let gw_resp = gateway::handle_gateway_request(
+                let gw_resp = Box::pin(gateway::handle_gateway_request(
                     state,
                     peer_addr,
                     parts,
                     collected,
                     None,
                     request_id.clone(),
-                )
+                ))
                 .await;
                 let (gw_parts, gw_body) = gw_resp.into_parts();
                 let bytes = gw_body
@@ -654,14 +669,14 @@ pub async fn handle_incoming_request(
             .unwrap_or_else(|_| Request::new(()))
             .into_parts();
         let on_upgrade = hyper::upgrade::on(req);
-        return Ok(gateway::handle_gateway_request(
+        return Ok(Box::pin(gateway::handle_gateway_request(
             state,
             peer_addr,
             parts,
             Bytes::new(),
             Some(on_upgrade),
             request_id,
-        )
+        ))
         .await);
     }
 
@@ -671,7 +686,8 @@ pub async fn handle_incoming_request(
         let method = req.method().clone();
         let raw_path = req.uri().path().to_owned();
         let resp =
-            gateway::reflection::handle_reflection_request(state, req, route, &request_id).await;
+            Box::pin(gateway::reflection::handle_reflection_request(state, req, route, &request_id))
+                .await;
         log_http_completed(&method, &raw_path, resp.status(), &request_id, started_at);
         return Ok(resp);
     }
@@ -704,28 +720,28 @@ pub async fn handle_incoming_request(
 
     let body_bytes = buf.freeze();
     if gateway::is_gateway_request(&parts.method, parts.uri.path(), &parts.headers) {
-        return Ok(gateway::handle_gateway_request(
+        return Ok(Box::pin(gateway::handle_gateway_request(
             state,
             peer_addr,
             parts,
             body_bytes,
             None,
             request_id,
-        )
+        ))
         .await);
     }
 
     if let Some(route) = match_ai_stream_route(&parts.method, parts.uri.path()) {
         let method = parts.method.clone();
         let raw_path = parts.uri.path().to_string();
-        let resp = dispatch_ai_stream_route(
+        let resp = Box::pin(dispatch_ai_stream_route(
             state,
             peer_addr,
             parts,
             body_bytes,
             request_id.clone(),
             route,
-        )
+        ))
         .await;
         log_http_completed(&method, &raw_path, resp.status(), &request_id, started_at);
         return Ok(resp);
@@ -860,11 +876,15 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "DELETE", &ctx.request_id),
         },
         ["api", "personal", "sync"] => match *method {
-            Method::GET => personal_sync::personal_sync_pull(ctx).await,
+            Method::GET => Box::pin(personal_sync::personal_sync_pull(ctx)).await,
+            _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
+        },
+        ["api", "personal", "sync", "summary"] => match *method {
+            Method::GET => Box::pin(personal_sync::personal_sync_summary(ctx)).await,
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "personal", "sync", "push"] => match *method {
-            Method::POST => personal_sync::personal_sync_push(ctx).await,
+            Method::POST => Box::pin(personal_sync::personal_sync_push(ctx)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "search"] => match *method {
@@ -989,7 +1009,9 @@ async fn route_request(
         },
         ["api", "projects", project_ref, "apis", api_id, "examples", example_id, "match-test"] => {
             match *method {
-                Method::POST => examples::match_test(ctx, project_ref, api_id, example_id).await,
+                Method::POST => {
+                    Box::pin(examples::match_test(ctx, project_ref, api_id, example_id)).await
+                }
                 _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
             }
         }
@@ -1058,15 +1080,15 @@ async fn route_request(
             }
         },
         ["api", "projects", project_ref, "sync", "pull"] => match *method {
-            Method::GET => sync::sync_pull(ctx, project_ref).await,
+            Method::GET => Box::pin(sync::sync_pull(ctx, project_ref)).await,
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "projects", project_ref, "sync", "push"] => match *method {
-            Method::POST => sync::sync_push(ctx, project_ref).await,
+            Method::POST => Box::pin(sync::sync_push(ctx, project_ref)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "projects", project_ref, "import-openapi"] => match *method {
-            Method::POST => port::import_openapi(ctx, project_ref).await,
+            Method::POST => Box::pin(port::import_openapi(ctx, project_ref)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "projects", project_ref, "comments"] => match *method {
@@ -1100,7 +1122,7 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "projects", project_ref, "logs", log_id, "to-example"] => match *method {
-            Method::POST => logs::log_to_example(ctx, project_ref, log_id).await,
+            Method::POST => Box::pin(logs::log_to_example(ctx, project_ref, log_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "audit-logs"] => match *method {
@@ -1116,7 +1138,7 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "audit-logs", audit_id, "restore"] => match *method {
-            Method::POST => audit::restore_global_audit_log(ctx, audit_id).await,
+            Method::POST => Box::pin(audit::restore_global_audit_log(ctx, audit_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "projects", project_ref, "audit-logs"] => match *method {
@@ -1128,7 +1150,9 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "projects", project_ref, "audit-logs", audit_id, "restore"] => match *method {
-            Method::POST => audit::restore_project_audit_log(ctx, project_ref, audit_id).await,
+            Method::POST => {
+                Box::pin(audit::restore_project_audit_log(ctx, project_ref, audit_id)).await
+            }
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "system", "settings"] => match *method {
@@ -1162,7 +1186,7 @@ async fn route_request(
             }
         },
         ["api", "datasource-presets", preset_id, "test"] => match *method {
-            Method::POST => presets::test_preset(ctx, preset_id).await,
+            Method::POST => Box::pin(presets::test_preset(ctx, preset_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "datasource-presets", preset_id, "grants"] => match *method {
@@ -1192,7 +1216,7 @@ async fn route_request(
             }
         },
         ["api", "projects", project_ref, "datasources", ds_id, "test"] => match *method {
-            Method::POST => bank::test_datasource(ctx, project_ref, ds_id).await,
+            Method::POST => Box::pin(bank::test_datasource(ctx, project_ref, ds_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "projects", project_ref, "datasources", ds_id, "user-grants"] => match *method {
@@ -1240,7 +1264,7 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "GET, POST", &ctx.request_id),
         },
         ["api", "projects", project_ref, "bank-operations", "preview"] => match *method {
-            Method::POST => bank::preview_bank_operation(ctx, project_ref).await,
+            Method::POST => Box::pin(bank::preview_bank_operation(ctx, project_ref)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "projects", project_ref, "bank-operations", op_id] => match *method {
@@ -1256,7 +1280,7 @@ async fn route_request(
             }
         },
         ["api", "projects", project_ref, "bank-operations", op_id, "execute"] => match *method {
-            Method::POST => bank::execute_bank_operation(ctx, project_ref, op_id).await,
+            Method::POST => Box::pin(bank::execute_bank_operation(ctx, project_ref, op_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "providers"] => match *method {
@@ -1281,7 +1305,7 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "PUT", &ctx.request_id),
         },
         ["api", "ai", "providers", config_id, "test"] => match *method {
-            Method::POST => ai_configs::test_system_provider(ctx, config_id).await,
+            Method::POST => Box::pin(ai_configs::test_system_provider(ctx, config_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "providers", config_id, "grant-candidates"] => match *method {
@@ -1311,7 +1335,7 @@ async fn route_request(
             }
         },
         ["api", "users", "me", "ai-configs", config_id, "test"] => match *method {
-            Method::POST => ai_configs::test_my_ai_config(ctx, config_id).await,
+            Method::POST => Box::pin(ai_configs::test_my_ai_config(ctx, config_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "users", "me", "ai-config"] => match *method {
@@ -1379,7 +1403,7 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "assistant", "actions", "preview"] => match *method {
-            Method::POST => ai_actions::preview_action(ctx).await,
+            Method::POST => Box::pin(ai_actions::preview_action(ctx)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "assistant", "actions", "confirm-token"] => match *method {
@@ -1387,11 +1411,11 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "assistant", "actions", "apply"] => match *method {
-            Method::POST => ai_actions::apply_action(ctx).await,
+            Method::POST => Box::pin(ai_actions::apply_action(ctx)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "assistant", "actions", action_id, "undo"] => match *method {
-            Method::POST => ai_actions::undo_action(ctx, action_id).await,
+            Method::POST => Box::pin(ai_actions::undo_action(ctx, action_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "plan"] => match *method {
@@ -1402,11 +1426,11 @@ async fn route_request(
             return method_not_allowed_response(method, "POST", &ctx.request_id);
         }
         ["api", "ai", "workflows", "tasks"] => match *method {
-            Method::GET => ai_workflows::list_workflow_tasks(ctx).await,
+            Method::GET => Box::pin(ai_workflows::list_workflow_tasks(ctx)).await,
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id] => match *method {
-            Method::GET => ai_workflows::get_workflow_task(ctx, task_id).await,
+            Method::GET => Box::pin(ai_workflows::get_workflow_task(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "outline", "confirm"] => match *method {
@@ -1434,7 +1458,7 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "PATCH", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "body"] => match *method {
-            Method::GET => ai_workflows::get_step_body(ctx, task_id, step_key).await,
+            Method::GET => Box::pin(ai_workflows::get_step_body(ctx, task_id, step_key)).await,
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "steps", step_key, "grant"] => match *method {
@@ -1511,11 +1535,11 @@ async fn route_request(
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "pause"] => match *method {
-            Method::POST => ai_workflows::pause_workflow_task(ctx, task_id).await,
+            Method::POST => Box::pin(ai_workflows::pause_workflow_task(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "resume"] => match *method {
-            Method::POST => ai_workflows::resume_workflow_task(ctx, task_id).await,
+            Method::POST => Box::pin(ai_workflows::resume_workflow_task(ctx, task_id)).await,
             _ => return method_not_allowed_response(method, "POST", &ctx.request_id),
         },
         ["api", "ai", "workflows", "tasks", task_id, "cancel"] => match *method {

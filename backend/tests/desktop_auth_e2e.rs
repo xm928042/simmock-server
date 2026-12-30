@@ -1395,7 +1395,41 @@ async fn user_token_crud_and_revocation_on_password_change_reset_and_disable() {
         .await
         .unwrap();
     let (st, _) = send_req(&state, Method::GET, "/api/auth/me", Some(&tok5), None).await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED, "direct token_version bump must invalidate smu_");
+    assert_eq!(st, StatusCode::OK, "smu_ must survive browser token_version bump");
+
+    // Browser logout bumps token_version (kills fresh JWT) while keeping smu_ valid.
+    let (st, relogin3) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "alice_dev",
+            "password": "AdminResetPassword!3"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let member_jwt3 = relogin3["access_token"].as_str().unwrap();
+    let (st, _) = send_req(&state, Method::POST, "/api/auth/logout", Some(member_jwt3), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_req(&state, Method::GET, "/api/auth/me", Some(member_jwt3), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = send_req(&state, Method::GET, "/api/auth/me", Some(&tok5), None).await;
+    assert_eq!(st, StatusCode::OK, "smu_ must survive browser logout");
+
+    // Admin forcing must_change_password=true explicitly revokes active smu_.
+    let (st, _) = send_req(
+        &state,
+        Method::PATCH,
+        &format!("/api/users/{member_uuid}"),
+        Some(&admin_jwt),
+        Some(json!({ "must_change_password": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_req(&state, Method::GET, "/api/auth/me", Some(&tok5), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "forced password change must revoke smu_");
 
     for action in ["user_token.create", "user_token.revoke"] {
         let count: i64 =
@@ -1408,5 +1442,167 @@ async fn user_token_crud_and_revocation_on_password_change_reset_and_disable() {
     }
 
     assert_audit_logs_clean(&db.pool, &[&tok1, &exp_tok, &tok2, &tok3, &tok4, &tok5, &pre_pw_code, &pre_dis_code]).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn w15_auth_failure_audits_pkce_43_smu_least_privilege_and_exchange_rate_limit() {
+    let db = TempPgDb::create().await;
+    let state = build_state(&db);
+
+    let (st, setup) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/setup",
+        None,
+        Some(json!({ "username": "w15admin", "password": "StrongAdminPassword!1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let admin_jwt = setup["access_token"].as_str().unwrap().to_string();
+
+    let (st, _) = send_req(
+        &state,
+        Method::POST,
+        "/api/users",
+        Some(&admin_jwt),
+        Some(json!({ "username": "w15bob", "password": "StrongBobPassword!1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, bob_login) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "w15bob", "password": "StrongBobPassword!1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bob_jwt = bob_login["access_token"].as_str().unwrap().to_string();
+
+    let (st, priv_proj) = send_req(
+        &state,
+        Method::POST,
+        "/api/projects",
+        Some(&bob_jwt),
+        Some(json!({ "code": "bob-priv", "name": "Bob Private", "is_public": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let priv_id = priv_proj["project"]["id"].as_str().unwrap().to_string();
+
+    let (st, adm_tok) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_jwt),
+        Some(json!({ "name": "Admin Desktop" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let admin_smu = adm_tok["token"].as_str().unwrap().to_string();
+
+    // Super admin JWT sees bob-priv; super admin smu_ does NOT (404).
+    let (st, _) = send_req(&state, Method::GET, &format!("/api/projects/{priv_id}"), Some(&admin_jwt), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_req(&state, Method::GET, &format!("/api/projects/{priv_id}"), Some(&admin_smu), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "super_admin smu_ must not bypass project membership");
+
+    // Personal AI key write & AI grant routes reject smu_ with 403.
+    let (st, _) = send_req(
+        &state,
+        Method::POST,
+        "/api/users/me/ai-configs",
+        Some(&admin_smu),
+        Some(json!({ "name": "Bad", "base_url": "https://api.openai.com/v1", "model": "gpt-4o", "api_key": "sk-test" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_req(
+        &state,
+        Method::POST,
+        "/api/ai/assistant/actions/grant",
+        Some(&admin_smu),
+        Some(json!({ "conversation_id": Uuid::new_v4(), "capability": "api_write" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 44-char PKCE code_challenge rejected (strict 43-char S256).
+    let (st, _) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/desktop/authorize",
+        Some(&admin_jwt),
+        Some(json!({
+            "redirect_uri": "http://127.0.0.1:43123/callback",
+            "code_challenge": "a".repeat(44),
+            "code_challenge_method": "S256",
+            "state": "s44"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "44-char S256 challenge must be rejected");
+
+    // Desktop login & exchange failures write outcome='failed' audit logs without leaking secrets.
+    let wrong_pw = "UltraWrongPasswordSecret_999";
+    let bad_code = "smdac_bad_code_secret_888";
+    let bad_verifier = "verif_secret_777_0123456789abcdefghijklmnopqrstuvwxyz";
+    let (st, _) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/desktop/login",
+        None,
+        Some(json!({ "username": "w15bob", "password": wrong_pw })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _) = send_req(
+        &state,
+        Method::POST,
+        "/api/auth/desktop/exchange",
+        None,
+        Some(json!({
+            "code": bad_code,
+            "code_verifier": bad_verifier,
+            "redirect_uri": "http://127.0.0.1:43123/callback"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let fail_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM simmock_audit_logs WHERE action IN ('auth.desktop_authorize', 'auth.desktop_exchange', 'auth.desktop_login') AND detail->>'outcome' = 'failed'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(fail_cnt >= 3, "expected >= 3 failed desktop auth audit rows, got {fail_cnt}");
+    assert_audit_logs_clean(&db.pool, &[wrong_pw, bad_code, bad_verifier]).await;
+
+    // Rate limit on desktop_exchange (30/min per IP -> hits 429).
+    let mut hit_429 = false;
+    for _ in 0..35 {
+        let (st, _) = send_req(
+            &state,
+            Method::POST,
+            "/api/auth/desktop/exchange",
+            None,
+            Some(json!({
+                "code": "smdac_rl_test",
+                "code_verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "redirect_uri": "http://127.0.0.1:43123/callback"
+            })),
+        )
+        .await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            hit_429 = true;
+            break;
+        }
+    }
+    assert!(hit_429, "desktop_exchange must enforce rate limit (429)");
+
     db.cleanup().await;
 }

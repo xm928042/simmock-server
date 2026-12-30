@@ -3,7 +3,7 @@
  *
  * 数据银行操作有两类，试运行返回的形状完全不同：
  * - db_query     → {rows, row_count, ...}，本质是 JSON
- * - http_request → {status, headers, body, truncated}，body 可能是对象
+ * - http_call    → {status_code, headers, body, truncated}，body 可能是对象
  *                  （合法 JSON 被解析过）也可能是原始文本
  *
  * 后者要按 Content-Type / 内容嗅探分出 json / xml / html / text 四种，
@@ -36,15 +36,7 @@ export interface StepTestResult {
   /** body 因超长被截断（前端预览上限，非后端 1MB 截断） */
   truncated: boolean
   /**
-   * 本次试运行**顺手落库**的接口级变量名单（非空 = 已写入）。
-   *
-   * 为什么必须有这个字段：
-   * 带 api 上下文的两条路径（步骤 ▷「测试这一步」/ 抽屉「运行」）会把接口级变量
-   * **立即落库** —— 这是 spec 显式要的语义，但界面上原来只写「试运行」、结果面
-   * 只列「捕获的银行变量」（不区分是否落库），而操作编辑弹窗的 ▶ 又明说
-   * 「只在本弹窗内预览，**不写**全局变量」。**同一个词「试运行」在两处语义相反**，
-   * 用户以为只是看了一眼结果，实际库已经改了。所以有落库就当场说清落了哪些、
-   * 落到哪一层（哪一层决定他要去哪个 Tab 找它）。
+   * 本次试运行**顺手落库**的变量名单（非空 = 已写入）。
    *
    * 恒为字符串（空串 = 没落库）：字段恒在，模板不必判 undefined。
    */
@@ -52,10 +44,7 @@ export interface StepTestResult {
 }
 
 /**
- * 「本次顺手落库了哪些接口级变量」那句话（空串 = 没落库）。
- *
- * 只提**接口级**：这两条路径都不勾 `write_project_vars`，全局桶恒空 ——
- * 为它写一个永不渲染的分支比没有更坏（本项目对「永不渲染的分支」有明确判据）。
+ * 「本次顺手落库了哪些变量」那句话（空串 = 没落库）。
  */
 function writeNoteOf(data: { written_vars?: Record<string, unknown> | null } | null): string {
   const names = Object.keys(data?.written_vars || {})
@@ -99,9 +88,9 @@ export function detectBodyKind(rawBody: string, contentType: string, isHttp: boo
   return 'text'
 }
 
-/** 后端 1MB 截断标记：http_request 结果里的 truncated 字段 */
-function httpSummary(result: Record<string, unknown>, kind: TestBodyKind): string {
-  const status = result.status
+/** 后端 1MB 截断标记：http_call 结果里的 truncated 字段 */
+function httpSummary(result: Record<string, unknown>, kind: TestBodyKind, fallbackStatus?: number): string {
+  const status = result.status_code ?? result.status ?? fallbackStatus
   const ct = headerOf(result.headers, 'content-type')
   const parts: string[] = []
   parts.push(typeof status === 'number' ? String(status) : tr('stepTestFormat.unknownStatus'))
@@ -126,8 +115,12 @@ function dbSummary(result: Record<string, unknown>): string {
  */
 export function buildStepTestResult(
   op: BankOperation, stepIdx: number, ms: number,
-  data: { op_type?: string; result?: unknown;
-          written_vars?: Record<string, unknown> | null } | null,
+  data: {
+    op_type?: string
+    result?: unknown
+    status_code?: number | null
+    written_vars?: Record<string, unknown> | null
+  } | null,
 ): StepTestResult {
   const opName = op.name || `#${shortId(op.id)}`
   const result = (data?.result ?? {}) as Record<string, unknown>
@@ -151,7 +144,9 @@ export function buildStepTestResult(
     opName,
     ok: true,
     ms,
-    status: isHttp ? httpSummary(result, kind) : dbSummary(result),
+    status: isHttp
+      ? httpSummary(result, kind, typeof data?.status_code === 'number' ? data.status_code : undefined)
+      : dbSummary(result),
     kind,
     body: truncated ? rawBody.slice(0, PREVIEW_HIGHLIGHT_MAX) : rawBody,
     truncated,

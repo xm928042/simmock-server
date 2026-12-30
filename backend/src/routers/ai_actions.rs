@@ -35,7 +35,7 @@ pub async fn grant_action_capability(
     ctx: &RequestContext,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
+    let user = principal.require_user_jwt()?;
     let body: GrantActionCapabilityRequest = ctx.parse_json()?;
 
     let capability = body.capability.trim().to_string();

@@ -388,6 +388,36 @@ yes(terms.includes('Folder') && terms.includes('Match Rule') && terms.includes('
   `禁令表内容未变（读到：${terms.join(' / ')}）`,
   `当前只读到：${terms.join(' / ')} —— 少一条就说明 glossary 被改坏或本文件解析漂了`)
 
+/* ---- 禁用已废弃的「接口级变量」与 scope='interface' 语义 ---- */
+function walkSrcAll(dir: string, out: string[] = []): string[] {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name)
+    if (statSync(p).isDirectory()) walkSrcAll(p, out)
+    else if (/\.(ts|mts|vue)$/.test(name)) out.push(p)
+  }
+  return out
+}
+const deprecatedHits: string[] = []
+const DEPRECATED_SCOPE_PATTERNS: { label: string; re: RegExp }[] = [
+  { label: '接口级变量', re: /接口级变量/ },
+  { label: "scope='interface'", re: /scope\s*[:=]\s*['"]interface['"]/i },
+  { label: 'scope=interface', re: /scope=interface\b/i },
+]
+for (const file of walkSrcAll(join(root, 'frontend/src'))) {
+  const rel = file.replace(`${root}/`, '')
+  const lines = readFileSync(file, 'utf8').split('\n')
+  lines.forEach((line, idx) => {
+    for (const pat of DEPRECATED_SCOPE_PATTERNS) {
+      if (pat.re.test(line)) {
+        deprecatedHits.push(`${rel}:${idx + 1} [${pat.label}] ${line.trim().slice(0, 100)}`)
+      }
+    }
+  })
+}
+yes(deprecatedHits.length === 0,
+  `frontend/src 无已废弃「接口级变量」或 scope='interface'（${deprecatedHits.length} 处）`,
+  deprecatedHits.slice(0, 20).join('\n    '))
+
 console.log(`\n${pass + fails} 条断言：${pass} 通过 / ${fails} 失败`)
 if (fails > 0) process.exit(1)
 console.log('全部通过')

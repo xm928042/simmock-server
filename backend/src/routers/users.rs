@@ -468,7 +468,8 @@ pub async fn patch_user(
         .await?
     };
 
-    if bump_token_version || new_is_disabled {
+    let force_password_change = !existing.must_change_password && new_must_change_password;
+    if bump_token_version || new_is_disabled || force_password_change {
         sqlx::query(
             "UPDATE simmock_user_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = $1 AND revoked_at IS NULL",
         )

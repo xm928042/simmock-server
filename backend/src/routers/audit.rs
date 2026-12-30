@@ -859,7 +859,7 @@ pub async fn restore_project_audit_log(
     let access =
         authorize_project_access(&ctx.state.pool, &principal, &project, ProjectRole::Admin).await?;
     let can_toggle_privileged =
-        principal.is_super_admin() || access.effective_role >= ProjectRole::Owner;
+        principal.is_platform_super_admin() || access.effective_role >= ProjectRole::Owner;
     execute_audit_restore(
         ctx,
         &principal,

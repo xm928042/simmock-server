@@ -21,10 +21,12 @@ use super::proxy::{extract_upstream_proxy_config, handle_upstream_proxy};
 use super::{
     build_full_response, build_route_miss_diagnostics_json, build_stub_miss_diagnostics_json,
     build_template_context, compute_delay_ms_capped, diagnose_project_route_miss, elapsed_ms_i32,
-    execute_pre_steps, extract_string_operator_and_value, gateway_error_headers,
+    execute_gateway_steps, execute_post_steps_isolated, extract_string_operator_and_value,
+    gateway_error_headers,
     gateway_error_json, gateway_error_status, looks_like_graphql_payload, match_protocol_table,
     merge_headers, non_empty_owned, parse_gateway_request_body, clone_project_vars,
-    render_response_headers_async, render_stub_body_async, scrub_bilingual_error,
+    render_response_headers_async, render_stub_body_async, resolve_request_env_vars,
+    scrub_bilingual_error,
     scrub_headers_map, select_stub_example_detailed, AiGatewayAttribution,
     BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData, TemplateRequestContext,
 };
@@ -285,12 +287,12 @@ async fn execute_http_stub(
         raw_body: Some(request_text.clone()),
         form: form.clone(),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(data, &headers).clone(),
         vars: vars.clone(),
     });
 
-    let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
-        match execute_pre_steps(
+    let mut steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
+        match execute_gateway_steps(
             &state,
             data.project.id,
             &api_entry.spec.pre_steps,
@@ -375,7 +377,7 @@ async fn execute_http_stub(
         raw_body: Some(request_text.clone()),
         form,
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(data, &headers).clone(),
         vars: vars.clone(),
     });
 
@@ -494,7 +496,7 @@ async fn execute_http_stub(
         stub.response_body.clone(),
         stub.response_format.clone(),
         render_ctx,
-        faker_locale,
+        faker_locale.clone(),
         Arc::clone(&state.outbound_policy),
         Arc::clone(&state.template_render_semaphore),
     )
@@ -551,6 +553,20 @@ async fn execute_http_stub(
     let safe_rendered = scrub_text_with_secret_values(&rendered, &data.secret_values);
     scrub_headers_map(&mut resp_headers, &data.secret_values);
     resp_headers.retain(|k, _| !k.eq_ignore_ascii_case("content-encoding"));
+
+    if !api_entry.spec.post_steps.is_empty() {
+        execute_post_steps_isolated(
+            &state,
+            data.project.id,
+            &api_entry.spec.post_steps,
+            vars,
+            &pre_ctx,
+            faker_locale.as_deref(),
+            Some(&headers),
+            &mut steps_detail,
+        )
+        .await;
+    }
 
     if !resp_headers.contains_key("content-type") {
         let fmt = stub.response_format.trim();
@@ -728,7 +744,7 @@ async fn handle_graphql(
         body_json: template_body_json.clone(),
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(&data, &headers).clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -744,8 +760,8 @@ async fn handle_graphql(
         );
     }
 
-    let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
-        match execute_pre_steps(
+    let mut steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
+        match execute_gateway_steps(
             &state,
             data.project.id,
             &api_entry.spec.pre_steps,
@@ -823,7 +839,7 @@ async fn handle_graphql(
         body_json: template_body_json,
         raw_body: Some(request_text.clone()),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(&data, &headers).clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -905,7 +921,7 @@ async fn handle_graphql(
     let mut resp_headers = render_response_headers_async(
         merge_headers(&data.global_headers, &stub.response_headers),
         render_ctx,
-        faker_locale,
+        faker_locale.clone(),
         Arc::clone(&state.outbound_policy),
         Arc::clone(&state.template_render_semaphore),
     )
@@ -920,6 +936,20 @@ async fn handle_graphql(
     }
 
     let safe_rendered = scrub_text_with_secret_values(&rendered, &data.secret_values);
+
+    if !api_entry.spec.post_steps.is_empty() {
+        execute_post_steps_isolated(
+            &state,
+            data.project.id,
+            &api_entry.spec.post_steps,
+            &vars,
+            &pre_ctx,
+            faker_locale.as_deref(),
+            Some(&headers),
+            &mut steps_detail,
+        )
+        .await;
+    }
 
     let total_ms = elapsed_ms_i32(started_at);
     let delay_i32 = i32::try_from(delay_ms).unwrap_or(i32::MAX);

@@ -53,6 +53,8 @@ export default {
     invalidParamsTitle: 'Missing or invalid authorization parameters',
     invalidParamsDesc: 'A valid PKCE S256 code_challenge and state parameter are required to authorize the desktop client.',
     scopeNotice: 'Confirming issues a personal desktop access token (smu_). You can revoke it anytime under Personal Center → Desktop & Tokens.',
+    privilegeTitle: 'smu_ Token Privilege Boundaries',
+    privilegeDesc: 'A desktop access token (smu_) follows your per-project RBAC membership role only. It does not inherit platform super-admin privileges and cannot change passwords, manage tokens, or alter system settings.',
     confirmBtn: 'Confirm authorization',
     cancelBtn: 'Cancel',
     cancelledTitle: 'Authorization cancelled',

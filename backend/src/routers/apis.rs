@@ -421,10 +421,10 @@ pub async fn create_api(
     let name = validate_api_name(&body.name)?;
     let description = body.description.unwrap_or_default();
 
-    let pre_steps = body.pre_steps.unwrap_or_else(|| json!([]));
-    validate_json_array(&pre_steps, "前置步骤 pre_steps", "pre_steps")?;
-    let post_steps = body.post_steps.unwrap_or_else(|| json!([]));
-    validate_json_array(&post_steps, "后置步骤 post_steps", "post_steps")?;
+    let pre_steps_raw = body.pre_steps.unwrap_or_else(|| json!([]));
+    let pre_steps = crate::bank::normalize_step_list(&ctx.state.pool, project.id, &pre_steps_raw).await?;
+    let post_steps_raw = body.post_steps.unwrap_or_else(|| json!([]));
+    let post_steps = crate::bank::normalize_step_list(&ctx.state.pool, project.id, &post_steps_raw).await?;
     let assertions = body.assertions.unwrap_or_else(|| json!([]));
     validate_json_array(&assertions, "断言配置 assertions", "assertions")?;
 
@@ -684,17 +684,11 @@ pub async fn patch_api(
     let next_description = body.description.unwrap_or(current.description);
 
     let next_pre_steps = match body.pre_steps {
-        Some(v) => {
-            validate_json_array(&v, "前置步骤 pre_steps", "pre_steps")?;
-            v
-        }
+        Some(v) => crate::bank::normalize_step_list(&ctx.state.pool, project.id, &v).await?,
         None => current.pre_steps,
     };
     let next_post_steps = match body.post_steps {
-        Some(v) => {
-            validate_json_array(&v, "后置步骤 post_steps", "post_steps")?;
-            v
-        }
+        Some(v) => crate::bank::normalize_step_list(&ctx.state.pool, project.id, &v).await?,
         None => current.post_steps,
     };
     let next_assertions = match body.assertions {

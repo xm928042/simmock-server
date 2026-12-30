@@ -182,6 +182,16 @@ impl AuthPrincipal {
         }
     }
 
+    /// Returns `true` only for interactive JWT sessions owned by a platform super administrator.
+    /// `smu_` user tokens and `smp_` project tokens never inherit platform super-admin privileges.
+    #[must_use]
+    pub const fn is_platform_super_admin(&self) -> bool {
+        match self {
+            Self::UserJwt(u) => u.is_super_admin,
+            Self::UserToken { .. } | Self::ProjectToken(_) => false,
+        }
+    }
+
     #[must_use]
     pub const fn as_user(&self) -> Option<&AuthenticatedUser> {
         match self {
@@ -234,7 +244,7 @@ impl AuthPrincipal {
     /// Ensures the caller is a platform `super_admin` authenticated via interactive JWT session.
     pub fn require_super_admin(&self) -> Result<&AuthenticatedUser, ServerError> {
         let user = self.require_user_jwt()?;
-        if !user.is_super_admin {
+        if !self.is_platform_super_admin() {
             return Err(ServerError::forbidden(
                 "需要超级管理员权限",
                 "Super administrator privileges required",
@@ -440,7 +450,6 @@ pub async fn authenticate_request(
             FROM simmock_user_tokens t
             JOIN simmock_users u ON u.id = t.user_id
             WHERE t.token_hash = $1
-              AND t.token_version = u.token_version
             "#,
         )
         .bind(&token_hash)
@@ -640,7 +649,7 @@ pub async fn authorize_project_access(
             })
         }
         AuthPrincipal::UserJwt(user) | AuthPrincipal::UserToken { user, .. } => {
-            if user.is_super_admin {
+            if principal.is_platform_super_admin() {
                 return Ok(ProjectAccess {
                     project: project.clone(),
                     principal: principal.clone(),

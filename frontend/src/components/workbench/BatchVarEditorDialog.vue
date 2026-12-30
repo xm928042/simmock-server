@@ -2,12 +2,12 @@
   类 Postman 风格「新建 / 批量新增变量」弹窗。
   遵循 Minimalism & Swiss Style（高对比网格表头、1px 细分隔线、等宽输入）
   与无障碍 UX 规则（行内 onBlur 校验 + aria-describedby + 顶部可聚焦错误摘要）。
-  同时服务 ProjectVarsView（全局）与 DataBankDrawer（全局 / 接口）。
+  同时服务 ProjectVarsView（全局变量）与 DataBankDrawer（命名变量集）。
 -->
 <template>
   <el-dialog
     :model-value="visible"
-    :title="scope === 'interface' ? t('projectVars.batchDlgIfaceTitle') : t('projectVars.batchDlgTitle')"
+    :title="t('projectVars.batchDlgTitle')"
     width="min(860px, 94vw)"
     append-to-body
     :close-on-click-modal="false"
@@ -117,7 +117,7 @@
                   :model-value="row.value"
                   plain
                   :project-id="projectId"
-                  :api-id="scope === 'interface' ? (selectedApiId || props.defaultApiId || null) : (props.defaultApiId ?? null)"
+                  :api-id="props.defaultApiId ?? null"
                   scene="bank_var"
                   :placeholder="t('projectVars.colValue')"
                   @update:model-value="onCellInput(row, 'value', $event)"
@@ -170,7 +170,7 @@
         :model-value="bulkText"
         :rows="10"
         :project-id="projectId"
-        :api-id="scope === 'interface' ? (selectedApiId || props.defaultApiId || null) : (props.defaultApiId ?? null)"
+        :api-id="props.defaultApiId ?? null"
         scene="bank_var"
         :placeholder="t('projectVars.batchBulkPlaceholder')"
         @update:model-value="bulkText = $event"
@@ -199,7 +199,7 @@
       format="text"
       vars-enabled
       :project-id="projectId"
-      :api-id="scope === 'interface' ? (selectedApiId || props.defaultApiId || null) : (props.defaultApiId ?? null)"
+      :api-id="props.defaultApiId ?? null"
       scene="bank_var"
       @update:text="onExpandSave"
     />
@@ -244,7 +244,8 @@ const props = withDefaults(
   defineProps<{
     visible: boolean
     projectId: string
-    scope?: 'global' | 'interface'
+    scope?: 'global'
+    setSlug?: string
     defaultApiId?: string | null
     apiOptions?: { id: string; label: string }[]
   }>(),
@@ -314,7 +315,7 @@ function onOpen(): void {
   rows.value = [makeEmptyRow()]
   ghostId.value = nextRowId()
   bulkText.value = ''
-  selectedApiId.value = props.scope === 'interface' ? (props.defaultApiId || '') : ''
+  selectedApiId.value = ''
   rowErrors.value = {}
   summaryErrors.value = []
 }
@@ -450,15 +451,6 @@ function validateAll(activeRows: DraftRow[]): SummaryError[] {
   const perRow: Record<string, { name?: string; value?: string }> = {}
   const summary: SummaryError[] = []
 
-  if (props.scope === 'interface' && !selectedApiId.value) {
-    summary.push({
-      rowId: '',
-      rowNumber: 0,
-      field: 'api',
-      message: t('projectVars.batchApiRequired'),
-    })
-  }
-
   const filled = activeRows.filter((r) => r.name.trim() || r.value || r.description.trim())
   if (filled.length === 0) {
     summary.push({
@@ -544,15 +536,14 @@ async function onSubmit(): Promise<void> {
       name: r.name.trim(),
       value: r.value,
       description: r.description.trim() || undefined,
-      scope: props.scope,
-      api_id: props.scope === 'interface' ? selectedApiId.value : null,
+      set_slug: props.setSlug || 'global',
       source: 'manual',
     }))
     const { data } = await batchCreateVariables(props.projectId, payload)
     invalidateBankVars()
     ElMessage.success(t('projectVars.batchSaved', { n: data.count }))
     emit('update:visible', false)
-    emit('saved', data.variables, props.scope === 'interface' ? selectedApiId.value : null)
+    emit('saved', data.variables, null)
   } catch (err: any) {
     const backendIssues: BatchBankVarIssue[] = err?.response?.data?.errors || []
     if (Array.isArray(backendIssues) && backendIssues.length > 0) {

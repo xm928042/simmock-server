@@ -345,7 +345,7 @@ async fn bank_sets_crud_immutable_global_env_isolation_grpc_prefix_and_split_syn
     );
     assert_eq!(del_global["error"]["code"], "bank.builtin_set_immutable");
 
-    // Renaming or changing slug of built-in global set -> bank.builtin_set_immutable
+    // Renaming built-in global display name is allowed; changing slug remains forbidden
     let (st, ren_global) = api_call(
         &state,
         Method::PATCH,
@@ -354,11 +354,21 @@ async fn bank_sets_crud_immutable_global_env_isolation_grpc_prefix_and_split_syn
         Some(json!({ "name": "Renamed Global" })),
     )
     .await;
-    assert!(
-        st == StatusCode::CONFLICT || st == StatusCode::BAD_REQUEST,
-        "rename global must fail: {st} {ren_global}"
-    );
-    assert_eq!(ren_global["error"]["code"], "bank.builtin_set_immutable");
+    assert_eq!(st, StatusCode::OK, "rename global display name must succeed: {ren_global}");
+    assert_eq!(ren_global["set"]["name"], "Renamed Global");
+    assert_eq!(ren_global["set"]["slug"], "global");
+    assert_eq!(ren_global["set"]["is_builtin"], true);
+
+    // Restore original display name
+    let (st, _) = api_call(
+        &state,
+        Method::PATCH,
+        &format!("/api/projects/proj-a/bank/sets/{global_set_id}"),
+        Some(&token),
+        Some(json!({ "name": "Global" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 
     let (st, slug_global) = api_call(
         &state,
@@ -893,6 +903,87 @@ async fn bank_sets_crud_immutable_global_env_isolation_grpc_prefix_and_split_syn
     .await;
     assert_eq!(st, StatusCode::OK, "delete uat set: {del_uat}");
     assert_eq!(del_uat["ok"], true);
+
+    // W14: x-simmock-env switches non-secret scope='server' environments and ignores scope='local'
+    let (st, _) = api_call(
+        &state,
+        Method::POST,
+        "/api/projects/proj-a/environments",
+        Some(&token),
+        Some(json!({
+            "slug": "staging-srv",
+            "name": "Staging Server",
+            "scope": "server",
+            "is_default": false,
+            "variables": [{ "key": "ENV_LABEL", "is_secret": false, "default_value": "staging-ok", "description": "" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = api_call(
+        &state,
+        Method::POST,
+        "/api/projects/proj-a/environments",
+        Some(&token),
+        Some(json!({
+            "slug": "local-only",
+            "name": "Local Only",
+            "scope": "local",
+            "is_default": false,
+            "variables": [{ "key": "ENV_LABEL", "is_secret": false, "default_value": "local-leak", "description": "" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, env_api) = api_call(
+        &state,
+        Method::POST,
+        "/api/projects/proj-a/apis",
+        Some(&token),
+        Some(json!({ "protocol": "http", "method": "GET", "path": "/w14-env-switch", "name": "Env Switch" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let env_api_id = env_api["api"]["id"].as_str().unwrap();
+    let (st, _) = api_call(
+        &state,
+        Method::POST,
+        &format!("/api/projects/proj-a/apis/{env_api_id}/examples"),
+        Some(&token),
+        Some(json!({
+            "name": "default",
+            "is_default": true,
+            "status_code": 200,
+            "response_body": r#"{"env":"${env.ENV_LABEL | default('default-env')}"}"#
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let mut svc = SimMockHttpService::new(state.clone());
+    let req_srv = Request::builder()
+        .method(Method::GET)
+        .uri("/mock/proj-a/v1/w14-env-switch")
+        .header("x-simmock-env", "staging-srv")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp_srv = svc.call(req_srv).await.unwrap();
+    assert_eq!(resp_srv.status(), StatusCode::OK);
+    let body_srv = resp_srv.into_body().collect().await.unwrap().to_bytes();
+    let json_srv: Value = serde_json::from_slice(&body_srv).unwrap();
+    assert_eq!(json_srv["env"], "staging-ok");
+
+    let req_loc = Request::builder()
+        .method(Method::GET)
+        .uri("/mock/proj-a/v1/w14-env-switch")
+        .header("x-simmock-env", "local-only")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp_loc = svc.call(req_loc).await.unwrap();
+    assert_eq!(resp_loc.status(), StatusCode::OK);
+    let body_loc = resp_loc.into_body().collect().await.unwrap().to_bytes();
+    let json_loc: Value = serde_json::from_slice(&body_loc).unwrap();
+    assert_ne!(json_loc["env"], "local-leak", "x-simmock-env must ignore scope='local' envs");
 
     db.cleanup().await;
 }

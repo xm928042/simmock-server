@@ -501,7 +501,8 @@ CREATE TABLE simmock_bank_variables (
         (is_secret = FALSE AND secrets_ciphertext IS NULL)
         OR (is_secret = TRUE AND value IS NULL)
     ),
-    CONSTRAINT uq_simmock_bank_variables_set_name UNIQUE (set_id, name)
+    CONSTRAINT uq_simmock_bank_variables_set_name UNIQUE (set_id, name),
+    CONSTRAINT uq_simmock_bank_variables_set_key UNIQUE (set_id, key)
 );
 
 CREATE INDEX ix_simmock_bank_variables_project_id
@@ -527,7 +528,6 @@ CREATE TABLE simmock_bank_operations (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     set_id UUID NOT NULL REFERENCES simmock_bank_variable_sets(id) ON DELETE CASCADE,
     personal_datasource_id UUID NULL,
-    CONSTRAINT uq_simmock_bank_operations_project_key UNIQUE (project_id, key),
     CONSTRAINT ck_simmock_bank_operations_datasource_scope CHECK (
         (op_type = 'http_call' AND datasource_id IS NULL AND personal_datasource_id IS NULL)
         OR (op_type IN ('db_query', 'redis_cmd') AND project_id IS NOT NULL AND personal_datasource_id IS NULL)
@@ -553,9 +553,10 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_set_project_id UUID;
+    v_set_owner_user_id UUID;
 BEGIN
-    SELECT s.project_id
-    INTO v_set_project_id
+    SELECT s.project_id, s.owner_user_id
+    INTO v_set_project_id, v_set_owner_user_id
     FROM simmock_bank_variable_sets s
     WHERE s.id = NEW.set_id;
 
@@ -570,6 +571,21 @@ BEGIN
             USING ERRCODE = 'check_violation';
     END IF;
 
+    IF v_set_project_id IS NULL AND TG_TABLE_NAME = 'simmock_bank_operations' THEN
+        IF NEW.personal_datasource_id IS NOT NULL THEN
+            PERFORM 1
+            FROM simmock_personal_data_sources ds
+            WHERE ds.id = NEW.personal_datasource_id
+              AND ds.owner_user_id = v_set_owner_user_id;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Personal datasource % must belong to variable set owner %',
+                    NEW.personal_datasource_id, v_set_owner_user_id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+        END IF;
+    END IF;
+
     RETURN NEW;
 END;
 $$;
@@ -581,7 +597,7 @@ CREATE TRIGGER trg_simmock_bank_variables_set_project_match
     EXECUTE FUNCTION simmock_enforce_bank_set_project_match();
 
 CREATE TRIGGER trg_simmock_bank_operations_set_project_match
-    BEFORE INSERT OR UPDATE OF project_id, set_id
+    BEFORE INSERT OR UPDATE OF project_id, set_id, personal_datasource_id
     ON simmock_bank_operations
     FOR EACH ROW
     EXECUTE FUNCTION simmock_enforce_bank_set_project_match();
@@ -669,16 +685,20 @@ ALTER TABLE simmock_bank_operations
 CREATE TABLE simmock_personal_sync_revisions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     owner_user_id UUID NOT NULL REFERENCES simmock_users(id) ON DELETE CASCADE,
-    entity_kind VARCHAR(24) NOT NULL CHECK (entity_kind IN ('directory', 'request', 'environment', 'bank_ds', 'bank_set', 'asset')),
+    entity_kind VARCHAR(24) NOT NULL CHECK (entity_kind IN ('request', 'environment', 'bank_ds', 'bank_set')),
     entity_key TEXT NOT NULL,
     canonical_hash CHAR(64) NOT NULL,
     revision_no BIGINT NOT NULL DEFAULT 1 CHECK (revision_no >= 1),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_at TIMESTAMPTZ NULL,
+    seq BIGINT,
     CONSTRAINT uq_simmock_personal_sync_revisions_entity UNIQUE (owner_user_id, entity_kind, entity_key)
 );
 
 CREATE INDEX ix_simmock_personal_sync_revisions_owner_updated
     ON simmock_personal_sync_revisions (owner_user_id, updated_at DESC);
+CREATE INDEX ix_simmock_personal_sync_revisions_owner_seq
+    ON simmock_personal_sync_revisions (owner_user_id, seq DESC);
 
 -- ============================================================================
 -- Domain 5: Request Logs (1 partitioned table + partition maintenance function)

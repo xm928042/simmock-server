@@ -44,6 +44,9 @@ export default {
   expandTitle: 'Variable value: {name}',
   expandNotesTitle: 'Notes: {name}',
   nameRequired: 'Enter a variable name',
+  secretLabel: 'Secret variable',
+  secretKeepPlaceholder: 'Leave blank to keep existing secret; check “Clear secret” below to wipe it',
+  clearSecretLabel: 'Clear existing secret',
   saved: 'Variable saved',
   deleteConfirm: 'Delete variable “{name}”? Template references will no longer resolve.',
   deleteConfirmTitle: 'Confirm Delete',
@@ -56,7 +59,7 @@ export default {
 
   // ---- Postman-style batch create dialog ----
   batchDlgTitle: 'New / Batch add variables',
-  batchDlgIfaceTitle: 'New / Batch add interface variables',
+  batchDlgIfaceTitle: 'New / Batch add variable set entries',
   batchModeTable: 'Table',
   batchModeBulk: 'Bulk Edit',
   batchClearEmpty: 'Clear empty',

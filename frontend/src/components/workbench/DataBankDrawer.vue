@@ -397,7 +397,7 @@ import { useI18n } from 'vue-i18n'
 import { useTableColumnResize } from '@/utils/useContainerNarrow'
 import { useDrawerSize } from '@/composables/useDrawerSize'
 import { ElMessage } from 'element-plus'
-import { approveOperationRun } from '@/utils/bankWriteGuard'
+import { approveOperationRun, confirmTwoHopWrite } from '@/utils/bankWriteGuard'
 import { confirmAction } from '@/utils/confirm'
 import { Check, Close, Delete, Edit, Plus, Search, VideoPlay } from '@/components/icons'
 import {
@@ -968,9 +968,17 @@ async function onRunOp(row: BankOperation) {
   runningId.value = row.id
   const t0 = performance.now()
   try {
-    const { data } = await runOperation(props.projectId, row.id, {
+    let { data } = await runOperation(props.projectId, row.id, {
       request_ctx: approval.requestCtx,
     })
+    if (data.need_confirm || data.preview_only) {
+      const ok = await confirmTwoHopWrite(row, data, approval.requestCtx)
+      if (!ok) return
+      ;({ data } = await runOperation(props.projectId, row.id, {
+        request_ctx: approval.requestCtx,
+        confirm_token: data.confirm_token,
+      }))
+    }
     const ms = Math.round(performance.now() - t0)
     runResult.value = data
     runResultView.value = buildStepTestResult(row, -1, ms, data)

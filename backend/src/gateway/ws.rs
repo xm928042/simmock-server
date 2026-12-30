@@ -28,9 +28,11 @@ use crate::state::AppState;
 use super::logs::{diagnostics_json, persist_gateway_log, GatewayLogEntry};
 use super::{
     AiGatewayAttribution, build_full_response, build_template_context, elapsed_ms_i32,
-    execute_pre_steps, extract_string_operator_and_value, gateway_error_headers,
+    execute_gateway_steps, execute_post_steps_isolated, extract_string_operator_and_value,
+    gateway_error_headers,
     gateway_error_json, gateway_error_status, match_protocol_table, clone_project_vars, merge_headers,
-    non_empty_owned, render_response_headers_async, render_text_async, scrub_bilingual_error,
+    non_empty_owned, render_response_headers_async, render_text_async, resolve_request_env_vars,
+    scrub_bilingual_error,
     scrub_headers_map, BoxBody, GatewayApiEntry, GatewayExampleEntry, GatewayProjectData,
     MAX_GATEWAY_DELAY_MS, TemplateRequestContext,
 };
@@ -198,12 +200,12 @@ pub async fn handle_ws_request(
         path_params: route_match.path_params.clone(),
         metadata: headers.clone(),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(&data, &headers).clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
-    let steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
-        match execute_pre_steps(
+    let mut steps_detail = if !api_entry.spec.pre_steps.is_empty() || !stub.pre_steps.is_empty() {
+        match execute_gateway_steps(
             &state,
             data.project.id,
             &api_entry.spec.pre_steps,
@@ -285,7 +287,7 @@ pub async fn handle_ws_request(
         path_params: route_match.path_params.clone(),
         metadata: headers.clone(),
         client_ip: client_ip.clone(),
-        env: data.env_vars.clone(),
+        env: resolve_request_env_vars(&data, &headers).clone(),
         vars: vars.clone(),
         ..TemplateRequestContext::default()
     });
@@ -328,6 +330,20 @@ pub async fn handle_ws_request(
     let outbound_policy = Arc::clone(&state.outbound_policy);
     let render_semaphore = Arc::clone(&state.template_render_semaphore);
     let secret_values = data.secret_values.clone();
+
+    if !api_entry.spec.post_steps.is_empty() {
+        execute_post_steps_isolated(
+            &state,
+            data.project.id,
+            &api_entry.spec.post_steps,
+            &vars,
+            &pre_ctx,
+            faker_locale.as_deref(),
+            Some(&headers),
+            &mut steps_detail,
+        )
+        .await;
+    }
 
     tokio::spawn(async move {
         let _conn_permit = conn_permit;

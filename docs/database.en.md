@@ -1,152 +1,149 @@
 # SimMock Database Guide
 
-English | [简体中文](database.md)
+[简体中文](database.md) | English
 
-This guide documents the database architecture, initialization contract, categorized catalog of all 41 business tables, request-log partition maintenance, and backup procedures for **SimMock**.
+This guide documents the **PostgreSQL 16+** database architecture, SQLx migrations (`0001`..`0007`), complete catalog of all **50 tables**, key triggers, and monthly partition maintenance for `simmock-server`.
 
 ---
 
 ## 1. Database Requirements
 
-- **MySQL 8.0+ Only**: SimMock’s application storage supports **MySQL 8.0+** exclusively (SQLite is not supported for application storage; SQLite is supported only as an external Data Bank query target).
-  - Log percentile analytics rely on MySQL 8.0 window functions (MySQL 5.7 is not supported).
-  - The schema relies on `JSON`, `MEDIUMTEXT`, and MySQL `RANGE` partitioning.
-- **Charset & Collation**: Databases and all tables must use `utf8mb4` / `utf8mb4_unicode_ci`. Keep `SET NAMES utf8mb4;` at the top of initialization SQL scripts.
-- **Time Zone**: Configure MySQL with UTC (`--default-time-zone='+00:00'`) so database defaults align with application UTC timestamps.
-- **`max_allowed_packet`**: When storing uploaded objects or large payloads in the `db` storage backend, set `max_allowed_packet >= 64M` (minimum `16M`).
-- **Table Prefix & Shared-Schema Compatibility**: Every table uses the `simmock_` prefix. [simmock_schema.sql](../simmock_schema.sql) does not create any generic migration metadata table (`alembic_version`), making it safe for both dedicated and shared databases.
+- **PostgreSQL 16+ Only**: Application storage and test baselines support PostgreSQL exclusively. MySQL, SQLite, and Redis are supported solely as external Data Bank target connectors.
+- **Indexes & Constraints**: Uses `JSONB`, `GIN`, `pg_trgm` trigram search indexes, partial unique indexes, foreign keys, and check constraints to enforce tenant and ownership isolation.
+- **Partitioning**: `simmock_request_logs` uses native declarative monthly range partitioning (`PARTITION BY RANGE (created_at)`).
+- **Time Zone**: Timestamp columns use `TIMESTAMPTZ` and are written and queried in UTC.
+- **Table Prefix & DDL Source of Truth**: All **50** tables use the `simmock_` prefix. [simmock_schema.sql](../simmock_schema.sql) reflects the full schema snapshot synced 1:1 with `backend/migrations/`.
 
 ---
 
-## 2. Core Design Conventions
+## 2. Schema Governance & SQLx Migrations (`0001`..`0007`)
 
-### 2.1 Zero Foreign Keys & Application-Layer Cascade
+The Rust backend applies migrations transactionally on startup via `sqlx::migrate!`:
 
-[simmock_schema.sql](../simmock_schema.sql) intentionally creates **zero database foreign keys**:
+| Migration | Summary |
+|---|---|
+| `0001_initial_schema.sql` | Normalized PostgreSQL 16 baseline (users, projects, APIs/stubs/versions, log partitions, Data Bank, storage, AI configs & workflows) |
+| `0002_comments.sql` | Collaboration comments and attachment tables (`simmock_comments`, `simmock_comment_images`) |
+| `0003_drop_scenarios_and_load.sql` | Drops legacy server-side scenario/load tables |
+| `0004_audit_log_snapshots.sql` | Adds before/after snapshots to `simmock_audit_logs` for audit restore |
+| `0005_defect_remediation.sql` | Baseline defect and constraint fixes |
+| `0006_user_tokens_bank_sets_and_personal_space.sql` | Adds `smu_` user tokens, `simmock_desktop_auth_codes`, named `simmock_bank_variable_sets`, personal space tables, and personal sync revisions |
+| `0007_personal_sync_and_bank_set_remediation.sql` | Drops legacy project-wide `operation.key` uniqueness (keeping per-set uniqueness), enforces `(set_id, key)` uniqueness on `simmock_bank_variables`, upgrades `simmock_enforce_bank_set_project_match` to verify `personal_datasource_id` ownership, and adds `deleted_at` tombstones + monotonic `seq` to `simmock_personal_sync_revisions` |
 
-1. Shared database accounts often lack the `REFERENCES` privilege.
-2. Circular references (e.g., `simmock_users` ↔ `simmock_ai_configs`) and MySQL restrictions against cascading FKs on base columns of `STORED` generated columns (`simmock_bank_variables.api_id`) are avoided cleanly.
-3. Audit trails and historical records remain intact after parent entities are deleted.
-
-All cascading deletes and reference nullification when deleting projects, users, directories, APIs, data sources, or conversations are enforced explicitly in [cascade.py](../backend/app/services/cascade.py).
-
-### 2.2 Pure-SQL Schema Governance
-
-SimMock manages its database schema in **pure SQL** (no Alembic runtime or `alembic_version` table):
-
-- **Fresh installation / empty-DB rebuild**: [simmock_schema.sql](../simmock_schema.sql) is the single DDL source of truth.
-- **Two-way sync (ORM ↔ DDL)**: Any change to models in `backend/app/models/*.py` must match [simmock_schema.sql](../simmock_schema.sql) table-for-table and column-for-column, verified by static and live-MySQL checks in [test_schema_sql_guards.py](../backend/tests/test_schema_sql_guards.py).
-- **Never re-run `simmock_schema.sql` on an existing database**: It starts with `DROP TABLE IF EXISTS` for all 41 tables. Future incremental upgrades on live databases must back up first and apply standalone incremental SQL scripts.
+> **Upgrade Note**: Never re-run [simmock_schema.sql](../simmock_schema.sql) on an existing production database. Always take a `pg_dump` backup first. If upgrading across `0006` encounters legacy `http_call` dirty rows, run the diagnostic SQL in [User Manual §7.9](user-manual.en.md#79-variables-and-the-data-bank-data-bank).
 
 ---
 
-## 3. Complete Catalog of 41 Business Tables
+## 3. Complete Catalog of 50 Tables (Verified Against `simmock_schema.sql`)
 
-### 3.1 Users, Permissions & System Settings (4)
-
-| Table | Purpose |
-|---|---|
-| `simmock_users` | Platform users (`session_version` revocation, `locale`, `default_ai_config_id`, avatar pointer) |
-| `simmock_user_ai_permissions` | Per-user AI write/query capability flags (`user_id` non-auto-increment PK; all 4 flags default to `0`) |
-| `simmock_system_settings` | Key-value global settings (storage backend, outbound SSRF policy, AI cleanup parameters) |
-| `simmock_audit_logs` | Platform audit log (`BIGINT` PK, before/after snapshots, optional `ai_step_id` attribution) |
-
-### 3.2 Projects, APIs & Template Versions (7)
+### 3.1 Users, Desktop Tokens, Permissions & System Settings (6)
 
 | Table | Purpose |
 |---|---|
-| `simmock_projects` | Mock projects (globally unique `code`, global headers, CORS origins, Faker locale, fallback upstream/recording) |
-| `simmock_project_members` | Project membership and roles (project admin / member / viewer) |
-| `simmock_project_tokens` | Project API tokens for CI/automation (`sha256` token hash, `read`/`write` scopes) |
-| `simmock_directories` | Hierarchical API directory tree (unique name per project & parent directory) |
-| `simmock_apis` | Mock API endpoints (method, path, match type, priority, API-level pre/post steps) |
-| `simmock_api_examples` | Response stubs/templates (match rules, body, `asset_refs`/`upstream_refs`, `latest_version_no`) |
-| `simmock_example_versions` | Automatic template save snapshots supporting diff inspection and rollback |
+| `simmock_users` | Platform users (`Argon2id` hash, `token_version` revocation, `locale`, `default_ai_config_id`, avatar pointer) |
+| `simmock_user_tokens` | `smu_` personal desktop access tokens (SHA-256 hash, TTL, revocation; never inherits `super_admin`) |
+| `simmock_desktop_auth_codes` | One-time MengDeck Desktop PKCE authorization code exchange records |
+| `simmock_user_ai_permissions` | Per-user AI capability flags (fail-closed defaults) |
+| `simmock_system_settings` | Global settings key-value store (storage backend, SSRF outbound policy, AI cleanup) |
+| `simmock_audit_logs` | Platform audit trail (before/after snapshots, scrubbed metadata, `request_id`, `ai_step_id`) |
 
-### 3.3 Call Logs & Upstream Snapshots (2)
-
-| Table | Purpose |
-|---|---|
-| `simmock_request_logs` | Mock call logs (**monthly RANGE-partitioned**, composite PK `(id, created_at)`, step details, miss diagnostics, raw/redacted bodies) |
-| `simmock_upstream_snapshots` | Short-lived upstream response snapshots keyed by `(project_id, session_key, api_id, example_id)` |
-
-### 3.4 Data Bank & Asset Library (7)
+### 3.2 Projects, Environments, APIs, Sync & Template Versions (9)
 
 | Table | Purpose |
 |---|---|
-| `simmock_data_sources` | Project data sources (project-owned or preset-backed; passwords encrypted via `secret_box` Fernet) |
-| `simmock_datasource_presets` | Global administrator-managed data source presets with connectivity test status |
-| `simmock_datasource_preset_grants` | Project-level grants for global data source presets |
+| `simmock_projects` | Mock projects (globally unique `code`, global headers, CORS allowlist, Faker locale, fallback/recording) |
+| `simmock_project_members` | Project membership and 4-tier RBAC (`viewer < member < admin < owner`) |
+| `simmock_project_tokens` | `smp_` project API tokens (SHA-256 hash, `read`/`write` scopes) |
+| `simmock_environments` | Dual-track environments (`local`/`server` scope, default flag, `AES-256-GCM` secret ciphertext) |
+| `simmock_directories` | Hierarchical API directory tree |
+| `simmock_apis` | Mock API endpoints (5 protocols, method, path, match type, priority, canonical `pre_steps`/`post_steps`) |
+| `simmock_api_examples` | Response stubs/templates (matchers, body/SSE/WS/gRPC specs, optimistic version) |
+| `simmock_example_versions` | Automatic template save snapshots supporting diff and rollback |
+| `simmock_sync_revisions` | Project-level three-way sync revision ledger |
+
+### 3.3 Personal Space & Incremental Sync (4)
+
+| Table | Purpose |
+|---|---|
+| `simmock_personal_requests` | Per-user saved request assets (strictly isolated by `owner_user_id`) |
+| `simmock_personal_environments` | Personal environments (only `scope='server'` syncs; `local` never leaves the device) |
+| `simmock_personal_data_sources` | Personal data sources (encrypted passwords, owner-checked via trigger) |
+| `simmock_personal_sync_revisions` | Personal incremental sync revisions (`entity_kind` CHECK, `deleted_at` tombstones, per-owner monotonic `seq`) |
+
+### 3.4 Call Logs & Partitions (2)
+
+| Table | Purpose |
+|---|---|
+| `simmock_request_logs` | Mock call logs parent table (`PARTITION BY RANGE (created_at)`) |
+| `simmock_request_logs_default` | Default catch-all partition for `simmock_request_logs` |
+
+### 3.5 Data Bank & Asset Library (8)
+
+| Table | Purpose |
+|---|---|
+| `simmock_datasource_presets` | Global administrator-managed data source presets (encrypted credentials) |
+| `simmock_datasource_preset_grants` | Project-level grants for system presets |
+| `simmock_data_sources` | Project data sources (self-built or preset-backed `<server-managed>` placeholders) |
 | `simmock_datasource_user_grants` | Per-user grants for preset-backed data sources within a project |
-| `simmock_bank_operations` | Reusable Data Bank operations (`db_query` read-only/controlled-write SQL, `http_request` payloads & JSONPath capture rules) |
-| `simmock_bank_variables` | Global and interface-scoped variables (uses `STORED` generated `api_key` slot; controlled source enum) |
-| `simmock_assets` | Project static assets (uploaded files or external 302 URLs, linked to `simmock_storage_objects`) |
+| `simmock_bank_variable_sets` | Named variable sets (immutable built-in `global`; supports project and personal sets) |
+| `simmock_bank_variables` | Data Bank variables (unique `(set_id, key)` and per-set name; encrypted `is_secret` values) |
+| `simmock_bank_operations` | Reusable operations (`db_query` / `redis_cmd` / `http_call`; unique `(set_id, key)`) |
+| `simmock_assets` | Content-addressed project static assets linked to `simmock_storage_objects` |
 
-### 3.5 Unified Object Storage & Comments (4)
+### 3.6 Unified Object Storage & Collaboration Comments (4)
 
 | Table | Purpose |
 |---|---|
-| `simmock_storage_objects` | Unified object metadata & DB byte store (`db`/`local`/`s3` backends; deduplicated by `(source, sha256)`) |
+| `simmock_storage_objects` | Unified object metadata & DB byte backend (`db`/`local`/`s3`) |
 | `simmock_ai_images` | AI chat & workflow image references with `expires_at` TTL |
 | `simmock_comments` | Collaboration comments attached to projects, APIs, or stubs |
-| `simmock_comment_images` | Image attachments for comments linked to unified storage objects |
+| `simmock_comment_images` | Image attachment links for comments |
 
-### 3.6 AI Configs, Conversations & Workflows (17)
+### 3.7 AI Configs, Conversations, Confirmation Tokens & Workflows (17)
 
 | Table | Purpose |
 |---|---|
-| `simmock_ai_configs` | System (`scope=system`) and personal (`scope=personal`) AI provider configs with encrypted API keys and vision/thinking metadata |
-| `simmock_ai_config_user_grants` | Per-user grants for system AI configurations |
-| `simmock_ai_config_user_prefs` | Per-user enable/disable preferences for granted system AI configurations |
-| `simmock_ai_conversations` | AI assistant conversations (`project` workbench and `global` assistant scopes) |
-| `simmock_ai_messages` | Conversation messages with page context snapshots and resolved AI config ID |
-| `simmock_ai_capability_grants` | Session-scoped capability approvals deduplicated via SHA-256 `scope_key` |
+| `simmock_ai_configs` | System (`scope=system`) and personal (`scope=personal`) AI configs with encrypted keys |
+| `simmock_ai_config_user_prefs` | Per-user enable/disable preferences for granted system AI configs |
+| `simmock_ai_config_user_grants` | Per-user grants for system AI configs |
+| `simmock_ai_conversations` | AI assistant conversations (`project` and `global`) |
+| `simmock_ai_messages` | Conversation messages and page context snapshots |
+| `simmock_ai_capability_grants` | Session-scoped capability approvals |
 | `simmock_ai_actions` | Single-step AI action lifecycle audit and undo snapshots |
 | `simmock_ai_usage` | Token usage and estimated cost ledger |
-| `simmock_confirm_token_uses` | One-time write-confirmation token replay guard |
-| `simmock_confirm_token_bindings` | Target version bindings for delete confirmation tokens |
-| `simmock_ai_workflow_tasks` | Durable AI workflow tasks (`lease_token` fencing, plan revision optimistic locking, replan proposals) |
-| `simmock_ai_workflow_steps` | Workflow execution steps (`idempotency_key` and step-level lease fencing) |
-| `simmock_ai_workflow_plan_history` | Audit trail of workflow plan revisions |
+| `simmock_confirm_token_bindings` | One-time confirmation token bindings (shared by AI writes and two-hop Data Bank writes) |
+| `simmock_confirm_token_uses` | One-time confirmation token replay guard |
+| `simmock_ai_workflow_tasks` | Durable AI workflow task state |
+| `simmock_ai_workflow_steps` | Workflow steps (`idempotency_key` and lease fencing) |
+| `simmock_ai_workflow_plan_history` | Workflow plan revision history |
 | `simmock_ai_workflow_approval_records` | Multi-digest approval snapshots bound at approval time |
-| `simmock_ai_workflow_effect_scopes` | Effect scope state and epoch tracking |
-| `simmock_ai_workflow_effects` | Idempotent effect ledger preventing duplicate execution and supporting timeout reconciliation |
-| `simmock_ai_workflow_effect_generations` | Generation transition tokens for superseded workflow effects |
+| `simmock_ai_workflow_effect_scopes` | Effect scope locks and `scope_epoch` |
+| `simmock_ai_workflow_effects` | Idempotent effect ledger and timeout reconciliation |
+| `simmock_ai_workflow_effect_generations` | Generation transition tokens for superseded effects |
 
 ---
 
-## 4. Operational Maintenance
+## 4. Key Database Functions & Triggers
 
-### 4.1 Monthly Partition Maintenance for `simmock_request_logs`
+### 4.1 Trigger Function `simmock_enforce_bank_set_project_match()`
 
-`simmock_request_logs` is partitioned by month using `PARTITION BY RANGE (TO_DAYS(created_at))`. [simmock_schema.sql](../simmock_schema.sql) pre-creates monthly partitions from `2025-01` through `2028-12` plus the trailing `pmax` catch-all partition.
+Attached to `simmock_bank_variables` (`trg_simmock_bank_variables_set_project_match`) and `simmock_bank_operations` (`trg_simmock_bank_operations_set_project_match`):
 
-Schedule the idempotent maintenance script (protected by MySQL `GET_LOCK`) monthly so data never spills into `pmax`:
+- Enforces that every variable/operation row's `project_id` strictly matches its owning `simmock_bank_variable_sets.project_id` (preventing cross-project or project/personal mixing).
+- For personal-space sets (`project_id IS NULL`), verifies that any referenced `personal_datasource_id` belongs to the set's `owner_user_id`.
 
-```bash
-# Preview changes without modifying the database
-docker exec simmock-app python /app/scripts/maintain_request_log_partitions.py --dry-run
+### 4.2 Partition Function `simmock_ensure_monthly_partition(...)`
 
-# Ensure 12 months of future partitions exist
-docker exec simmock-app python /app/scripts/maintain_request_log_partitions.py
+`simmock_request_logs` uses declarative `PARTITION BY RANGE (created_at)`. Startup and maintenance jobs call `simmock_ensure_monthly_partition` idempotently to provision upcoming monthly partitions so rows do not spill into `simmock_request_logs_default`.
 
-# Optional: drop partitions older than N months (permanent deletion)
-docker exec simmock-app python /app/scripts/maintain_request_log_partitions.py --retention-months 24
-```
+---
 
-### 4.2 Unified Storage & Size Limits
-
-- Objects support `db` (`simmock_storage_objects.content_b64`), `local` (`/app/data/ai-images`), and `s3` backends.
-- With the `db` backend, each file is capped at **11 MB** (approx. 15.4 MB Base64) to stay safely inside MySQL `MEDIUMTEXT` (16 MB) row limits.
-
-### 4.3 Backup & Restore
+## 5. Backup & Restore
 
 ```bash
-# Full logical backup
-mysqldump -h MySQL-IP -P 3306 -u your-user -p \
-  --single-transaction --default-character-set=utf8mb4 \
-  simmock > simmock-backup-$(date +%F-%H%M).sql
+# Full logical backup (mandatory before upgrades/maintenance)
+pg_dump "$SIMMOCK_DATABASE_URL" --format=custom --no-owner -f "simmock-backup-$(date +%F-%H%M).dump"
 
-# Restore from backup
-mysql -h MySQL-IP -P 3306 -u your-user -p --default-character-set=utf8mb4 simmock < simmock-backup-YYYY-MM-DD-HHMM.sql
+# Restore into an empty database
+pg_restore --clean --if-exists --no-owner -d "$SIMMOCK_DATABASE_URL" simmock-backup-YYYY-MM-DD-HHMM.dump
 ```

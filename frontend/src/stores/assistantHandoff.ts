@@ -26,7 +26,7 @@ export interface BankOpPrefillFields {
   timeout_ms: number
   max_rows: number
   description: string | null
-  capture_rules: Array<{ var: string; path?: string; regex?: string | null; scope?: 'interface' | 'global' }>
+  capture_rules: Array<{ var: string; path?: string; regex?: string | null; scope?: 'global'; target_set_slug?: string | null }>
 }
 
 export interface BankOpHandoffPayload {

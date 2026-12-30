@@ -638,8 +638,8 @@ pub async fn create_example(
     let response_headers = body.response_headers.unwrap_or_else(default_json_object);
     validate_json_object(&response_headers, "response_headers", "response_headers")?;
 
-    let pre_steps = body.pre_steps.unwrap_or_else(default_json_array);
-    validate_json_array(&pre_steps, "pre_steps", "pre_steps")?;
+    let pre_steps_raw = body.pre_steps.unwrap_or_else(default_json_array);
+    let pre_steps = crate::bank::normalize_step_list(&ctx.state.pool, project.id, &pre_steps_raw).await?;
     let asset_refs = body.asset_refs.unwrap_or_else(default_json_array);
     validate_json_array(&asset_refs, "asset_refs", "asset_refs")?;
 
@@ -926,10 +926,7 @@ pub async fn patch_example(
         None => current.match_path_params.clone(),
     };
     let next_pre_steps = match body.pre_steps {
-        Some(v) => {
-            validate_json_array(&v, "pre_steps", "pre_steps")?;
-            v
-        }
+        Some(v) => crate::bank::normalize_step_list(&ctx.state.pool, project.id, &v).await?,
         None => current.pre_steps.clone(),
     };
     let next_status_code = match body.status_code {

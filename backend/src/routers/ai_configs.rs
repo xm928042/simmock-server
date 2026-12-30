@@ -1202,7 +1202,7 @@ pub async fn create_my_ai_config(
     ctx: &RequestContext,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
+    let user = principal.require_user_jwt()?;
     create_ai_config_common(ctx, &principal, "personal", Some(user.user_id)).await
 }
 
@@ -1237,7 +1237,7 @@ pub async fn update_my_ai_config(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
+    let user = principal.require_user_jwt()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
     update_ai_config_common(ctx, &principal, config_id, "personal", Some(user.user_id)).await
 }
@@ -1248,7 +1248,7 @@ pub async fn delete_my_ai_config(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
+    let user = principal.require_user_jwt()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
 
     let mut tx = ctx.state.pool.begin().await?;
@@ -1282,7 +1282,7 @@ pub async fn test_my_ai_config(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
+    let user = principal.require_user_jwt()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
 
     let body: TestAiConfigRequest = if ctx.body.is_empty() {
@@ -1320,7 +1320,7 @@ pub async fn set_my_selected_ai_config(
     ctx: &RequestContext,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
+    let user = principal.require_user_jwt()?;
     let body: SetMyDefaultConfigRequest = ctx.parse_json()?;
 
     if let Some(cfg_id) = body.config_id {
@@ -1420,7 +1420,7 @@ pub async fn set_my_granted_ai_config_pref(
     config_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
     let principal = ctx.authenticate().await?;
-    let user = require_user_principal(&principal)?;
+    let user = principal.require_user_jwt()?;
     let config_id = parse_uuid_param(config_id_raw, "配置 ID", "config_id")?;
     let body: SetGrantedPrefRequest = ctx.parse_json()?;
 
