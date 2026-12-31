@@ -48,7 +48,7 @@ export default {
   // Storage backend select (2026-11-05): the three options for type='backend'
   backendDb: 'Database (db)',
   backendLocal: 'Server local disk (local)',
-  backendS3: 'S3-compatible object storage (s3, OSS/MinIO)',
+  backendS3: 'S3-compatible object storage (s3, OSS/MinIO/R2)',
   storageCredentials: 'S3 credentials',
   storageCredentialsDesc: 'Access Key / Secret Key for object storage, encrypted at rest and never shown again. Needed only when an s3 backend is selected.',
   storageCredentialsHint: 'Fill both fields or clear both (clearing deletes the saved credentials). Saved secrets are never displayed again.',
