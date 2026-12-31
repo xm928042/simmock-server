@@ -183,6 +183,33 @@ const RATE = item({ key: 'login_rate_limit', type: 'str', label: '登录限流' 
   eq(planTabSave([RATE], { [RATE.key]: '7/minute' }).map((p) => p.kind), ['submit'], '5.8 合法限流照发')
   const mixed = planTabSave([a, RATE], { a: '', [RATE.key]: '7/minute' })
   eq(mixed.map((p) => p.kind), ['skip', 'submit'], '5.9 ★混合：一项非法不影响另一项照发')
+
+  const s3Prefix = item({ key: 'storage_s3_path_prefix', value: 'simmock' })
+  const s3Region = item({ key: 'storage_s3_region', value: 'ENAM' })
+  const aiProxy = item({ key: 'ai_default_proxy', value: 'http://127.0.0.1:7890' })
+  const sqliteDir = item({ key: 'sqlite_data_dir', value: '/var/lib/simmock/sqlite' })
+  eq(
+    planTabSave([s3Prefix], { storage_s3_path_prefix: '' }),
+    [{ kind: 'submit', item: s3Prefix, value: '' }],
+    '5.10 storage_s3_path_prefix 允许清空保存',
+  )
+  eq(
+    planTabSave([s3Region], { storage_s3_region: '' }),
+    [{ kind: 'submit', item: s3Region, value: '' }],
+    '5.11 storage_s3_region 允许清空保存',
+  )
+  eq(
+    planTabSave([aiProxy, sqliteDir], { ai_default_proxy: '', sqlite_data_dir: '' }),
+    [
+      { kind: 'submit', item: aiProxy, value: '' },
+      { kind: 'submit', item: sqliteDir, value: '' },
+    ],
+    '5.12 ai_default_proxy 和 sqlite_data_dir 允许清空保存',
+  )
+  const intItem = item({ key: 'asset_quota_mb', type: 'int', value: '200' })
+  eq(planTabSave([intItem], { asset_quota_mb: '' }).map((p) => p.kind), ['skip'], '5.13 int 项清空仍被拦截')
+  const rateWithVal = item({ key: 'login_rate_limit', type: 'str', label: '登录限流', value: '10/minute' })
+  eq(planTabSave([rateWithVal], { [rateWithVal.key]: '' }).map((p) => p.kind), ['skip'], '5.14 login_rate_limit 清空仍被拦截')
 }
 
 // ---- 6) 脏数据（4）----

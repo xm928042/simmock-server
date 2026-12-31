@@ -258,6 +258,111 @@ pub fn build_sigv4_s3_request(
     Ok((target_url.to_string(), headers))
 }
 
+fn sanitize_s3_error_text(raw: &str, max_chars: usize) -> Option<String> {
+    let mut normalized = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space && !normalized.is_empty() {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() > max_chars {
+        let mut truncated: String = trimmed.chars().take(max_chars).collect();
+        truncated.push_str("...");
+        Some(truncated)
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn unescape_basic_xml(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end_rel = xml[start..].find(&close)?;
+    let unescaped = unescape_basic_xml(&xml[start..start + end_rel]);
+    sanitize_s3_error_text(&unescaped, 200)
+}
+
+fn summarize_s3_error_body(body: &[u8]) -> (Option<String>, Option<String>, Option<String>) {
+    let slice = &body[..body.len().min(4096)];
+    let text = String::from_utf8_lossy(slice);
+    let code = extract_xml_tag_value(&text, "Code");
+    let message = extract_xml_tag_value(&text, "Message");
+    let detail = match (code.as_deref(), message.as_deref()) {
+        (Some(c), Some(m)) => Some(format!("{c}: {m}")),
+        (Some(c), None) => Some(c.to_string()),
+        (None, Some(m)) => Some(m.to_string()),
+        (None, None) => {
+            if !text.trim_start().starts_with('<') {
+                sanitize_s3_error_text(&text, 160)
+            } else {
+                None
+            }
+        }
+    };
+    (code, message, detail)
+}
+
+fn build_s3_status_error(
+    op: &str,
+    op_zh: &str,
+    cfg: &S3Config,
+    storage_key: &str,
+    resp: &RunnerHttpResponse,
+) -> ServerError {
+    let (code, message, detail) = summarize_s3_error_body(&resp.body);
+    tracing::warn!(
+        op,
+        status = resp.status,
+        endpoint = %cfg.endpoint,
+        bucket = %cfg.bucket,
+        region = %cfg.region,
+        storage_key,
+        s3_code = code.as_deref().unwrap_or(""),
+        s3_message = message.as_deref().unwrap_or(""),
+        "S3 storage request returned non-2xx status"
+    );
+    let (zh, en) = match detail {
+        Some(d) => (
+            format!("S3 {op_zh}返回异常状态码 {}（{d}）", resp.status),
+            format!("S3 storage {op} returned HTTP {} ({d})", resp.status),
+        ),
+        None => (
+            format!("S3 {op_zh}返回异常状态码 {}", resp.status),
+            format!("S3 storage {op} returned HTTP {}", resp.status),
+        ),
+    };
+    ServerError::new(
+        http::StatusCode::BAD_GATEWAY,
+        "server.storage_s3_error",
+        zh,
+        en,
+    )
+}
+
+/// 单次 S3 请求的最大尝试次数（含首次）。PUT/GET/DELETE 对内容寻址对象均幂等，可安全重试。
+const S3_MAX_ATTEMPTS: u32 = 3;
+
+/// 签名的 `x-amz-date` 在 R2/S3 的 15 分钟窗口内有效，重试沿用同一份签名请求即可。
 async fn execute_s3_request(
     state: &AppState,
     req: RunnerHttpRequest,
@@ -265,18 +370,34 @@ async fn execute_s3_request(
     fail_en: &str,
 ) -> Result<RunnerHttpResponse, ServerError> {
     let client = RunnerHttpClient::new(Arc::clone(&state.outbound_policy), OutboundCaller::RunnerStep);
-    Box::pin(client.execute(req)).await.map_err(|err| {
-        if err.code.starts_with("outbound.") {
-            ServerError::forbidden(err.zh, err.en)
-        } else {
-            ServerError::new(
-                http::StatusCode::BAD_GATEWAY,
-                "server.storage_s3_error",
-                format!("{fail_zh}：{}", err.zh),
-                format!("{fail_en}: {}", err.en),
-            )
+    let mut attempt = 1u32;
+    loop {
+        match Box::pin(client.execute(req.clone())).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                tracing::warn!(
+                    error_code = %err.code,
+                    error = %err.en,
+                    attempt,
+                    "S3 outbound HTTP request failed"
+                );
+                if err.code.starts_with("outbound.") {
+                    return Err(ServerError::forbidden(err.zh, err.en));
+                }
+                if attempt < S3_MAX_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(300 * u64::from(attempt))).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(ServerError::new(
+                    http::StatusCode::BAD_GATEWAY,
+                    "server.storage_s3_error",
+                    format!("{fail_zh}：{}", err.zh),
+                    format!("{fail_en}: {}", err.en),
+                ));
+            }
         }
-    })
+    }
 }
 
 async fn execute_s3_request_truncatable(
@@ -286,20 +407,63 @@ async fn execute_s3_request_truncatable(
     fail_en: &str,
 ) -> Result<(RunnerHttpResponse, bool), ServerError> {
     let client = RunnerHttpClient::new(Arc::clone(&state.outbound_policy), OutboundCaller::RunnerStep);
-    Box::pin(client.execute_with_hop_truncatable(req, 0))
-        .await
-        .map_err(|err| {
-            if err.code.starts_with("outbound.") {
-                ServerError::forbidden(err.zh, err.en)
-            } else {
-                ServerError::new(
+    let mut attempt = 1u32;
+    loop {
+        match Box::pin(client.execute_with_hop_truncatable(req.clone(), 0)).await {
+            Ok(out) => return Ok(out),
+            Err(err) => {
+                tracing::warn!(
+                    error_code = %err.code,
+                    error = %err.en,
+                    attempt,
+                    "S3 outbound HTTP request failed"
+                );
+                if err.code.starts_with("outbound.") {
+                    return Err(ServerError::forbidden(err.zh, err.en));
+                }
+                if attempt < S3_MAX_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(300 * u64::from(attempt))).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(ServerError::new(
                     http::StatusCode::BAD_GATEWAY,
                     "server.storage_s3_error",
                     format!("{fail_zh}：{}", err.zh),
                     format!("{fail_en}: {}", err.en),
-                )
+                ));
             }
-        })
+        }
+    }
+}
+
+/// R2/S3 常在请求头阶段（鉴权失败等）就返回错误并关闭连接，而此时客户端仍在写请求体，
+/// 传输层只会看到 `connection error` 而丢失真实响应。此处用一个不带请求体的签名 GET 探测，
+/// 取回真实状态码与 S3 错误码，附在失败信息里。
+async fn s3_probe_hint(state: &AppState, cfg: &S3Config) -> Option<String> {
+    let (url, headers) = build_sigv4_s3_request(
+        "GET",
+        cfg,
+        "__simmock_probe__/connectivity",
+        b"",
+        None,
+        Utc::now(),
+    )
+    .ok()?;
+    let mut req = RunnerHttpRequest::new("GET", url);
+    req.headers = headers;
+    req.timeout_ms = Some(15_000);
+    req.follow_redirects = false;
+    req.max_response_bytes = 8 * 1024;
+    let client = RunnerHttpClient::new(Arc::clone(&state.outbound_policy), OutboundCaller::RunnerStep);
+    let (resp, _) = Box::pin(client.execute_with_hop_truncatable(req, 0)).await.ok()?;
+    let (_, _, detail) = summarize_s3_error_body(&resp.body);
+    let hint = match detail {
+        Some(d) => format!("HTTP {}，{d}", resp.status),
+        None => format!("HTTP {}", resp.status),
+    };
+    tracing::warn!(status = resp.status, hint = %hint, "S3 connectivity probe after upload transport failure");
+    Some(hint)
 }
 
 async fn s3_put_object(
@@ -317,21 +481,31 @@ async fn s3_put_object(
     req.timeout_ms = Some(S3_TIMEOUT_MS);
     req.follow_redirects = false;
 
-    let resp = execute_s3_request(
+    let resp = match execute_s3_request(
         state,
         req,
         "上传对象至 S3 存储失败",
         "Failed to upload object to S3 storage",
     )
-    .await?;
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) if err.code == "server.storage_s3_error" => {
+            if let Some(hint) = s3_probe_hint(state, &cfg).await {
+                return Err(ServerError::new(
+                    err.status,
+                    "server.storage_s3_error",
+                    format!("{}（服务端探测：{hint}）", err.message_zh),
+                    format!("{} (server probe: {hint})", err.message_en),
+                ));
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
 
     if !(200..300).contains(&resp.status) {
-        return Err(ServerError::new(
-            http::StatusCode::BAD_GATEWAY,
-            "server.storage_s3_error",
-            format!("S3 存储写入返回异常状态码 {}", resp.status),
-            format!("S3 storage PUT returned HTTP {}", resp.status),
-        ));
+        return Err(build_s3_status_error("PUT", "存储写入", &cfg, storage_key, &resp));
     }
     Ok(())
 }
@@ -364,12 +538,7 @@ async fn s3_get_object(state: &AppState, storage_key: &str) -> Result<Option<Vec
         return Ok(None);
     }
     if !(200..300).contains(&resp.status) {
-        return Err(ServerError::new(
-            http::StatusCode::BAD_GATEWAY,
-            "server.storage_s3_error",
-            format!("S3 存储读取返回异常状态码 {}", resp.status),
-            format!("S3 storage GET returned HTTP {}", resp.status),
-        ));
+        return Err(build_s3_status_error("GET", "存储读取", &cfg, storage_key, &resp));
     }
     Ok(Some(resp.body))
 }
@@ -393,12 +562,7 @@ async fn s3_delete_object(state: &AppState, storage_key: &str) -> Result<(), Ser
     if resp.status == 404 || (200..300).contains(&resp.status) {
         Ok(())
     } else {
-        Err(ServerError::new(
-            http::StatusCode::BAD_GATEWAY,
-            "server.storage_s3_error",
-            format!("S3 删除对象返回异常状态码 {}", resp.status),
-            format!("S3 storage DELETE returned HTTP {}", resp.status),
-        ))
+        Err(build_s3_status_error("DELETE", "删除对象", &cfg, storage_key, &resp))
     }
 }
 
@@ -929,5 +1093,51 @@ mod tests {
         assert_eq!(read_back, b"sample-payload");
 
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn summarize_s3_error_body_extracts_xml_code_and_message_without_leaking_keys() {
+        let xml = concat!(
+            "<Error>",
+            "<Code>AuthorizationHeaderMalformed</Code>",
+            "<Message>The region &apos;ENAM&apos; is wrong; expecting &apos;auto&apos;</Message>",
+            "<AWSAccessKeyId>AKIA_DO_NOT_LEAK</AWSAccessKeyId>",
+            "</Error>"
+        );
+        let (code, message, detail) = summarize_s3_error_body(xml.as_bytes());
+        assert_eq!(code.as_deref(), Some("AuthorizationHeaderMalformed"));
+        assert_eq!(
+            message.as_deref(),
+            Some("The region 'ENAM' is wrong; expecting 'auto'")
+        );
+        let detail_str = detail.expect("detail should be present");
+        assert_eq!(
+            detail_str,
+            "AuthorizationHeaderMalformed: The region 'ENAM' is wrong; expecting 'auto'"
+        );
+        assert!(!detail_str.contains("AKIA_DO_NOT_LEAK"));
+    }
+
+    #[test]
+    fn summarize_s3_error_body_handles_html_plain_text_empty_and_utf8_truncation() {
+        assert_eq!(summarize_s3_error_body(b""), (None, None, None));
+        assert_eq!(
+            summarize_s3_error_body(b"<html><body>502 Bad Gateway</body></html>"),
+            (None, None, None)
+        );
+        assert_eq!(
+            summarize_s3_error_body(b"  upstream\nerror\ttext  "),
+            (None, None, Some("upstream error text".to_string()))
+        );
+        let long_msg = format!(
+            "<Error><Code>InvalidArgument</Code><Message>{}</Message></Error>",
+            "错".repeat(250)
+        );
+        let (code, message, detail) = summarize_s3_error_body(long_msg.as_bytes());
+        assert_eq!(code.as_deref(), Some("InvalidArgument"));
+        let msg = message.expect("truncated utf8 message");
+        assert!(msg.ends_with("..."));
+        assert_eq!(msg.chars().count(), 203);
+        assert!(detail.expect("detail").starts_with("InvalidArgument: "));
     }
 }

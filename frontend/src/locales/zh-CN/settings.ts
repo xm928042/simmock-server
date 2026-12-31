@@ -47,7 +47,7 @@ export default {
   // 存储后端下拉（2026-11-05）：type='backend' 的三档
   backendDb: '数据库（db）',
   backendLocal: '服务器本地磁盘（local）',
-  backendS3: 'S3 兼容对象存储（s3，OSS/MinIO）',
+  backendS3: 'S3 兼容对象存储（s3，OSS/MinIO/R2）',
   storageCredentials: 'S3 凭据',
   storageCredentialsDesc: '对象存储的 Access Key / Secret Key，加密保存、不回显。仅在选择 s3 后端时需要。',
   storageCredentialsHint: '两项需同时填写或同时清空（清空 = 删除已保存的凭据）。已保存的密钥不会再显示。',

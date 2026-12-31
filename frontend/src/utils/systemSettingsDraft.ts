@@ -25,6 +25,15 @@ export type Drafts = Record<string, string>
 
 /** 限流项的 key，后端存 `N/second|minute|hour` */
 export const RATE_KEY = 'login_rate_limit'
+/** 允许显式留空提交的可选字符串设置键（后端对空串有明确语义：桶根 / 默认区域 / 禁用等）。 */
+export const ALLOW_EMPTY_KEYS: ReadonlySet<string> = new Set([
+  'ai_default_proxy',
+  'sqlite_data_dir',
+  'storage_s3_endpoint',
+  'storage_s3_bucket',
+  'storage_s3_region',
+  'storage_s3_path_prefix',
+])
 /** 次数上限，与历史实现一致 */
 export const RATE_MAX = 100000
 
@@ -137,8 +146,8 @@ export type SavePlan =
 export function planTabSave(items: SystemSettingItem[], drafts: Drafts): SavePlan[] {
   return dirtyOf(items, drafts).map((item) => {
     const v = drafts[item.key] ?? ''
-    // 空值不进后端：清空输入框不是「把这个设置删了」，后端也没这种语义。
-    if (v === '') return { kind: 'skip' as const, item }
+    // 默认禁止把必填/数值项清空提交；但后端明确支持空串语义的可选字符串项（如 S3 路径前缀、区域、代理、SQLite 目录）允许留空保存。
+    if (v === '' && !ALLOW_EMPTY_KEYS.has(item.key)) return { kind: 'skip' as const, item }
     if (item.key === RATE_KEY) {
       const r = parseRate(v)
       // 注意 parseRate 对非法值给的是**合法兜底**，所以这里要额外确认
