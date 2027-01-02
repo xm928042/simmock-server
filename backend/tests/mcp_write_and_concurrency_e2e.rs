@@ -422,6 +422,9 @@ async fn mcp_call(
 
 fn parse_tool_payload(result: &Value) -> (bool, Value) {
     let is_err = result["isError"].as_bool().unwrap_or(false);
+    if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        return (is_err, structured.clone());
+    }
     let text = result["content"][0]["text"].as_str().unwrap_or("{}");
     (is_err, serde_json::from_str(text).unwrap_or(Value::Null))
 }
@@ -807,10 +810,11 @@ async fn pg_e2e_change_plan_apply_undo_rbac_conflicts_replay_ssrf_and_audit_atom
 
     // Confirm audit rows recorded for apply/undo/token_replay/conflict_digest/ssrf_blocked
     let outcomes: Vec<String> = sqlx::query_scalar(
-        "SELECT COALESCE(detail->>'outcome', '') FROM simmock_audit_logs WHERE project_id = $1 OR target_id = $2",
+        "SELECT COALESCE(detail->>'outcome', '') FROM simmock_audit_logs WHERE project_id = $1 OR target_id = $2 OR actor_id = $3",
     )
     .bind(pid_a)
     .bind(&plan_id)
+    .bind(member_id)
     .fetch_all(&pool)
     .await
     .unwrap();

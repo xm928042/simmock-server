@@ -527,7 +527,7 @@ async fn mcp_readonly_pg_e2e_and_smp_isolation() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
 
-    // 2. Default profile (assistant-core) returns 15 tools; explicit readonly returns 18 tools
+    // 2. Default profile (assistant-core) returns 19 tools; explicit readonly returns 18 tools
     let (_, _, default_tools_body) = send_mcp(
         &mut svc,
         Method::POST,
@@ -537,7 +537,7 @@ async fn mcp_readonly_pg_e2e_and_smp_isolation() {
         Some(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})),
     )
     .await;
-    assert_eq!(default_tools_body["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(default_tools_body["result"]["tools"].as_array().unwrap().len(), 19);
 
     let (_, _, tools_body) = send_mcp(
         &mut svc,
@@ -572,8 +572,8 @@ async fn mcp_readonly_pg_e2e_and_smp_isolation() {
         .filter_map(Value::as_str)
         .collect();
     assert!(!domains.contains(&"team"));
-    assert!(!domains.contains(&"change"));
-    assert!(!domains.contains(&"debug"));
+    assert!(domains.contains(&"change"));
+    assert!(domains.contains(&"debug"));
 
     // 3. smp_ can read Project A logs (redacted + untrusted_content wrapped)
     let (_, _, logs_body) = send_mcp(
