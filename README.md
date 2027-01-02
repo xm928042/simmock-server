@@ -27,6 +27,7 @@
 - 📜 **多格式契约导入导出 & `simmock-cli` 自动化校验同步**：内置 `simmock-protocol` 原生项目契约、Postman、OpenAPI 3 / Swagger、cURL、HAR、`.proto` 导入导出，配套 `simmock-cli`（`validate` / `mock` / `run` / `sync`）接入 CI 门禁与契约同步
 - 🤖 **纯 Rust AI 助手与多步工作流引擎**：提供 OpenAI 兼容多供应商接入（`openai_chat` / `openai_responses`，`HKDF+AES-256-GCM` 密文保护与 `ServerStrictPolicy` 出站守卫）、Fail-Closed 用户权限开关与授权偏好、上下文预算裁剪、10 MiB 多模态安全光栅图片（拒绝 SVG）、SSE 流式对话、绑定 `user_id + conversation_id + SHA-256` 的单次防重放 Confirm Token 与一跳撤回，以及两阶段大纲规划 / 澄清 / 4-Digest 审批绑定 / 作用域锁（`active_effect_id`） / Ambiguous Reconcile + Generation 递增 / 严格 LIFO Epoch 撤回（通过右下角 AI 助手悬浮球交互）
 - 🛡️ **团队协作、RBAC 与密码学安全底座**：`super_admin` 平台超管与 4 级项目 RBAC（`viewer < member < admin < owner`）、`smp_` 项目令牌（仅创建返回一次明文）、RFC 9106 `Argon2id`、`HKDF-SHA256 + AES-256-GCM` AAD 密文加密、HS256 JWT 会话版本吊销、防并发建议锁及审计日志脱敏（已在本阶段完成并实测验证）
+- 🔌 **统一 MCP 控制面（`/mcp`）**：内置 Streamable HTTP `/mcp` 服务，兼容 Cursor、Claude Code、Codex、Antigravity 与 `simmock-cli mcp-bridge`，支持项目/模板/日志/变更事务与只读团队审计查询（默认关闭破坏性写入与数据银行执行）
 
 ---
 

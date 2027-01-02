@@ -25,6 +25,7 @@ English | [简体中文](README.md)
 - 📜 **Multi-Format Contract Importers & `simmock-cli`**: Native project JSON, Postman, OpenAPI 3 / Swagger, cURL, HAR, and `.proto` import/export paired with `simmock-cli` (`validate`, `mock`, `run`, `sync`) for CI gates and contract sync.
 - 🤖 **Pure-Rust AI Assistant & Multi-Step Workflow Engine**: OpenAI-compatible provider management (`HKDF+AES-256-GCM` encryption + `ServerStrictPolicy`), fail-closed user permission toggles, context trimming, 10 MiB raster-only multimodal uploads (SVG blocked), SSE streaming, replay-resistant single-use Confirm Tokens, and two-stage DAG Workflow orchestration (`plan` / `clarifications` / 4-digest approval / `active_effect_id` scope locks / reconcile / replan / strict LIFO `scope_epoch` undo) via the floating AI Assistant dock.
 - 🛡️ **Team Governance & Cryptographic Security**: `super_admin` platform governance + 4-tier project RBAC (`viewer < member < admin < owner`), single-display `smp_` project tokens, RFC 9106 `Argon2id`, `HKDF-SHA256 + AES-256-GCM` AAD encryption, HS256 JWT session revocation (`token_version`), advisory concurrency locks, and recursive secret scrubbing across audit logs and traces.
+- 🔌 **Unified MCP Control Plane (`/mcp`)**: Built-in Streamable HTTP `/mcp` server compatible with Cursor, Claude Code, Codex, Antigravity, and `simmock-cli mcp-bridge` for projects, templates, logs, transactional changes, and read-only team audit queries (destructive writes and data-bank execution disabled by default).
 
 ---
 

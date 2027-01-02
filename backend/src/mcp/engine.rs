@@ -19,8 +19,7 @@ use crate::state::AppState;
 /// Unified Server-side MCP capability engine (zero HTTP self-loopback).
 pub struct McpCapabilityEngine;
 
-/// Tools implemented and active in the current server build.
-/// `team_*` stays hidden from `tools/list` until Wave 4C.
+/// Tools implemented and active in the current server build (20 RO / 26 RW).
 const ACTIVE_SERVER_TOOLS: &[&str] = &[
     "simmock_capabilities",
     "project_list",
@@ -45,6 +44,9 @@ const ACTIVE_SERVER_TOOLS: &[&str] = &[
     "logs_query",
     "logs_inspect_request",
     "manual_search",
+    "audit_logs_query",
+    "comments_list",
+    "comment_create",
 ];
 
 /// Returns whether a canonical MCP tool name is active in the current server build.
@@ -298,6 +300,16 @@ impl McpCapabilityEngine {
                 domains::logs::handle_logs_inspect_request(state, principal, arguments).await
             }
             "manual_search" => domains::docs::handle_manual_search(arguments),
+            "audit_logs_query" => {
+                domains::team::handle_audit_logs_query(state, principal, arguments).await
+            }
+            "comments_list" => {
+                domains::team::handle_comments_list(state, principal, arguments).await
+            }
+            "comment_create" => {
+                domains::team::handle_comment_create(state, principal, meta, client_ip, arguments)
+                    .await
+            }
             _ => Err(Box::new(McpErrorPayload::tool_not_available(tool_name))),
         };
 
@@ -306,8 +318,8 @@ impl McpCapabilityEngine {
 
         match result {
             Ok(data) => {
-                // `change_apply` / `change_undo` already persist encrypted snapshot audit logs in their DB tx.
-                if !matches!(tool_name, "change_apply" | "change_undo") {
+                // `change_apply` / `change_undo` / `comment_create` already persist audit logs in their DB tx.
+                if !matches!(tool_name, "change_apply" | "change_undo" | "comment_create") {
                     record_mcp_audit(
                         &state.pool,
                         &state.mcp_rate_limiter,
@@ -418,10 +430,10 @@ mod tests {
         let external_ro =
             McpCapabilityEngine::list_tools(&McpDomainProfile::Full, McpChannel::McpHttp, false);
         assert!(external_ro.iter().all(|t| t.name != "get_session_created_resources"));
-        assert_eq!(external_ro.len(), 18); // Readonly/compute server tools
+        assert_eq!(external_ro.len(), 20); // 18 read/compute + audit_logs_query + comments_list
         let external_rw =
             McpCapabilityEngine::list_tools(&McpDomainProfile::Full, McpChannel::McpHttp, true);
-        assert_eq!(external_rw.len(), 23); // 18 read/compute + change_{plan,apply,undo} + debug_send + bank_execute
+        assert_eq!(external_rw.len(), 26); // 20 RO + change_{plan,apply,undo} + debug_send + bank_execute + comment_create
     }
 
     #[test]
