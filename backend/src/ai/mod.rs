@@ -44,6 +44,78 @@ pub const VALID_API_FORMATS: &[&str] = &["openai_chat", "openai_responses"];
 /// Supported probe modes when validating a provider endpoint.
 pub const VALID_PROBE_MODES: &[&str] = &["auto", "models_only", "completion_only"];
 
+/// Execution context distinguishing Web AI assistant conversations from external MCP sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerContext {
+    WebConversation(Uuid),
+    McpSession(String),
+}
+
+/// Actor identity stored in `simmock_ai_actions` (`user` vs `project_token`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrincipalActor {
+    pub actor_type: &'static str,
+    pub user_id: Option<Uuid>,
+    pub project_token_id: Option<Uuid>,
+    pub bound_project_id: Option<Uuid>,
+    pub can_write: bool,
+    pub is_project_token: bool,
+}
+
+impl PrincipalActor {
+    /// Extracts an actor descriptor from `principal` for MCP or Web action persistence.
+    #[must_use]
+    pub fn from_principal(principal: &AuthPrincipal) -> Self {
+        match principal {
+            AuthPrincipal::UserJwt(u) | AuthPrincipal::UserToken { user: u, .. } => Self {
+                actor_type: "user",
+                user_id: Some(u.user_id),
+                project_token_id: None,
+                bound_project_id: None,
+                can_write: true,
+                is_project_token: false,
+            },
+            AuthPrincipal::ProjectToken(tok) => Self {
+                actor_type: "project_token",
+                user_id: None,
+                project_token_id: Some(tok.token_id),
+                bound_project_id: Some(tok.project_id),
+                can_write: tok.scope == crate::auth::TokenScope::Write,
+                is_project_token: true,
+            },
+        }
+    }
+
+    /// Stable actor UUID used to bind `confirm_token` tickets against cross-actor replay.
+    #[must_use]
+    pub fn actor_uuid(&self) -> Uuid {
+        self.user_id
+            .or(self.project_token_id)
+            .expect("PrincipalActor always holds either user_id or project_token_id")
+    }
+}
+
+/// Ensures built-in Web AI LLM chat/workflow endpoints are allowed under `SIMMOCK_WEB_AI_ASSISTANT_MODE`.
+pub fn ensure_web_ai_llm_enabled(
+    mode: crate::config::WebAiAssistantMode,
+) -> Result<(), ServerError> {
+    match mode {
+        crate::config::WebAiAssistantMode::Full => Ok(()),
+        crate::config::WebAiAssistantMode::Lite => Err(ServerError::new(
+            http::StatusCode::FORBIDDEN,
+            "server.web_ai_assistant_lite_mode",
+            "当前服务处于 AI 轻量模式 (lite)，已禁用内置助手 LLM 对话与工作流生成；请使用离线诊断 API 或通过 /mcp 连接本地编程 Agent。",
+            "Built-in Web AI assistant is in lite mode: drawer LLM chat and workflow generation are disabled. Use offline diagnostic APIs or connect a local coding agent via /mcp.",
+        )),
+        crate::config::WebAiAssistantMode::Disabled => Err(ServerError::new(
+            http::StatusCode::FORBIDDEN,
+            "server.web_ai_assistant_disabled",
+            "当前服务已禁用内置 Web AI 助手，请通过 /mcp 连接本地编程 Agent（Cursor / Claude Code / Codex / Antigravity）。",
+            "Built-in Web AI assistant is disabled on this server. Connect a local coding agent via /mcp (Cursor / Claude Code / Codex / Antigravity).",
+        )),
+    }
+}
+
 /// Ensures the caller authenticated with a user session JWT rather than an `smp_` project token.
 pub fn require_user_principal(principal: &AuthPrincipal) -> Result<&AuthenticatedUser, ServerError> {
     principal.as_user().ok_or_else(|| {

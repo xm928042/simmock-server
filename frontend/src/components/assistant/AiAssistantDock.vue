@@ -47,12 +47,27 @@
         </div>
         <div class="ai-head-acts">
           <!-- 空会话没有可离开的上下文，开新会话是无效动作。 -->
-          <button v-if="store.messages.length" class="ai-icon-btn" type="button" :aria-label="t('aiAssistant.newChat')" @click="startNewChat()"><el-icon><Plus /></el-icon></button>
-          <button class="ai-icon-btn" type="button" :aria-label="t('aiAssistant.history')" :class="{ active: historyOpen }" @click="toggleHistory"><el-icon><Clock /></el-icon></button>
-          <button class="ai-icon-btn" type="button" :aria-label="t('aiAssistant.permissionsMenu')" @click="openPermissions"><el-icon><Setting /></el-icon></button>
+          <button v-if="!isModeDisabled && store.messages.length" class="ai-icon-btn" type="button" :aria-label="t('aiAssistant.newChat')" @click="startNewChat()"><el-icon><Plus /></el-icon></button>
+          <button v-if="!isModeDisabled" class="ai-icon-btn" type="button" :aria-label="t('aiAssistant.history')" :class="{ active: historyOpen }" @click="toggleHistory"><el-icon><Clock /></el-icon></button>
+          <button v-if="!isModeDisabled" class="ai-icon-btn" type="button" :aria-label="t('aiAssistant.permissionsMenu')" @click="openPermissions"><el-icon><Setting /></el-icon></button>
           <button class="ai-icon-btn" type="button" :aria-label="t('aiAssistant.close')" @click="store.closeAssistant()"><el-icon><Close /></el-icon></button>
         </div>
       </header>
+      <div v-if="isModeDisabled" class="ai-no-model ai-mcp-onboarding">
+        <div class="ai-no-model-head">
+          <span class="ai-no-model-mark"><el-icon><MagicStick /></el-icon></span>
+          <strong class="ai-no-model-title">{{ t('common.mcpConfig.disabledTitle') }}</strong>
+        </div>
+        <p class="ai-no-model-desc">{{ t('common.mcpConfig.disabledDesc') }}</p>
+        <el-button class="ai-no-model-action" size="small" type="primary" :icon="Setting" @click="mcpConfigDialogOpen = true">
+          {{ t('common.mcpConfig.openGuideBtn') }}
+        </el-button>
+      </div>
+      <template v-else>
+      <div v-if="isModeLite" class="ai-warn ai-lite-banner">
+        <span class="ai-warn-text">{{ t('common.mcpConfig.liteBanner') }}</span>
+        <el-button size="small" @click="mcpConfigDialogOpen = true">{{ t('common.mcpConfig.openGuideBtn') }}</el-button>
+      </div>
       <div class="ai-session-bar">
         <span class="session-title">{{ t('aiAssistant.currentConversation') }}{{ activeConversationTitle }}</span>
       </div>
@@ -434,6 +449,7 @@
           </div>
         </div>
       </footer>
+      </template>
       </section>
     </Transition>
   </div>
@@ -467,6 +483,10 @@
     :alt="t('aiAssistant.imageAlt')"
     @close="closePreview"
   />
+  <McpConfigDialog
+    v-model="mcpConfigDialogOpen"
+    token-kind="smu"
+  />
 </template>
 
 <script setup lang="ts">
@@ -478,6 +498,7 @@ import { ArrowDown, ArrowUpBold, ChatDotRound, Check, CircleCheck, Clock, Close,
 import AssistantMessage from '@/components/assistant/AssistantMessage.vue'
 import AssistantImagePreview from '@/components/assistant/AssistantImagePreview.vue'
 import AiPermissionsOverlay from '@/components/assistant/AiPermissionsOverlay.vue'
+import McpConfigDialog from '@/components/common/McpConfigDialog.vue'
 import GenerationHintDialog from '@/components/assistant/GenerationHintDialog.vue'
 import PermissionDeniedCard from '@/components/assistant/PermissionDeniedCard.vue'
 import MaterialBoundaryCard from '@/components/assistant/MaterialBoundaryCard.vue'
@@ -1219,8 +1240,13 @@ const inputRef = ref<{ focus?: () => void } | null>(null)
  * 在前端挡住，用户当场看得见被截了，而不是发完才发现答案对不上。
  */
 const MESSAGE_LIMIT = 4000
+const mcpConfigDialogOpen = ref(false)
+const assistantMode = computed(() => store.config?.web_ai_assistant_mode ?? 'full')
+const isModeDisabled = computed(() => assistantMode.value === 'disabled')
+const isModeLite = computed(() => assistantMode.value === 'lite')
 
 const canSend = computed(() => {
+  if (isModeDisabled.value || isModeLite.value) return false
   const text = draft.value.trim()
   if (!text || planning.value || uploading.value || outlineBusyTaskId.value !== null) return false
   // 导航、能力总览与调用日志诊断都不依赖模型：无 AI 配置时也必须能发。

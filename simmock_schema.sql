@@ -866,7 +866,7 @@ CREATE INDEX ix_simmock_ai_capability_grants_user_conv
 
 CREATE TABLE simmock_ai_actions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL REFERENCES simmock_users(id) ON DELETE CASCADE,
+    user_id UUID NULL REFERENCES simmock_users(id) ON DELETE CASCADE,
     conversation_id UUID NULL REFERENCES simmock_ai_conversations(id) ON DELETE SET NULL,
     project_id UUID NULL REFERENCES simmock_projects(id) ON DELETE SET NULL,
     capability VARCHAR(64) NOT NULL,
@@ -880,7 +880,15 @@ CREATE TABLE simmock_ai_actions (
     snapshot_after JSONB NULL,
     applied_at TIMESTAMPTZ NULL,
     undone_at TIMESTAMPTZ NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    actor_type VARCHAR(24) NOT NULL DEFAULT 'user',
+    project_token_id UUID NULL REFERENCES simmock_project_tokens(id) ON DELETE SET NULL,
+    mcp_session_id VARCHAR(64) NULL,
+    CONSTRAINT ck_simmock_ai_actions_actor_type CHECK (actor_type IN ('user', 'project_token')),
+    CONSTRAINT ck_simmock_ai_actions_actor CHECK (
+        (actor_type = 'user' AND user_id IS NOT NULL)
+        OR actor_type = 'project_token'
+    )
 );
 
 CREATE INDEX ix_simmock_ai_actions_user_project
@@ -891,6 +899,8 @@ CREATE INDEX ix_simmock_ai_actions_payload_digest
     ON simmock_ai_actions (payload_digest);
 CREATE INDEX ix_simmock_ai_actions_payload_gin
     ON simmock_ai_actions USING GIN (payload);
+CREATE INDEX ix_simmock_ai_actions_project_token
+    ON simmock_ai_actions (project_token_id, project_id, created_at DESC);
 
 CREATE TABLE simmock_ai_usage (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -395,7 +395,15 @@ async fn dispatch_single_request(
             None,
         ),
         "tools/list" => {
-            let tools = McpCapabilityEngine::list_tools(profile, McpChannel::McpHttp, false);
+            let write_enabled = matches!(
+                principal,
+                AuthPrincipal::UserJwt(_) | AuthPrincipal::UserToken { .. }
+            ) || matches!(
+                principal,
+                AuthPrincipal::ProjectToken(tok) if tok.scope == crate::auth::TokenScope::Write
+            );
+            let tools =
+                McpCapabilityEngine::list_tools(profile, McpChannel::McpHttp, write_enabled);
             (
                 JsonRpcResponse::ok(req_id.expect("id"), json!({ "tools": tools })),
                 None,

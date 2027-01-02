@@ -82,6 +82,8 @@ export interface AssistantConfig {
   image_retention_days?: number
   image_enabled?: boolean
   image_per_message_max?: number
+  web_ai_assistant_mode?: 'full' | 'lite' | 'disabled'
+  mcp_enabled?: boolean
 }
 
 export interface AIPermissions {

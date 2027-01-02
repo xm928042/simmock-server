@@ -16,11 +16,19 @@ pub fn handle_capabilities(
     protocol_version: &str,
     profile: &McpDomainProfile,
 ) -> Result<Value, Box<McpErrorPayload>> {
+    let write_enabled = matches!(
+        principal,
+        AuthPrincipal::UserJwt(_) | AuthPrincipal::UserToken { .. }
+    ) || matches!(
+        principal,
+        AuthPrincipal::ProjectToken(tok) if tok.scope == TokenScope::Write
+    );
     let domains_spec = canonical_mcp_domains();
-    let visible: Vec<_> = filter_tools_for_profile(&domains_spec, McpHostKind::Server, profile, false)
-        .into_iter()
-        .filter(|t| crate::mcp::engine::is_active_server_tool(&t.name))
-        .collect();
+    let visible: Vec<_> =
+        filter_tools_for_profile(&domains_spec, McpHostKind::Server, profile, write_enabled)
+            .into_iter()
+            .filter(|t| crate::mcp::engine::is_active_server_tool(&t.name))
+            .collect();
 
     let mut supported_domains: Vec<String> = Vec::new();
     for t in &visible {
@@ -36,13 +44,22 @@ pub fn handle_capabilities(
             } else {
                 "user:jwt"
             },
-            McpWritePolicy::Disabled,
+            McpWritePolicy::PlanConfirm,
         ),
-        AuthPrincipal::UserToken { .. } => ("user:smu", McpWritePolicy::Disabled),
+        AuthPrincipal::UserToken { .. } => ("user:smu", McpWritePolicy::PlanConfirm),
         AuthPrincipal::ProjectToken(tok) => match tok.scope {
             TokenScope::Read => ("project:smp:read", McpWritePolicy::Disabled),
-            TokenScope::Write => ("project:smp:write", McpWritePolicy::Disabled),
+            TokenScope::Write => ("project:smp:write", McpWritePolicy::PlanConfirm),
         },
+    };
+
+    let supported_operations = if write_enabled {
+        crate::mcp::domains::change::SERVER_SUPPORTED_OPERATIONS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    } else {
+        Vec::new()
     };
 
     let manifest = CapabilityManifest {
@@ -53,15 +70,15 @@ pub fn handle_capabilities(
             protocol_version.to_owned()
         },
         supported_domains,
-        supported_operations: Vec::new(), // Populated in Wave 3A when change_* is mounted
+        supported_operations,
         write_policy,
         auth_scope: auth_scope.to_owned(),
         active_context: Some(json!({
             "mcp_enabled": state.config.mcp_enabled,
             "default_profile": state.config.mcp_default_profile,
             "allow_destructive_writes": state.config.mcp_allow_destructive_writes,
+            "enable_bank_execute": state.config.mcp_enable_bank_execute,
             "web_ai_assistant_mode": state.config.web_ai_assistant_mode.as_str(),
-            "phase_note": "Read-only, diagnostics, and knowledge resources active; write engine arrives in next phase."
         })),
         max_body_bytes: crate::http_app::MAX_JSON_BODY_BYTES,
         warnings: Vec::new(),
