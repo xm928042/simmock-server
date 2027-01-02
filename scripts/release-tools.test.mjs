@@ -10,6 +10,8 @@ import {
   checkConsistency,
   findPreviousReleaseTag,
   groupCommitsForReleaseNotes,
+  nextCalverVersion,
+  parseSemver,
   updateBackendCargoVersion,
   updateCargoLockServerVersion,
   validateCoreLockSources,
@@ -29,6 +31,20 @@ test('version updates keep simmock-* git source intact and reject missing source
   const brokenLock = `[[package]]\nname = "simmock-protocol"\nversion = "0.1.0"\n\n[[package]]\nname = "simmock-server"\nversion = "1.0.0"\n`
   assert.ok(validateCoreLockSources(SAMPLE_TOML, brokenLock).length > 0)
   assert.equal(findPreviousReleaseTag(['v1.1.0', 'v1.0.0'], 'v1.1.0'), 'v1.0.0')
+})
+
+test('nextCalverVersion handles YYYY.M.N rollout, rollback guard, and forbids leading zeros', () => {
+  const jan2 = new Date(2027, 0, 2)
+  const feb1 = new Date(2027, 1, 1)
+  const nextJan = new Date(2028, 0, 1)
+
+  assert.equal(nextCalverVersion('1.0.0', jan2), '2027.1.1')
+  assert.equal(bumpVersion('1.0.0', 'calver', jan2), '2027.1.1')
+  assert.equal(bumpVersion('2027.1.1', 'next', jan2), '2027.1.2')
+  assert.equal(nextCalverVersion('2027.1.9', feb1), '2027.2.1')
+  assert.equal(nextCalverVersion('2027.12.3', nextJan), '2028.1.1')
+  assert.equal(nextCalverVersion('2027.3.4', jan2), '2027.3.5')
+  assert.throws(() => parseSemver('2027.01.02'))
 })
 
 test('checkConsistency passes without CHANGELOG.md and notes grouping drops release noise', () => {
