@@ -77,6 +77,7 @@ export default {
     copyBtn: 'Copy token',
     copied: 'Token copied',
     closeBtn: 'Done',
+    mcpConfigBtn: 'MCP Config',
   },
   personalSync: {
     title: 'Personal Space Sync Summary',

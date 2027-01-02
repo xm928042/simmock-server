@@ -11,11 +11,11 @@ unsafe_code = "forbid"
 all = "warn"
 
 [dependencies]
-simmock-faker = { git = "https://github.com/xm928042/simmock-core.git", rev = "f3392c71cb39d417b95609ad964e5c9c9ab8fb74" }
-simmock-template = { git = "https://github.com/xm928042/simmock-core.git", rev = "f3392c71cb39d417b95609ad964e5c9c9ab8fb74" }
-simmock-matcher = { git = "https://github.com/xm928042/simmock-core.git", rev = "f3392c71cb39d417b95609ad964e5c9c9ab8fb74" }
-simmock-protocol = { git = "https://github.com/xm928042/simmock-core.git", rev = "f3392c71cb39d417b95609ad964e5c9c9ab8fb74" }
-simmock-runner = { git = "https://github.com/xm928042/simmock-core.git", rev = "f3392c71cb39d417b95609ad964e5c9c9ab8fb74" }
+simmock-faker = { git = "https://github.com/xm928042/simmock-core.git", rev = "23c65ed69195d73274bf347381d9e24e268847bb" }
+simmock-template = { git = "https://github.com/xm928042/simmock-core.git", rev = "23c65ed69195d73274bf347381d9e24e268847bb" }
+simmock-matcher = { git = "https://github.com/xm928042/simmock-core.git", rev = "23c65ed69195d73274bf347381d9e24e268847bb" }
+simmock-protocol = { git = "https://github.com/xm928042/simmock-core.git", rev = "23c65ed69195d73274bf347381d9e24e268847bb" }
+simmock-runner = { git = "https://github.com/xm928042/simmock-core.git", rev = "23c65ed69195d73274bf347381d9e24e268847bb" }
 
 aes-gcm = "0.10"
 async-trait = "0.1"

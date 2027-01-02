@@ -585,6 +585,9 @@
           <el-button type="primary" size="small" @click="tokenDialogVisible = true" :icon="Key">
             {{ t('projects.tokens.create') }}
           </el-button>
+          <el-button size="small" @click="openProjectMcpConfig('')">
+            {{ t('projects.tokens.mcpConfigBtn') }}
+          </el-button>
           <span class="form-tip">{{ t('projects.tokens.tip') }}</span>
         </div>
         <el-table :data="tokens" stripe :empty-text="t('projects.tokens.empty')">
@@ -606,9 +609,12 @@
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column :label="t('common.actions')" width="90" align="right">
+          <el-table-column :label="t('common.actions')" width="170" align="right">
             <template #default="{ row }">
-              <el-button class="mp-icon-danger" v-if="!row.revoked" link size="small" @click="onRevokeToken(row)" :icon="Close">{{ t('projects.tokens.revoke') }}</el-button>
+              <template v-if="!row.revoked">
+                <el-button link type="primary" size="small" @click="openProjectMcpConfig('')">{{ t('projects.tokens.mcpConfigBtn') }}</el-button>
+                <el-button class="mp-icon-danger" link size="small" @click="onRevokeToken(row)" :icon="Close">{{ t('projects.tokens.revoke') }}</el-button>
+              </template>
             </template>
           </el-table-column>
         </el-table>
@@ -623,8 +629,16 @@
           <template #default>
             <code class="token-raw">{{ newTokenRaw }}</code>
             <el-button link type="primary" size="small" @click="copyTokenRaw" :icon="CopyDocument">{{ t('projects.tokens.copy') }}</el-button>
+            <el-button link type="primary" size="small" @click="openProjectMcpConfig(newTokenRaw)">{{ t('projects.tokens.mcpConfigBtn') }}</el-button>
           </template>
         </el-alert>
+        <McpConfigDialog
+          :model-value="projectMcpConfigOpen"
+          token-kind="smp"
+          :token-value="projectMcpTokenValue"
+          :project-code="form.code"
+          @update:model-value="onProjectMcpConfigVisibilityChange"
+        />
       </el-tab-pane>
       <el-tab-pane v-if="isProjectMember" :label="t('projects.settings.tabDatasource')" name="datasources" lazy>
         <project-datasource-tab
@@ -828,6 +842,7 @@ import {
   revokeProjectToken,
   type ProjectToken,
 } from '@/api/project-tokens'
+import McpConfigDialog from '@/components/common/McpConfigDialog.vue'
 import { snapshotPayloadEqual, summarizeAuditDiff } from '@/utils/auditDiff'
 import {
   auditActionLabelKey,
@@ -1641,6 +1656,18 @@ const tokenForm = reactive<{ name: string; scopes: 'read' | 'write'; expires_day
   expires_days: '',
 })
 const newTokenRaw = ref('')
+const projectMcpConfigOpen = ref(false)
+const projectMcpTokenValue = ref('')
+function openProjectMcpConfig(plaintext: string) {
+  projectMcpTokenValue.value = plaintext
+  projectMcpConfigOpen.value = true
+}
+function onProjectMcpConfigVisibilityChange(open: boolean) {
+  projectMcpConfigOpen.value = open
+  if (!open) {
+    projectMcpTokenValue.value = ''
+  }
+}
 let tokensSeq = 0
 async function loadTokens() {
   const seq = ++tokensSeq

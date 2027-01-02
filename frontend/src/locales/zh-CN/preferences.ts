@@ -77,6 +77,7 @@ export default {
     copyBtn: '复制令牌',
     copied: '已复制令牌',
     closeBtn: '我已保存',
+    mcpConfigBtn: 'MCP 配置',
   },
   personalSync: {
     title: '个人空间同步概览',

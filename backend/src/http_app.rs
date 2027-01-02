@@ -809,6 +809,20 @@ async fn route_request(
         }
     }
     let result: Result<Response<Full<Bytes>>, ServerError> = match seg_refs.as_slice() {
+        ["mcp"] => crate::mcp::handle_mcp_http_request(ctx, method).await,
+        [ver, "mcp", ..]
+            if ver
+                .strip_prefix('v')
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            return error_response_with_request_id(
+                ServerError::not_found(
+                    "不支持带版本号的 MCP 路径，请使用无版本前缀 /mcp",
+                    "Versioned MCP paths are not supported; use unversioned /mcp",
+                ),
+                &ctx.request_id,
+            );
+        }
         ["llms.txt"] => match *method {
             Method::GET => template::llms_txt(ctx).await,
             _ => return method_not_allowed_response(method, "GET", &ctx.request_id),

@@ -41,9 +41,14 @@
           <h2 class="dt-title">{{ t('preferences.tokens.title') }}</h2>
           <p class="dt-desc">{{ t('preferences.tokens.desc') }}</p>
         </div>
-        <el-button size="small" type="primary" :icon="Plus" @click="openCreateDialog">
-          {{ t('preferences.tokens.createBtn') }}
-        </el-button>
+        <div class="dt-head-actions">
+          <el-button size="small" @click="openMcpConfig('')">
+            {{ t('preferences.tokens.mcpConfigBtn') }}
+          </el-button>
+          <el-button size="small" type="primary" :icon="Plus" @click="openCreateDialog">
+            {{ t('preferences.tokens.createBtn') }}
+          </el-button>
+        </div>
       </div>
 
       <el-table :data="tokens" size="small" border v-loading="tokensLoading">
@@ -77,18 +82,22 @@
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column :label="t('preferences.tokens.colActions')" width="100" align="center" fixed="right">
+        <el-table-column :label="t('preferences.tokens.colActions')" width="180" align="center" fixed="right">
           <template #default="{ row }">
-            <el-button
-              v-if="row.status === 'active'"
-              size="small"
-              link
-              type="danger"
-              :loading="revokingId === row.id"
-              @click="onRevoke(row)"
-            >
-              {{ t('preferences.tokens.revokeBtn') }}
-            </el-button>
+            <template v-if="row.status === 'active'">
+              <el-button size="small" link type="primary" @click="openMcpConfig('')">
+                {{ t('preferences.tokens.mcpConfigBtn') }}
+              </el-button>
+              <el-button
+                size="small"
+                link
+                type="danger"
+                :loading="revokingId === row.id"
+                @click="onRevoke(row)"
+              >
+                {{ t('preferences.tokens.revokeBtn') }}
+              </el-button>
+            </template>
             <span v-else class="dt-muted">-</span>
           </template>
         </el-table-column>
@@ -142,7 +151,7 @@
       append-to-body
       destroy-on-close
       :close-on-click-modal="false"
-      @closed="createdTokenPlaintext = ''"
+      @closed="onCreatedDialogClosed"
     >
       <el-alert
         type="warning"
@@ -158,11 +167,21 @@
         </el-button>
       </div>
       <template #footer>
+        <el-button size="small" @click="openMcpConfig(createdTokenPlaintext)">
+          {{ t('preferences.tokens.mcpConfigBtn') }}
+        </el-button>
         <el-button size="small" type="primary" @click="createdOpen = false">
           {{ t('preferences.tokens.closeBtn') }}
         </el-button>
       </template>
     </el-dialog>
+
+    <McpConfigDialog
+      :model-value="mcpConfigOpen"
+      token-kind="smu"
+      :token-value="mcpConfigTokenValue"
+      @update:model-value="onMcpConfigVisibilityChange"
+    />
   </div>
 </template>
 
@@ -172,6 +191,7 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 
 import { Plus } from '@/components/icons'
+import McpConfigDialog from '@/components/common/McpConfigDialog.vue'
 import {
   createUserToken,
   listUserTokens,
@@ -201,6 +221,20 @@ const creating = ref(false)
 
 const createdOpen = ref(false)
 const createdTokenPlaintext = ref('')
+const mcpConfigOpen = ref(false)
+const mcpConfigTokenValue = ref('')
+
+function openMcpConfig(plaintext: string) {
+  mcpConfigTokenValue.value = plaintext
+  mcpConfigOpen.value = true
+}
+
+function onMcpConfigVisibilityChange(open: boolean) {
+  mcpConfigOpen.value = open
+  if (!open) {
+    mcpConfigTokenValue.value = ''
+  }
+}
 
 const syncLoading = ref(false)
 const syncSummary = reactive({
@@ -248,6 +282,13 @@ function statusLabel(status: UserTokenMetadata['status']): string {
   if (status === 'active') return t('preferences.tokens.statusActive')
   if (status === 'expired') return t('preferences.tokens.statusExpired')
   return t('preferences.tokens.statusRevoked')
+}
+
+function onCreatedDialogClosed() {
+  createdTokenPlaintext.value = ''
+  if (!mcpConfigOpen.value) {
+    mcpConfigTokenValue.value = ''
+  }
 }
 
 function openCreateDialog() {
@@ -325,6 +366,11 @@ onMounted(() => {
   justify-content: space-between;
   gap: 16px;
   margin-bottom: 14px;
+}
+.dt-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .dt-title {
   margin: 0 0 4px;

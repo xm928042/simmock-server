@@ -225,6 +225,7 @@ export default {
     confirmRevoke: 'Revoke token “{name}”? Running CI jobs will fail immediately',
     revokeTitle: 'Confirm Revoke',
     revokedMsg: 'Token revoked',
+    mcpConfigBtn: 'MCP Config',
   },
   audit: {
     resourcePlaceholder: 'Resource type',
