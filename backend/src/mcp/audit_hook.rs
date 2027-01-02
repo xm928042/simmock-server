@@ -36,7 +36,7 @@ fn risk_tier_str(risk: McpToolRisk) -> &'static str {
     }
 }
 
-fn channel_str(channel: McpChannel) -> &'static str {
+pub(crate) fn channel_str(channel: McpChannel) -> &'static str {
     match channel {
         McpChannel::McpHttp => "mcp_http",
         McpChannel::WebAssistant => "web_assistant",

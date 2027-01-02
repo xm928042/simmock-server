@@ -145,11 +145,11 @@ async fn capabilities_and_plan_validation_gates_without_db() {
     // List tools count matches active read vs write surface
     assert_eq!(
         McpCapabilityEngine::list_tools(&McpDomainProfile::Full, McpChannel::McpHttp, false).len(),
-        18
+        20
     );
     assert_eq!(
         McpCapabilityEngine::list_tools(&McpDomainProfile::Full, McpChannel::McpHttp, true).len(),
-        23
+        26
     );
 
     // Capabilities reflect per-principal write policy & 20 shared operations

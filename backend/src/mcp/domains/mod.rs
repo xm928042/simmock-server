@@ -9,6 +9,7 @@ pub mod exec;
 pub mod logs;
 pub mod meta;
 pub mod project;
+pub mod team;
 pub mod template;
 
 use serde_json::Value;
