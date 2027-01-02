@@ -120,6 +120,7 @@ async fn mcp_call(svc: &mut SimMockHttpService, token: &str, tool: &str, args: V
         .uri("/mcp")
         .header(AUTHORIZATION, format!("Bearer {token}"))
         .header(CONTENT_TYPE, "application/json")
+        .header("X-SimMock-Mcp-Domains", "full")
         .body(Full::new(Bytes::from(body)))
         .unwrap();
     let resp: Response<Full<Bytes>> = svc.call(req).await.expect("call");
