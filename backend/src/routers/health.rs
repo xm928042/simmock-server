@@ -9,12 +9,13 @@ use crate::http_app::json_response;
 use crate::routers::RequestContext;
 
 /// `GET /api/health` — public liveness probe.
-pub async fn get_health(_ctx: &RequestContext) -> Response<Full<Bytes>> {
+pub async fn get_health(ctx: &RequestContext) -> Response<Full<Bytes>> {
     json_response(
         StatusCode::OK,
         &json!({
             "status": "ok",
-            "personal_sync_protocol": "incremental-1"
+            "personal_sync_protocol": "incremental-1",
+            "web_ai_assistant_mode": ctx.state.config.web_ai_assistant_mode.as_str()
         }),
     )
 }

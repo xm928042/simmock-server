@@ -19,9 +19,8 @@ use crate::state::AppState;
 /// Unified Server-side MCP capability engine (zero HTTP self-loopback).
 pub struct McpCapabilityEngine;
 
-/// Tools implemented and active in Wave 2A (read-only, compute diagnostics, and docs).
-/// Higher-wave tools (`debug_send`, `bank_execute`, `change_*`, `team_*`) stay hidden from
-/// `tools/list` until their handlers land in Wave 3A / Wave 4C.
+/// Tools implemented and active in the current server build.
+/// `team_*` stays hidden from `tools/list` until Wave 4C.
 const ACTIVE_SERVER_TOOLS: &[&str] = &[
     "simmock_capabilities",
     "project_list",
@@ -38,6 +37,11 @@ const ACTIVE_SERVER_TOOLS: &[&str] = &[
     "template_templatize",
     "template_schema_diff",
     "bank_inspect",
+    "bank_execute",
+    "debug_send",
+    "change_plan",
+    "change_apply",
+    "change_undo",
     "logs_query",
     "logs_inspect_request",
     "manual_search",
@@ -202,7 +206,14 @@ impl McpCapabilityEngine {
         arguments: &Value,
     ) -> CallToolResult {
         let started = Instant::now();
-        let allowed = Self::list_tools(profile, meta.channel, false);
+        let write_enabled = matches!(
+            principal,
+            AuthPrincipal::UserJwt(_) | AuthPrincipal::UserToken { .. }
+        ) || matches!(
+            principal,
+            AuthPrincipal::ProjectToken(tok) if tok.scope == crate::auth::TokenScope::Write
+        );
+        let allowed = Self::list_tools(profile, meta.channel, write_enabled);
         let is_allowed = allowed.iter().any(|t| t.name == tool_name);
 
         let risk = canonical_mcp_domains()
@@ -269,6 +280,19 @@ impl McpCapabilityEngine {
             "template_templatize" => domains::template::handle_template_templatize(arguments),
             "template_schema_diff" => domains::template::handle_template_schema_diff(arguments),
             "bank_inspect" => domains::bank::handle_bank_inspect(state, principal, arguments).await,
+            "bank_execute" => domains::exec::handle_bank_execute(state, principal, arguments).await,
+            "debug_send" => domains::exec::handle_debug_send(state, principal, arguments).await,
+            "change_plan" => {
+                domains::change::handle_change_plan(state, principal, meta, arguments).await
+            }
+            "change_apply" => {
+                domains::change::handle_change_apply(state, principal, meta, client_ip, arguments)
+                    .await
+            }
+            "change_undo" => {
+                domains::change::handle_change_undo(state, principal, meta, client_ip, arguments)
+                    .await
+            }
             "logs_query" => domains::logs::handle_logs_query(state, principal, arguments).await,
             "logs_inspect_request" => {
                 domains::logs::handle_logs_inspect_request(state, principal, arguments).await
@@ -282,27 +306,30 @@ impl McpCapabilityEngine {
 
         match result {
             Ok(data) => {
-                record_mcp_audit(
-                    &state.pool,
-                    &state.mcp_rate_limiter,
-                    Some(principal),
-                    audit_read_calls,
-                    McpAuditEvent {
-                        action: "mcp.tool_call",
-                        tool_name,
-                        risk,
-                        outcome: "ok",
-                        project_id: scoped_project_id,
-                        target_type: "mcp_tool",
-                        target_id: Some(tool_name),
-                        duration_ms,
-                        args_summary: arguments.clone(),
-                        meta,
-                        client_ip,
-                        force_persist: false,
-                    },
-                )
-                .await;
+                // `change_apply` / `change_undo` already persist encrypted snapshot audit logs in their DB tx.
+                if !matches!(tool_name, "change_apply" | "change_undo") {
+                    record_mcp_audit(
+                        &state.pool,
+                        &state.mcp_rate_limiter,
+                        Some(principal),
+                        audit_read_calls,
+                        McpAuditEvent {
+                            action: "mcp.tool_call",
+                            tool_name,
+                            risk,
+                            outcome: "ok",
+                            project_id: scoped_project_id,
+                            target_type: "mcp_tool",
+                            target_id: Some(tool_name),
+                            duration_ms,
+                            args_summary: arguments.clone(),
+                            meta,
+                            client_ip,
+                            force_persist: false,
+                        },
+                    )
+                    .await;
+                }
                 McpToolOutput::ok(data)
                     .with_request_id(Some(meta.request_id.clone()))
                     .into_call_tool_result()
@@ -312,6 +339,7 @@ impl McpCapabilityEngine {
                     "mcp.unauthorized" => "denied_auth",
                     "mcp.forbidden_scope" => "denied_scope",
                     "mcp.conflict_digest" => "conflict_digest",
+                    "mcp.confirm_token_invalid" => "token_replay",
                     "mcp.secret_forbidden" => "secret_forbidden",
                     "mcp.outbound_blocked" => "ssrf_blocked",
                     _ => "validation_failed",
@@ -387,9 +415,13 @@ mod tests {
         assert!(names.contains(&"list_accessible_projects"));
 
         // External /mcp must NEVER expose Web-only get_session_created_resources
-        let external = McpCapabilityEngine::list_tools(&McpDomainProfile::Full, McpChannel::McpHttp, false);
-        assert!(external.iter().all(|t| t.name != "get_session_created_resources"));
-        assert_eq!(external.len(), 18); // Readonly/compute server tools active in Wave 2A
+        let external_ro =
+            McpCapabilityEngine::list_tools(&McpDomainProfile::Full, McpChannel::McpHttp, false);
+        assert!(external_ro.iter().all(|t| t.name != "get_session_created_resources"));
+        assert_eq!(external_ro.len(), 18); // Readonly/compute server tools
+        let external_rw =
+            McpCapabilityEngine::list_tools(&McpDomainProfile::Full, McpChannel::McpHttp, true);
+        assert_eq!(external_rw.len(), 23); // 18 read/compute + change_{plan,apply,undo} + debug_send + bank_execute
     }
 
     #[test]

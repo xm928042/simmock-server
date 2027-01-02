@@ -2,7 +2,10 @@
 
 pub mod api;
 pub mod bank;
+pub mod change;
+pub mod change_ops;
 pub mod docs;
+pub mod exec;
 pub mod logs;
 pub mod meta;
 pub mod project;
@@ -13,7 +16,10 @@ use simmock_protocol::mcp::{redact_mcp_value, McpErrorPayload, RedactOptions};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use crate::auth::{authorize_project_access, resolve_project, AuthPrincipal, ProjectRecord, ProjectRole};
+use crate::auth::{
+    authorize_project_access, resolve_project, AuthPrincipal, ProjectRecord, ProjectRole,
+    TokenScope,
+};
 use crate::error::ServerError;
 use crate::state::AppState;
 
@@ -104,6 +110,101 @@ pub(crate) async fn resolve_viewer_project(
         .await
         .map_err(map_server_err)?;
     Ok(project)
+}
+
+/// Resolves `project_ref` and enforces explicit write access WITHOUT super-admin override.
+///
+/// - `smp_` tokens MUST have `TokenScope::Write` and match their single bound project (no oracle).
+/// - `smu_` / `UserJwt` callers MUST hold an explicit `simmock_project_members` row with role
+///   `member`, `admin`, or `owner` on a non-disabled project.
+pub(crate) async fn resolve_writable_project_no_superadmin(
+    state: &AppState,
+    principal: &AuthPrincipal,
+    args: &Value,
+) -> Result<ProjectRecord, Box<McpErrorPayload>> {
+    let raw_ref = args
+        .get("project_ref")
+        .or_else(|| args.get("project_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Box::new(McpErrorPayload::invalid_request(
+                "Missing required string argument 'project_ref'",
+            ))
+        })?;
+
+    match principal {
+        AuthPrincipal::ProjectToken(tok) => {
+            if tok.scope != TokenScope::Write {
+                return Err(Box::new(McpErrorPayload::forbidden_scope(
+                    "只读项目令牌 (smp_ read) 无权执行写入或调试操作",
+                    "Read-only project token (smp_ read) cannot perform write or execution operations",
+                )));
+            }
+            #[derive(FromRow)]
+            struct BoundRefRow {
+                id: Uuid,
+                code: String,
+                is_disabled: bool,
+            }
+            let bound = sqlx::query_as::<_, BoundRefRow>(
+                "SELECT id, code, is_disabled FROM simmock_projects WHERE id = $1 LIMIT 1",
+            )
+            .bind(tok.project_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| Box::new(McpErrorPayload::internal_error()))?;
+
+            let matches_bound = bound.as_ref().is_some_and(|b| {
+                raw_ref.eq_ignore_ascii_case(&b.code)
+                    || Uuid::parse_str(raw_ref).is_ok_and(|u| u == b.id)
+            });
+            if !matches_bound {
+                return Err(Box::new(McpErrorPayload::forbidden_scope(
+                    "项目服务令牌 (smp_) 仅限访问绑定的单个项目",
+                    "Project service token (smp_) is restricted to its bound project",
+                )));
+            }
+            if bound.as_ref().is_some_and(|b| b.is_disabled) {
+                return Err(Box::new(McpErrorPayload::forbidden_scope(
+                    "目标项目已被禁用",
+                    "Target project is disabled",
+                )));
+            }
+            resolve_project(&state.pool, &tok.project_id.to_string())
+                .await
+                .map_err(map_server_err)
+        }
+        AuthPrincipal::UserJwt(user) | AuthPrincipal::UserToken { user, .. } => {
+            let project = resolve_project(&state.pool, raw_ref)
+                .await
+                .map_err(map_server_err)?;
+            if project.is_disabled {
+                return Err(Box::new(McpErrorPayload::forbidden_scope(
+                    "目标项目已被禁用，MCP 写入操作不支持超级管理员绕过",
+                    "Target project is disabled; MCP writes do not allow super-admin override",
+                )));
+            }
+            let role: Option<String> = sqlx::query_scalar(
+                "SELECT role FROM simmock_project_members WHERE project_id = $1 AND user_id = $2 LIMIT 1",
+            )
+            .bind(project.id)
+            .bind(user.user_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| Box::new(McpErrorPayload::internal_error()))?;
+
+            let allowed = matches!(role.as_deref(), Some("member" | "admin" | "owner"));
+            if !allowed {
+                return Err(Box::new(McpErrorPayload::forbidden_scope(
+                    "MCP 写入需要显式项目成员权限 (member/admin/owner)，不支持超级管理员越权",
+                    "MCP write requires explicit project membership (member/admin/owner); super-admin override is disabled",
+                )));
+            }
+            Ok(project)
+        }
+    }
 }
 
 /// Scrubs SimMock-specific `x-mock-token` headers and key-redacts JSON-encoded body strings

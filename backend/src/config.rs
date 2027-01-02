@@ -69,6 +69,7 @@ pub struct ServerConfig {
     pub mcp_enabled: bool,
     pub mcp_default_profile: String,
     pub mcp_allow_destructive_writes: bool,
+    pub mcp_enable_bank_execute: bool,
     pub web_ai_assistant_mode: WebAiAssistantMode,
 }
 
@@ -89,6 +90,7 @@ impl fmt::Debug for ServerConfig {
             .field("mcp_enabled", &self.mcp_enabled)
             .field("mcp_default_profile", &self.mcp_default_profile)
             .field("mcp_allow_destructive_writes", &self.mcp_allow_destructive_writes)
+            .field("mcp_enable_bank_execute", &self.mcp_enable_bank_execute)
             .field("web_ai_assistant_mode", &self.web_ai_assistant_mode.as_str())
             .finish()
     }
@@ -212,6 +214,7 @@ impl ServerConfig {
             mcp_enabled: true,
             mcp_default_profile: "assistant-core".to_string(),
             mcp_allow_destructive_writes: false,
+            mcp_enable_bank_execute: false,
             web_ai_assistant_mode: WebAiAssistantMode::Full,
         })
     }
@@ -239,6 +242,13 @@ impl ServerConfig {
     #[must_use]
     pub const fn with_mcp_allow_destructive_writes(mut self, allow: bool) -> Self {
         self.mcp_allow_destructive_writes = allow;
+        self
+    }
+
+    /// Controls whether `bank_execute` is permitted on `/mcp` (`false` by default).
+    #[must_use]
+    pub const fn with_mcp_enable_bank_execute(mut self, allow: bool) -> Self {
+        self.mcp_enable_bank_execute = allow;
         self
     }
 
@@ -378,6 +388,14 @@ impl ServerConfig {
                     "1" | "true" | "yes" | "on"
                 )
             });
+        let mcp_enable_bank_execute = std::env::var("SIMMOCK_MCP_ENABLE_BANK_EXECUTE")
+            .ok()
+            .is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
         let web_ai_assistant_mode = match std::env::var("SIMMOCK_WEB_AI_ASSISTANT_MODE") {
             Ok(raw) => WebAiAssistantMode::parse(&raw)?,
             Err(_) => WebAiAssistantMode::Full,
@@ -400,6 +418,7 @@ impl ServerConfig {
                 .with_mcp_enabled(mcp_enabled)
                 .with_mcp_default_profile(mcp_default_profile)
                 .with_mcp_allow_destructive_writes(mcp_allow_destructive_writes)
+                .with_mcp_enable_bank_execute(mcp_enable_bank_execute)
                 .with_web_ai_assistant_mode(web_ai_assistant_mode)
         })
     }
@@ -625,16 +644,19 @@ mod tests {
         assert!(cfg.mcp_enabled);
         assert_eq!(cfg.mcp_default_profile, "assistant-core");
         assert!(!cfg.mcp_allow_destructive_writes);
+        assert!(!cfg.mcp_enable_bank_execute);
         assert_eq!(cfg.web_ai_assistant_mode, WebAiAssistantMode::Full);
 
         let updated = cfg
             .with_mcp_enabled(false)
             .with_mcp_default_profile("readonly")
             .with_mcp_allow_destructive_writes(true)
+            .with_mcp_enable_bank_execute(true)
             .with_web_ai_assistant_mode(WebAiAssistantMode::Lite);
         assert!(!updated.mcp_enabled);
         assert_eq!(updated.mcp_default_profile, "readonly");
         assert!(updated.mcp_allow_destructive_writes);
+        assert!(updated.mcp_enable_bank_execute);
         assert_eq!(updated.web_ai_assistant_mode, WebAiAssistantMode::Lite);
         let dbg = format!("{updated:?}");
         assert!(dbg.contains("mcp_enabled: false"));

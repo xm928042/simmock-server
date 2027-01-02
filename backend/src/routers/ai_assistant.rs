@@ -342,7 +342,9 @@ pub async fn get_assistant_config(
             "image_per_message_max": img_settings.per_message_max,
             "image_per_request_max": img_settings.per_request_max,
             "image_session_quota_mb": img_settings.session_quota_mb,
-            "image_user_quota_mb": img_settings.user_quota_mb
+            "image_user_quota_mb": img_settings.user_quota_mb,
+            "web_ai_assistant_mode": ctx.state.config.web_ai_assistant_mode.as_str(),
+            "mcp_enabled": ctx.state.config.mcp_enabled
         }),
         None => json!({
             "configured": false,
@@ -358,7 +360,9 @@ pub async fn get_assistant_config(
             "image_per_message_max": img_settings.per_message_max,
             "image_per_request_max": img_settings.per_request_max,
             "image_session_quota_mb": img_settings.session_quota_mb,
-            "image_user_quota_mb": img_settings.user_quota_mb
+            "image_user_quota_mb": img_settings.user_quota_mb,
+            "web_ai_assistant_mode": ctx.state.config.web_ai_assistant_mode.as_str(),
+            "mcp_enabled": ctx.state.config.mcp_enabled
         }),
     };
 
@@ -2841,6 +2845,7 @@ async fn send_assistant_stream_error(
 pub async fn stream_assistant_chat_box(
     ctx: &RequestContext,
 ) -> Result<Response<BoxBody>, ServerError> {
+    crate::ai::ensure_web_ai_llm_enabled(ctx.state.config.web_ai_assistant_mode)?;
     let principal = ctx.authenticate().await?;
     let user = require_user_principal(&principal)?;
     let body: StreamChatRequest = ctx.parse_json()?;

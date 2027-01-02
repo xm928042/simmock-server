@@ -1462,6 +1462,7 @@ async fn execute_plan_request(
 
 /// `POST /api/ai/workflows/plan`
 pub async fn plan_workflow(ctx: &RequestContext) -> Result<Response<Full<Bytes>>, ServerError> {
+    crate::ai::ensure_web_ai_llm_enabled(ctx.state.config.web_ai_assistant_mode)?;
     let prepared = prepare_plan_request(ctx).await?;
     let owned_ctx = ctx.clone();
     let (status, payload) = tokio::time::timeout(
@@ -1483,6 +1484,7 @@ pub async fn plan_workflow(ctx: &RequestContext) -> Result<Response<Full<Bytes>>
 pub async fn plan_workflow_stream_box(
     ctx: &RequestContext,
 ) -> Result<Response<crate::gateway::BoxBody>, ServerError> {
+    crate::ai::ensure_web_ai_llm_enabled(ctx.state.config.web_ai_assistant_mode)?;
     let prepared = prepare_plan_request(ctx).await?;
     let owned_ctx = ctx.clone();
     Ok(spawn_sse_stream(move |tx| async move {
@@ -1910,6 +1912,7 @@ pub async fn confirm_outline(
     ctx: &RequestContext,
     task_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
+    crate::ai::ensure_web_ai_llm_enabled(ctx.state.config.web_ai_assistant_mode)?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
     let (principal, body, task) = prepare_outline_action(ctx, task_id, false).await?;
     let owned_ctx = ctx.clone();
@@ -1925,6 +1928,7 @@ pub async fn confirm_outline_stream_box(
     ctx: &RequestContext,
     task_id_raw: &str,
 ) -> Result<Response<crate::gateway::BoxBody>, ServerError> {
+    crate::ai::ensure_web_ai_llm_enabled(ctx.state.config.web_ai_assistant_mode)?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
     let (principal, body, task) = prepare_outline_action(ctx, task_id, false).await?;
     let owned_ctx = ctx.clone();
@@ -2139,6 +2143,7 @@ pub async fn revise_outline(
     ctx: &RequestContext,
     task_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
+    crate::ai::ensure_web_ai_llm_enabled(ctx.state.config.web_ai_assistant_mode)?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
     let (principal, body, task) = prepare_outline_action(ctx, task_id, true).await?;
     let owned_ctx = ctx.clone();
@@ -2154,6 +2159,7 @@ pub async fn revise_outline_stream_box(
     ctx: &RequestContext,
     task_id_raw: &str,
 ) -> Result<Response<crate::gateway::BoxBody>, ServerError> {
+    crate::ai::ensure_web_ai_llm_enabled(ctx.state.config.web_ai_assistant_mode)?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;
     let (principal, body, task) = prepare_outline_action(ctx, task_id, true).await?;
     let owned_ctx = ctx.clone();
@@ -3881,6 +3887,7 @@ pub async fn continue_workflow_checkpoint(
     });
     let mut resumed = None;
     if resume_goal_present || has_followup {
+        crate::ai::ensure_web_ai_llm_enabled(ctx.state.config.web_ai_assistant_mode)?;
         if let Ok(cfg) = resolve_task_planner_config(
             ctx,
             &principal,
@@ -5326,6 +5333,7 @@ pub async fn run_replan(
     ctx: &RequestContext,
     task_id_raw: &str,
 ) -> Result<Response<Full<Bytes>>, ServerError> {
+    crate::ai::ensure_web_ai_llm_enabled(ctx.state.config.web_ai_assistant_mode)?;
     let principal = ctx.authenticate().await?;
     let _user = require_user_principal(&principal)?;
     let task_id = parse_uuid_param(task_id_raw, "任务 ID", "task_id")?;

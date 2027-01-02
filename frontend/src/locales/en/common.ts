@@ -107,5 +107,9 @@ export default {
     smuHint: 'Personal token (smu_) follows your project RBAC permissions across accessible projects.',
     copyBtn: 'Copy Config',
     copied: 'MCP configuration copied',
+    disabledTitle: 'Built-in AI Retired — Use Unified MCP',
+    disabledDesc: 'This server has disabled the built-in Web AI assistant. Connect a local coding agent (Cursor, Claude Code, Codex, Antigravity) via /mcp for reads, debugging, and transactional writes.',
+    openGuideBtn: 'Open MCP Setup',
+    liteBanner: 'AI lite mode active: drawer chat and workflow planning are disabled; use offline diagnostic APIs or connect a local agent via /mcp.',
   },
 }

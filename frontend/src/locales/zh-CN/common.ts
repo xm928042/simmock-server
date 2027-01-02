@@ -108,5 +108,9 @@ export default {
     smuHint: '该令牌为个人访问令牌（smu_），可访问你有权查看的项目，受项目 RBAC 约束。',
     copyBtn: '复制配置',
     copied: '已复制 MCP 配置',
+    disabledTitle: '已切换至统一 MCP 模式',
+    disabledDesc: '当前服务端已禁用内置 Web AI 助手，请通过 /mcp 连接本地编程 Agent（Cursor、Claude Code、Codex、Antigravity）以执行读写、调试与变更回滚。',
+    openGuideBtn: '查看 MCP 接入配置',
+    liteBanner: '当前为 AI 轻量模式 (lite)：已禁用抽屉对话与工作流生成，请使用离线诊断 API 或通过 /mcp 接入本地编程 Agent。',
   },
 }
