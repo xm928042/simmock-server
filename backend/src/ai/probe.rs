@@ -782,108 +782,12 @@ async fn resolve_project_arg(
 }
 
 /// OpenAI-compatible function tool schemas for the read-only probe phase.
+///
+/// Delegates to [`crate::mcp::McpCapabilityEngine::web_assistant_probe_tool_schemas`] so Web
+/// assistant and external `/mcp` stay aligned on the shared MCP capability registry.
 #[must_use]
 pub fn probe_tool_schemas() -> Vec<Value> {
-    let project_id_schema = json!({
-        "type": "string",
-        "description": "Project UUID or code visible to the current user."
-    });
-    vec![
-        json!({
-            "type": "function",
-            "function": {
-                "name": "list_accessible_projects",
-                "description": "列出当前用户有权访问的项目（只读，不含任何密钥）。",
-                "parameters": { "type": "object", "properties": {}, "required": [] }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "get_project_overview",
-                "description": "查看项目概览：目录、5 协议接口摘要、变量列表与数据源名称（只读，绝不返回密钥或连接串）。",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "project_id": project_id_schema },
-                    "required": ["project_id"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "get_api_detail",
-                "description": "查看单个接口的完整定义、grpc_spec、前后置步骤与示例列表（只读）。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "project_id": project_id_schema.clone(),
-                        "api_id": { "type": "string", "description": "API UUID." }
-                    },
-                    "required": ["project_id", "api_id"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "list_project_datasources",
-                "description": "列出项目数据源（仅返回 id、name、db_type，严禁返回密码或连接串）。",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "project_id": project_id_schema.clone() },
-                    "required": ["project_id"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "list_project_assets",
-                "description": "列出项目资源库文件（id、name、mime、filename、is_proto）。",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "project_id": project_id_schema.clone() },
-                    "required": ["project_id"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "list_bank_operations",
-                "description": "列出项目数据银行操作定义（只读）。",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "project_id": project_id_schema.clone() },
-                    "required": ["project_id"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "get_session_created_resources",
-                "description": "查看同一会话此前已完成步骤创建且仍然存活的项目、目录、接口、示例与数据银行操作。",
-                "parameters": { "type": "object", "properties": {}, "required": [] }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "get_request_log_detail",
-                "description": "按日志 UUID 读取单条脱敏调用日志摘要、识别请求体格式/键名、match_diagnostics 与关联接口规则复演（只读，RBAC 校验，绝不返回敏感头值或期望值）。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "log_id": { "type": "string", "description": "Request log UUID." },
-                        "project_id": { "type": "string", "description": "Optional project UUID to scope lookup." }
-                    },
-                    "required": ["log_id"]
-                }
-            }
-        }),
-    ]
+    crate::mcp::McpCapabilityEngine::web_assistant_probe_tool_schemas()
 }
 
 /// Executes one read-only probe tool by name under the caller's RBAC visibility.

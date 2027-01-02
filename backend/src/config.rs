@@ -15,6 +15,43 @@ pub const DEFAULT_JWT_TTL_SECS: u64 = 86_400;
 /// Default PostgreSQL connection pool size.
 pub const DEFAULT_MAX_DB_CONNECTIONS: u32 = 20;
 
+/// Controls exposure of the built-in Web AI assistant UI and LLM endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WebAiAssistantMode {
+    /// Full built-in Web AI assistant (shares in-process `McpCapabilityEngine`).
+    #[default]
+    Full,
+    /// Offline non-LLM diagnostics and template validation only (zero provider keys needed).
+    Lite,
+    /// Built-in Web AI assistant disabled; users connect local coding agents via `/mcp`.
+    Disabled,
+}
+
+impl WebAiAssistantMode {
+    /// Canonical lowercase identifier exposed to the frontend and config APIs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Lite => "lite",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    /// Parses `SIMMOCK_WEB_AI_ASSISTANT_MODE` strictly.
+    pub fn parse(raw: &str) -> Result<Self, ServerError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "full" => Ok(Self::Full),
+            "lite" => Ok(Self::Lite),
+            "disabled" | "off" => Ok(Self::Disabled),
+            other => Err(ServerError::config_invalid(
+                format!("SIMMOCK_WEB_AI_ASSISTANT_MODE 取值无效：`{other}`（支持 full / lite / disabled）"),
+                format!("Invalid SIMMOCK_WEB_AI_ASSISTANT_MODE `{other}` (expected full, lite, or disabled)"),
+            )),
+        }
+    }
+}
+
 /// Validated runtime configuration for SimMock Server.
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -29,6 +66,10 @@ pub struct ServerConfig {
     pub storage_dir: PathBuf,
     pub trusted_proxies: Vec<IpCidr>,
     pub public_llms_txt: bool,
+    pub mcp_enabled: bool,
+    pub mcp_default_profile: String,
+    pub mcp_allow_destructive_writes: bool,
+    pub web_ai_assistant_mode: WebAiAssistantMode,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -45,6 +86,10 @@ impl fmt::Debug for ServerConfig {
             .field("storage_dir", &self.storage_dir)
             .field("trusted_proxies_count", &self.trusted_proxies.len())
             .field("public_llms_txt", &self.public_llms_txt)
+            .field("mcp_enabled", &self.mcp_enabled)
+            .field("mcp_default_profile", &self.mcp_default_profile)
+            .field("mcp_allow_destructive_writes", &self.mcp_allow_destructive_writes)
+            .field("web_ai_assistant_mode", &self.web_ai_assistant_mode.as_str())
             .finish()
     }
 }
@@ -164,7 +209,44 @@ impl ServerConfig {
             storage_dir: PathBuf::from("./.simmock-storage"),
             trusted_proxies: Vec::new(),
             public_llms_txt: true,
+            mcp_enabled: true,
+            mcp_default_profile: "assistant-core".to_string(),
+            mcp_allow_destructive_writes: false,
+            web_ai_assistant_mode: WebAiAssistantMode::Full,
         })
+    }
+
+    /// Enables or disables the `/mcp` Streamable HTTP endpoint.
+    #[must_use]
+    pub const fn with_mcp_enabled(mut self, enabled: bool) -> Self {
+        self.mcp_enabled = enabled;
+        self
+    }
+
+    /// Configures the default MCP domain profile (`assistant-core` by default).
+    #[must_use]
+    pub fn with_mcp_default_profile(mut self, profile: impl Into<String>) -> Self {
+        let trimmed = profile.into().trim().to_string();
+        self.mcp_default_profile = if trimmed.is_empty() {
+            "assistant-core".to_string()
+        } else {
+            trimmed
+        };
+        self
+    }
+
+    /// Controls whether destructive MCP writes are permitted (`false` by default).
+    #[must_use]
+    pub const fn with_mcp_allow_destructive_writes(mut self, allow: bool) -> Self {
+        self.mcp_allow_destructive_writes = allow;
+        self
+    }
+
+    /// Configures the built-in Web AI assistant mode.
+    #[must_use]
+    pub const fn with_web_ai_assistant_mode(mut self, mode: WebAiAssistantMode) -> Self {
+        self.web_ai_assistant_mode = mode;
+        self
     }
 
     /// Configures an optional static directory for hosting built Vue SPA assets.
@@ -275,6 +357,31 @@ impl ServerConfig {
                     "0" | "false" | "no" | "off"
                 )
             });
+        let mcp_enabled = std::env::var("SIMMOCK_MCP_ENABLED")
+            .ok()
+            .is_none_or(|raw| {
+                !matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            });
+        let mcp_default_profile = std::env::var("SIMMOCK_MCP_DEFAULT_PROFILE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "assistant-core".to_string());
+        let mcp_allow_destructive_writes = std::env::var("SIMMOCK_MCP_ALLOW_DESTRUCTIVE_WRITES")
+            .ok()
+            .is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        let web_ai_assistant_mode = match std::env::var("SIMMOCK_WEB_AI_ASSISTANT_MODE") {
+            Ok(raw) => WebAiAssistantMode::parse(&raw)?,
+            Err(_) => WebAiAssistantMode::Full,
+        };
 
         Self::new(
             database_url,
@@ -290,6 +397,10 @@ impl ServerConfig {
                 .with_storage_dir(storage_dir)
                 .with_trusted_proxies(trusted_proxies)
                 .with_public_llms_txt(public_llms_txt)
+                .with_mcp_enabled(mcp_enabled)
+                .with_mcp_default_profile(mcp_default_profile)
+                .with_mcp_allow_destructive_writes(mcp_allow_destructive_writes)
+                .with_web_ai_assistant_mode(web_ai_assistant_mode)
         })
     }
 }
@@ -488,5 +599,45 @@ mod tests {
             .code,
             "server.config_invalid"
         );
+    }
+
+    #[test]
+    fn web_ai_assistant_mode_and_mcp_defaults() {
+        assert_eq!(WebAiAssistantMode::parse("").unwrap(), WebAiAssistantMode::Full);
+        assert_eq!(WebAiAssistantMode::parse("FULL").unwrap(), WebAiAssistantMode::Full);
+        assert_eq!(WebAiAssistantMode::parse("lite").unwrap(), WebAiAssistantMode::Lite);
+        assert_eq!(WebAiAssistantMode::parse("disabled").unwrap(), WebAiAssistantMode::Disabled);
+        assert_eq!(WebAiAssistantMode::parse("off").unwrap(), WebAiAssistantMode::Disabled);
+        assert_eq!(
+            WebAiAssistantMode::parse("auto").unwrap_err().code,
+            "server.config_invalid"
+        );
+
+        let cfg = ServerConfig::new(
+            "postgres://u:p@127.0.0.1:5432/db",
+            "127.0.0.1:8000",
+            "jwt",
+            "mk",
+            60,
+            5,
+        )
+        .expect("valid config");
+        assert!(cfg.mcp_enabled);
+        assert_eq!(cfg.mcp_default_profile, "assistant-core");
+        assert!(!cfg.mcp_allow_destructive_writes);
+        assert_eq!(cfg.web_ai_assistant_mode, WebAiAssistantMode::Full);
+
+        let updated = cfg
+            .with_mcp_enabled(false)
+            .with_mcp_default_profile("readonly")
+            .with_mcp_allow_destructive_writes(true)
+            .with_web_ai_assistant_mode(WebAiAssistantMode::Lite);
+        assert!(!updated.mcp_enabled);
+        assert_eq!(updated.mcp_default_profile, "readonly");
+        assert!(updated.mcp_allow_destructive_writes);
+        assert_eq!(updated.web_ai_assistant_mode, WebAiAssistantMode::Lite);
+        let dbg = format!("{updated:?}");
+        assert!(dbg.contains("mcp_enabled: false"));
+        assert!(dbg.contains("web_ai_assistant_mode: \"lite\""));
     }
 }

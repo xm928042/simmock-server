@@ -153,6 +153,8 @@ pub struct AppState {
     pub listen_port: Arc<AtomicU16>,
     pub template_render_semaphore: Arc<Semaphore>,
     pub template_rate_limiter: Arc<LoginRateLimiter>,
+    pub mcp_rate_limiter: Arc<LoginRateLimiter>,
+    pub mcp_sessions: Arc<crate::mcp::session::McpSessionStore>,
     pub gateway_cache: Arc<GatewayCache>,
 }
 
@@ -226,6 +228,8 @@ impl AppState {
             listen_port: Arc::new(AtomicU16::new(configured_port)),
             template_render_semaphore: Arc::new(Semaphore::new(TEMPLATE_RENDER_MAX_CONCURRENCY)),
             template_rate_limiter: Arc::new(LoginRateLimiter::new()),
+            mcp_rate_limiter: Arc::new(LoginRateLimiter::new()),
+            mcp_sessions: Arc::new(crate::mcp::session::McpSessionStore::new()),
             gateway_cache: Arc::new(GatewayCache::new()),
         }
     }

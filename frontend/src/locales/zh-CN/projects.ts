@@ -225,6 +225,7 @@ export default {
     confirmRevoke: '确认吊销令牌「{name}」？使用中的 CI 将立即失效',
     revokeTitle: '吊销确认',
     revokedMsg: '已吊销',
+    mcpConfigBtn: 'MCP 配置',
   },
   audit: {
     resourcePlaceholder: '资源类型',

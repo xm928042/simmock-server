@@ -9,6 +9,7 @@ pub mod error;
 pub mod gateway;
 pub mod http_app;
 pub mod logging;
+pub mod mcp;
 pub mod routers;
 pub mod settings_registry;
 pub mod state;

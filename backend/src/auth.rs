@@ -28,6 +28,7 @@ pub const RESERVED_PROJECT_CODES: &[&str] = &[
     "settings",
     "audit-logs",
     "metrics",
+    "mcp",
 ];
 
 /// Hierarchical project RBAC role (`viewer < member < admin < owner`).
